@@ -1,0 +1,93 @@
+The RTOS test runner, patched for cap-make (add-cap-make 6.2; errata
+"tests-all.inc: option (b)"). For cheriot-rtos 431ade08; apply in the
+checkout with `patch -p1 < test-runner.patch`.
+
+cheriot-compose generates two files for the test suite: tests-prototypes.h
+(the test_NAME prototypes and TestEnabled_NAME constants) and tests-all.inc
+(a statement fragment of run_timed calls, which cap-lang-c export cannot
+write). With this patch the runner includes cap-make's generated tests.h
+instead and calls `void run_all_tests(void)`.
+
+The interface was accepted by the author on 13 December 2026 (errata "The
+author's answers of 13 December 2026", item 5). The generated tests unit, compiled into the runner, would define
+run_all_tests as, for each entry of the firmware's tests in order:
+
+    run_test_started(TITLE);
+    run_test_finished(TITLE, test_NAME());
+
+The tests are called directly, not through a function pointer, because a
+__cheri_compartment function's type carries its calling convention. tests.h
+must declare run_all_tests, the two hooks (defined below), each test (with
+__cheri_compartment("COMPARTMENT") unless its source is absorbed into the
+runner), and the TestEnabled_NAME constants (test-runner.cc reads
+TestEnabled_preflight). cap-make's generate.rs writes only the bare
+prototypes today.
+
+--- a/tests/test-runner.cc
++++ b/tests/test-runner.cc
+@@ -43,8 +43,34 @@
+ 			debug_log("{} finished in {} cycles", msg, cycles - startCycles);
+ 		}
+ 	}
++
++	/// When the test now running started, for `run_test_finished`.
++	int testStartCycles;
+ } // namespace
+ 
++/**
++ * Hooks for the generated `run_all_tests` (cap-make), which calls each test
++ * directly, between these two: they time and log it as `run_timed` does.
++ */
++void run_test_started(char *msg)
++{
++	testStartCycles = rdcycle();
++}
++
++void run_test_finished(char *msg, int result)
++{
++	int cycles = rdcycle();
++	if (result != 0)
++	{
++		debug_log("{} failed", msg);
++		crashDetected = true;
++	}
++	else
++	{
++		debug_log("{} finished in {} cycles", msg, cycles - testStartCycles);
++	}
++}
++
+ extern "C" enum ErrorRecoveryBehaviour
+ compartment_error_handler(struct ErrorState *frame, size_t mcause, size_t mtval)
+ {
+@@ -182,7 +208,7 @@
+ 	}
+ 
+ #ifndef CLANG_TIDY
+-#	include "tests-all.inc"
++	run_timed("All tests", []() { run_all_tests(); });
+ #endif
+ 
+ 	TEST(crashDetected == false, "One or more tests failed");
+--- a/tests/tests.hh
++++ b/tests/tests.hh
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #ifndef CLANG_TIDY
+-#	include "tests-prototypes.h"
++#	include "tests.h"
+ #else
+ // NOLINTNEXTLINE(readability-identifier-naming)
+ static const int TestEnabled_preflight = 1;
+--- a/tests/debug_c-test.c
++++ b/tests/debug_c-test.c
+@@ -1,7 +1,7 @@
+ #include <compartment.h>
+ #include <debug.h>
+ 
+-#include "tests-prototypes.h"
++#include "tests.h"
+ 
+ int test_debug_c()
+ {

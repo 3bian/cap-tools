@@ -1,0 +1,26 @@
+(ns stdin {:language :c++})
+(template max {:kind :function} [(typename T)] (loc "<stdin>" 2 1)
+(defn max {:cpp/name "max", :cpp/template "max"} [a T, b T] T (begin
+(loc "<stdin>" 3 5)
+(return (if (gt a b) a b))))
+)
+(loc "<stdin>" 6 1)
+(declare cxx/_Z3maxIiET_S0_S0_ {:cpp/name "max", :cpp/template "max"} [a int, b int] int)
+(declare cxx/_Z3maxIlET_S0_S0_ {:cpp/name "max", :cpp/template "max"} [a long, b long] long)
+(defn main [] int (begin
+(loc "<stdin>" 7 5)
+(local i int ^{:cpp/explicit-args true} (call cxx/_Z3maxIiET_S0_S0_ (the int 1) (the int 2)))
+(loc "<stdin>" 8 5)
+(local l long ^{:cpp/explicit-args true} (call cxx/_Z3maxIlET_S0_S0_ (the long 3) (the long 4)))
+(loc "<stdin>" 9 5)
+(local j int ^{:cpp/explicit-args true} (call cxx/_Z3maxIiET_S0_S0_ i (the int 5)))
+(loc "<stdin>" 10 5)
+(return (cast int (sub (sub l i) j)))))
+(loc "<stdin>" 2 1)
+(defn cxx/_Z3maxIiET_S0_S0_ {:cpp/name "max", :cpp/template "max"} [a int, b int] int (begin
+(loc "<stdin>" 3 5)
+(return (if (gt a b) a b))))
+(loc "<stdin>" 2 1)
+(defn cxx/_Z3maxIlET_S0_S0_ {:cpp/name "max", :cpp/template "max"} [a long, b long] long (begin
+(loc "<stdin>" 3 5)
+(return (if (gt a b) a b))))

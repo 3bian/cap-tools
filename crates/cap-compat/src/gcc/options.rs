@@ -1,0 +1,1792 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use cap_common::runtime;
+use cap_common::system::access::Access;
+use cap_common::system::file::File;
+use cap_common::system::system::System;
+use cap_common::target::target::Target;
+
+use crate::commands::Commands;
+use crate::flags::{Flag, Flags, Refusal, refuse};
+use crate::gcc::probes::Probes;
+use crate::style::Style;
+use crate::target::{Translated, clang_triple, translate};
+use crate::tool::Tool;
+use crate::words::Words;
+use cap_common::text::number::decimal;
+use cap_common::text::path::concat;
+use cap_common::text::path::{basename, dirname};
+use cap_common::text::words::one_of;
+
+pub const INPUTS: usize = 256;
+pub const PATH: usize = 4096;
+
+const COMPILE: u8 = 1;
+const ASSEMBLY: u8 = 2;
+const PREPROCESS: u8 = 3;
+const OUTPUT: u8 = 4;
+const INCLUDE_DIR: u8 = 5;
+const DEFINE: u8 = 6;
+const UNDEFINE: u8 = 7;
+const OPTIMISE: u8 = 8;
+const DEBUG: u8 = 9;
+const STD: u8 = 10;
+const MARCH: u8 = 11;
+const MABI: u8 = 12;
+const MCMODEL: u8 = 13;
+const F: u8 = 14;
+const W: u8 = 15;
+const LANGUAGE: u8 = 16;
+const INCLUDE: u8 = 17;
+const DEPS: u8 = 18;
+const DEPS_USER: u8 = 19;
+const DEPS_MD: u8 = 20;
+const DEPS_MMD: u8 = 21;
+const DEPS_FILE: u8 = 22;
+const DEPS_TARGET: u8 = 23;
+const DEPS_QUOTED: u8 = 24;
+const DEPS_PHONY: u8 = 25;
+const PRINT: u8 = 26;
+const AS_VERSION: u8 = 27;
+const VERSION: u8 = 28;
+const DUMPVERSION: u8 = 29;
+const DUMP_MACROS: u8 = 30;
+const NO_LINE_MARKERS: u8 = 31;
+const IGNORE_TEMPORAL: u8 = 32;
+const IGNORE_SPATIAL: u8 = 33;
+const TEMP_DIR: u8 = 34;
+const NOTHING: u8 = 35;
+const M: u8 = 36;
+const SYSTEM_DIR: u8 = 37;
+const LIBRARY_DIR: u8 = 38;
+const LIBRARY: u8 = 39;
+const NO_STANDARD: u8 = 40;
+const MCPU: u8 = 41;
+const NO_START_FILES: u8 = 42;
+const NO_DEFAULT_LIBS: u8 = 43;
+const CLANG_TARGET: u8 = 44;
+const KEEP_COMMENTS: u8 = 45;
+const IMACROS: u8 = 46;
+const UNDEF: u8 = 47;
+const PRINT_FILE_NAME: u8 = 48;
+const PRINT_LIBGCC: u8 = 49;
+const PRINT_MULTI_DIR: u8 = 50;
+const HELP: u8 = 51;
+const VERBOSE: u8 = 52;
+const DUMPMACHINE: u8 = 53;
+const PRINT_MULTIARCH: u8 = 54;
+const PRINT_SEARCH_DIRS: u8 = 55;
+const PRINT_PROG_NAME: u8 = 56;
+const LINK_SHARED: u8 = 57;
+const LINK_PIE: u8 = 58;
+const LINK_NO_PIE: u8 = 59;
+const LINK_RDYNAMIC: u8 = 60;
+const LINK_STRIP: u8 = 61;
+const LINK_RELOCATABLE: u8 = 62;
+const LINK_SCRIPT: u8 = 63;
+const LINK_ENTRY: u8 = 64;
+const LINK_UNDEF: u8 = 65;
+const XLINKER: u8 = 66;
+const END_OPTIONS: u8 = 67;
+const CHERI_BOUNDS: u8 = 68;
+
+pub static FLAGS: [Flag; 82] = [
+    Flag::new(b"-c", Style::Single, COMPILE),
+    Flag::new(b"-S", Style::Single, ASSEMBLY),
+    Flag::new(b"-E", Style::Single, PREPROCESS),
+    Flag::new(b"-o", Style::Separate, OUTPUT),
+    Flag::new(b"-I", Style::Separate, INCLUDE_DIR),
+    Flag::new(b"-isystem", Style::Separate, SYSTEM_DIR),
+    Flag::new(b"-D", Style::Separate, DEFINE),
+    Flag::new(b"-U", Style::Separate, UNDEFINE),
+    Flag::new(b"-O", Style::Joined, OPTIMISE),
+    Flag::new(b"-g", Style::Joined, DEBUG),
+    Flag::new(b"-std=", Style::Joined, STD),
+    Flag::new(b"-march=", Style::Joined, MARCH),
+    Flag::new(b"-mabi=", Style::Joined, MABI),
+    Flag::new(b"-mcpu=", Style::Joined, MCPU),
+    Flag::new(b"--target=", Style::Joined, CLANG_TARGET),
+    Flag::new(b"-target", Style::Separate, CLANG_TARGET),
+    Flag::new(b"-mcmodel=", Style::Joined, MCMODEL),
+    Flag::new(b"-m", Style::Joined, M),
+    Flag::new(b"-f", Style::Joined, F),
+    Flag::new(b"-W", Style::Joined, W),
+    Flag::new(b"-x", Style::Separate, LANGUAGE),
+    Flag::new(b"-include", Style::Separate, INCLUDE),
+    Flag::new(b"-imacros", Style::Separate, IMACROS),
+    Flag::new(b"-undef", Style::Single, UNDEF),
+    Flag::new(b"--print-file-name=", Style::Joined, PRINT_FILE_NAME),
+    Flag::new(b"-print-file-name=", Style::Joined, PRINT_FILE_NAME),
+    Flag::new(b"--print-libgcc-file-name", Style::Single, PRINT_LIBGCC),
+    Flag::new(b"--print-multi-directory", Style::Single, PRINT_MULTI_DIR),
+    Flag::new(b"-M", Style::Single, DEPS),
+    Flag::new(b"-MM", Style::Single, DEPS_USER),
+    Flag::new(b"-MD", Style::Single, DEPS_MD),
+    Flag::new(b"-MMD", Style::Single, DEPS_MMD),
+    Flag::new(b"-MF", Style::Separate, DEPS_FILE),
+    Flag::new(b"-MT", Style::Separate, DEPS_TARGET),
+    Flag::new(b"-MQ", Style::Separate, DEPS_QUOTED),
+    Flag::new(b"-MP", Style::Single, DEPS_PHONY),
+    Flag::new(b"--print", Style::Single, PRINT),
+    Flag::new(b"--as-version", Style::Separate, AS_VERSION),
+    Flag::new(b"--version", Style::Single, VERSION),
+    Flag::new(b"-dumpversion", Style::Single, DUMPVERSION),
+    Flag::new(b"-dumpfullversion", Style::Single, DUMPVERSION),
+    Flag::new(b"-dM", Style::Single, DUMP_MACROS),
+    Flag::new(b"-C", Style::Single, KEEP_COMMENTS),
+    Flag::new(b"-P", Style::Single, NO_LINE_MARKERS),
+    Flag::new(b"--ignore-temporal", Style::Single, IGNORE_TEMPORAL),
+    Flag::new(b"--ignore-spatial", Style::Single, IGNORE_SPATIAL),
+    Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
+    Flag::new(b"-nostdinc", Style::Single, NOTHING),
+    Flag::new(b"-pipe", Style::Single, NOTHING),
+    Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
+    Flag::new(b"-l", Style::Separate, LIBRARY),
+    Flag::new(b"-nostdlib", Style::Single, NO_STANDARD),
+    Flag::new(b"-nostartfiles", Style::Single, NO_START_FILES),
+    Flag::new(b"-nodefaultlibs", Style::Single, NO_DEFAULT_LIBS),
+    Flag::new(b"-static", Style::Single, NOTHING),
+    Flag::new(b"-", Style::Single, NOTHING),
+    Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"-v", Style::Single, VERBOSE),
+    Flag::new(b"-dumpmachine", Style::Single, DUMPMACHINE),
+    Flag::new(b"-print-libgcc-file-name", Style::Single, PRINT_LIBGCC),
+    Flag::new(b"-print-multiarch", Style::Single, PRINT_MULTIARCH),
+    Flag::new(b"-print-search-dirs", Style::Single, PRINT_SEARCH_DIRS),
+    Flag::new(b"-print-prog-name=", Style::Joined, PRINT_PROG_NAME),
+    Flag::new(b"-w", Style::Single, NOTHING),
+    Flag::new(b"-pedantic", Style::Single, NOTHING),
+    Flag::new(b"-pedantic-errors", Style::Single, NOTHING),
+    Flag::new(b"-pthread", Style::Single, NOTHING),
+    Flag::new(b"-shared", Style::Single, LINK_SHARED),
+    Flag::new(b"-pie", Style::Single, LINK_PIE),
+    Flag::new(b"-no-pie", Style::Single, LINK_NO_PIE),
+    Flag::new(b"-rdynamic", Style::Single, LINK_RDYNAMIC),
+    Flag::new(b"-s", Style::Single, LINK_STRIP),
+    Flag::new(b"-r", Style::Single, LINK_RELOCATABLE),
+    Flag::new(b"-T", Style::Separate, LINK_SCRIPT),
+    Flag::new(b"-e", Style::Separate, LINK_ENTRY),
+    Flag::new(b"-u", Style::Separate, LINK_UNDEF),
+    Flag::new(b"-Xlinker", Style::Separate, XLINKER),
+    Flag::new(b"-iquote", Style::Separate, INCLUDE_DIR),
+    Flag::new(b"-idirafter", Style::Separate, INCLUDE_DIR),
+    Flag::new(b"--sysroot=", Style::Joined, NOTHING),
+    Flag::new(b"-cheri-bounds=", Style::Joined, CHERI_BOUNDS),
+    Flag::new(b"--", Style::Single, END_OPTIONS),
+];
+
+static F_PASSED: [&[u8]; 5] = [
+    b"wrapv",
+    b"no-strict-aliasing",
+    b"unsigned-char",
+    b"signed-char",
+    b"short-wchar",
+];
+
+static F_TRUE: [&[u8]; 36] = [
+    b"no-common",
+    b"common",
+    b"no-PIE",
+    b"no-pie",
+    b"PIE",
+    b"pie",
+    b"no-PIC",
+    b"no-pic",
+    b"PIC",
+    b"pic",
+    b"no-zero-initialized-in-bss",
+    b"zero-initialized-in-bss",
+    b"no-stack-protector",
+    b"no-asynchronous-unwind-tables",
+    b"no-unwind-tables",
+    b"no-delete-null-pointer-checks",
+    b"no-builtin",
+    b"no-reorder-functions",
+    b"no-defer-pop",
+    b"no-printf-return-value",
+    b"color-diagnostics",
+    b"no-color-diagnostics",
+    b"no-exceptions",
+    b"exceptions",
+    b"no-rtti",
+    b"rtti",
+    b"strict-aliasing",
+    b"no-lto",
+    b"ms-extensions",
+    b"omit-frame-pointer",
+    b"no-omit-frame-pointer",
+    b"no-stack-check",
+    b"conserve-stack",
+    b"verbose-asm",
+    b"dollars-in-identifiers",
+    b"no-dollars-in-identifiers",
+];
+
+static M_TRUE: [&[u8]; 5] = [
+    b"no-save-restore",
+    b"no-relax",
+    b"relax",
+    b"strict-align",
+    b"small-data-limit=0",
+];
+
+static STANDARDS: [&[u8]; 8] = [
+    b"c99", b"gnu99", b"c11", b"gnu11", b"c17", b"gnu17", b"c++23", b"gnu++23",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Preprocess,
+    Assembly,
+    Compile,
+    Link,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    C,
+    Cxx,
+    Assembler,
+    AssemblerCpp,
+    Object,
+    WholeArchive,
+    NoWholeArchive,
+}
+
+pub type Value = (usize, usize);
+
+pub fn given(line: &Words, v: Option<Value>) -> Option<&[u8]> {
+    if let Some(v) = v {
+        return Some(value(line, v));
+    }
+    None
+}
+
+pub fn value(line: &Words, v: Value) -> &[u8] {
+    let w = line.get(v.0);
+    if v.1 > w.len() { b"" } else { &w[v.1..] }
+}
+
+pub struct Options {
+    pub tool: Tool,
+    pub mode: Mode,
+    pub output: Option<Value>,
+    inputs: [usize; INPUTS],
+    languages: [Language; INPUTS],
+    input_count: usize,
+    pub cc: Words,
+    pub link: Words,
+    pub target: Option<Value>,
+    pub abi: Option<Value>,
+    pub cpu: Option<Value>,
+    pub triple: Option<Value>,
+    pub model: Option<Value>,
+    pub optimise: bool,
+    pub ignore_temporal: bool,
+    pub ignore_spatial: bool,
+    pub function_sections: bool,
+    pub data_sections: bool,
+    pub freestanding: bool,
+    pub temp_dir: Option<Value>,
+    pub print: bool,
+    pub version: Option<Value>,
+    pub probe_version: bool,
+    pub probe_dumpversion: bool,
+    pub probe_dumpmachine: bool,
+    pub probe_as_version: bool,
+    pub probe_file_name: Option<Value>,
+    pub probe_libgcc: bool,
+    pub probe_multi_dir: bool,
+    pub probe_multiarch: bool,
+    pub probe_search_dirs: bool,
+    pub probe_prog_name: Option<Value>,
+    pub help: bool,
+    pub verbose: bool,
+    pub dump_macros: bool,
+    pub deps_only: bool,
+    pub deps_too: bool,
+    pub deps_file: Option<Value>,
+    pub deps_phony: bool,
+    targets: [(Value, bool); 16],
+    target_count: usize,
+    pub start_files: bool,
+    pub default_libs: bool,
+    next_language: Option<Language>,
+    link_expects_arg: bool,
+}
+
+fn language_of(path: &[u8], cxx: bool) -> Language {
+    let mut dot = path.len();
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'.' {
+            dot = i;
+            break;
+        }
+        if path[i] == b'/' {
+            break;
+        }
+    }
+    let s = &path[dot..];
+    if s == b".c" || s == b".i" || s == b".h" {
+        if cxx { Language::Cxx } else { Language::C }
+    } else if s == b".cc" || s == b".cpp" || s == b".cxx" || s == b".C" || s == b".c++" {
+        Language::Cxx
+    } else if s == b".s" {
+        Language::Assembler
+    } else if s == b".S" || s == b".sx" {
+        Language::AssemblerCpp
+    } else if s == b".o" || s == b".obj" || s == b".a" || s == b".so" {
+        Language::Object
+    } else if cxx {
+        Language::Cxx
+    } else {
+        Language::C
+    }
+}
+
+impl Options {
+    pub fn new(tool: Tool) -> Options {
+        Options {
+            tool,
+            mode: Mode::Link,
+            output: None,
+            inputs: [0; INPUTS],
+            languages: [Language::C; INPUTS],
+            input_count: 0,
+            cc: Words::new(),
+            link: Words::new(),
+            target: None,
+            abi: None,
+            cpu: None,
+            triple: None,
+            model: None,
+            optimise: false,
+            ignore_temporal: false,
+            ignore_spatial: false,
+            function_sections: false,
+            data_sections: false,
+            freestanding: false,
+            temp_dir: None,
+            print: false,
+            version: None,
+            probe_version: false,
+            probe_dumpversion: false,
+            probe_dumpmachine: false,
+            probe_as_version: false,
+            probe_file_name: None,
+            probe_libgcc: false,
+            probe_multi_dir: false,
+            probe_multiarch: false,
+            probe_search_dirs: false,
+            probe_prog_name: None,
+            help: false,
+            verbose: false,
+            dump_macros: false,
+            deps_only: false,
+            deps_too: false,
+            deps_file: None,
+            deps_phony: false,
+            targets: [((0, 0), false); 16],
+            target_count: 0,
+            start_files: true,
+            default_libs: true,
+            next_language: None,
+            link_expects_arg: false,
+        }
+    }
+
+    pub fn input_count(&self) -> usize {
+        self.input_count
+    }
+
+    pub fn input(&self, k: usize) -> (usize, Language) {
+        (self.inputs[k], self.languages[k])
+    }
+
+    pub fn targets(&self) -> &[(Value, bool)] {
+        &self.targets[..self.target_count]
+    }
+
+    fn add_input(&mut self, line: &Words, index: usize) -> Result<(), Refusal> {
+        if self.input_count == INPUTS {
+            return Err(Refusal {
+                argument: index,
+                reason: b"more than 256 input files",
+            });
+        }
+        let cxx = self.tool.is_cxx();
+        let l = match self.next_language {
+            Some(l) => l,
+            None => language_of(line.get(index), cxx),
+        };
+        self.inputs[self.input_count] = index;
+        self.languages[self.input_count] = l;
+        self.input_count += 1;
+        Ok(())
+    }
+
+    fn cc2(&mut self, a: &[u8], b: &[u8]) -> bool {
+        self.cc.add(a) && self.cc.add(b)
+    }
+
+    pub fn parse(&mut self, line: &Words) -> Result<(), Refusal> {
+        let flags = Flags::new(&FLAGS);
+        let mut end_of_options = false;
+        let mut i = 0;
+        while i < line.count() {
+            let a = line.get(i);
+            let here = i;
+            i += 1;
+            if self.link_expects_arg {
+                self.link_expects_arg = false;
+                if !self.link.add(a) {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"the command line is too long",
+                    });
+                }
+                continue;
+            }
+            if end_of_options || a.is_empty() || a[0] != b'-' || a == b"-" {
+                self.add_input(line, here)?;
+                continue;
+            }
+            let found = match flags.find(a) {
+                Some(f) => f,
+                None => {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+            };
+            if found.flag.id == END_OPTIONS {
+                end_of_options = true;
+                continue;
+            }
+            let mut value_index = here;
+            let mut value_at = found.at;
+            if found.next {
+                if i == line.count() {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"a value is missing",
+                    });
+                }
+                value_index = i;
+                value_at = 0;
+                i += 1;
+            }
+            let full = self.flag(line, found.flag.id, here, value_index, value_at)?;
+            if !full {
+                return Err(Refusal {
+                    argument: here,
+                    reason: b"the command line is too long",
+                });
+            }
+        }
+        if let Err(reason) = translated(self, line) {
+            let mut argument = 0;
+            if let Some(v) = self.target {
+                argument = v.0;
+            }
+            if let Some(v) = self.abi {
+                argument = v.0;
+            }
+            if let Some(v) = self.cpu {
+                argument = v.0;
+            }
+            if let Some(v) = self.triple {
+                argument = v.0;
+            }
+            return Err(Refusal { argument, reason });
+        }
+        Ok(())
+    }
+
+    fn flag(
+        &mut self,
+        line: &Words,
+        id: u8,
+        here: usize,
+        vi: usize,
+        va: usize,
+    ) -> Result<bool, Refusal> {
+        let a = line.get(here);
+        let mut v_buffer = [0u8; PATH];
+        let v_full = line.get(vi);
+        let vn = v_full.len() - va;
+        if vn > PATH {
+            return Err(Refusal {
+                argument: here,
+                reason: b"a value is too long",
+            });
+        }
+        v_buffer[..vn].copy_from_slice(&v_full[va..]);
+        let v = &v_buffer[..vn];
+        let at: Value = (vi, va);
+        Ok(match id {
+            COMPILE => {
+                self.mode = Mode::Compile;
+                true
+            }
+            ASSEMBLY => {
+                if self.mode != Mode::Preprocess {
+                    self.mode = Mode::Assembly;
+                }
+                true
+            }
+            PREPROCESS => {
+                self.mode = Mode::Preprocess;
+                true
+            }
+            OUTPUT => {
+                self.output = Some(at);
+                true
+            }
+            INCLUDE_DIR | SYSTEM_DIR => self.cc2(b"-I", v),
+            DEFINE => self.cc2(b"-D", v),
+            UNDEFINE => self.cc2(b"-U", v),
+            OPTIMISE => {
+                if v == b"fast" {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"Cap keeps IEEE floating point (no -Ofast)",
+                    });
+                }
+                if !(v.is_empty()
+                    || v == b"0"
+                    || v == b"1"
+                    || v == b"2"
+                    || v == b"3"
+                    || v == b"s"
+                    || v == b"z"
+                    || v == b"g")
+                {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                self.optimise = !(v == b"0" || v == b"g");
+                true
+            }
+            DEBUG => {
+                if !(v.is_empty()
+                    || v == b"0"
+                    || v == b"1"
+                    || v == b"2"
+                    || v == b"3"
+                    || v.starts_with(b"dwarf"))
+                {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                true
+            }
+            STD => {
+                if !one_of(v, &STANDARDS) {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"this C dialect is not one cap-lang-cc reads",
+                    });
+                }
+                self.cc2(b"-std", v)
+            }
+            MARCH => {
+                self.target = Some(at);
+                true
+            }
+            MABI => {
+                self.abi = Some(at);
+                true
+            }
+            MCPU => {
+                self.cpu = Some(at);
+                true
+            }
+            KEEP_COMMENTS => self.cc.add(a),
+            CLANG_TARGET => {
+                self.triple = Some(at);
+                true
+            }
+            MCMODEL => {
+                if v != b"medlow" && v != b"medany" && v != b"medium" {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"Cap's code models are medlow and medany",
+                    });
+                }
+                self.model = Some(at);
+                true
+            }
+            M => {
+                if !(one_of(v, &M_TRUE) || v.starts_with(b"tune=") || v.starts_with(b"cheri-")) {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                true
+            }
+            CHERI_BOUNDS => {
+                if v != b"conservative"
+                    && v != b"subobject-safe"
+                    && v != b"subobject-safe-strict"
+                    && v != b"aggressive"
+                    && v != b"very-aggressive"
+                {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"unknown -cheri-bounds mode",
+                    });
+                }
+                true
+            }
+            F => {
+                if v == b"no-strict-overflow" {
+                    return Ok(self.cc.add(b"-fwrapv"));
+                }
+                if v == b"function-sections" {
+                    self.function_sections = true;
+                    return Ok(true);
+                }
+                if v == b"no-function-sections" {
+                    self.function_sections = false;
+                    return Ok(true);
+                }
+                if v == b"data-sections" {
+                    self.data_sections = true;
+                    return Ok(true);
+                }
+                if v == b"no-data-sections" {
+                    self.data_sections = false;
+                    return Ok(true);
+                }
+                if v == b"freestanding" {
+                    self.freestanding = true;
+                    return Ok(true);
+                }
+                if one_of(v, &F_PASSED) {
+                    return Ok(self.cc.add(a));
+                }
+                if one_of(v, &F_TRUE)
+                    || v.starts_with(b"no-builtin-")
+                    || v.starts_with(b"macro-prefix-map=")
+                    || v.starts_with(b"diagnostics-color=")
+                    || v.starts_with(b"visibility=")
+                    || v.starts_with(b"use-ld=")
+                {
+                    return Ok(true);
+                }
+                return Err(Refusal {
+                    argument: here,
+                    reason: b"",
+                });
+            }
+            W => self.warning(here, va, v)?,
+            LANGUAGE => {
+                self.next_language = if v == b"c" {
+                    Some(Language::C)
+                } else if v == b"c++" {
+                    Some(Language::Cxx)
+                } else if v == b"assembler" {
+                    Some(Language::Assembler)
+                } else if v == b"assembler-with-cpp" {
+                    Some(Language::AssemblerCpp)
+                } else if v == b"none" {
+                    None
+                } else {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                };
+                true
+            }
+            INCLUDE | IMACROS => self.cc2(b"-include", v),
+            UNDEF => self.cc.add(b"-undef"),
+            PRINT_FILE_NAME => {
+                self.probe_file_name = Some(at);
+                true
+            }
+            PRINT_LIBGCC => {
+                self.probe_libgcc = true;
+                true
+            }
+            PRINT_MULTI_DIR => {
+                self.probe_multi_dir = true;
+                true
+            }
+            DEPS | DEPS_USER => {
+                self.deps_only = true;
+                true
+            }
+            DEPS_MD | DEPS_MMD => {
+                self.deps_too = true;
+                true
+            }
+            DEPS_FILE => {
+                self.deps_file = Some(at);
+                true
+            }
+            DEPS_TARGET | DEPS_QUOTED => {
+                if self.target_count == 16 {
+                    return Ok(false);
+                }
+                self.targets[self.target_count] = (at, id == DEPS_QUOTED);
+                self.target_count += 1;
+                true
+            }
+            DEPS_PHONY => {
+                self.deps_phony = true;
+                true
+            }
+            PRINT => {
+                self.print = true;
+                true
+            }
+            AS_VERSION => {
+                self.version = Some(at);
+                true
+            }
+            VERSION => {
+                self.probe_version = true;
+                true
+            }
+            DUMPVERSION => {
+                self.probe_dumpversion = true;
+                true
+            }
+            DUMP_MACROS => {
+                self.dump_macros = true;
+                true
+            }
+            IGNORE_TEMPORAL => {
+                self.ignore_temporal = true;
+                true
+            }
+            IGNORE_SPATIAL => {
+                self.ignore_spatial = true;
+                true
+            }
+            TEMP_DIR => {
+                self.temp_dir = Some(at);
+                true
+            }
+            LIBRARY_DIR => self.link.add(b"-L") && self.link.add(v),
+            LIBRARY => self.link.add(b"-l") && self.link.add(v),
+            NO_STANDARD => {
+                self.start_files = false;
+                self.default_libs = false;
+                true
+            }
+            NO_START_FILES => {
+                self.start_files = false;
+                true
+            }
+            NO_DEFAULT_LIBS => {
+                self.default_libs = false;
+                true
+            }
+            HELP => {
+                self.help = true;
+                true
+            }
+            VERBOSE => {
+                self.verbose = true;
+                true
+            }
+            DUMPMACHINE => {
+                self.probe_dumpmachine = true;
+                true
+            }
+            PRINT_MULTIARCH => {
+                self.probe_multiarch = true;
+                true
+            }
+            PRINT_SEARCH_DIRS => {
+                self.probe_search_dirs = true;
+                true
+            }
+            PRINT_PROG_NAME => {
+                self.probe_prog_name = Some(at);
+                true
+            }
+            LINK_SHARED => {
+                self.start_files = false;
+                self.link.add(b"-shared")
+            }
+            LINK_PIE => self.link.add(b"-pie"),
+            LINK_NO_PIE => self.link.add(b"--no-pie"),
+            LINK_RDYNAMIC => self.link.add(b"--export-dynamic"),
+            LINK_STRIP => self.link.add(b"-s"),
+            LINK_RELOCATABLE => {
+                self.start_files = false;
+                self.default_libs = false;
+                self.link.add(b"-r")
+            }
+            LINK_SCRIPT => self.link.add(b"-T") && self.link.add(v),
+            LINK_ENTRY => self.link.add(b"-e") && self.link.add(v),
+            LINK_UNDEF => self.link.add(b"-u") && self.link.add(v),
+            XLINKER => self.link.add(v),
+            _ => true,
+        })
+    }
+
+    fn warning(&mut self, here: usize, va: usize, v: &[u8]) -> Result<bool, Refusal> {
+        if v.starts_with(b"p,") {
+            let rest = &v[2..];
+            let skip = if rest.starts_with(b"-MD,") {
+                4
+            } else if rest.starts_with(b"-MMD,") {
+                5
+            } else {
+                return Err(Refusal {
+                    argument: here,
+                    reason: b"",
+                });
+            };
+            self.deps_too = true;
+            self.deps_file = Some((here, va + 2 + skip));
+            return Ok(true);
+        }
+        if v.starts_with(b"a,") {
+            let rest = &v[2..];
+            if rest == b"--version" {
+                self.probe_as_version = true;
+                return Ok(true);
+            }
+            if rest == b"-mno-relax" || rest == b"--fatal-warnings" {
+                return Ok(true);
+            }
+            return Err(Refusal {
+                argument: here,
+                reason: b"",
+            });
+        }
+        if v.starts_with(b"l,") {
+            let rest = &v[2..];
+            let mut from = 0;
+            let mut k = 0;
+            let mut last_part: &[u8] = b"";
+            while k <= rest.len() {
+                if k == rest.len() || rest[k] == b',' {
+                    let part = &rest[from..k];
+                    last_part = part;
+                    if part == b"--whole-archive" || part == b"--no-whole-archive" {
+                        if self.input_count == INPUTS {
+                            return Err(Refusal {
+                                argument: here,
+                                reason: b"too many input files",
+                            });
+                        }
+                        self.inputs[self.input_count] = here;
+                        self.languages[self.input_count] = if part == b"--whole-archive" {
+                            Language::WholeArchive
+                        } else {
+                            Language::NoWholeArchive
+                        };
+                        self.input_count += 1;
+                    } else if !self.link.add(part) {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"the command line is too long",
+                        });
+                    }
+                    from = k + 1;
+                }
+                k += 1;
+            }
+            if last_part == b"-T" || last_part == b"-u" || last_part == b"-e" || last_part == b"-z"
+            {
+                self.link_expects_arg = true;
+            }
+            return Ok(true);
+        }
+        Ok(true)
+    }
+}
+
+pub fn replace_suffix(path: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
+    let base = basename(path);
+    let mut dot = base.len();
+    let mut i = base.len();
+    while i > 0 {
+        i -= 1;
+        if base[i] == b'.' {
+            dot = i;
+            break;
+        }
+    }
+    let n = dot + suffix.len();
+    if n > PATH {
+        return 0;
+    }
+    out[..dot].copy_from_slice(&base[..dot]);
+    out[dot..n].copy_from_slice(suffix);
+    n
+}
+
+pub fn translated(o: &Options, line: &Words) -> Result<Translated, &'static [u8]> {
+    let mut march = given(line, o.target);
+    let mut mabi = given(line, o.abi);
+    if let Some(t) = given(line, o.triple) {
+        let ct = clang_triple(t)?;
+        if march.is_none() {
+            march = Some(ct.default_march);
+        }
+        if mabi.is_none() {
+            mabi = ct.default_mabi;
+        }
+    }
+    let mcpu = given(line, o.cpu);
+    translate(march, mabi, mcpu)
+}
+
+fn target_flags(o: &Options, line: &Words, c: &mut Commands) {
+    if let Ok(t) = translated(o, line) {
+        if !t.target().is_empty() {
+            c.arg(b"--target");
+            c.arg(t.target());
+        }
+        if let Some(a) = t.abi {
+            c.arg(b"--abi");
+            c.arg(a);
+        }
+        if let Some(d) = t.allow_draft {
+            c.arg(b"--allow-draft");
+            c.arg(d);
+        }
+    }
+    if let Some(m) = o.model {
+        let model = value(line, m);
+        c.arg(b"--code-model");
+        c.arg(if model == b"medium" { b"medany" } else { model });
+    }
+    if o.freestanding {
+        c.arg(b"--environment");
+        c.arg(b"freestanding");
+    }
+}
+
+fn converter(
+    o: &Options,
+    line: &Words,
+    c: &mut Commands,
+    pass: &[u8],
+    temp: &[u8],
+    language: Language,
+    version: &[u8],
+) {
+    c.add(b"cap-lang-cc");
+    c.arg(pass);
+    c.arg(b"--temp-dir");
+    c.arg(temp);
+    if language == Language::Cxx {
+        c.arg(b"--language");
+        c.arg(b"c++");
+    }
+    target_flags(o, line, c);
+    c.arg(b"--gcc-version");
+    if o.tool.is_clang() {
+        c.arg(b"4.2.1");
+        c.arg(b"--clang-version");
+    }
+    c.arg(version);
+    if o.ignore_temporal {
+        c.arg(b"--ignore-temporal");
+    }
+    if o.ignore_spatial {
+        c.arg(b"--ignore-spatial");
+    }
+    if let Some(t) = given(line, o.triple)
+        && let Ok(ct) = clang_triple(t)
+        && ct.freebsd_major > 0
+    {
+        c.arg(b"-U");
+        c.arg(b"__linux__");
+        c.arg(b"-U");
+        c.arg(b"__linux");
+        c.arg(b"-U");
+        c.arg(b"__gnu_linux__");
+        c.arg(b"-U");
+        c.arg(b"linux");
+        let mut def = [0u8; 32];
+        let prefix = b"__FreeBSD__=";
+        def[..prefix.len()].copy_from_slice(prefix);
+        let n = prefix.len() + decimal(ct.freebsd_major as u64, &mut def[prefix.len()..]);
+        c.arg(b"-D");
+        c.arg(&def[..n]);
+        c.arg(b"-D");
+        c.arg(b"__unix__=1");
+        c.arg(b"-D");
+        c.arg(b"__unix=1");
+    }
+    let mut k = 0;
+    while k < o.cc.count() {
+        c.arg(o.cc.get(k));
+        k += 1;
+    }
+}
+
+pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i32 {
+    let mut o = Options::new(tool);
+    if let Err(r) = o.parse(line) {
+        return refuse(system, tool, line, &r);
+    }
+    let mut vb = [0u8; 64];
+    let vn = match o.version {
+        Some(v) => {
+            let w = value(line, v);
+            let n = if w.len() > 64 { 64 } else { w.len() };
+            vb[..n].copy_from_slice(&w[..n]);
+            n
+        }
+        None => {
+            let d = if tool.is_clang() {
+                Probes::CLANG
+            } else {
+                Probes::DEFAULT
+            };
+            vb[..d.len()].copy_from_slice(d);
+            d.len()
+        }
+    };
+    let version = &vb[..vn];
+    let probes = Probes::new(version);
+    let is_rv32 = match translated(&o, line) {
+        Ok(t) => {
+            t.target().starts_with(b"rv32")
+                || match t.abi {
+                    Some(a) => a.starts_with(b"ilp32"),
+                    None => false,
+                }
+        }
+        Err(_) => false,
+    };
+    let machine: &[u8] = if let Some(t) = given(line, o.triple) {
+        t
+    } else if is_rv32 {
+        b"riscv32-unknown-elf"
+    } else {
+        b"riscv64-unknown-linux-gnu"
+    };
+    if o.help {
+        Probes::help(system, tool);
+        return 0;
+    }
+    if o.probe_version {
+        probes.version(system, tool);
+        return 0;
+    }
+    if o.probe_dumpversion {
+        let _ = system.write(File::OUTPUT, version);
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+    if o.probe_dumpmachine {
+        let _ = system.write(File::OUTPUT, machine);
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+    if o.probe_as_version {
+        Probes::assembler_version(system);
+        return 0;
+    }
+    if let Some(name) = o.probe_file_name {
+        let req = value(line, name);
+        let mut candidate = [0u8; PATH];
+        let cn = concat(&[directory, b"/", req], &mut candidate).unwrap_or(0);
+        if cn > 0
+            && let Ok(f) = system.open(&candidate[..cn], Access::Read)
+        {
+            system.close(f);
+            let _ = system.write(File::OUTPUT, &candidate[..cn]);
+            let _ = system.write(File::OUTPUT, b"\n");
+        } else {
+            let _ = system.write(File::OUTPUT, req);
+            let _ = system.write(File::OUTPUT, b"\n");
+        }
+        return 0;
+    }
+    if o.probe_libgcc {
+        let _ = system.write(File::OUTPUT, b"libgcc.a\n");
+        return 0;
+    }
+    if o.probe_multi_dir {
+        let _ = system.write(File::OUTPUT, b".\n");
+        return 0;
+    }
+    if o.probe_multiarch {
+        let _ = system.write(
+            File::OUTPUT,
+            if is_rv32 {
+                b"riscv32-elf\n"
+            } else {
+                b"riscv64-linux-gnu\n"
+            },
+        );
+        return 0;
+    }
+    if o.probe_search_dirs {
+        let _ = system.write(File::OUTPUT, b"install: ");
+        let _ = system.write(File::OUTPUT, directory);
+        let _ = system.write(File::OUTPUT, b"/\nprograms: =");
+        let _ = system.write(File::OUTPUT, directory);
+        let _ = system.write(File::OUTPUT, b"\nlibraries: =");
+        let _ = system.write(File::OUTPUT, directory);
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+    if let Some(prog) = o.probe_prog_name {
+        let _ = system.write(File::OUTPUT, value(line, prog));
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+    if o.input_count == 0 {
+        if o.verbose {
+            probes.verbose_version(system, tool, machine);
+            return 0;
+        }
+        let _ = system.write(File::ERROR, tool.name());
+        let _ = system.write(File::ERROR, b": fatal error: no input files\n");
+        return 1;
+    }
+    if o.output.is_some() && o.input_count > 1 && o.mode != Mode::Link {
+        let _ = system.write(File::ERROR, tool.name());
+        let _ = system.write(
+            File::ERROR,
+            b": fatal error: cannot specify '-o' with '-c', '-S' or '-E' with multiple files\n",
+        );
+        return 1;
+    }
+    let mut tb = [0u8; PATH];
+    let tn = match o.temp_dir {
+        Some(t) => {
+            let w = value(line, t);
+            concat(&[w], &mut tb).unwrap_or(0)
+        }
+        None => {
+            let d = match o.output {
+                Some(out) if dirname(value(line, out)) != b"/dev" => dirname(value(line, out)),
+                _ => b".",
+            };
+            concat(&[d], &mut tb).unwrap_or(0)
+        }
+    };
+    let temp = &tb[..tn];
+    all(system, &o, line, directory, temp, version)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn steps(
+    o: &Options,
+    line: &Words,
+    c: &mut Commands,
+    input: &[u8],
+    language: Language,
+    out: &[u8],
+    stem: &[u8],
+    temp: &[u8],
+    version: &[u8],
+) {
+    let mut lisp = [0u8; PATH];
+    let ln = concat(&[stem, b".cap.lisp"], &mut lisp).unwrap_or(0);
+    let mut low = [0u8; PATH];
+    let lw = concat(&[stem, b".cap.s.lisp"], &mut low).unwrap_or(0);
+    let mut pre = [0u8; PATH];
+    let pn = concat(&[stem, b".cap.s"], &mut pre).unwrap_or(0);
+    match language {
+        Language::C | Language::Cxx => {
+            if o.mode == Mode::Preprocess {
+                converter(o, line, c, b"parse", temp, language, version);
+                c.arg(b"-E");
+                if o.dump_macros {
+                    c.arg(b"-dM");
+                }
+                if !out.is_empty() {
+                    c.arg(b"-o");
+                    c.arg(out);
+                }
+                if input != b"-" {
+                    c.arg(input);
+                }
+                return;
+            }
+            converter(o, line, c, b"import", temp, language, version);
+            c.arg(b"-o");
+            c.arg(&lisp[..ln]);
+            if input != b"-" {
+                c.arg(input);
+            }
+            c.add(b"cap-lisp");
+            c.arg(b"--temp-dir");
+            c.arg(temp);
+            target_flags(o, line, c);
+            if o.function_sections {
+                c.arg(b"--function-sections");
+            }
+            if o.data_sections {
+                c.arg(b"--data-sections");
+            }
+            c.arg(b"-o");
+            c.arg(&low[..lw]);
+            c.arg(&lisp[..ln]);
+            if o.mode == Mode::Assembly {
+                c.add(b"cap-lang-asm");
+                c.arg(b"export");
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                c.arg(b"-o");
+                c.arg(out);
+                c.arg(&low[..lw]);
+                return;
+            }
+            c.add(b"cap-as");
+            c.arg(b"--temp-dir");
+            c.arg(temp);
+            target_flags(o, line, c);
+            c.arg(b"-o");
+            c.arg(out);
+            c.arg(&low[..lw]);
+        }
+        Language::Assembler | Language::AssemblerCpp => {
+            let mut source = input;
+            if language == Language::AssemblerCpp {
+                converter(o, line, c, b"parse", temp, Language::C, version);
+                c.arg(b"-E");
+                c.arg(b"--assembler");
+                if o.mode == Mode::Preprocess {
+                    if !out.is_empty() {
+                        c.arg(b"-o");
+                        c.arg(out);
+                    }
+                    if input != b"-" {
+                        c.arg(input);
+                    }
+                    return;
+                }
+                c.arg(b"-o");
+                c.arg(&pre[..pn]);
+                if input != b"-" {
+                    c.arg(input);
+                }
+                source = &pre[..pn];
+            }
+            if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
+                return;
+            }
+            c.add(b"cap-as");
+            c.arg(b"--gnu");
+            c.arg(b"--temp-dir");
+            c.arg(temp);
+            target_flags(o, line, c);
+            c.arg(b"-o");
+            c.arg(out);
+            if source != b"-" {
+                c.arg(source);
+            }
+        }
+        Language::Object | Language::WholeArchive | Language::NoWholeArchive => {}
+    }
+}
+
+pub fn all(
+    system: &mut System,
+    o: &Options,
+    line: &Words,
+    directory: &[u8],
+    temp: &[u8],
+    version: &[u8],
+) -> i32 {
+    let mut objects = Words::new();
+    let mut k = 0;
+    while k < o.input_count() {
+        let (index, language) = o.input(k);
+        k += 1;
+        let input = line.get(index);
+        if language == Language::Object {
+            if o.mode == Mode::Link && !objects.add(input) {
+                return 1;
+            }
+            continue;
+        }
+        if language == Language::WholeArchive {
+            if o.mode == Mode::Link && !objects.add(b"--whole-archive") {
+                return 1;
+            }
+            continue;
+        }
+        if language == Language::NoWholeArchive {
+            if o.mode == Mode::Link && !objects.add(b"--no-whole-archive") {
+                return 1;
+            }
+            continue;
+        }
+        let mut ob = [0u8; PATH];
+        let on = match (o.output, o.mode) {
+            (_, Mode::Link) => {
+                let mut b = [0u8; PATH];
+                let n = replace_suffix(input, b".cap.o", &mut b);
+                concat(&[temp, b"/", &b[..n]], &mut ob).unwrap_or(0)
+            }
+            (Some(v), _) => concat(&[value(line, v)], &mut ob).unwrap_or(0),
+            (None, Mode::Preprocess) => 0,
+            (None, Mode::Assembly) => replace_suffix(input, b".s", &mut ob),
+            (None, Mode::Compile) => replace_suffix(input, b".o", &mut ob),
+        };
+        let out = &ob[..on];
+        let mut sb = [0u8; PATH];
+        let base: &[u8] = if on > 0 {
+            basename(out)
+        } else {
+            basename(input)
+        };
+        let mut own = [0u8; 32];
+        let device = on > 0 && dirname(out) == b"/dev" || on == 0 && input == b"-";
+        let base: &[u8] = if device {
+            let n = process_name(system.process(), &mut own);
+            &own[..n]
+        } else {
+            base
+        };
+        let sn = concat(&[temp, b"/", base], &mut sb).unwrap_or(0);
+        let stem = &sb[..sn];
+        let deps = (o.deps_only || o.deps_too)
+            && (language == Language::C
+                || language == Language::Cxx
+                || language == Language::AssemblerCpp);
+        let mut c = Commands::new();
+        let mut facts = [0u8; PATH];
+        let fnn = concat(&[stem, b".cap.facts"], &mut facts).unwrap_or(0);
+        let mut parsed = [0u8; PATH];
+        let pn = concat(&[stem, b".cap.parse"], &mut parsed).unwrap_or(0);
+        if deps {
+            let lang = if language == Language::Cxx {
+                Language::Cxx
+            } else {
+                Language::C
+            };
+            converter(o, line, &mut c, b"parse", temp, lang, version);
+            if o.mode == Mode::Preprocess || language == Language::AssemblerCpp {
+                c.arg(b"-E");
+            }
+            if language == Language::AssemblerCpp {
+                c.arg(b"--assembler");
+            }
+            c.arg(b"--facts");
+            c.arg(&facts[..fnn]);
+            c.arg(b"-o");
+            c.arg(&parsed[..pn]);
+            if input != b"-" {
+                c.arg(input);
+            }
+        }
+        if !o.deps_only {
+            steps(o, line, &mut c, input, language, out, stem, temp, version);
+        }
+        if c.full() {
+            let _ = system.write(File::ERROR, b"cap-compat: a command line is too long\n");
+            return 1;
+        }
+        if o.print {
+            c.write(system);
+        } else {
+            let status = c.run(system, directory);
+            if status == 0 && deps {
+                let target_default: &[u8] = if o.deps_only && o.output.is_none() {
+                    b""
+                } else {
+                    out
+                };
+                if !write_deps(system, o, line, input, target_default, &facts[..fnn]) {
+                    let _ =
+                        system.write(File::ERROR, b"cap-compat: cannot write the dependencies\n");
+                    remove_intermediates(system, stem);
+                    return 1;
+                }
+            }
+            remove_intermediates(system, stem);
+            if status != 0 {
+                return 1;
+            }
+        }
+        if o.mode == Mode::Link && !objects.add(out) {
+            return 1;
+        }
+    }
+    if o.mode != Mode::Link || o.deps_only {
+        return 0;
+    }
+    let output: &[u8] = match o.output {
+        Some(v) => value(line, v),
+        None => b"a.out",
+    };
+    let mut c = Commands::new();
+    let mut first = Words::new();
+    let mut rest = Words::new();
+    let mut made = Words::new();
+    if (o.start_files || o.default_libs)
+        && let Some(bits) = hosted_bits(system, o, line, temp)
+    {
+        let mut own = [0u8; 32];
+        let base: &[u8] = if dirname(output) == b"/dev" {
+            let n = process_name(system.process(), &mut own);
+            &own[..n]
+        } else {
+            basename(output)
+        };
+        let parts = runtime::parts(bits);
+        let mut j = 0;
+        while j < parts.len() {
+            let wanted = if j == 0 {
+                o.start_files
+            } else {
+                o.default_libs
+            };
+            if wanted {
+                let mut tb = [0u8; PATH];
+                let tn = concat(
+                    &[temp, b"/", base, b".rt.", parts[j].name, b".lisp"],
+                    &mut tb,
+                )
+                .unwrap_or(0);
+                let mut ob = [0u8; PATH];
+                let on = concat(&[temp, b"/", base, b".rt.", parts[j].name, b".o"], &mut ob)
+                    .unwrap_or(0);
+                let kept = made.add(&tb[..tn]) && made.add(&ob[..on]);
+                let listed = if j == 0 {
+                    first.add(&ob[..on])
+                } else {
+                    rest.add(&ob[..on])
+                };
+                if !kept || !listed {
+                    return 1;
+                }
+                if !o.print && !write_file(system, &tb[..tn], parts[j].text) {
+                    let _ = system.write(File::ERROR, b"cap-compat: cannot write ");
+                    let _ = system.write(File::ERROR, &tb[..tn]);
+                    let _ = system.write(File::ERROR, b"\n");
+                    remove_all(system, &made);
+                    return 1;
+                }
+                c.add(b"cap-as");
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, &mut c);
+                c.arg(b"-o");
+                c.arg(&ob[..on]);
+                c.arg(&tb[..tn]);
+            }
+            j += 1;
+        }
+    }
+    c.add(b"cap-compat");
+    c.arg(b"ld");
+    c.arg(b"--temp-dir");
+    c.arg(temp);
+    c.arg(b"-o");
+    c.arg(output);
+    let mut i = 0;
+    while i < first.count() {
+        c.arg(first.get(i));
+        i += 1;
+    }
+    i = 0;
+    while i < o.link.count() {
+        c.arg(o.link.get(i));
+        i += 1;
+    }
+    i = 0;
+    while i < objects.count() {
+        c.arg(objects.get(i));
+        i += 1;
+    }
+    i = 0;
+    while i < rest.count() {
+        c.arg(rest.get(i));
+        i += 1;
+    }
+    if c.full() {
+        let _ = system.write(File::ERROR, b"cap-compat: a command line is too long\n");
+        remove_all(system, &made);
+        return 1;
+    }
+    if o.print {
+        c.write(system);
+        return 0;
+    }
+    let status = c.run(system, directory);
+    remove_all(system, &made);
+    i = 0;
+    while i < objects.count() {
+        let w = objects.get(i);
+        if w.len() > 6 && &w[w.len() - 6..] == b".cap.o" {
+            let mut b = [0u8; PATH];
+            let n = concat(&[w], &mut b).unwrap_or(0);
+            let _ = system.remove(&b[..n]);
+        }
+        i += 1;
+    }
+    if status != 0 { 1 } else { 0 }
+}
+
+fn hosted_bits(system: &mut System, o: &Options, line: &Words, temp: &[u8]) -> Option<u32> {
+    let t = translated(o, line).ok()?;
+    let mut target = Target::new();
+    if !t.target().is_empty() {
+        target.parse(b"--target", t.target()).ok()?;
+    }
+    if let Some(a) = t.abi {
+        target.parse(b"--abi", a).ok()?;
+    }
+    if let Some(d) = t.allow_draft {
+        target.parse(b"--allow-draft", d).ok()?;
+    }
+    target.check(system, temp).ok()?;
+    if target.capabilities.exist() {
+        return None;
+    }
+    Some(target.base.bits())
+}
+
+fn write_file(system: &mut System, path: &[u8], text: &[u8]) -> bool {
+    match system.open(path, Access::Write) {
+        Ok(f) => {
+            let written = system.write(f, text).is_ok();
+            system.close(f);
+            written
+        }
+        Err(_) => false,
+    }
+}
+
+fn remove_all(system: &mut System, files: &Words) {
+    let mut i = 0;
+    while i < files.count() {
+        let _ = system.remove(files.get(i));
+        i += 1;
+    }
+}
+
+fn remove_intermediates(system: &mut System, stem: &[u8]) {
+    let suffixes: [&[u8]; 5] = [
+        b".cap.lisp",
+        b".cap.s.lisp",
+        b".cap.s",
+        b".cap.facts",
+        b".cap.parse",
+    ];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let mut b = [0u8; PATH];
+        let n = concat(&[stem, suffixes[k]], &mut b).unwrap_or(0);
+        if n > 0 {
+            let _ = system.remove(&b[..n]);
+        }
+        k += 1;
+    }
+}
+
+fn stream_fact_paths(system: &mut System, facts: &[u8], sink: File, phony: bool) -> bool {
+    let file = match system.open(facts, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let key = b"(facts file [";
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    let mut count = 0usize;
+    let mut ok = true;
+    loop {
+        if filled < buf.len() {
+            match system.read(file, &mut buf[filled..]) {
+                Ok(0) => {}
+                Ok(k) => {
+                    filled += k;
+                    if filled < buf.len() {}
+                }
+                Err(_) => {
+                    system.close(file);
+                    return false;
+                }
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let mut line_start = 0usize;
+        let mut i = 0usize;
+        while i < filled {
+            if buf[i] == b'\n' {
+                let line = &buf[line_start..i];
+                if line.len() > key.len() && &line[..key.len()] == key {
+                    let mut p = key.len();
+                    while p < line.len() && line[p] != b'"' {
+                        p += 1;
+                    }
+                    if p < line.len() {
+                        p += 1;
+                        let start = p;
+                        while p < line.len() && line[p] != b'"' {
+                            if line[p] == b'\\' && p + 1 < line.len() {
+                                p += 2;
+                            } else {
+                                p += 1;
+                            }
+                        }
+                        if p < line.len() {
+                            let path = &line[start..p];
+                            if !path.is_empty() && path[0] != b'<' {
+                                let mut w = [0u8; PATH];
+                                let wn = make_word(path, false, &mut w);
+                                if !phony {
+                                    ok = ok
+                                        && system
+                                            .write(sink, if count == 0 { b" " } else { b" \\\n  " })
+                                            .is_ok()
+                                        && system.write(sink, &w[..wn]).is_ok();
+                                } else if count > 0 {
+                                    ok = ok
+                                        && system.write(sink, b"\n").is_ok()
+                                        && system.write(sink, &w[..wn]).is_ok()
+                                        && system.write(sink, b":\n").is_ok();
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                line_start = i + 1;
+            }
+            i += 1;
+        }
+        if line_start == 0 {
+            if filled < buf.len() {
+                break;
+            }
+            filled = 0;
+            continue;
+        }
+        let rem = filled - line_start;
+        if rem > 0 {
+            let mut j = 0usize;
+            while j < rem {
+                buf[j] = buf[line_start + j];
+                j += 1;
+            }
+        }
+        filled = rem;
+        match system.read(file, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(_) => {
+                system.close(file);
+                return false;
+            }
+        }
+    }
+    system.close(file);
+    ok
+}
+
+fn write_deps(
+    system: &mut System,
+    o: &Options,
+    line: &Words,
+    input: &[u8],
+    out: &[u8],
+    facts: &[u8],
+) -> bool {
+    let mut t = [0u8; PATH];
+    let mut tn = 0;
+    if !o.targets().is_empty() {
+        let mut k = 0;
+        while k < o.targets().len() {
+            let (v, quoted) = o.targets()[k];
+            if k > 0 {
+                t[tn] = b' ';
+                tn += 1;
+            }
+            tn += make_word(value(line, v), quoted, &mut t[tn..]);
+            k += 1;
+        }
+    } else if !out.is_empty() {
+        tn = make_word(out, false, &mut t);
+    } else {
+        let mut b = [0u8; PATH];
+        let bn = replace_suffix(input, b".o", &mut b);
+        tn = make_word(&b[..bn], false, &mut t);
+    }
+    let mut db = [0u8; PATH];
+    let dn = match o.deps_file {
+        Some(v) => concat(&[value(line, v)], &mut db).unwrap_or(0),
+        None if o.deps_too => {
+            let mut dot = out.len();
+            let mut j = out.len();
+            while j > 0 {
+                j -= 1;
+                if out[j] == b'.' {
+                    dot = j;
+                    break;
+                }
+                if out[j] == b'/' {
+                    break;
+                }
+            }
+            concat(&[&out[..dot], b".d"], &mut db).unwrap_or(0)
+        }
+        None => match o.output {
+            Some(v) => concat(&[value(line, v)], &mut db).unwrap_or(0),
+            None => 0,
+        },
+    };
+    let sink = if dn == 0 {
+        File::OUTPUT
+    } else {
+        match system.open(&db[..dn], Access::Write) {
+            Ok(f) => f,
+            Err(_) => return false,
+        }
+    };
+    let mut ok = system.write(sink, &t[..tn]).is_ok() && system.write(sink, b":").is_ok();
+    ok = ok && stream_fact_paths(system, facts, sink, false);
+    ok = ok && system.write(sink, b"\n").is_ok();
+    if ok && o.deps_phony {
+        ok = stream_fact_paths(system, facts, sink, true);
+    }
+    if dn != 0 {
+        system.close(sink);
+    }
+    ok
+}
+
+fn make_word(word: &[u8], quoted: bool, out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < word.len() && n + 2 <= out.len() {
+        let c = word[i];
+        if c == b' ' {
+            out[n] = b'\\';
+            n += 1;
+        } else if c == b'$' && quoted {
+            out[n] = b'$';
+            n += 1;
+        }
+        out[n] = c;
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+fn process_name(id: u32, out: &mut [u8; 32]) -> usize {
+    out[..4].copy_from_slice(b"cap-");
+    4 + decimal(id as u64, &mut out[4..])
+}

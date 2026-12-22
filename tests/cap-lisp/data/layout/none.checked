@@ -1,0 +1,7 @@
+;; --target rv64imac
+(ns layout-none {:stage :checked})
+(record holder {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} c (cap u8) {:offset 8} n usize {:offset 16}])
+(record pointers {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} next (ptr pointers) {:offset 8} o (own u32) {:offset 16}])
+(record lent {:repr :c :regions [r] :size 24 :alignment 8} [a u8 {:offset 0} r (lease read u32 :region r) {:offset 8} b u16 {:offset 16}])
+(record options {:repr :c :size 16 :alignment 8} [a (option u16) {:offset 0} b (option (own u8)) {:offset 8}])
+(record viewed {:repr :c :regions [r] :size 24 :alignment 8} [a u8 {:offset 0} s (slice u8 :region r) {:offset 8}])

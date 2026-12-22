@@ -1,0 +1,5 @@
+(table rv_zbs {:bases [rv32 rv64], :modules zbs, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn bclr [rd rs1 rs2] #x48001033 #xfe00707f)
+(insn bext [rd rs1 rs2] #x48005033 #xfe00707f)
+(insn binv [rd rs1 rs2] #x68001033 #xfe00707f)
+(insn bset [rd rs1 rs2] #x28001033 #xfe00707f)

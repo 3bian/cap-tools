@@ -1,0 +1,20 @@
+(* The statement grammar, specification section 12.2, in the Clojure-style
+   shapes of task 7.19.4: a column vector and one options map. A map's keys
+   may come in any order, each once. *)
+statement = select | insert | update | delete | view ;
+select    = "(" , "select" , columns , "{" , ":from" , relation , { option } , "}" , ")" ;
+option    = ":join" , ( relation | "[" , relation , { relation } , "]" )
+          | ":where" , cond | ":group-by" , "[" , { column } , "]"
+          | ":order-by" , order | ":limit" , integer ;
+insert    = "(" , "insert" , "{" , ":into" , relation , place , value , "}" , datum , { datum } , ")" ;
+update    = "(" , "update" , relation , "{" , ":set" , "{" , column , value , "}" ,
+            ":where" , cond , "}" , ")" ;     (* one of `atom` or `form` *)
+delete    = "(" , "delete" , "{" , ":from" , relation , ":where" , cond , "}" , ")" ;
+view      = "(" , "view" , name , "[" , { column } , "]" , select , { select } , ")" ;
+columns   = "[" , { column | "(" , aggregate , column , ")" } , "]" ;
+order     = column | "[" , column , ( ":asc" | ":desc" ) , "]" ;
+place     = ":before" | ":after" | ":first-in" | ":last-in" ;
+cond      = "(" , ( "eq" | "ne" | "lt" | "le" | "gt" | "ge" ) , value , value , ")"
+          | "(" , ( "and" | "or" ) , { cond } , ")" | "(" , "not" , cond , ")"
+          | "(" , "match" , column , pattern , ")" | "(" , "contains" , value , value , ")" ;
+aggregate = "count" | "sum" | "min" | "max" ;

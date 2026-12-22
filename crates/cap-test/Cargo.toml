@@ -1,0 +1,28 @@
+[package]
+name = "cap-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-test"
+path = "src/main.rs"
+
+[[test]]
+name = "workspace"
+path = "../../tests/workspace/main.rs"
+
+[[test]]
+name = "cap-test"
+path = "../../tests/cap-test/main.rs"
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-query = { path = "../cap-query" }
+
+[lints]
+workspace = true

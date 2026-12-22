@@ -1,0 +1,8 @@
+(table rv32_c {:bases rv32, :modules c, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn c.jal [c_imm12] #x2001 #xe003 {:compresses jal, :from [1], :fixed [[0 1]]})
+(alias c.srli [rd_rs1_p c_nzuimm5] #x8001 #xfc03 {:of rv64_c::c.srli})
+(alias c.srai [rd_rs1_p c_nzuimm5] #x8401 #xfc03 {:of rv64_c::c.srai})
+(alias c.slli [rd_rs1_n0 c_nzuimm6lo] #x0002 #xf003 {:of rv64_c::c.slli})
+(alias c.srli_rv32 [rd_rs1_p c_nzuimm5] #x8001 #xfc03 {:of rv64_c::c.srli} {:compresses srli, :from [0 2], :equal [0 1]})
+(alias c.srai_rv32 [rd_rs1_p c_nzuimm5] #x8401 #xfc03 {:of rv64_c::c.srai} {:compresses srai, :from [0 2], :equal [0 1]})
+(alias c.slli_rv32 [rd_rs1_n0 c_nzuimm6lo] #x0002 #xf003 {:of rv64_c::c.slli} {:compresses slli, :from [0 2], :equal [0 1]})

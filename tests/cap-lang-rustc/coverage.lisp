@@ -1,0 +1,37 @@
+;; Copyright 3bian Limited and Contributors.
+;; SPDX-License-Identifier: MIT
+
+(coverage cap-lang-rustc
+  (grammar rust "crates/cap-lang-rustc/src/grammar.ebnf" file (separator " ")
+    (sample identifier "x") (sample lifetime "'a") (sample integer "1")
+    (sample string "\"s\"") (sample byte_string "b\"s\"") (sample character "'c'")
+    (sample byte "b'c'")
+    (reject "rust:tail/1.2" "fn x ( ) { { } . }")
+    (reject "rust:if_expression/1.1" "fn x ( ) { if 1 { } else }")
+    (accept "rust:conjunct/2" "fn x ( ) { if let _ = 1 { } }")
+    (reject "rust:conjunct/2" "fn x ( ) { if let _ 1 { } }")
+    (reject "rust:path_expression/1" "const x : ! = .. asm ! \"s\" ) ;"))
+  (codes "tables/codes.lisp" X (except X001 X002 X003 X004 X007))
+  (covers code "X005" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers code "X006" "errors.rs" syntax_error_is_x006)
+  (list outside (items "trait" "const-generic" "closure" "iterator" "async" "macro"
+    "procedural-macro" "rc-arc" "unwinding" "collection" "dyn" "union"))
+  (covers outside "trait" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "const-generic" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "closure" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "iterator" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "async" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "macro" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "procedural-macro" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "rc-arc" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "unwinding" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "collection" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "dyn" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (covers outside "union" "errors.rs" rust_2024_constructs_are_accepted_by_parser)
+  (list edition (items "2021" "2024"))
+  (covers edition "2021" "edition.rs" edition_2021_rules)
+  (covers edition "2024" "edition.rs" edition_2024_rules)
+  (codes "tables/codes.lisp" W
+    (except W001 W002 W003 W004 W005 W006 W007 W008 W009 W010 W011 W012 W013 W014 W015 W016 W017 W019 W020 W021 W022 W030 W031 W032 W033 W034 W035 W036))
+  (covers code "W018" "export.rs" deduced_literals_member_instances_and_struct_signatures_come_back)
+  (flags "tests/cap-lang-rustc/flags.lisp"))

@@ -1,0 +1,7 @@
+.text                type=1 flags=0x6 address=0x100b0 size=0x14 align=2
+.init                type=1 flags=0x6 address=0x100c4 size=0x4 align=2
+.symtab              type=2 flags=0x0 address=0x0 size=0x60 align=8
+.strtab              type=3 flags=0x0 address=0x0 size=0x19 align=1
+.shstrtab            type=3 flags=0x0 address=0x0 size=0x27 align=1
+segment type=0x1 flags=5 address=0x10000 file=0xc8 memory=0xc8
+segment type=0x6474e551 flags=6 address=0x0 file=0x0 memory=0x0

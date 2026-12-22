@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cap",
+    "crates/cap-as",
+    "crates/cap-common",
+    "crates/cap-common-elf",
+    "crates/cap-common-riscv",
+    "crates/cap-compat",
+    "crates/cap-infer",
+    "crates/cap-kernel",
+    "crates/cap-lang-asm",
+    "crates/cap-lang-cc",
+    "crates/cap-lang-rustc",
+    "crates/cap-ld",
+    "crates/cap-lisp",
+    "crates/cap-make",
+    "crates/cap-opt",
+    "crates/cap-prove",
+    "crates/cap-query",
+    "crates/cap-riscv",
+    "crates/cap-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[profile.dev]
+panic = "abort"
+# Tests and oracles run much faster optimised; debug assertions and
+# overflow checks stay on (the author's decision of 12 December 2026).
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+
+# Base Rust forbids the traits, iterators and std slice methods these lints
+# suggest (design D2). Every other clippy lint stays an error.
+[workspace.lints.clippy]
+explicit_counter_loop = "allow"
+len_without_is_empty = "allow"
+manual_memcpy = "allow"
+manual_range_contains = "allow"
+needless_range_loop = "allow"
+new_without_default = "allow"
+should_implement_trait = "allow"

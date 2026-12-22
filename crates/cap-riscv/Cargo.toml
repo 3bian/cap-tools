@@ -1,0 +1,39 @@
+# Copyright 3bian Limited and Contributors
+# SPDX-License-Identifier: MIT
+
+# A workspace member since add-cap-sim 4.6: the workspace's lints and
+# profiles apply. Its `main` runs on a 64 MiB stack (`run_with_stack`).
+
+[package]
+name = "cap-riscv"
+description = "A RISC-V simulator: RV32, RV64, RV64Y and CHERIoT machines, their devices, debuggers and tracing"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-riscv"
+path = "src/main.rs"
+
+# add-cap-follow-ups 4.1: host GPIO, I2C and SPI for `program:`.
+[[bin]]
+name = "cap-riscv-bridge"
+path = "src/bin/bridge.rs"
+
+[[test]]
+name = "cap-riscv"
+path = "../../tests/cap-riscv/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-common-elf = { path = "../cap-common-elf" }
+cap-common-riscv = { path = "../cap-common-riscv" }

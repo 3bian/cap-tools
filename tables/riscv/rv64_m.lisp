@@ -1,0 +1,6 @@
+(table rv64_m {:bases rv64, :modules m, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn mulw [rd rs1 rs2] #x0200003b #xfe00707f)
+(insn divw [rd rs1 rs2] #x0200403b #xfe00707f)
+(insn divuw [rd rs1 rs2] #x0200503b #xfe00707f)
+(insn remw [rd rs1 rs2] #x0200603b #xfe00707f)
+(insn remuw [rd rs1 rs2] #x0200703b #xfe00707f)

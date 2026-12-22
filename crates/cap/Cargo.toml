@@ -1,0 +1,35 @@
+[package]
+name = "cap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-compat = { path = "../cap-compat" }
+cap-opt = { path = "../cap-opt" }
+cap-query = { path = "../cap-query" }
+cap-as = { path = "../cap-as" }
+cap-ld = { path = "../cap-ld" }
+cap-lisp = { path = "../cap-lisp" }
+cap-infer = { path = "../cap-infer" }
+cap-kernel = { path = "../cap-kernel" }
+cap-prove = { path = "../cap-prove" }
+cap-lang-asm = { path = "../cap-lang-asm" }
+cap-lang-cc = { path = "../cap-lang-cc" }
+cap-lang-rustc = { path = "../cap-lang-rustc" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap"
+path = "src/main.rs"
+
+[[test]]
+name = "cap"
+path = "../../tests/cap/main.rs"
+
+[lints]
+workspace = true

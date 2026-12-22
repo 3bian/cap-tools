@@ -1,0 +1,26 @@
+[package]
+name = "cap-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-infer"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-infer"
+path = "../../tests/cap-infer/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+
+[dev-dependencies]
+cap-query = { path = "../cap-query" }

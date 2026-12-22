@@ -1,0 +1,5 @@
+(table rv64_q {:bases rv64, :modules q, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn fcvt.l.q [rd fs1 rm] #xc6200053 #xfff0007f)
+(insn fcvt.lu.q [rd fs1 rm] #xc6300053 #xfff0007f)
+(insn fcvt.q.l [fd rs1 rm] #xd6200053 #xfff0007f)
+(insn fcvt.q.lu [fd rs1 rm] #xd6300053 #xfff0007f)

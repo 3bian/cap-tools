@@ -1,0 +1,17 @@
+(ns stdin {:language :c++})
+(loc "<stdin>" 1 1)
+(record Box [value int])
+(loc "<stdin>" 5 1)
+(defn cxx/_Z3useSt10unique_ptrI3BoxSt14default_deleteIS0_EE {:cpp/name "use"} [b (own Box)] int (begin
+(loc "<stdin>" 6 5)
+(return (field (deref b) value))))
+(loc "<stdin>" 9 1)
+(defn main [] int (begin
+(loc "<stdin>" 10 5)
+(local p (own Box) (begin (local __cap_new.1 (own Box) (cap-alloc Box)) (move __cap_new.1)))
+(loc "<stdin>" 11 5)
+(set! (field (deref p) value) (the int 7))
+(loc "<stdin>" 12 5)
+(local r int (call cxx/_Z3useSt10unique_ptrI3BoxSt14default_deleteIS0_EE (move p)))
+(loc "<stdin>" 13 5)
+(return (add (field (deref p) value) r))))

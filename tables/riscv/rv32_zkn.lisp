@@ -1,0 +1,5 @@
+(table rv32_zkn {:bases rv32, :modules zkn, :status ratified, :source [riscv-opcodes "a97ddb2"], :imports [rv32_zkne::aes32esmi rv32_zkne::aes32esi rv32_zknd::aes32dsmi rv32_zknd::aes32dsi rv32_zknh::sha512sum0r rv32_zknh::sha512sum1r rv32_zknh::sha512sig0l rv32_zknh::sha512sig0h rv32_zknh::sha512sig1l rv32_zknh::sha512sig1h]})
+(alias zip [rd rs1] #x08f01013 #xfff0707f {:of rv32_zbkb::zip})
+(alias unzip [rd rs1] #x08f05013 #xfff0707f {:of rv32_zbkb::unzip})
+(alias rori.rv32 [rd rs1 shamtw] #x60005013 #xfe00707f {:of rv64_zbb::rori})
+(alias rev8.rv32 [rd rs1] #x69805013 #xfff0707f {:of rv32_zbkb::rev8.rv32})

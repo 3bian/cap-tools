@@ -1,0 +1,4 @@
+;; --target rv32emc
+(ns layout-rv32e {:stage :checked})
+(record mixed {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} b u32 {:offset 4} c u64 {:offset 8} d u16 {:offset 16}])
+(record doubles {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} b f64 {:offset 8} c i64 {:bits 33 :bit 128}])

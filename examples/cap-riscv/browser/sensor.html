@@ -1,0 +1,88 @@
+<!-- Copyright 3bian Limited and Contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cap-riscv Sensor</title>
+<style>
+  body { background: #111; color: #ddd; font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+  code, #status, #log { font-family: ui-monospace, monospace; font-size: 0.9rem; }
+  #status[data-state="connected"] { color: #6d6; }
+  #status[data-state="waiting"] { color: #dd6; }
+  #status[data-state="closed"] { color: #d66; }
+  #reading { font-size: 3rem; margin: 1rem 0; }
+  input[type="range"] { width: 100%; }
+  #log { background: #000; border: 1px solid #444; height: 14rem; overflow-y: auto; padding: 0.5rem; white-space: pre; }
+</style>
+</head>
+<body>
+<h1>Sensor</h1>
+<p>An LM75-style temperature sensor at I2C target <code>0x48</code>. Register 0 holds the temperature as a signed 16-bit big-endian value whose top 9 bits count half degrees; a <code>write</code> sets the register pointer, a <code>read</code> or <code>write-read</code> returns registers from it.</p>
+<p id="status"></p>
+<div id="reading"></div>
+<input id="slider" type="range" min="-55" max="125" step="0.5" value="23.5" aria-label="temperature">
+<p><label><input id="present" type="checkbox" checked> Answer (unchecked, every request gets <code>nack</code>)</label></p>
+<div id="log"></div>
+<script src="common.js"></script>
+<script>
+  "use strict";
+  const slider = document.getElementById("slider");
+  const reading = document.getElementById("reading");
+  const present = document.getElementById("present");
+  const log = document.getElementById("log");
+  let pointer = 0;
+
+  function show() {
+    reading.textContent = `${Number(slider.value).toFixed(1)}  deg C`;
+  }
+
+  function register(index) {
+    const half = Math.round(Number(slider.value) * 2);
+    const raw = index === 0 ? (half << 7) & 0xffff : index === 2 ? 75 << 8 : index === 3 ? 80 << 8 : 0;
+    return index === 1 ? [0] : [raw >> 8, raw & 0xff];
+  }
+
+  function read(count) {
+    const bytes = [];
+    while (bytes.length < count) bytes.push(...register(pointer));
+    return new Uint8Array(bytes.slice(0, count));
+  }
+
+  function note(text) {
+    log.textContent = (log.textContent + text + "\n").split("\n").slice(-200).join("\n");
+    log.scrollTop = log.scrollHeight;
+  }
+
+  const i2c = CapSim.connect({
+    port: 9102,
+    onStatus: CapSim.statusElement(document.getElementById("status")),
+    onOpen() {
+      pointer = 0;
+      log.textContent = "";
+    },
+    onMessage(message) {
+      if (!["read", "write", "write-read"].includes(message.kind)) return;
+      note(CapSim.format(message));
+      let answer;
+      if (!present.checked) {
+        answer = { kind: "nack", fields: {} };
+      } else {
+        const written = message.fields.bytes || new Uint8Array(0);
+        if (written.length > 0) pointer = written[0] & 3;
+        if (message.kind === "write") answer = { kind: "ack", fields: {} };
+        else answer = { kind: "data", fields: { bytes: read(Number(message.fields.count || 0)) } };
+      }
+      answer.channel = message.channel;
+      i2c.send(answer);
+      note("  -> " + CapSim.format({ ...answer, stamp: "next" }));
+    },
+  });
+
+  slider.addEventListener("input", show);
+  show();
+</script>
+</body>
+</html>

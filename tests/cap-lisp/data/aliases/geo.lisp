@@ -1,0 +1,6 @@
+(ns geo)
+(record P [x u32])
+(declare twice [a u32] u32)
+(def ^:const K u32 4)
+(def G u32 3)
+(def ^:const ORIGIN P (make P {:x 1}))

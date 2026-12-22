@@ -1,0 +1,4 @@
+location=0x12030 object=0x12020 offset=0 length=4 flags=0x0
+location=0x12000 object=0x12020 offset=0 length=4 flags=0x0
+location=0x12008 object=0x100bc offset=0 length=8 flags=0x80000000
+location=0x12010 object=0x11000 offset=1 length=3 flags=0x40000000

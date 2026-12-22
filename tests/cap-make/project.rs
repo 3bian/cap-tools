@@ -1,0 +1,607 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::{HELLO, run, scratch, write};
+
+#[test]
+fn a_plain_project_file() {
+    let d = scratch("plain");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn a_file_in_another_format() {
+    let d = scratch("toml");
+    write(&d, &[("cheriot-compose.toml", "name = \"hello\"\n")]);
+    let (status, _, err) = run(&d, &["check", "cheriot-compose.toml"]);
+    assert_eq!(status, 2);
+    assert!(err.contains("B001") && err.contains(":1:1"), "{err}");
+}
+
+#[test]
+fn no_project_file_named() {
+    let d = scratch("unnamed");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, _, err) = run(&d, &["build"]);
+    assert_eq!(status, 2, "{err}");
+}
+
+#[test]
+fn misspelt_key() {
+    let d = scratch("misspelt");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &HELLO.replace(":stack-size 1024", ":stack-sise 1024"),
+        )],
+    );
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B003") && err.contains(":stack-size"), "{err}");
+}
+
+#[test]
+fn missing_required_key() {
+    let d = scratch("missing");
+    write(&d, &[("project.lisp", &HELLO.replace(":entry entry,", ""))]);
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B004") && err.contains(":entry"), "{err}");
+}
+
+#[test]
+fn board_override() {
+    let d = scratch("override");
+    let text = format!(
+        "{HELLO}\n(board sail-big {{:inherit sail, :memory {{:data {{:size #x100000}}}}}})\n"
+    );
+    write(&d, &[("project.lisp", &text)]);
+    let (status, out, err) = run(
+        &d,
+        &["configuration", "project.lisp", "--board", "sail-big"],
+    );
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains(":size 1048576"), "{out}");
+    assert!(out.contains(":origin 2147745792"), "{out}");
+    assert!(out.contains(":interrupts"), "{out}");
+}
+
+#[test]
+fn inheritance_cycle() {
+    let d = scratch("cycle");
+    let text = HELLO.replace("(board sail\n  {", "(board sail\n  {:inherit other\n   ")
+        + "\n(board other {:inherit sail})\n";
+    write(&d, &[("project.lisp", &text)]);
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B007"), "{err}");
+}
+
+#[test]
+fn overlay_order() {
+    let d = scratch("overlay");
+    let one = "(firmware hello_safe_compartment {:heap 2})";
+    let two = "(firmware hello_safe_compartment {:heap 3})";
+    write(
+        &d,
+        &[
+            ("project.lisp", HELLO),
+            ("one.lisp", one),
+            ("two.lisp", two),
+        ],
+    );
+    let (status, out, err) = run(
+        &d,
+        &[
+            "configuration",
+            "project.lisp",
+            "--overlay",
+            "one.lisp",
+            "--overlay",
+            "two.lisp",
+        ],
+    );
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains(":heap 3"), "{out}");
+}
+
+#[test]
+fn board_dependent_compartments() {
+    let d = scratch("evaluate");
+    let text = HELLO.replace(
+        ":compartments [hello uart]",
+        ":compartments (concat [hello] (if (board? sail) [uart] []))",
+    );
+    write(&d, &[("project.lisp", &text)]);
+    let (status, out, err) = run(&d, &["configuration", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains(":compartments [hello uart]"), "{out}");
+}
+
+#[test]
+fn generated_threads() {
+    let d = scratch("for");
+    let text = HELLO
+        .replace(
+            "(compartment hello {:sources [\"hello.lisp\"]})",
+            "(compartment a {:sources [\"a.lisp\"]})\n(compartment b {:sources [\"b.lisp\"]})",
+        )
+        .replace(":compartments [hello uart]", ":compartments [a b uart]")
+        .replace(
+            "[{:name hello, :compartment hello, :entry entry,\n              :priority 1, :stack-size 1024, :trusted-stack-frames 2}]",
+            "(for [t [a b]] {:name t, :compartment t, :entry run, :priority 1, :stack-size 1024, :trusted-stack-frames 2})",
+        );
+    write(&d, &[("project.lisp", &text)]);
+    let (status, out, err) = run(&d, &["configuration", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("{:name a, :compartment a"), "{out}");
+    assert!(out.contains("{:name b, :compartment b"), "{out}");
+}
+
+#[test]
+fn same_input_same_result() {
+    let d = scratch("same");
+    write(&d, &[("project.lisp", HELLO)]);
+    let first = run(&d, &["configuration", "project.lisp"]);
+    let second = run(&d, &["configuration", "project.lisp"]);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn undefined_compartment() {
+    let d = scratch("undefined");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &HELLO.replace(":compartment hello,", ":compartment helo,"),
+        )],
+    );
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B008") && err.contains("hello"), "{err}");
+}
+
+#[test]
+fn stack_size_not_a_multiple_of_16() {
+    let d = scratch("stack");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &HELLO.replace(":stack-size 1024", ":stack-size 1000"),
+        )],
+    );
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(
+        err.contains("B005") && err.contains("multiple of 16"),
+        "{err}"
+    );
+}
+
+#[test]
+fn help_without_a_project() {
+    let d = scratch("help");
+    let (status, out, _) = run(&d, &["build", "--help"]);
+    assert_eq!(status, 0);
+    assert!(out.contains("--build-dir"), "{out}");
+}
+
+#[test]
+fn conflicting_options() {
+    let d = scratch("conflict");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, _, err) = run(&d, &["build", "project.lisp", "--verbose", "--quiet"]);
+    assert_eq!(status, 2);
+    assert!(
+        err.contains("--verbose") && err.contains("--quiet"),
+        "{err}"
+    );
+}
+
+#[test]
+fn plan_is_stable_and_names_operations() {
+    let d = scratch("plan");
+    write(&d, &[("project.lisp", HELLO)]);
+    let first = run(&d, &["plan", "project.lisp"]);
+    let second = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(first.0, 0, "{}", first.2);
+    assert_eq!(first, second);
+    assert!(
+        first.1.contains("\"link.compartment.hello\""),
+        "{}",
+        first.1
+    );
+    assert!(
+        first.1.contains("\"link.firmware.hello_safe_compartment\""),
+        "{}",
+        first.1
+    );
+}
+
+#[test]
+fn cpp_goes_through_lisp() {
+    let d = scratch("cpp");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &HELLO.replace("\"hello.lisp\"]", "\"hello.cc\"]"),
+        )],
+    );
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("\"import.hello.hello.cc\""), "{out}");
+    assert!(out.contains("\"lower.hello.hello.cc\""), "{out}");
+}
+
+#[test]
+fn preprocessed_assembly() {
+    let d = scratch("dot-s");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &HELLO.replace("\"uart.lisp\"]", "\"entry.S\"]"),
+        )],
+    );
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("\"preprocess.uart.entry.S\""), "{out}");
+    assert!(out.contains("\"assemble.uart.entry.S\""), "{out}");
+}
+
+#[test]
+fn explain_an_operation() {
+    let d = scratch("explain");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, out, err) = run(&d, &["explain", "link.compartment.hello", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(
+        out.contains(":made-by \"assemble.hello.hello.lisp\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn no_linker_script_or_template_is_planned() {
+    let d = scratch("no-script");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    for bad in [
+        ".ld\"",
+        ".ldscript",
+        ".lds\"",
+        ".mustache",
+        ".in\"",
+        "\"-T\"",
+        "--script",
+    ] {
+        assert!(!out.contains(bad), "{bad} in the plan:\n{out}");
+    }
+    assert!(out.contains("--firmware"), "{out}");
+}
+
+#[test]
+fn safety_waivers_and_facts_go_to_the_converter() {
+    let d = scratch("ignore");
+    let project = HELLO
+        .replace("\"hello.lisp\"]", "\"hello.c\"], :ignore [:spatial]")
+        .replace("\"uart.lisp\"]", "\"uart.c\"]");
+    write(&d, &[("project.lisp", &project)]);
+    let (status, out, err) = run(&d, &["explain", "import.hello.hello.c", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("--ignore-spatial"), "{out}");
+    assert!(
+        out.contains("hello.c.facts") || out.contains("hello.facts"),
+        "{out}"
+    );
+    let (status, out, err) = run(&d, &["explain", "import.uart.uart.c", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(!out.contains("--ignore-spatial"), "{out}");
+}
+
+#[test]
+fn unsafe_regions_is_a_firmware_key() {
+    let d = scratch("unsafe-key");
+    let project = HELLO.replace(
+        "(firmware hello_safe_compartment\n  {",
+        "(firmware hello_safe_compartment\n  {:unsafe-regions 0\n   ",
+    );
+    assert_ne!(project, HELLO, "the firmware form was found");
+    write(&d, &[("project.lisp", &project)]);
+    let (status, _, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+}
+
+#[test]
+fn the_test_list_is_maps() {
+    let d = scratch("test-list");
+    let project = HELLO.replace(
+        ":threads [",
+        ":tests [{:name a, :compartment hello, :title \"A\"} {:name b, :compartment hello, :absorbed true} {:name pre, :enabled-only true}]\n   :threads [",
+    );
+    assert_ne!(project, HELLO);
+    write(&d, &[("project.lisp", &project)]);
+    let _ = run(&d, &["build", "project.lisp"]);
+    let tests = std::fs::read_to_string(d.join("build/hello_safe_compartment/tests.lisp"))
+        .expect("tests.lisp is generated first");
+    assert!(
+        tests.contains("(extern test_a {:compartment \"hello\", :entry true} [] i32)"),
+        "{tests}"
+    );
+    assert!(tests.contains("(extern test_b [] i32)"), "{tests}");
+    assert!(
+        tests.contains("(def ^:const TestEnabled_pre i32 1)"),
+        "{tests}"
+    );
+    assert!(
+        tests.contains("(defn run_all_tests {:private true} [] unit"),
+        "{tests}"
+    );
+    assert!(
+        tests.contains("(run_test_finished (cast (ptr char) (addr-of (index str.1 0))) (test_a))"),
+        "{tests}"
+    );
+    assert!(
+        !tests.contains("test_pre)"),
+        "an enabled-only test is not called: {tests}"
+    );
+}
+
+#[test]
+fn a_board_inherits_from_the_file_beside_it_and_removes_keys() {
+    let d = scratch("inherit-file");
+    let parent = "(board parent {:cpu \"cheriot\", :clock 1000, :simulation true,\n  :memory {:ram {:origin #x80000000, :size #x40000}}})\n";
+    let child = "(board child {:inherit parent, :remove [:simulation], :clock 2000})\n";
+    write(
+        &d,
+        &[
+            ("project.lisp", HELLO),
+            ("boards/parent.lisp", parent),
+            ("boards/child.lisp", child),
+        ],
+    );
+    let (status, out, err) = run(
+        &d,
+        &[
+            "configuration",
+            "project.lisp",
+            "--board",
+            "boards/child.lisp",
+        ],
+    );
+    assert_eq!(status, 0, "{err}");
+    let child_block = out
+        .split("(board child")
+        .nth(1)
+        .expect("child board")
+        .split("\n(")
+        .next()
+        .unwrap();
+    assert!(child_block.contains(":clock 2000"), "{out}");
+    assert!(!child_block.contains(":simulation"), "{out}");
+}
+
+#[test]
+fn a_compartments_units_name_it() {
+    let d = scratch("compartment-flag");
+    let project = HELLO.replace("hello.lisp", "hello.c");
+    write(
+        &d,
+        &[
+            ("project.lisp", &project),
+            ("hello.c", "int entry(void) { return 0; }\n"),
+        ],
+    );
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("\"--compartment\" \"hello\""), "{out}");
+}
+
+#[test]
+fn multi_target_elf_and_output_kinds() {
+    let d = scratch("multi-target");
+    let elf_project = "\
+(project demo {:target \"rv64imacy\", :output :elf})
+(compartment app {:sources [\"main.lisp\" \"boot.S\"]})
+(firmware demo {:compartments [app]})
+";
+    write(&d, &[("project.lisp", elf_project)]);
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("\"--target\" \"rv64imacy\""), "{out}");
+    assert!(out.contains("\"cap-lang-asm\""), "{out}");
+    assert!(out.contains("\"link.elf.demo\""), "{out}");
+    assert!(!out.contains("--firmware"), "{out}");
+    assert!(!out.contains("--compartment"), "{out}");
+
+    for (output_kw, expect_flag, expect_ext) in [
+        (":pie", "--pie", ".elf"),
+        (":shared", "-shared", ".so"),
+        (":dynamic", "--dynamic-linker", ".elf"),
+        (":raw", "--raw", ".bin"),
+        (":archive", "cap-compat-ar", ".a"),
+    ] {
+        let proj = format!(
+            "(project demo {{:target \"rv64gc\", :output {output_kw}}})\n\
+             (compartment app {{:sources [\"main.lisp\"]}})\n\
+             (firmware demo {{:compartments [app]}})\n"
+        );
+        write(&d, &[("project.lisp", &proj)]);
+        let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+        assert_eq!(status, 0, "{output_kw}: {err}");
+        assert!(out.contains(expect_flag), "{output_kw}: {out}");
+        assert!(out.contains(expect_ext), "{output_kw}: {out}");
+    }
+}
+
+#[test]
+fn remaining_b_codes_are_reported() {
+    let d = scratch("b002");
+    write(
+        &d,
+        &[("project.lisp", &format!("{HELLO}\n(bogus-form x {{}})\n"))],
+    );
+    let (status, _, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B002"), "{err}");
+
+    let d = scratch("b006");
+    write(
+        &d,
+        &[(
+            "project.lisp",
+            &format!("{HELLO}\n(compartment hello {{:sources [\"b.lisp\"]}})\n"),
+        )],
+    );
+    let (status, _, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B006"), "{err}");
+
+    let d = scratch("b009");
+    let bad_eval = HELLO.replace("\"hello.lisp\"]", "\"hello.lisp\"] :extra (concat 1 2)");
+    write(&d, &[("project.lisp", &bad_eval)]);
+    let (status, _, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 1);
+    assert!(err.contains("B009"), "{err}");
+
+    let d = scratch("b014");
+    write(&d, &[("project.lisp", HELLO)]);
+    let (status, _, err) = run(&d, &["explain", "no.such.op", "project.lisp"]);
+    assert_ne!(status, 0);
+    assert!(err.contains("B014"), "{err}");
+
+    let codes = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tables/codes.lisp"),
+    )
+    .unwrap();
+    for code in ["B010", "B011", "B013", "B015"] {
+        assert!(codes.contains(&format!("(code {code} ")), "missing {code}");
+    }
+}
+
+#[test]
+fn workspace_checks_multiple_projects() {
+    let d = scratch("workspace");
+    write(
+        &d,
+        &[
+            ("a/project.lisp", HELLO),
+            ("b/project.lisp", HELLO),
+            (
+                "workspace.lisp",
+                "(workspace demo {:projects [\"a/project.lisp\" \"b/project.lisp\"]})\n",
+            ),
+        ],
+    );
+    let (status, _, err) = run(&d, &["check", "workspace.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(err.contains("a/project.lisp"), "{err}");
+    assert!(err.contains("b/project.lisp"), "{err}");
+}
+
+#[test]
+fn zephyr_generators_and_declarative_link_layout() {
+    let d = scratch("zephyr-gen");
+    let proj = "\
+(board virt
+  {:cpu \"rv64y\"
+   :memory {:ram {:origin #x80000000, :size #x1000000}}
+   :kconfig {:CONFIG_BOARD \"virt\" :CONFIG_64BIT true :CONFIG_NUM_IRQS 16}
+   :dts {:chosen {:zephyr_console \"uart0\"}
+         :nodes [{:path \"/\" :compatible [\"riscv-virtio\"]}
+                 {:path \"/uart@10000000\" :label \"uart0\" :compatible [\"ns16550\"]
+                  :reg [#x10000000 #x100]
+                  :props {:clock_frequency 3686400 :parity \"none\"}}]}})
+(sdk z
+  {:board virt
+   :target \"rv64imacy_zicsr_zifencei\"
+   :output :elf
+   :version {:major 4 :minor 1 :patch 99 :build \"test\"}
+   :kconfig {:CONFIG_PRINTK true :CONFIG_DISABLED false}
+   :link {:entry \"__start\"
+          :gc true
+          :no-relax true
+          :section-start {:rom_start #x80000000}
+          :align {:rom_start 16}
+          :groups [{:out \"rom_start\" :pattern \".vectors.*\" :keep true}]
+          :defines {:__rom_start \"__start_rom_start\"}
+          :discard [\".eh_frame\"]
+          :order [\"rom_start\" \"text\"]}})
+(project app-proj {:kconfig {:CONFIG_MAIN_STACK_SIZE 4096}})
+(compartment app {:sources [\"main.lisp\"]})
+(firmware demo {:compartments [app]})
+";
+    write(&d, &[("project.lisp", proj)]);
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("\"generate.kconfig\""), "{out}");
+    assert!(out.contains("\"generate.dts\""), "{out}");
+    assert!(out.contains("\"generate.version\""), "{out}");
+    assert!(out.contains("\"--entry\" \"__start\""), "{out}");
+    assert!(
+        out.contains("\"--section-start\" \"rom_start=0x80000000\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("\"--group\" \"rom_start=.vectors.*\""),
+        "{out}"
+    );
+    assert!(out.contains("\"--order\" \"rom_start,text\""), "{out}");
+    assert!(out.contains("\"--allow-draft\" \"y=0.9.10\""), "{out}");
+
+    let _ = run(&d, &["build", "project.lisp"]);
+    let autoconf =
+        std::fs::read_to_string(d.join("build/demo/include/generated/zephyr/autoconf.h"))
+            .expect("autoconf.h generated");
+    assert!(
+        autoconf.contains("#define CONFIG_BOARD \"virt\""),
+        "{autoconf}"
+    );
+    assert!(autoconf.contains("#define CONFIG_64BIT 1"), "{autoconf}");
+    assert!(
+        autoconf.contains("#define CONFIG_MAIN_STACK_SIZE 4096"),
+        "{autoconf}"
+    );
+    assert!(!autoconf.contains("CONFIG_DISABLED"), "{autoconf}");
+
+    let dts = std::fs::read_to_string(
+        d.join("build/demo/include/generated/zephyr/devicetree_generated.h"),
+    )
+    .expect("devicetree_generated.h generated");
+    assert!(
+        dts.contains("#define DT_CHOSEN_zephyr_console DT_N_S_uart_10000000"),
+        "{dts}"
+    );
+    assert!(
+        dts.contains("#define DT_N_NODELABEL_uart0 DT_N_S_uart_10000000"),
+        "{dts}"
+    );
+    assert!(
+        dts.contains("#define DT_N_S_uart_10000000_REG_IDX_0_VAL_ADDRESS 268435456"),
+        "{dts}"
+    );
+    assert!(
+        dts.contains("#define DT_N_S_uart_10000000_P_clock_frequency 3686400"),
+        "{dts}"
+    );
+    assert!(
+        dts.contains("#define DT_FOREACH_OKAY_INST_ns16550(fn) fn(0)"),
+        "{dts}"
+    );
+
+    let ver = std::fs::read_to_string(d.join("build/demo/include/generated/zephyr/version.h"))
+        .expect("version.h generated");
+    assert!(
+        ver.contains("#define KERNEL_VERSION_STRING \"4.1.99\""),
+        "{ver}"
+    );
+    assert!(ver.contains("#define BUILD_VERSION test"), "{ver}");
+}

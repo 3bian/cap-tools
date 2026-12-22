@@ -1,0 +1,171 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use cap_common::lisp::error::Error;
+use cap_common::system::system::System;
+use cap_common::window::output::Output;
+
+use super::asm::Emit;
+use super::register::Register;
+use crate::types::key::Key;
+
+impl Emit {
+    pub(crate) fn cap_load(&self) -> &'static [u8] {
+        if self.cheriot { b"lc" } else { b"ly" }
+    }
+
+    pub(crate) fn cap_store(&self) -> &'static [u8] {
+        if self.cheriot { b"sc" } else { b"sy" }
+    }
+
+    pub(crate) fn save_load(&self) -> &'static [u8] {
+        if self.purecap {
+            self.cap_load()
+        } else {
+            self.load_word()
+        }
+    }
+
+    pub(crate) fn save_store(&self) -> &'static [u8] {
+        if self.purecap {
+            self.cap_store()
+        } else {
+            self.store_word()
+        }
+    }
+
+    pub(crate) fn saved(&self) -> u64 {
+        if self.purecap { self.cap } else { self.xlen }
+    }
+
+    pub(crate) fn pointer_addi(&self) -> &'static [u8] {
+        if !self.purecap {
+            b"addi"
+        } else if self.cheriot {
+            b"cincaddrimm"
+        } else {
+            b"yaddi"
+        }
+    }
+
+    pub(crate) fn pointer_add(&self) -> &'static [u8] {
+        if !self.purecap {
+            b"add"
+        } else if self.cheriot {
+            b"cincaddr"
+        } else {
+            b"yadd"
+        }
+    }
+
+    pub(crate) fn pointer_move(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        rd: &[u8],
+        rs: &[u8],
+    ) -> Result<(), Error> {
+        if !self.purecap {
+            return self.immediate(system, out, b"addi", rd, rs, 0);
+        }
+        let op: &[u8] = if self.cheriot { b"cmove" } else { b"ymv" };
+        self.instruction(system, out, &[op, rd, rs])
+    }
+
+    pub(crate) fn cap_move(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        rd: &[u8],
+        rs: &[u8],
+    ) -> Result<(), Error> {
+        if self.cap == 0 {
+            return self.immediate(system, out, b"addi", rd, rs, 0);
+        }
+        let op: &[u8] = if self.cheriot { b"cmove" } else { b"ymv" };
+        self.instruction(system, out, &[op, rd, rs])
+    }
+
+    pub(crate) fn set_address(&self) -> &'static [u8] {
+        if self.cheriot { b"csetaddr" } else { b"yaddrw" }
+    }
+
+    pub(crate) fn flavoured<'a>(&self, head: &'a [u8]) -> &'a [u8] {
+        if !self.cheriot {
+            return head;
+        }
+        match head {
+            b"jal" => b"cjal",
+            b"jalr" => b"cjalr",
+            b"auipc" => b"auipcc",
+            _ => head,
+        }
+    }
+
+    pub(crate) fn capability_slot(&self, n: u32) -> u64 {
+        let k = if n == 0 { 0 } else { n as u64 - 1 };
+        self.layout.capabilities + k * self.cap
+    }
+
+    pub(crate) fn load_capability(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        reg: Register,
+        n: u32,
+    ) -> Result<(), Error> {
+        let at = self.capability_slot(n);
+        let op = self.cap_load();
+        let base = self.frame_base();
+        self.frame_access(system, out, op, reg.name(), base, at, reg)
+    }
+
+    pub(crate) fn store_capability(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        reg: Register,
+        n: u32,
+        scratch: Register,
+    ) -> Result<(), Error> {
+        let at = self.capability_slot(n);
+        let op = self.cap_store();
+        let base = self.frame_base();
+        self.frame_access(system, out, op, reg.name(), base, at, scratch)
+    }
+
+    pub(crate) fn got(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        rd: &[u8],
+        symbol: &[u8],
+    ) -> Result<(), Error> {
+        self.labels += 1;
+        let mut l = Key::new();
+        l.put(b".Lpcrel.").number(self.labels as u128, false);
+        self.label(system, out, l.get())?;
+        let auipc = self.flavoured(b"auipc");
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, auipc)?;
+        self.emitter.atom(system, out, rd)?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"%got_pcrel_hi")?;
+        self.emitter.atom(system, out, symbol)?;
+        self.emitter.close(system, out)?;
+        self.emitter.close(system, out)?;
+        let load = self.cap_load();
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, load)?;
+        self.emitter.atom(system, out, rd)?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"mem")?;
+        self.emitter.atom(system, out, rd)?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"%pcrel_lo")?;
+        self.emitter.atom(system, out, l.get())?;
+        self.emitter.close(system, out)?;
+        self.emitter.close(system, out)?;
+        self.emitter.close(system, out)
+    }
+}

@@ -1,0 +1,179 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use cap_common::options::arguments::Arguments;
+use cap_common::options::common::VERSION;
+use cap_common::options::flag::Flag;
+use cap_common::options::takes::Takes;
+use cap_common::system::access::Access;
+use cap_common::system::file::File;
+use cap_common::system::system::System;
+use cap_common::text::number::decimal;
+use cap_common_riscv::tables::set::Set;
+
+use crate::check::{Context, Reject, Stats, check_theorem_form, read_token};
+use crate::expr::skip_ws;
+use crate::rv64::{check_rv64_equiv_form, check_rv64_form, load_rv64_set};
+
+const MAX_FILE: usize = 262_144;
+
+pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Result<Stats, Reject> {
+    let mut ctx = Context::new();
+    ctx.allow_axioms = allow_axioms;
+    let mut stats = Stats::new();
+    let mut pos = 0usize;
+    let mut set_loaded = false;
+    let mut set = Set::new();
+
+    loop {
+        skip_ws(src, &mut pos);
+        if pos >= src.len() {
+            break;
+        }
+        if src[pos] != b'(' {
+            return Err(Reject::Syntax);
+        }
+        pos += 1;
+        let head = read_token(src, &mut pos).ok_or(Reject::Syntax)?;
+        if head == b"theorem" {
+            check_theorem_form(&mut ctx, src, &mut pos)?;
+            stats.checked += 1;
+            stats.axioms += ctx.axioms_used;
+        } else if head == b"rv64-refines" {
+            if !set_loaded {
+                load_rv64_set(system, &mut set)?;
+                set_loaded = true;
+            }
+            check_rv64_form(system, &set, &mut ctx, src, &mut pos)?;
+            stats.checked += 1;
+            stats.rv64_validated += 1;
+            stats.axioms += ctx.axioms_used;
+        } else if head == b"rv64-equiv" {
+            if !set_loaded {
+                load_rv64_set(system, &mut set)?;
+                set_loaded = true;
+            }
+            check_rv64_equiv_form(system, &set, &mut ctx, src, &mut pos)?;
+            stats.checked += 1;
+            stats.rv64_validated += 1;
+            stats.axioms += ctx.axioms_used;
+        } else {
+            return Err(Reject::Syntax);
+        }
+    }
+    Ok(stats)
+}
+
+static FLAGS: [Flag; 2] = [
+    Flag::new(
+        b"FILE",
+        Takes::Position,
+        b"",
+        b"proof certificate script (.proof.lisp) to verify",
+    ),
+    Flag::new(
+        b"--allow-axioms",
+        Takes::Nothing,
+        b"",
+        b"permit explicit (axiom NAME) proof steps",
+    ),
+];
+
+pub fn run(system: &mut System) -> i32 {
+    let arguments = Arguments::new(
+        b"cap-kernel",
+        b"Verify proof certificates and RV64I refinement obligations.",
+        &FLAGS,
+    );
+    let mut allow_axioms = false;
+    let mut path = [0u8; 512];
+    let mut path_len = 0usize;
+    let mut i = 1usize;
+    let mut arg = [0u8; 512];
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let a = &arg[..n];
+        if a == b"--help" || a == b"-h" {
+            arguments.help(system, File::OUTPUT);
+            return 0;
+        } else if a == b"--help-lisp" {
+            arguments.help_lisp(system, File::OUTPUT);
+            return 0;
+        } else if a == b"--version" || a == b"-V" {
+            let _ = system.write(File::OUTPUT, b"cap-kernel ");
+            let _ = system.write(File::OUTPUT, VERSION);
+            let _ = system.write(File::OUTPUT, b"\n");
+            return 0;
+        } else if a == b"--allow-axioms" {
+            allow_axioms = true;
+        } else if !a.is_empty() && a[0] != b'-' && path_len == 0 {
+            let take = if n > path.len() { path.len() } else { n };
+            let mut k = 0;
+            while k < take {
+                path[k] = arg[k];
+                k += 1;
+            }
+            path_len = take;
+        } else {
+            let _ = system.write(File::ERROR, b"error[V002]: unknown or extra argument\n");
+            return 2;
+        }
+        i += 1;
+    }
+
+    if path_len == 0 {
+        let _ = system.write(File::ERROR, b"error[V002]: missing proof file\n");
+        return 2;
+    }
+
+    let fd = match system.open(&path[..path_len], Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = system.write(File::ERROR, b"error[V002]: cannot open proof file\n");
+            return 2;
+        }
+    };
+    let mut buf = [0u8; MAX_FILE];
+    let mut total = 0usize;
+    loop {
+        if total >= buf.len() {
+            system.close(fd);
+            let _ = system.write(File::ERROR, b"error[V002]: proof file exceeds limit\n");
+            return 2;
+        }
+        match system.read(fd, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                system.close(fd);
+                let _ = system.write(File::ERROR, b"error[V002]: read error\n");
+                return 2;
+            }
+        }
+    }
+    system.close(fd);
+
+    match check_script(system, &buf[..total], allow_axioms) {
+        Ok(stats) => {
+            let mut n1 = [0u8; 16];
+            let mut n2 = [0u8; 16];
+            let mut n3 = [0u8; 16];
+            let l1 = decimal(stats.checked as u64, &mut n1);
+            let l2 = decimal(stats.rv64_validated as u64, &mut n2);
+            let l3 = decimal(stats.axioms as u64, &mut n3);
+            let _ = system.write(File::OUTPUT, b"(kernel-ok {:checked ");
+            let _ = system.write(File::OUTPUT, &n1[..l1]);
+            let _ = system.write(File::OUTPUT, b", :rv64 ");
+            let _ = system.write(File::OUTPUT, &n2[..l2]);
+            let _ = system.write(File::OUTPUT, b", :axioms ");
+            let _ = system.write(File::OUTPUT, &n3[..l3]);
+            let _ = system.write(File::OUTPUT, b"})\n");
+            0
+        }
+        Err(e) => {
+            let _ = system.write(File::ERROR, b"error[V002]: proof certificate rejected: ");
+            let _ = system.write(File::ERROR, e.message());
+            let _ = system.write(File::ERROR, b"\n");
+            1
+        }
+    }
+}

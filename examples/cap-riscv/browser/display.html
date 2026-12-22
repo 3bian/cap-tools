@@ -1,0 +1,114 @@
+<!-- Copyright 3bian Limited and Contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cap-riscv Display</title>
+<style>
+  body { background: #111; color: #ddd; font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+  code, #status, #counters { font-family: ui-monospace, monospace; font-size: 0.9rem; }
+  #status[data-state="connected"] { color: #6d6; }
+  #status[data-state="waiting"] { color: #dd6; }
+  #status[data-state="closed"] { color: #d66; }
+  canvas { background: #000; border: 1px solid #444; image-rendering: pixelated; max-width: 100%; width: 640px; }
+</style>
+</head>
+<body>
+<h1>Display</h1>
+<p>A 160 x 128 display on SPI chip select 1. Each transaction is a window, <code>x | y | width | height</code> (a byte each), then its pixels in RGB 5-6-5, high byte first. Every exchange is answered with as many <code>0xff</code> bytes.</p>
+<p id="status"></p>
+<canvas id="screen" width="160" height="128"></canvas>
+<p id="counters"></p>
+<script src="common.js"></script>
+<script>
+  "use strict";
+  const WIDTH = 160;
+  const HEIGHT = 128;
+  const canvas = document.getElementById("screen");
+  const context = canvas.getContext("2d");
+  const image = context.createImageData(WIDTH, HEIGHT);
+  const counters = document.getElementById("counters");
+  let window_ = null;
+  let transactions = 0;
+  let received = 0;
+  let dirty = false;
+
+  function clear() {
+    image.data.fill(0);
+    for (let index = 3; index < image.data.length; index += 4) image.data[index] = 255;
+    dirty = true;
+  }
+
+  function begin() {
+    window_ = { header: [], index: 0, high: null };
+    transactions++;
+  }
+
+  function feed(bytes) {
+    if (!window_) begin();
+    for (const byte of bytes) {
+      const w = window_;
+      if (w.header.length < 4) {
+        w.header.push(byte);
+        continue;
+      }
+      if (w.high === null) {
+        w.high = byte;
+        continue;
+      }
+      const [x0, y0, width, height] = w.header;
+      const pixel = (w.high << 8) | byte;
+      w.high = null;
+      if (width > 0 && w.index < width * height) {
+        const x = x0 + (w.index % width);
+        const y = y0 + Math.floor(w.index / width);
+        if (x < WIDTH && y < HEIGHT) {
+          const at = 4 * (y * WIDTH + x);
+          image.data[at] = ((pixel >> 11) & 0x1f) * 255 / 31;
+          image.data[at + 1] = ((pixel >> 5) & 0x3f) * 255 / 63;
+          image.data[at + 2] = (pixel & 0x1f) * 255 / 31;
+        }
+      }
+      w.index++;
+    }
+    dirty = true;
+  }
+
+  const spi = CapSim.connect({
+    port: 9103,
+    onStatus: CapSim.statusElement(document.getElementById("status")),
+    onOpen() {
+      clear();
+      window_ = null;
+      transactions = 0;
+      received = 0;
+    },
+    onMessage(message) {
+      if (message.kind === "select") {
+        if (message.fields.active) begin();
+        else window_ = null;
+      } else if (message.kind === "data" && message.fields.bytes) {
+        const bytes = message.fields.bytes;
+        received += bytes.length;
+        feed(bytes);
+        spi.send({ channel: message.channel, kind: "data", fields: { bytes: new Uint8Array(bytes.length).fill(0xff) } });
+      }
+    },
+  });
+
+  function paint() {
+    if (dirty) {
+      context.putImageData(image, 0, 0);
+      counters.textContent = `${transactions} windows, ${received} bytes`;
+      dirty = false;
+    }
+    requestAnimationFrame(paint);
+  }
+  clear();
+  paint();
+</script>
+</body>
+</html>

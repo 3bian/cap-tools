@@ -1,0 +1,715 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{bin, cap, elf, scratch, text};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn has_qemu_riscv64() -> bool {
+    Command::new("qemu-riscv64")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn stage2_self_compiles_cap_tools_to_rv64() {
+    let root = workspace_root();
+    let dir = scratch("bootstrap-rv64");
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rv64-bootstrap-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+
+    let cache_s = cache.to_string_lossy().into_owned();
+    let lib_common = dir.join("libcap_common.a");
+    let lib_elf = dir.join("libcap_common_elf.a");
+    let lib_riscv = dir.join("libcap_common_riscv.a");
+    let lib_kernel = dir.join("libcap_kernel.a");
+    let bin_kernel = dir.join("cap-kernel");
+    let lib_query = dir.join("libcap_query.a");
+    let bin_query = dir.join("cap-query");
+
+    let s_common = lib_common.to_string_lossy().into_owned();
+    let s_elf = lib_elf.to_string_lossy().into_owned();
+    let s_riscv = lib_riscv.to_string_lossy().into_owned();
+    let s_kernel_a = lib_kernel.to_string_lossy().into_owned();
+    let s_kernel = bin_kernel.to_string_lossy().into_owned();
+    let s_query_a = lib_query.to_string_lossy().into_owned();
+    let s_query = bin_query.to_string_lossy().into_owned();
+
+    let ext_common = format!("cap_common={s_common}");
+    let ext_elf = format!("cap_common_elf={s_elf}");
+    let ext_riscv = format!("cap_common_riscv={s_riscv}");
+    let ext_kernel = format!("cap_kernel={s_kernel_a}");
+    let ext_query = format!("cap_query={s_query_a}");
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common",
+            "-o",
+            &s_common,
+            "crates/cap-common/src/lib.rs",
+        ],
+    );
+    assert_eq!(r.status.code(), Some(0), "cap-common: {}", text(&r.stderr));
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common_elf",
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_elf,
+            "crates/cap-common-elf/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-common-elf: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common_riscv",
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_riscv,
+            "crates/cap-common-riscv/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-common-riscv: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_kernel",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "-o",
+            &s_kernel_a,
+            "crates/cap-kernel/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-kernel lib: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "cap_kernel_bin",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "--extern",
+            &ext_kernel,
+            "-o",
+            &s_kernel,
+            "crates/cap-kernel/src/main.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-kernel bin: {}",
+        text(&r.stderr)
+    );
+    assert_eq!(
+        elf(&std::fs::read(&bin_kernel).unwrap()),
+        (true, true, true, false),
+        "cap-kernel is a static RV64 ELF executable"
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_query",
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_query_a,
+            "crates/cap-query/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-query lib: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "cap_query_bin",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_query,
+            "-o",
+            &s_query,
+            "crates/cap-query/src/main.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-query bin: {}",
+        text(&r.stderr)
+    );
+    assert_eq!(
+        elf(&std::fs::read(&bin_query).unwrap()),
+        (true, true, true, false),
+        "cap-query is a static RV64 ELF executable"
+    );
+
+    let lib_prove = dir.join("libcap_prove.a");
+    let bin_prove = dir.join("cap-prove");
+    let s_prove_a = lib_prove.to_string_lossy().into_owned();
+    let s_prove = bin_prove.to_string_lossy().into_owned();
+    let ext_prove = format!("cap_prove={s_prove_a}");
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_prove",
+            "--extern",
+            &ext_kernel,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_prove_a,
+            "crates/cap-prove/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-prove lib: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "cap_prove_bin",
+            "--extern",
+            &ext_prove,
+            "--extern",
+            &ext_kernel,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_prove,
+            "crates/cap-prove/src/main.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "cap-prove bin: {}",
+        text(&r.stderr)
+    );
+    assert_eq!(
+        elf(&std::fs::read(&bin_prove).unwrap()),
+        (true, true, true, false),
+        "cap-prove is a static RV64 ELF executable"
+    );
+
+    if !has_qemu_riscv64() {
+        return;
+    }
+
+    let valid_proof = dir.join("valid.proof.lisp");
+    std::fs::write(
+        &valid_proof,
+        br#"(theorem inc-post
+  :hyps [(>= x 0) (<= x 100) (= result (+ x 1))]
+  :goal (>= result x)
+  :proof (farkas [(2 :ge 1)] 1))
+(theorem clamp-bounds
+  :hyps [(<= lo hi)]
+  :goal (and (>= (ite (< x lo) lo (ite (> x hi) hi x)) lo)
+             (<= (ite (< x lo) lo (ite (> x hi) hi x)) hi))
+  :proof (and-intro
+           (ite-branch (< x lo)
+             (farkas [] 1)
+             (ite-branch (> x hi)
+               (farkas [(0 1)] 1)
+               (farkas [(1 1)] 1)))
+           (ite-branch (< x lo)
+             (farkas [(0 1)] 1)
+             (ite-branch (> x hi)
+               (farkas [] 1)
+               (farkas [(2 1)] 1)))))
+"#,
+    )
+    .unwrap();
+    let forged_proof = dir.join("forged.proof.lisp");
+    std::fs::write(
+        &forged_proof,
+        br#"(theorem forged-coeff
+  :hyps [(>= x 0)]
+  :goal (>= x 10)
+  :proof (farkas [(0 1)] 1))
+"#,
+    )
+    .unwrap();
+
+    let host_kernel = bin().join("cap-kernel");
+    for (proof, want_code) in [(&valid_proof, 0), (&forged_proof, 1)] {
+        let host = Command::new(&host_kernel).arg(proof).output().unwrap();
+        let rv64 = Command::new("qemu-riscv64")
+            .arg(&bin_kernel)
+            .arg(proof)
+            .output()
+            .unwrap();
+        assert_eq!(host.status.code(), Some(want_code));
+        assert_eq!(rv64.status.code(), Some(want_code));
+        assert_eq!(rv64.stdout, host.stdout, "cap-kernel stdout mismatch");
+        assert_eq!(rv64.stderr, host.stderr, "cap-kernel stderr mismatch");
+    }
+
+    let track2_src = dir.join("track2.lisp");
+    std::fs::write(
+        &track2_src,
+        br#"(ns track2 {:stage :checked})
+(defn double_sum
+  {:total true, :pre [(>= n 0) (<= n 1000)], :post [(= result (* 2 n))]}
+  [n i32] i32
+  (let [i 0 acc 0]
+    (while {:invariant (and (>= i 0) (and (<= i n) (= acc (* 2 i))))
+            :decreases (- n i)}
+      (< i n)
+      (set! acc (+ acc 2))
+      (set! i (+ i 1)))
+    acc))
+(defn align_and_copy
+  {:pre [(>= ptr 0) (= (band ptr 7) 0) (>= idx 0) (>= n 0) (<= (+ src n) dst)],
+   :post [(>= result 0)]}
+  [ptr i64 idx i64 src i64 dst i64 n i64] i64
+  (begin
+    (unsafe {:ignore :alignment :align 8} (deref (+ ptr (* idx 8))))
+    (unsafe {:ignore :aliasing} (copy-bytes dst src n))
+    0))
+"#,
+    )
+    .unwrap();
+    let host_cert = dir.join("track2.host.proof.lisp");
+    let rv64_cert = dir.join("track2.rv64.proof.lisp");
+    let host_prove = bin().join("cap-prove");
+    let host_p = Command::new(&host_prove)
+        .args([
+            "--emit-proofs",
+            host_cert.to_str().unwrap(),
+            track2_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let rv64_p = Command::new("qemu-riscv64")
+        .arg(&bin_prove)
+        .args([
+            "--emit-proofs",
+            rv64_cert.to_str().unwrap(),
+            track2_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(host_p.status.code(), Some(0), "{}", text(&host_p.stderr));
+    assert_eq!(rv64_p.status.code(), Some(0), "{}", text(&rv64_p.stderr));
+    assert_eq!(rv64_p.stdout, host_p.stdout, "cap-prove stdout mismatch");
+    assert_eq!(rv64_p.stderr, host_p.stderr, "cap-prove stderr mismatch");
+    assert_eq!(
+        std::fs::read(&rv64_cert).unwrap(),
+        std::fs::read(&host_cert).unwrap(),
+        "cap-prove proof certificate mismatch between host and RV64"
+    );
+    let rv64_k = Command::new("qemu-riscv64")
+        .arg(&bin_kernel)
+        .arg(&rv64_cert)
+        .output()
+        .unwrap();
+    assert_eq!(rv64_k.status.code(), Some(0), "{}", text(&rv64_k.stderr));
+
+    let demo = dir.join("demo.lisp");
+    std::fs::write(
+        &demo,
+        b"(ns demo)\n(defn add [a i32, b i32] i32 (add.trap a b))\n(defn main [] i32 (add 20 22))\n",
+    )
+    .unwrap();
+    let stmt = r#"(select [id kind] {:from node, :where (eq kind "symbol"), :order-by id})"#;
+    let host_query = bin().join("cap-query");
+    let host = Command::new(&host_query)
+        .args(["--source", demo.to_str().unwrap(), stmt])
+        .output()
+        .unwrap();
+    let rv64 = Command::new("qemu-riscv64")
+        .arg(&bin_query)
+        .args(["--source", demo.to_str().unwrap(), stmt])
+        .output()
+        .unwrap();
+    assert_eq!(host.status.code(), Some(0), "{}", text(&host.stderr));
+    assert_eq!(rv64.status.code(), Some(0), "{}", text(&rv64.stderr));
+    assert_eq!(rv64.stdout, host.stdout, "cap-query stdout mismatch");
+    assert_eq!(rv64.stderr, host.stderr, "cap-query stderr mismatch");
+}
+
+#[test]
+#[ignore]
+fn stage2_self_compiles_full_cap_toolchain_to_rv64() {
+    let root = workspace_root();
+    let dir = scratch("bootstrap-rv64-full");
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rv64-bootstrap-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let cache_s = cache.to_string_lossy().into_owned();
+
+    let build_lib = |name: &str, src: &str, externs: &[String]| -> String {
+        let out = dir.join(format!("lib{name}.a"));
+        let out_s = out.to_string_lossy().into_owned();
+        let mut args: Vec<&str> = vec![
+            "build",
+            "--target",
+            "rv64imac",
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            name,
+        ];
+        for e in externs {
+            args.push("--extern");
+            args.push(e);
+        }
+        args.push("-o");
+        args.push(&out_s);
+        args.push(src);
+        let r = cap(&root, &args);
+        assert_eq!(r.status.code(), Some(0), "{name}: {}", text(&r.stderr));
+        format!("{name}={out_s}")
+    };
+
+    let e_common = build_lib("cap_common", "crates/cap-common/src/lib.rs", &[]);
+    let e_elf = build_lib(
+        "cap_common_elf",
+        "crates/cap-common-elf/src/lib.rs",
+        std::slice::from_ref(&e_common),
+    );
+    let e_riscv = build_lib(
+        "cap_common_riscv",
+        "crates/cap-common-riscv/src/lib.rs",
+        std::slice::from_ref(&e_common),
+    );
+    let e_query = build_lib(
+        "cap_query",
+        "crates/cap-query/src/lib.rs",
+        std::slice::from_ref(&e_common),
+    );
+    let e_kernel = build_lib(
+        "cap_kernel",
+        "crates/cap-kernel/src/lib.rs",
+        &[e_elf.clone(), e_riscv.clone(), e_common.clone()],
+    );
+    let e_ld = build_lib(
+        "cap_ld",
+        "crates/cap-ld/src/lib.rs",
+        &[e_elf.clone(), e_riscv.clone(), e_common.clone()],
+    );
+    let e_as = build_lib(
+        "cap_as",
+        "crates/cap-as/src/lib.rs",
+        &[e_elf.clone(), e_riscv.clone(), e_common.clone()],
+    );
+    let e_lisp = build_lib(
+        "cap_lisp",
+        "crates/cap-lisp/src/lib.rs",
+        &[e_riscv.clone(), e_common.clone()],
+    );
+    let e_opt = build_lib(
+        "cap_opt",
+        "crates/cap-opt/src/lib.rs",
+        &[e_lisp.clone(), e_riscv.clone(), e_common.clone()],
+    );
+    let e_rustc = build_lib(
+        "cap_lang_rustc",
+        "crates/cap-lang-rustc/src/lib.rs",
+        std::slice::from_ref(&e_common),
+    );
+    let e_asm = build_lib(
+        "cap_lang_asm",
+        "crates/cap-lang-asm/src/lib.rs",
+        &[
+            e_as.clone(),
+            e_elf.clone(),
+            e_riscv.clone(),
+            e_common.clone(),
+        ],
+    );
+    let e_infer = build_lib(
+        "cap_infer",
+        "crates/cap-infer/src/lib.rs",
+        std::slice::from_ref(&e_common),
+    );
+    let e_compat = build_lib(
+        "cap_compat",
+        "crates/cap-compat/src/lib.rs",
+        &[e_elf.clone(), e_infer.clone(), e_common.clone()],
+    );
+    let e_cc = build_lib(
+        "cap_lang_cc",
+        "crates/cap-lang-cc/src/lib.rs",
+        &[e_infer.clone(), e_common.clone()],
+    );
+    let e_prove = build_lib(
+        "cap_prove",
+        "crates/cap-prove/src/lib.rs",
+        &[
+            e_kernel.clone(),
+            e_elf.clone(),
+            e_riscv.clone(),
+            e_common.clone(),
+        ],
+    );
+    let all_deps = vec![
+        e_cc, e_asm, e_opt, e_as, e_ld, e_lisp, e_infer, e_compat, e_prove, e_rustc, e_kernel,
+        e_query, e_elf, e_riscv, e_common,
+    ];
+    let e_cap = build_lib("cap", "crates/cap/src/lib.rs", &all_deps);
+
+    let bin_cap = dir.join("cap");
+    let bin_cap_s = bin_cap.to_string_lossy().into_owned();
+    let mut bin_args: Vec<&str> = vec![
+        "build",
+        "--target",
+        "rv64imac",
+        "--cache-dir",
+        &cache_s,
+        "--crate-type",
+        "bin",
+        "--crate-name",
+        "cap_bin",
+        "--extern",
+        &e_cap,
+    ];
+    for e in &all_deps {
+        bin_args.push("--extern");
+        bin_args.push(e);
+    }
+    bin_args.push("-o");
+    bin_args.push(&bin_cap_s);
+    bin_args.push("crates/cap/src/main.rs");
+    let r = cap(&root, &bin_args);
+    assert_eq!(r.status.code(), Some(0), "cap bin: {}", text(&r.stderr));
+    assert_eq!(
+        elf(&std::fs::read(&bin_cap).unwrap()),
+        (true, true, true, false),
+        "cap is a static RV64 ELF executable"
+    );
+
+    if !has_qemu_riscv64() {
+        return;
+    }
+
+    let sample = dir.join("stage3_sample.rs");
+    std::fs::write(
+        &sample,
+        b"fn sum_to(n: i64) -> i64 { let mut s = 0; let mut i = 0; while i < n { s += i; i += 1; } s }\nfn main() { let _ = sum_to(10); }\n",
+    )
+    .unwrap();
+    let host_out = dir.join("stage3_host");
+    let rv64_out = dir.join("stage3_rv64");
+    let h = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            sample.to_str().unwrap(),
+            "-o",
+            host_out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(h.status.code(), Some(0), "host stage3: {}", text(&h.stderr));
+    let q = Command::new("qemu-riscv64")
+        .arg(&bin_cap)
+        .args([
+            "build",
+            "--target",
+            "rv64imac",
+            sample.to_str().unwrap(),
+            "-o",
+            rv64_out.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert_eq!(q.status.code(), Some(0), "rv64 stage3: {}", text(&q.stderr));
+    assert_eq!(
+        std::fs::read(&rv64_out).unwrap(),
+        std::fs::read(&host_out).unwrap(),
+        "Stage-3 RV64 Rust ELF output must be byte-identical between host cap and RV64 cap"
+    );
+
+    let c_sample = dir.join("stage3_sample.c");
+    std::fs::write(
+        &c_sample,
+        b"int tri(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i; return s; }\nint main(void) { return tri(9) == 45 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let c_host = dir.join("stage3_c_host");
+    let c_rv64 = dir.join("stage3_c_rv64");
+    let hc = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            "rv64imac",
+            c_sample.to_str().unwrap(),
+            "-o",
+            c_host.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        hc.status.code(),
+        Some(0),
+        "host stage3 C: {}",
+        text(&hc.stderr)
+    );
+    let qc = Command::new("qemu-riscv64")
+        .arg(&bin_cap)
+        .args([
+            "build",
+            "--target",
+            "rv64imac",
+            c_sample.to_str().unwrap(),
+            "-o",
+            c_rv64.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        qc.status.code(),
+        Some(0),
+        "rv64 stage3 C: {}",
+        text(&qc.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&c_rv64).unwrap(),
+        std::fs::read(&c_host).unwrap(),
+        "Stage-3 RV64 C ELF output must be byte-identical between host cap and RV64 cap"
+    );
+    let rc = Command::new("qemu-riscv64").arg(&c_rv64).output().unwrap();
+    assert_eq!(rc.status.code(), Some(0), "Stage-3 C ELF execution failed");
+}

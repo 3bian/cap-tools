@@ -1,0 +1,6 @@
+(ns c.lisp)
+(enum Kind u8 [X 0, Y 1, Z 2])
+(variant Error [Window [0 WindowError], Eof []])
+(declare parse [s (ptr Store)] (result u32 Error))
+(import c.window [Error :as WindowError])
+(import c.store [Store])

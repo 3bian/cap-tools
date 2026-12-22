@@ -1,0 +1,145 @@
+(* Base Rust (draft section 11.4), the syntax `cap-lang-rustc` reads, for
+   editions 2021 and 2024 together. Each production is one function of the
+   same name (`-` written `_`) in items.rs, types.rs, statements.rs,
+   expressions.rs or patterns.rs, whose doc comment repeats it; a test
+   holds the two together. Where the editions differ the grammar takes the
+   union and the function checks `--edition` after the match (marked 2021
+   or 2024 below).
+
+   Tokens come from lexer.rs. The classes `identifier`, `lifetime` ('a),
+   `integer`, `string`, `byte_string` (b"..."), `character` ('c') and
+   `byte` (b'c') are not defined here. Comments, doc comments and white
+   space separate tokens. Under 2024 `gen` is a keyword and `#"` or `##`
+   starts a reserved guarded string, both X006.
+
+   One flag stands for context, as in rustc's own parser: no struct
+   literal in a condition or a match scrutinee. Inside brackets it is
+   reset. *)
+
+file              = { inner_attribute } , { item } ;
+inner_attribute   = "#!" , "[" , meta , "]" ;
+attribute         = "#" , "[" , ( "unsafe" , "(" , meta , ")" | meta ) , "]" ;  (* no_mangle, export_name and link_section need unsafe( ) under 2024 *)
+meta              = path , [ meta_input ] ;
+meta_input        = "(" , [ meta_list ] , ")" | "=" , literal ;
+meta_list         = meta , [ "," , [ meta_list ] ] ;
+
+item              = { attribute } , [ visibility ] , ( use_declaration | module | const_item | static_item
+                  | type_alias | struct_item | enum_item | impl_block | unsafe_item | extern_block | function ) ;
+visibility        = "pub" , [ "(" , ( "crate" | "super" | "self" ) , ")" ] ;
+use_declaration   = "use" , use_path , ";" ;
+use_path          = path_segment , [ "::" , use_rest | "as" , identifier ] ;
+use_rest          = use_path | "*" | "{" , [ use_names ] , "}" ;
+use_names         = use_name , [ "," , [ use_names ] ] ;
+use_name          = path_segment , [ "as" , identifier ] ;
+module            = "mod" , identifier , ( ";" | "{" , { item } , "}" ) ;
+const_item        = "const" , ( "unsafe" , function | function | identifier , ":" , type_expression , "=" , expression , ";" ) ;
+static_item       = "static" , [ "mut" ] , identifier , ":" , type_expression , "=" , expression , ";" ;
+type_alias        = "type" , identifier , "=" , type_expression , ";" ;
+struct_item       = "struct" , identifier , [ generics ] , [ where_clause ] , ( "{" , [ fields ] , "}" | "(" , [ tuple_fields ] , ")" , ";" | ";" ) ;
+fields            = field , [ "," , [ fields ] ] ;
+field             = { attribute } , [ visibility ] , identifier , ":" , type_expression ;
+tuple_fields      = tuple_field , [ "," , [ tuple_fields ] ] ;
+tuple_field       = { attribute } , [ visibility ] , type_expression ;
+enum_item         = "enum" , identifier , [ generics ] , [ where_clause ] , "{" , [ variants ] , "}" ;
+variants          = variant , [ "," , [ variants ] ] ;
+variant           = { attribute } , identifier , [ "(" , [ tuple_fields ] , ")" | "{" , [ fields ] , "}" | "=" , discriminant ] ;
+discriminant      = [ "-" ] , integer ;
+impl_block        = "impl" , [ generics ] , identifier , [ generic_arguments ] , [ where_clause ] , "{" , { impl_item } , "}" ;
+impl_item         = { attribute } , [ visibility ] , ( const_item | "unsafe" , function | function ) ;
+unsafe_item       = "unsafe" , ( extern_block | function ) ;
+extern_block      = "extern" , string , "{" , { extern_function } , "}" ;  (* 2024: only after unsafe *)
+extern_function   = { attribute } , [ visibility ] , "fn" , identifier , "(" , [ parameters ] , ")" , [ "->" , type_expression ] , ";" ;
+function          = "fn" , identifier , [ generics ] , "(" , [ parameters ] , ")" , [ "->" , type_expression ] , [ where_clause ] , block ;
+generics          = "<" , [ lifetimes ] , [ type_parameters ] , ">" ;
+type_parameters   = type_parameter , [ "," , [ type_parameters ] ] ;
+type_parameter    = identifier , [ ":" , bound , { "+" , bound } ] , [ "=" , type_expression ] ;
+bound             = path , [ "<" , bound_arguments , ">" ] ;
+bound_arguments   = bound_argument , [ "," , [ bound_arguments ] ] ;
+bound_argument    = type_expression , [ "=" , type_expression ] ;
+where_clause      = "where" , where_predicates ;
+where_predicates  = where_predicate , [ "," , [ where_predicates ] ] ;
+where_predicate   = identifier , ":" , bound , { "+" , bound } ;
+lifetimes         = lifetime , [ "," , [ lifetimes ] ] ;
+parameters        = parameter , [ "," , [ parameters ] ] ;
+parameter         = self_parameter | "mut" , ( "self" | typed_parameter ) | typed_parameter ;
+self_parameter    = "self" | "&" , [ lifetime ] , [ "mut" ] , "self" ;
+typed_parameter   = ( identifier | "_" ) , ":" , type_expression ;
+
+type_expression   = path_type | reference_type | pointer_type | array_type | tuple_type | function_type | "!" ;
+path_type         = path , [ generic_arguments ] ;
+generic_arguments = "<" , [ generic_list ] , ">" ;  (* the lexer splits ">>" here *)
+generic_list      = ( lifetime | type_expression ) , [ "," , [ generic_list ] ] ;
+reference_type    = ( "&" | "&&" ) , [ lifetime ] , [ "mut" ] , type_expression ;  (* "&&" is "& &" *)
+pointer_type      = "*" , ( "const" | "mut" ) , type_expression ;
+array_type        = "[" , type_expression , [ ";" , expression ] , "]" ;
+tuple_type        = "(" , [ type_list ] , ")" ;
+type_list         = type_expression , [ "," , [ type_list ] ] ;
+function_type     = "fn" , "(" , [ fn_parameters ] , ")" , [ "->" , type_expression ] ;
+fn_parameters     = fn_parameter , [ "," , [ fn_parameters ] ] ;
+fn_parameter      = [ ( identifier | "_" ) , ":" ] , type_expression ;
+path              = path_segment , { "::" , ( path_segment | generic_arguments ) } ;
+path_segment      = identifier | "self" | "super" | "crate" | "Self" ;
+
+block             = "{" , [ statements ] , "}" ;
+statements        = let_statement , [ statements ]
+                  | const_statement , [ statements ]
+                  | use_statement , [ statements ]
+                  | ";" , [ statements ]
+                  | block_expression , ( tail , [ ";" , [ statements ] ] | [ statements ] )
+                  | expression , [ ";" , [ statements ] ] ;
+let_statement     = "let" , pattern , [ ":" , type_expression ] , "=" , expression , ";" ;
+const_statement   = "const" , identifier , ":" , type_expression , "=" , expression , ";" ;
+use_statement     = "use" , use_path , ";" ;
+tail              = ( "?" | "." , member ) , { "?" | "." , member } ;
+
+expression        = assignment ;
+assignment        = range , [ assignment_operator , assignment ] ;
+assignment_operator = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+range             = ".." , [ logical_or ] | "..=" , logical_or | logical_or , [ ".." , [ logical_or ] | "..=" , logical_or ] ;
+logical_or        = logical_and , { "||" , logical_and } ;  (* no "||" in a chain with a "let" *)
+logical_and       = conjunct , { "&&" , conjunct } ;  (* two or more with a "let" need 2024 *)
+comparison        = bit_or , [ comparison_operator , bit_or ] ;
+comparison_operator = "==" | "!=" | "<" | ">" | "<=" | ">=" ;
+bit_or            = bit_xor , { "|" , bit_xor } ;
+bit_xor           = bit_and , { "^" , bit_and } ;
+bit_and           = shift , { "&" , shift } ;
+shift             = additive , { ( "<<" | ">>" ) , additive } ;
+additive          = multiplicative , { ( "+" | "-" ) , multiplicative } ;
+multiplicative    = cast , { ( "*" | "/" | "%" ) , cast } ;
+cast              = unary , { "as" , type_expression } ;
+unary             = ( "-" | "!" | "*" | "&" , [ "mut" | "raw" , ( "const" | "mut" ) ] | "&&" , [ "mut" ] ) , unary | postfix ;
+postfix           = primary , { "?" | "." , member | "(" , [ arguments ] , ")" | "[" , expression , "]" } ;
+member            = identifier , [ "(" , [ arguments ] , ")" ] | integer ;
+arguments         = expression , [ "," , [ arguments ] ] ;
+primary           = literal | path_expression | "(" , [ arguments ] , ")" | "[" , [ elements ] , "]"
+                  | block_expression | "return" , [ expression ] | "break" , [ expression ] | "continue" ;
+elements          = expression , [ ";" , expression | "," , [ arguments ] ] ;
+literal           = integer | string | byte_string | character | byte | "true" | "false" ;
+path_expression   = "asm" , "!" , asm_arguments | path , [ "!" , "(" , [ arguments ] , ")" | "{" , [ field_values ] , "}" ] ;  (* no "{" in a condition; "asm" is any path to core::arch::asm *)
+asm_arguments     = "(" , asm_argument , { "," , asm_argument } , [ "," ] , ")" ;
+asm_argument      = string | [ identifier , "=" ] , ( identifier | "in" | "const" ) , asm_operand ;
+asm_operand       = "(" , [ ( identifier | string ) , { "," , ( identifier | string ) } ] , ")" , [ "_" | expression ] , [ "=>" , ( "_" | expression ) ] | expression ;  (* `const` and `sym` take an expression *)
+field_values      = field_value , [ "," , [ field_values ] ] ;
+field_value       = identifier , [ ":" , expression ] ;
+block_expression  = block | if_expression | while_expression | loop_expression | match_expression | unsafe_block ;
+if_expression     = "if" , condition , block , [ "else" , ( block | if_expression ) ] ;
+condition         = expression ;  (* no struct literal; "let" allowed in its conjuncts *)
+conjunct          = comparison | "let" , pattern , "=" , comparison ;  (* "let" only in a condition *)
+while_expression  = "while" , condition , block ;
+loop_expression   = "loop" , block ;
+match_expression  = "match" , expression , "{" , [ match_arms ] , "}" ;  (* no struct literal in the scrutinee *)
+match_arms        = pattern , [ "if" , expression ] , "=>" , ( block_expression , [ "," ] , [ match_arms ]
+                  | expression , [ "," , [ match_arms ] ] ) ;
+unsafe_block      = "unsafe" , block ;
+
+pattern           = alternative , { "|" , alternative } ;
+alternative       = "_" | ".." | literal_pattern | tuple_pattern | array_pattern | ( "&" | "&&" ) , [ "mut" ] , alternative | binding | path , [ variant_pattern | structure ] ;
+literal_pattern   = [ "-" ] , literal , [ "..=" , [ "-" ] , literal ] ;
+tuple_pattern     = "(" , [ patterns ] , ")" ;
+array_pattern     = "[" , [ patterns ] , "]" ;
+patterns          = pattern , [ "," , [ patterns ] ] ;
+binding           = "mut" , identifier | "ref" , [ "mut" ] , identifier ;
+variant_pattern   = "(" , [ patterns ] , ")" ;
+structure         = "{" , [ field_patterns ] , "}" ;
+field_patterns    = ".." | field_pattern , [ "," , [ field_patterns ] ] ;
+field_pattern     = identifier , [ ":" , pattern ] ;
