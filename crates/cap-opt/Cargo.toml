@@ -1,0 +1,25 @@
+[package]
+name = "cap-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-opt"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-opt"
+path = "../../tests/cap-opt/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-lisp = { path = "../cap-lisp" }
+cap-common-riscv = { path = "../cap-common-riscv" }

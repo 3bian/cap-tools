@@ -1,0 +1,24 @@
+[package]
+name = "cap-lang-cc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-lang-cc"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-lang-cc"
+path = "../../tests/cap-lang-cc/main.rs"
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-infer = { path = "../cap-infer" }
+
+[lints]
+workspace = true

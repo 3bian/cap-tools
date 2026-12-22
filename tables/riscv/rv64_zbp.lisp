@@ -1,0 +1,6 @@
+(table rv64_zbp {:bases rv64, :modules zbp, :status unratified, :spec-version "a97ddb2", :source [riscv-opcodes "a97ddb2"]})
+(alias grevi [rd rs1 shamtd] #x68005013 #xfc00707f {:of rv64_zbb::rev8})
+(alias gorci [rd rs1 shamtd] #x28005013 #xfc00707f {:of rv_zbb::orc.b})
+(alias shfli [rd rs1 shamtw] #x08001013 #xfe00707f {:of rv32_zbkb::zip})
+(alias unshfli [rd rs1 shamtw] #x08005013 #xfe00707f {:of rv32_zbkb::unzip})
+(insn xperm32 [rd rs1 rs2] #x28000033 #xfe00707f)

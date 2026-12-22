@@ -1,0 +1,24 @@
+[package]
+name = "cap-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-common-elf = { path = "../cap-common-elf" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-compat"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-compat"
+path = "../../tests/cap-compat/main.rs"
+
+[lints]
+workspace = true

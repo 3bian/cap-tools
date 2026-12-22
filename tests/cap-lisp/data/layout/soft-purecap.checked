@@ -1,0 +1,8 @@
+;; --target rv32imac-softcaps
+(ns layout-soft-purecap {:stage :checked})
+(record holder {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} c (cap u8) {:offset 8} n usize {:offset 16}])
+(record pointers {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} next (ptr pointers) {:offset 8} o (own u32) {:offset 16}])
+(variant shape {:size 12 :alignment 4} [circle [r f32] rect [w u32 h u32] none []])
+(record options {:repr :c :size 16 :alignment 8} [a (option u16) {:offset 0} b (option (own u8)) {:offset 8}])
+(deftype byte u8)
+(record aliased {:repr :c :size 12 :alignment 4} [a byte {:offset 0} b (tuple u8 u32) {:offset 4}])

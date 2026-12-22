@@ -1,0 +1,4 @@
+(* A small grammar in the specification's EBNF style. *)
+start = item , { item } ;
+item  = "(" , name , ")" | number | "'" , item ;
+name  = letter , { letter } ;

@@ -1,0 +1,8 @@
+(table rv_zicbo {:bases [rv32 rv64], :modules zicbo, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn cbo.clean [rs1] #x0010200f #xfff07fff)
+(insn cbo.flush [rs1] #x0020200f #xfff07fff)
+(insn cbo.inval [rs1] #x0000200f #xfff07fff)
+(insn cbo.zero [rs1] #x0040200f #xfff07fff)
+(alias prefetch.i [rs1 imm12hi] #x00006013 #x01f07fff {:of rv_i::ori})
+(alias prefetch.r [rs1 imm12hi] #x00106013 #x01f07fff {:of rv_i::ori})
+(alias prefetch.w [rs1 imm12hi] #x00306013 #x01f07fff {:of rv_i::ori})

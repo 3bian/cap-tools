@@ -1,0 +1,2893 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::merge::merge;
+use crate::plan::Operation;
+use crate::print::Out;
+use crate::problem::Problems;
+use crate::resolve::{Resolved, relative};
+use crate::value::{NONE, PATH, Shape, Stop, Store};
+use cap_common::system::access::Access;
+use cap_common::system::system::System;
+use cap_common::text::number::{decimal, hex};
+use cap_common::text::path::{basename, dirname, join};
+use cap_common::text::words::copy;
+use cap_common::window::input::Input;
+use cap_common_elf::reader::Reader;
+use cap_common_elf::relocation::Relocation;
+use cap_common_elf::section_type::SectionType;
+use cap_common_elf::symbol::Symbol;
+
+pub fn find_sdk(store: &Store, resolved: &Resolved) -> u32 {
+    let mut sdk = NONE;
+    let mut f = store.first(resolved.forms);
+    while f != NONE {
+        if store.head(f) == b"sdk" {
+            sdk = f;
+        }
+        f = store.next(f);
+    }
+    sdk
+}
+
+pub fn lookup_layered(store: &Store, resolved: &Resolved, key: &[u8]) -> u32 {
+    let v = store.lookup(Resolved::body(store, resolved.firmware), key);
+    if v != NONE {
+        return v;
+    }
+    let v = store.lookup(Resolved::body(store, resolved.project), key);
+    if v != NONE {
+        return v;
+    }
+    let sdk = find_sdk(store, resolved);
+    if sdk != NONE {
+        return store.lookup(Resolved::body(store, sdk), key);
+    }
+    NONE
+}
+
+pub fn merged_map(
+    store: &mut Store,
+    resolved: &Resolved,
+    key: &[u8],
+    with_board: bool,
+) -> Result<u32, Stop> {
+    let mut acc = NONE;
+    let sdk = find_sdk(store, resolved);
+    let layers: [u32; 4] = [
+        if sdk != NONE {
+            store.lookup(Resolved::body(store, sdk), key)
+        } else {
+            NONE
+        },
+        if with_board && resolved.board != NONE {
+            store.lookup(Resolved::body(store, resolved.board), key)
+        } else {
+            NONE
+        },
+        store.lookup(Resolved::body(store, resolved.project), key),
+        store.lookup(Resolved::body(store, resolved.firmware), key),
+    ];
+    let mut i = 0;
+    while i < layers.len() {
+        let m = layers[i];
+        if m != NONE && store.shape(m) == Shape::Map {
+            if acc == NONE {
+                acc = store.duplicate(m)?;
+            } else {
+                acc = merge(store, acc, m)?;
+            }
+        }
+        i += 1;
+    }
+    Ok(acc)
+}
+
+fn kconfig_u64(store: &Store, resolved: &Resolved, key: &[u8], default: u64) -> u64 {
+    let sdk = find_sdk(store, resolved);
+    let bodies: [u32; 4] = [
+        Resolved::body(store, resolved.firmware),
+        Resolved::body(store, resolved.project),
+        if resolved.board != NONE {
+            Resolved::body(store, resolved.board)
+        } else {
+            NONE
+        },
+        if sdk != NONE {
+            Resolved::body(store, sdk)
+        } else {
+            NONE
+        },
+    ];
+    let mut i = 0;
+    while i < bodies.len() {
+        if bodies[i] != NONE {
+            let kc = store.lookup(bodies[i], b":kconfig");
+            if kc != NONE {
+                let v = store.lookup(kc, key);
+                if v != NONE {
+                    return match store.shape(v) {
+                        Shape::Integer => store.get(v).value,
+                        Shape::Boolean => store.get(v).value,
+                        _ => default,
+                    };
+                }
+            }
+        }
+        i += 1;
+    }
+    default
+}
+
+fn kconfig_on(store: &Store, resolved: &Resolved, key: &[u8]) -> bool {
+    kconfig_u64(store, resolved, key, 0) != 0
+}
+
+fn strip_colon(s: &[u8]) -> &[u8] {
+    if !s.is_empty() && s[0] == b':' {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+fn open_write(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    op: &Operation,
+    path: &[u8],
+) -> Option<cap_common::system::file::File> {
+    let dir = dirname(path);
+    if !dir.is_empty() && system.make_directory(dir).is_err() {
+        problems.parts(
+            system,
+            store,
+            NONE,
+            b"B011",
+            &[op.id(), b": cannot create folder for ", path],
+        );
+        return None;
+    }
+    match system.open(path, Access::Write) {
+        Ok(f) => Some(f),
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[op.id(), b": cannot write ", path],
+            );
+            None
+        }
+    }
+}
+
+pub fn generate_kconfig(
+    system: &mut System,
+    store: &mut Store,
+    problems: &mut Problems,
+    resolved: &Resolved,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let path = op.outputs.get(0);
+    let merged = merged_map(store, resolved, b":kconfig", true)?;
+    let file = match open_write(system, store, problems, op, path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    out.put(system, b"/* Generated by cap-make from :kconfig. */\n");
+    if merged != NONE {
+        let mut k = store.first(merged);
+        while k != NONE {
+            let v = store.next(k);
+            if v == NONE {
+                break;
+            }
+            let name = strip_colon(store.text(k));
+            match store.shape(v) {
+                Shape::Boolean => {
+                    if store.get(v).value != 0 {
+                        out.put(system, b"#define ");
+                        out.put(system, name);
+                        out.put(system, b" 1\n");
+                    }
+                }
+                Shape::Integer => {
+                    out.put(system, b"#define ");
+                    out.put(system, name);
+                    out.put(system, b" ");
+                    if store.get(v).negative {
+                        out.put(system, b"-");
+                    }
+                    out.number(system, store.get(v).value);
+                    out.put(system, b"\n");
+                }
+                Shape::Text => {
+                    out.put(system, b"#define ");
+                    out.put(system, name);
+                    out.put(system, b" ");
+                    out.string(system, store.text(v));
+                    out.put(system, b"\n");
+                }
+                _ => {}
+            }
+            k = store.next(v);
+        }
+    }
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    Ok(ok)
+}
+
+pub fn generate_version(
+    system: &mut System,
+    store: &mut Store,
+    problems: &mut Problems,
+    resolved: &Resolved,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let path = op.outputs.get(0);
+    let ver = merged_map(store, resolved, b":version", false)?;
+    let major = int_key(store, ver, b":major", 4);
+    let minor = int_key(store, ver, b":minor", 1);
+    let patch = int_key(store, ver, b":patch", 99);
+    let tweak = int_key(store, ver, b":tweak", 0);
+    let build_node = if ver != NONE {
+        store.lookup(ver, b":build")
+    } else {
+        NONE
+    };
+    let build_str: &[u8] = if build_node != NONE {
+        store.text(build_node)
+    } else {
+        b"cap"
+    };
+    let code = (major << 16) | (minor << 8) | patch;
+    let kver = (major << 24) | (minor << 16) | (patch << 8) | tweak;
+    let file = match open_write(system, store, problems, op, path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    out.put(system, b"/* Generated by cap-make from :version. */\n");
+    out.put(
+        system,
+        b"#ifndef _KERNEL_VERSION_H_\n#define _KERNEL_VERSION_H_\n\n",
+    );
+    out.put(system, b"#define ZEPHYR_VERSION_CODE ");
+    out.number(system, code);
+    out.put(
+        system,
+        b"\n#define ZEPHYR_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))\n\n",
+    );
+    let mut hb = [0u8; 32];
+    let hn = hex(kver, b"0x", &mut hb);
+    out.put(system, b"#define KERNELVERSION ");
+    out.put(system, &hb[..hn]);
+    let hn2 = hex(code, b"0x", &mut hb);
+    out.put(system, b"\n#define KERNEL_VERSION_NUMBER ");
+    out.put(system, &hb[..hn2]);
+    out.put(system, b"\n#define KERNEL_VERSION_MAJOR ");
+    out.number(system, major);
+    out.put(system, b"\n#define KERNEL_VERSION_MINOR ");
+    out.number(system, minor);
+    out.put(system, b"\n#define KERNEL_PATCHLEVEL ");
+    out.number(system, patch);
+    out.put(system, b"\n#define KERNEL_TWEAK ");
+    out.number(system, tweak);
+    out.put(system, b"\n#define KERNEL_VERSION_STRING \"");
+    out.number(system, major);
+    out.put(system, b".");
+    out.number(system, minor);
+    out.put(system, b".");
+    out.number(system, patch);
+    out.put(system, b"\"\n#define KERNEL_VERSION_EXTENDED_STRING \"");
+    out.number(system, major);
+    out.put(system, b".");
+    out.number(system, minor);
+    out.put(system, b".");
+    out.number(system, patch);
+    out.put(system, b"+");
+    out.number(system, tweak);
+    out.put(
+        system,
+        b"\"\n#define KERNEL_VERSION_TWEAK_STRING KERNEL_VERSION_EXTENDED_STRING\n",
+    );
+    out.put(system, b"#define BUILD_VERSION ");
+    out.put(system, build_str);
+    out.put(system, b"\n\n#endif /* _KERNEL_VERSION_H_ */\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    Ok(ok)
+}
+
+fn int_key(store: &Store, map: u32, key: &[u8], default: u64) -> u64 {
+    if map == NONE {
+        return default;
+    }
+    let v = store.lookup(map, key);
+    if v != NONE && store.shape(v) == Shape::Integer {
+        store.get(v).value
+    } else {
+        default
+    }
+}
+
+const MAX_DTS_NODES: usize = 64;
+const MAX_COMPATS: usize = 64;
+const ID_BUF: usize = 160;
+
+fn is_alnum(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn to_token(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < src.len() && n < out.len() {
+        let c = src[i];
+        out[n] = if is_alnum(c) {
+            c.to_ascii_lowercase()
+        } else {
+            b'_'
+        };
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+fn to_upper_token(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < src.len() && n < out.len() {
+        let c = src[i];
+        out[n] = if is_alnum(c) {
+            c.to_ascii_uppercase()
+        } else {
+            b'_'
+        };
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+fn dts_node_id(path: &[u8], out: &mut [u8; ID_BUF]) -> usize {
+    let mut n = copy(out, b"DT_N");
+    if path == b"/" {
+        return n;
+    }
+    let mut i = 0;
+    while i < path.len() && n + 4 < ID_BUF {
+        if path[i] == b'/' {
+            n += copy(&mut out[n..], b"_S_");
+        } else if is_alnum(path[i]) {
+            out[n] = path[i];
+            n += 1;
+        } else {
+            out[n] = b'_';
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn dts_parent_path(path: &[u8]) -> &[u8] {
+    if path == b"/" || path.is_empty() {
+        return b"";
+    }
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            return if i == 0 { b"/" } else { &path[..i] };
+        }
+    }
+    b""
+}
+
+fn dts_full_name(path: &[u8]) -> &[u8] {
+    if path == b"/" {
+        return b"/";
+    }
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            return &path[i + 1..];
+        }
+    }
+    path
+}
+
+fn dts_status(store: &Store, node: u32) -> &[u8] {
+    let s = store.lookup(node, b":status");
+    if s != NONE && store.shape(s) == Shape::Text {
+        store.text(s)
+    } else {
+        b"okay"
+    }
+}
+
+fn find_dts_node(
+    store: &Store,
+    nodes: &[u32; MAX_DTS_NODES],
+    count: usize,
+    target: &[u8],
+) -> Option<usize> {
+    let mut i = 0;
+    while i < count {
+        let p = store.lookup(nodes[i], b":path");
+        if p != NONE && store.text(p) == target {
+            return Some(i);
+        }
+        let lbl = store.lookup(nodes[i], b":label");
+        if lbl != NONE && store.text(lbl) == target {
+            return Some(i);
+        }
+        let lbls = store.lookup(nodes[i], b":labels");
+        if lbls != NONE {
+            let mut e = store.first(lbls);
+            while e != NONE {
+                if store.text(e) == target {
+                    return Some(i);
+                }
+                e = store.next(e);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn emit_define(system: &mut System, out: &mut Out, prefix: &[u8], suffix: &[u8], value: &[u8]) {
+    out.put(system, b"#define ");
+    out.put(system, prefix);
+    out.put(system, suffix);
+    out.put(system, b" ");
+    out.put(system, value);
+    out.put(system, b"\n");
+}
+
+fn emit_define_num(system: &mut System, out: &mut Out, prefix: &[u8], suffix: &[u8], val: u64) {
+    let mut nb = [0u8; 24];
+    let nn = decimal(val, &mut nb);
+    emit_define(system, out, prefix, suffix, &nb[..nn]);
+}
+
+fn emit_string_prop(
+    system: &mut System,
+    out: &mut Out,
+    node_id: &[u8],
+    prop_tok: &[u8],
+    val: &[u8],
+) {
+    let mut pref = [0u8; 224];
+    let mut pl = copy(&mut pref, node_id);
+    pl += copy(&mut pref[pl..], b"_P_");
+    pl += copy(&mut pref[pl..], prop_tok);
+    let p = &pref[..pl];
+    let mut tok = [0u8; 128];
+    let tl = to_token(val, &mut tok);
+    let mut utok = [0u8; 128];
+    let ul = to_upper_token(val, &mut utok);
+
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b" ");
+    out.string(system, val);
+    out.put(system, b"\n");
+    emit_define(system, out, p, b"_STRING_UNQUOTED", val);
+    emit_define(system, out, p, b"_STRING_TOKEN", &tok[..tl]);
+    emit_define(system, out, p, b"_STRING_UPPER_TOKEN", &utok[..ul]);
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_IDX_0 ");
+    out.string(system, val);
+    out.put(system, b"\n");
+    emit_define(system, out, p, b"_IDX_0_EXISTS", b"1");
+    emit_define(system, out, p, b"_IDX_0_STRING_UNQUOTED", val);
+    emit_define(system, out, p, b"_IDX_0_STRING_TOKEN", &tok[..tl]);
+    emit_define(system, out, p, b"_IDX_0_STRING_UPPER_TOKEN", &utok[..ul]);
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_IDX_0_ENUM_VAL_");
+    out.put(system, &tok[..tl]);
+    out.put(system, b"_EXISTS 1\n");
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_FOREACH_PROP_ELEM(fn) fn(");
+    out.put(system, node_id);
+    out.put(system, b", ");
+    out.put(system, prop_tok);
+    out.put(system, b", 0)\n");
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_FOREACH_PROP_ELEM_SEP(fn, sep) fn(");
+    out.put(system, node_id);
+    out.put(system, b", ");
+    out.put(system, prop_tok);
+    out.put(system, b", 0)\n");
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_FOREACH_PROP_ELEM_VARGS(fn, ...) fn(");
+    out.put(system, node_id);
+    out.put(system, b", ");
+    out.put(system, prop_tok);
+    out.put(system, b", 0, __VA_ARGS__)\n");
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b"_FOREACH_PROP_ELEM_SEP_VARGS(fn, sep, ...) fn(");
+    out.put(system, node_id);
+    out.put(system, b", ");
+    out.put(system, prop_tok);
+    out.put(system, b", 0, __VA_ARGS__)\n");
+    emit_define(system, out, p, b"_LEN", b"1");
+    emit_define(system, out, p, b"_EXISTS", b"1");
+}
+
+fn emit_string_array_prop(
+    system: &mut System,
+    out: &mut Out,
+    store: &Store,
+    node_id: &[u8],
+    prop_tok: &[u8],
+    vec: u32,
+) {
+    let mut pref = [0u8; 224];
+    let mut pl = copy(&mut pref, node_id);
+    pl += copy(&mut pref[pl..], b"_P_");
+    pl += copy(&mut pref[pl..], prop_tok);
+    let p = &pref[..pl];
+
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b" {");
+    let mut e = store.first(vec);
+    let mut count = 0u64;
+    while e != NONE {
+        if count > 0 {
+            out.put(system, b", ");
+        }
+        out.string(system, store.text(e));
+        count += 1;
+        e = store.next(e);
+    }
+    out.put(system, b"}\n");
+
+    let mut e = store.first(vec);
+    let mut idx = 0u64;
+    while e != NONE {
+        let val = store.text(e);
+        let mut idx_buf = [0u8; 32];
+        let mut il = copy(&mut idx_buf, b"_IDX_");
+        il += decimal(idx, &mut idx_buf[il..]);
+        let mut ip = [0u8; 256];
+        let mut ipl = copy(&mut ip, p);
+        ipl += copy(&mut ip[ipl..], &idx_buf[..il]);
+        let ip = &ip[..ipl];
+        let mut tok = [0u8; 128];
+        let tl = to_token(val, &mut tok);
+        let mut utok = [0u8; 128];
+        let ul = to_upper_token(val, &mut utok);
+
+        emit_define(system, out, ip, b"_EXISTS", b"1");
+        out.put(system, b"#define ");
+        out.put(system, ip);
+        out.put(system, b" ");
+        out.string(system, val);
+        out.put(system, b"\n");
+        emit_define(system, out, ip, b"_STRING_UNQUOTED", val);
+        emit_define(system, out, ip, b"_STRING_TOKEN", &tok[..tl]);
+        emit_define(system, out, ip, b"_STRING_UPPER_TOKEN", &utok[..ul]);
+        idx += 1;
+        e = store.next(e);
+    }
+
+    let variants: [(&[u8], &[u8], bool, bool); 4] = [
+        (b"_FOREACH_PROP_ELEM(fn)", b"", false, false),
+        (b"_FOREACH_PROP_ELEM_SEP(fn, sep)", b"", true, false),
+        (
+            b"_FOREACH_PROP_ELEM_VARGS(fn, ...)",
+            b", __VA_ARGS__",
+            false,
+            true,
+        ),
+        (
+            b"_FOREACH_PROP_ELEM_SEP_VARGS(fn, sep, ...)",
+            b", __VA_ARGS__",
+            true,
+            true,
+        ),
+    ];
+    let mut vi = 0;
+    while vi < variants.len() {
+        out.put(system, b"#define ");
+        out.put(system, p);
+        out.put(system, variants[vi].0);
+        let mut k = 0u64;
+        while k < count {
+            if k > 0 && variants[vi].2 {
+                out.put(system, b" DT_DEBRACKET_INTERNAL sep");
+            }
+            out.put(system, b" fn(");
+            out.put(system, node_id);
+            out.put(system, b", ");
+            out.put(system, prop_tok);
+            out.put(system, b", ");
+            out.number(system, k);
+            if variants[vi].3 {
+                out.put(system, variants[vi].1);
+            }
+            out.put(system, b")");
+            k += 1;
+        }
+        out.put(system, b"\n");
+        vi += 1;
+    }
+    emit_define_num(system, out, p, b"_LEN", count);
+    emit_define(system, out, p, b"_EXISTS", b"1");
+}
+
+fn emit_int_array_prop(
+    system: &mut System,
+    out: &mut Out,
+    store: &Store,
+    node_id: &[u8],
+    prop_tok: &[u8],
+    vec: u32,
+) {
+    let mut pref = [0u8; 224];
+    let mut pl = copy(&mut pref, node_id);
+    pl += copy(&mut pref[pl..], b"_P_");
+    pl += copy(&mut pref[pl..], prop_tok);
+    let p = &pref[..pl];
+
+    out.put(system, b"#define ");
+    out.put(system, p);
+    out.put(system, b" {");
+    let mut e = store.first(vec);
+    let mut count = 0u64;
+    while e != NONE {
+        if count > 0 {
+            out.put(system, b", ");
+        }
+        if store.get(e).negative {
+            out.put(system, b"-");
+        }
+        out.number(system, store.get(e).value);
+        count += 1;
+        e = store.next(e);
+    }
+    out.put(system, b"}\n");
+
+    let mut e = store.first(vec);
+    let mut idx = 0u64;
+    while e != NONE {
+        let mut idx_buf = [0u8; 32];
+        let mut il = copy(&mut idx_buf, b"_IDX_");
+        il += decimal(idx, &mut idx_buf[il..]);
+        let mut ip = [0u8; 256];
+        let mut ipl = copy(&mut ip, p);
+        ipl += copy(&mut ip[ipl..], &idx_buf[..il]);
+        let ip = &ip[..ipl];
+        emit_define(system, out, ip, b"_EXISTS", b"1");
+        out.put(system, b"#define ");
+        out.put(system, ip);
+        out.put(system, b" ");
+        if store.get(e).negative {
+            out.put(system, b"-");
+        }
+        out.number(system, store.get(e).value);
+        out.put(system, b"\n");
+        idx += 1;
+        e = store.next(e);
+    }
+    emit_define_num(system, out, p, b"_LEN", count);
+    emit_define(system, out, p, b"_EXISTS", b"1");
+}
+
+pub fn generate_dts(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    resolved: &Resolved,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let path = op.outputs.get(0);
+    let dts = if resolved.board != NONE {
+        store.lookup(Resolved::body(store, resolved.board), b":dts")
+    } else {
+        NONE
+    };
+    let file = match open_write(system, store, problems, op, path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    out.put(
+        system,
+        b"/* Generated by cap-make from board :dts (Cap LISP devicetree). */\n",
+    );
+    out.put(
+        system,
+        b"#define DT_DEBRACKET_INTERNAL(...) __VA_ARGS__\n\n",
+    );
+
+    if dts == NONE {
+        out.flush(system);
+        let ok = !out.failed;
+        system.close(file);
+        return Ok(ok);
+    }
+
+    let mut nodes = [NONE; MAX_DTS_NODES];
+    let mut count = 0usize;
+    let list = store.lookup(dts, b":nodes");
+    if list != NONE {
+        let mut e = store.first(list);
+        while e != NONE {
+            if count >= MAX_DTS_NODES {
+                system.close(file);
+                return Err(Stop::Full);
+            }
+            nodes[count] = e;
+            count += 1;
+            e = store.next(e);
+        }
+    }
+
+    let mut ids = [[0u8; ID_BUF]; MAX_DTS_NODES];
+    let mut id_lens = [0usize; MAX_DTS_NODES];
+    let mut i = 0;
+    while i < count {
+        let p = store.lookup(nodes[i], b":path");
+        let pt = if p != NONE { store.text(p) } else { b"/" };
+        id_lens[i] = dts_node_id(pt, &mut ids[i]);
+        i += 1;
+    }
+
+    let mut compats = [[0u8; 96]; MAX_COMPATS];
+    let mut compat_lens = [0usize; MAX_COMPATS];
+    let mut compat_nodes = [[0usize; MAX_DTS_NODES]; MAX_COMPATS];
+    let mut compat_counts = [0usize; MAX_COMPATS];
+    let mut compat_total = 0usize;
+
+    let mut i = 0;
+    while i < count {
+        let node = nodes[i];
+        let pnode = store.lookup(node, b":path");
+        let npath = if pnode != NONE {
+            store.text(pnode)
+        } else {
+            b"/"
+        };
+        let nid = &ids[i][..id_lens[i]];
+        let fname = dts_full_name(npath);
+        let status = dts_status(store, node);
+        let is_okay = status == b"okay";
+
+        out.put(system, b"/* Node ");
+        out.number(system, i as u64);
+        out.put(system, b": ");
+        out.put(system, npath);
+        out.put(system, b" */\n");
+
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, b"_PATH ");
+        out.string(system, npath);
+        out.put(system, b"\n");
+
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, b"_FULL_NAME ");
+        out.string(system, fname);
+        out.put(system, b"\n");
+        emit_define(system, &mut out, nid, b"_FULL_NAME_UNQUOTED", fname);
+        let mut ftok = [0u8; 128];
+        let ftl = to_token(fname, &mut ftok);
+        let mut futok = [0u8; 128];
+        let ful = to_upper_token(fname, &mut futok);
+        emit_define(system, &mut out, nid, b"_FULL_NAME_TOKEN", &ftok[..ftl]);
+        emit_define(
+            system,
+            &mut out,
+            nid,
+            b"_FULL_NAME_UPPER_TOKEN",
+            &futok[..ful],
+        );
+
+        let ppath = dts_parent_path(npath);
+        if !ppath.is_empty()
+            && let Some(pidx) = find_dts_node(store, &nodes, count, ppath)
+        {
+            emit_define(
+                system,
+                &mut out,
+                nid,
+                b"_PARENT",
+                &ids[pidx][..id_lens[pidx]],
+            );
+            let mut cidx = 0u64;
+            let mut k = 0;
+            while k < i {
+                let kp = store.lookup(nodes[k], b":path");
+                if kp != NONE && dts_parent_path(store.text(kp)) == ppath {
+                    cidx += 1;
+                }
+                k += 1;
+            }
+            emit_define_num(system, &mut out, nid, b"_CHILD_IDX", cidx);
+        }
+
+        let mut lcnt = 0u64;
+        let lbl = store.lookup(node, b":label");
+        let lbls = store.lookup(node, b":labels");
+        if lbl != NONE {
+            lcnt += 1;
+        }
+        if lbls != NONE {
+            let mut e = store.first(lbls);
+            while e != NONE {
+                lcnt += 1;
+                e = store.next(e);
+            }
+        }
+        emit_define_num(system, &mut out, nid, b"_NODELABEL_NUM", lcnt);
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, b"_FOREACH_NODELABEL(fn)");
+        if lbl != NONE {
+            out.put(system, b" fn(");
+            out.put(system, store.text(lbl));
+            out.put(system, b")");
+        }
+        if lbls != NONE {
+            let mut e = store.first(lbls);
+            while e != NONE {
+                out.put(system, b" fn(");
+                out.put(system, store.text(e));
+                out.put(system, b")");
+                e = store.next(e);
+            }
+        }
+        out.put(system, b"\n#define ");
+        out.put(system, nid);
+        out.put(system, b"_FOREACH_NODELABEL_VARGS(fn, ...)");
+        if lbl != NONE {
+            out.put(system, b" fn(");
+            out.put(system, store.text(lbl));
+            out.put(system, b", __VA_ARGS__)");
+        }
+        if lbls != NONE {
+            let mut e = store.first(lbls);
+            while e != NONE {
+                out.put(system, b" fn(");
+                out.put(system, store.text(e));
+                out.put(system, b", __VA_ARGS__)");
+                e = store.next(e);
+            }
+        }
+        out.put(system, b"\n");
+
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, b"_FOREACH_ANCESTOR(fn)");
+        let mut cur = dts_parent_path(npath);
+        while !cur.is_empty() {
+            if let Some(aidx) = find_dts_node(store, &nodes, count, cur) {
+                out.put(system, b" fn(");
+                out.put(system, &ids[aidx][..id_lens[aidx]]);
+                out.put(system, b")");
+            }
+            cur = dts_parent_path(cur);
+        }
+        out.put(system, b"\n");
+
+        let mut children = [0usize; MAX_DTS_NODES];
+        let mut ch_count = 0usize;
+        let mut ch_okay = 0usize;
+        let mut k = 0;
+        while k < count {
+            if k != i {
+                let kp = store.lookup(nodes[k], b":path");
+                if kp != NONE && dts_parent_path(store.text(kp)) == npath {
+                    children[ch_count] = k;
+                    ch_count += 1;
+                    if dts_status(store, nodes[k]) == b"okay" {
+                        ch_okay += 1;
+                    }
+                }
+            }
+            k += 1;
+        }
+        emit_define_num(system, &mut out, nid, b"_CHILD_NUM", ch_count as u64);
+        emit_define_num(
+            system,
+            &mut out,
+            nid,
+            b"_CHILD_NUM_STATUS_OKAY",
+            ch_okay as u64,
+        );
+        emit_child_foreach(
+            system, &mut out, nid, &ids, &id_lens, &children, ch_count, false, store, &nodes,
+        );
+        emit_child_foreach(
+            system, &mut out, nid, &ids, &id_lens, &children, ch_count, true, store, &nodes,
+        );
+
+        emit_define_num(system, &mut out, nid, b"_ORD", i as u64);
+        let mut ord_s = [b'0'; 5];
+        let mut tmp = [0u8; 20];
+        let tn = decimal(i as u64, &mut tmp);
+        let start = 5usize.saturating_sub(tn);
+        let mut oi = 0;
+        while oi < tn && start + oi < 5 {
+            ord_s[start + oi] = tmp[oi];
+            oi += 1;
+        }
+        emit_define(system, &mut out, nid, b"_ORD_STR_SORTABLE", &ord_s);
+
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, b"_REQUIRES_ORDS");
+        if !ppath.is_empty()
+            && let Some(pidx) = find_dts_node(store, &nodes, count, ppath)
+        {
+            out.put(system, b" ");
+            out.number(system, pidx as u64);
+            out.put(system, b",");
+        }
+        let reqs = store.lookup(node, b":requires");
+        if reqs != NONE {
+            let mut e = store.first(reqs);
+            while e != NONE {
+                if let Some(ridx) = find_dts_node(store, &nodes, count, store.text(e)) {
+                    out.put(system, b" ");
+                    out.number(system, ridx as u64);
+                    out.put(system, b",");
+                }
+                e = store.next(e);
+            }
+        }
+        out.put(system, b"\n");
+
+        emit_define(system, &mut out, nid, b"_EXISTS", b"1");
+        if lbl != NONE {
+            let mut ltok = [0u8; 128];
+            let ltl = to_token(store.text(lbl), &mut ltok);
+            emit_define(system, &mut out, b"DT_N_NODELABEL_", &ltok[..ltl], nid);
+        }
+        if lbls != NONE {
+            let mut e = store.first(lbls);
+            while e != NONE {
+                let mut ltok = [0u8; 128];
+                let ltl = to_token(store.text(e), &mut ltok);
+                emit_define(system, &mut out, b"DT_N_NODELABEL_", &ltok[..ltl], nid);
+                e = store.next(e);
+            }
+        }
+
+        let comp = store.lookup(node, b":compatible");
+        if comp != NONE {
+            let mut e = store.first(comp);
+            while e != NONE {
+                let mut ctok = [0u8; 96];
+                let ctl = to_token(store.text(e), &mut ctok);
+                let mut msuf = [0u8; 128];
+                let mut ml = copy(&mut msuf, b"_COMPAT_MATCHES_");
+                ml += copy(&mut msuf[ml..], &ctok[..ctl]);
+                emit_define(system, &mut out, nid, &msuf[..ml], b"1");
+
+                if is_okay {
+                    let mut found = None;
+                    let mut ci = 0;
+                    while ci < compat_total {
+                        if compat_lens[ci] == ctl && compats[ci][..ctl] == ctok[..ctl] {
+                            found = Some(ci);
+                            break;
+                        }
+                        ci += 1;
+                    }
+                    let ci = match found {
+                        Some(x) => x,
+                        None => {
+                            let x = compat_total;
+                            if x < MAX_COMPATS {
+                                compats[x][..ctl].copy_from_slice(&ctok[..ctl]);
+                                compat_lens[x] = ctl;
+                                compat_total += 1;
+                            }
+                            x
+                        }
+                    };
+                    if ci < MAX_COMPATS {
+                        let inst = compat_counts[ci];
+                        if inst < MAX_DTS_NODES {
+                            compat_nodes[ci][inst] = i;
+                            compat_counts[ci] += 1;
+                        }
+                        let mut ipref = [0u8; 160];
+                        let mut ipl = copy(&mut ipref, b"DT_N_INST_");
+                        ipl += decimal(inst as u64, &mut ipref[ipl..]);
+                        ipl += copy(&mut ipref[ipl..], b"_");
+                        ipl += copy(&mut ipref[ipl..], &ctok[..ctl]);
+                        emit_define(system, &mut out, &ipref[..ipl], b"", nid);
+                    }
+                }
+                e = store.next(e);
+            }
+            emit_string_array_prop(system, &mut out, store, nid, b"compatible", comp);
+        }
+
+        let mut ssuf = [0u8; 64];
+        let mut sl = copy(&mut ssuf, b"_STATUS_");
+        sl += copy(&mut ssuf[sl..], status);
+        emit_define(system, &mut out, nid, &ssuf[..sl], b"1");
+        emit_string_prop(system, &mut out, nid, b"status", status);
+
+        let reg = store.lookup(node, b":reg");
+        let reg_names = store.lookup(node, b":reg-names");
+        let mut reg_vals = [0u64; 32];
+        let mut reg_len = 0usize;
+        if reg != NONE {
+            let mut e = store.first(reg);
+            while e != NONE && reg_len < 32 {
+                reg_vals[reg_len] = store.get(e).value;
+                reg_len += 1;
+                e = store.next(e);
+            }
+        }
+        let pairs = reg_len / 2;
+        emit_define_num(system, &mut out, nid, b"_REG_NUM", pairs as u64);
+        let mut rn = if reg_names != NONE {
+            store.first(reg_names)
+        } else {
+            NONE
+        };
+        let mut pi = 0usize;
+        while pi < pairs {
+            let addr = reg_vals[pi * 2];
+            let sz = reg_vals[pi * 2 + 1];
+            let mut rpref = [0u8; 224];
+            let mut rl = copy(&mut rpref, nid);
+            rl += copy(&mut rpref[rl..], b"_REG_IDX_");
+            rl += decimal(pi as u64, &mut rpref[rl..]);
+            emit_define(system, &mut out, &rpref[..rl], b"_EXISTS", b"1");
+            emit_define_num(system, &mut out, &rpref[..rl], b"_VAL_ADDRESS", addr);
+            emit_define_num(system, &mut out, &rpref[..rl], b"_VAL_SIZE", sz);
+            if rn != NONE {
+                let mut ntok = [0u8; 64];
+                let ntl = to_token(store.text(rn), &mut ntok);
+                let mut npref = [0u8; 224];
+                let mut nl = copy(&mut npref, nid);
+                nl += copy(&mut npref[nl..], b"_REG_NAME_");
+                nl += copy(&mut npref[nl..], &ntok[..ntl]);
+                emit_define(system, &mut out, &npref[..nl], b"_EXISTS", b"1");
+                emit_define_num(system, &mut out, &npref[..nl], b"_VAL_ADDRESS", addr);
+                emit_define_num(system, &mut out, &npref[..nl], b"_VAL_SIZE", sz);
+                rn = store.next(rn);
+            }
+            pi += 1;
+        }
+        if reg != NONE {
+            emit_int_array_prop(system, &mut out, store, nid, b"reg", reg);
+        }
+        if reg_names != NONE {
+            emit_string_array_prop(system, &mut out, store, nid, b"reg_names", reg_names);
+        }
+
+        emit_define(system, &mut out, nid, b"_RANGES_NUM", b"0");
+        emit_define(system, &mut out, nid, b"_FOREACH_RANGE(fn)", b"");
+        emit_define(system, &mut out, nid, b"_PINCTRL_NUM", b"0");
+
+        let irqs = store.lookup(node, b":interrupts");
+        let irq_lvl_node = store.lookup(node, b":irq-level");
+        let mut irq_cnt = 0u64;
+        if irqs != NONE {
+            let mut e = store.first(irqs);
+            while e != NONE {
+                irq_cnt += 1;
+                e = store.next(e);
+            }
+        }
+        emit_define_num(system, &mut out, nid, b"_IRQ_NUM", irq_cnt);
+        let irq_lvl = if irq_lvl_node != NONE {
+            store.get(irq_lvl_node).value
+        } else if irq_cnt > 0 {
+            1
+        } else {
+            0
+        };
+        emit_define_num(system, &mut out, nid, b"_IRQ_LEVEL", irq_lvl);
+        if irqs != NONE {
+            let mut e = store.first(irqs);
+            let mut idx = 0u64;
+            let mut flat = [0u64; 64];
+            let mut flat_n = 0usize;
+            while e != NONE {
+                let irq_v = int_key(store, e, b":irq", 0);
+                let prio_node = store.lookup(e, b":priority");
+                let ctrl_node = store.lookup(e, b":controller");
+                let mut ipref = [0u8; 224];
+                let mut il = copy(&mut ipref, nid);
+                il += copy(&mut ipref[il..], b"_IRQ_IDX_");
+                il += decimal(idx, &mut ipref[il..]);
+                emit_define(system, &mut out, &ipref[..il], b"_EXISTS", b"1");
+                emit_define_num(system, &mut out, &ipref[..il], b"_VAL_irq", irq_v);
+                emit_define(system, &mut out, &ipref[..il], b"_VAL_irq_EXISTS", b"1");
+                if flat_n < 64 {
+                    flat[flat_n] = irq_v;
+                    flat_n += 1;
+                }
+                if prio_node != NONE {
+                    let pv = store.get(prio_node).value;
+                    emit_define_num(system, &mut out, &ipref[..il], b"_VAL_priority", pv);
+                    emit_define(
+                        system,
+                        &mut out,
+                        &ipref[..il],
+                        b"_VAL_priority_EXISTS",
+                        b"1",
+                    );
+                    if flat_n < 64 {
+                        flat[flat_n] = pv;
+                        flat_n += 1;
+                    }
+                }
+                if ctrl_node != NONE
+                    && let Some(cidx) = find_dts_node(store, &nodes, count, store.text(ctrl_node))
+                {
+                    emit_define(
+                        system,
+                        &mut out,
+                        &ipref[..il],
+                        b"_CONTROLLER",
+                        &ids[cidx][..id_lens[cidx]],
+                    );
+                }
+                idx += 1;
+                e = store.next(e);
+            }
+            let mut pbuf = [0u8; 224];
+            let mut pl = copy(&mut pbuf, nid);
+            pl += copy(&mut pbuf[pl..], b"_P_interrupts");
+            out.put(system, b"#define ");
+            out.put(system, &pbuf[..pl]);
+            out.put(system, b" {");
+            let mut fi = 0;
+            while fi < flat_n {
+                if fi > 0 {
+                    out.put(system, b", ");
+                }
+                out.number(system, flat[fi]);
+                fi += 1;
+            }
+            out.put(system, b"}\n");
+            let mut fi = 0;
+            while fi < flat_n {
+                let mut ib = [0u8; 240];
+                let mut ibl = copy(&mut ib, &pbuf[..pl]);
+                ibl += copy(&mut ib[ibl..], b"_IDX_");
+                ibl += decimal(fi as u64, &mut ib[ibl..]);
+                emit_define(system, &mut out, &ib[..ibl], b"_EXISTS", b"1");
+                emit_define_num(system, &mut out, &ib[..ibl], b"", flat[fi]);
+                fi += 1;
+            }
+            emit_define_num(system, &mut out, &pbuf[..pl], b"_LEN", flat_n as u64);
+            emit_define(system, &mut out, &pbuf[..pl], b"_EXISTS", b"1");
+        }
+
+        let iparent = store.lookup(node, b":interrupt-parent");
+        if iparent != NONE
+            && let Some(cidx) = find_dts_node(store, &nodes, count, store.text(iparent))
+        {
+            let cid = &ids[cidx][..id_lens[cidx]];
+            let mut pbuf = [0u8; 224];
+            let mut pl = copy(&mut pbuf, nid);
+            pl += copy(&mut pbuf[pl..], b"_P_interrupt_parent");
+            let p = &pbuf[..pl];
+            emit_define(system, &mut out, p, b"", cid);
+            emit_define(system, &mut out, p, b"_IDX_0", cid);
+            emit_define(system, &mut out, p, b"_IDX_0_PH", cid);
+            emit_define(system, &mut out, p, b"_IDX_0_EXISTS", b"1");
+            emit_define(system, &mut out, p, b"_LEN", b"1");
+            emit_define(system, &mut out, p, b"_EXISTS", b"1");
+        }
+
+        let props = store.lookup(node, b":props");
+        let mut saw_deferred = false;
+        let mut saw_wakeup = false;
+        let mut saw_pm_auto = false;
+        if props != NONE {
+            let mut k = store.first(props);
+            while k != NONE {
+                let v = store.next(k);
+                if v == NONE {
+                    break;
+                }
+                let raw_k = strip_colon(store.text(k));
+                let mut ptok = [0u8; 96];
+                let ptl = to_token(raw_k, &mut ptok);
+                let pt = &ptok[..ptl];
+                if pt == b"zephyr_deferred_init" {
+                    saw_deferred = true;
+                } else if pt == b"wakeup_source" {
+                    saw_wakeup = true;
+                } else if pt == b"zephyr_pm_device_runtime_auto" {
+                    saw_pm_auto = true;
+                }
+                match store.shape(v) {
+                    Shape::Integer => {
+                        let mut pbuf = [0u8; 224];
+                        let mut pl = copy(&mut pbuf, nid);
+                        pl += copy(&mut pbuf[pl..], b"_P_");
+                        pl += copy(&mut pbuf[pl..], pt);
+                        out.put(system, b"#define ");
+                        out.put(system, &pbuf[..pl]);
+                        out.put(system, b" ");
+                        if store.get(v).negative {
+                            out.put(system, b"-");
+                        }
+                        out.number(system, store.get(v).value);
+                        out.put(system, b"\n");
+                        emit_define(system, &mut out, &pbuf[..pl], b"_EXISTS", b"1");
+                    }
+                    Shape::Boolean => {
+                        let mut pbuf = [0u8; 224];
+                        let mut pl = copy(&mut pbuf, nid);
+                        pl += copy(&mut pbuf[pl..], b"_P_");
+                        pl += copy(&mut pbuf[pl..], pt);
+                        emit_define(
+                            system,
+                            &mut out,
+                            &pbuf[..pl],
+                            b"",
+                            if store.get(v).value != 0 { b"1" } else { b"0" },
+                        );
+                        emit_define(system, &mut out, &pbuf[..pl], b"_EXISTS", b"1");
+                    }
+                    Shape::Text => {
+                        emit_string_prop(system, &mut out, nid, pt, store.text(v));
+                    }
+                    Shape::Vector => {
+                        let first = store.first(v);
+                        if first != NONE && store.shape(first) == Shape::Text {
+                            emit_string_array_prop(system, &mut out, store, nid, pt, v);
+                        } else {
+                            emit_int_array_prop(system, &mut out, store, nid, pt, v);
+                        }
+                    }
+                    _ => {}
+                }
+                k = store.next(v);
+            }
+        }
+        if !saw_deferred {
+            emit_define(system, &mut out, nid, b"_P_zephyr_deferred_init", b"0");
+            emit_define(
+                system,
+                &mut out,
+                nid,
+                b"_P_zephyr_deferred_init_EXISTS",
+                b"1",
+            );
+        }
+        if !saw_wakeup {
+            emit_define(system, &mut out, nid, b"_P_wakeup_source", b"0");
+            emit_define(system, &mut out, nid, b"_P_wakeup_source_EXISTS", b"1");
+        }
+        if !saw_pm_auto {
+            emit_define(
+                system,
+                &mut out,
+                nid,
+                b"_P_zephyr_pm_device_runtime_auto",
+                b"0",
+            );
+            emit_define(
+                system,
+                &mut out,
+                nid,
+                b"_P_zephyr_pm_device_runtime_auto_EXISTS",
+                b"1",
+            );
+        }
+        out.put(system, b"\n");
+        i += 1;
+    }
+
+    let chosen = store.lookup(dts, b":chosen");
+    if chosen != NONE {
+        let mut k = store.first(chosen);
+        while k != NONE {
+            let v = store.next(k);
+            if v == NONE {
+                break;
+            }
+            let mut ctok = [0u8; 96];
+            let ctl = to_token(strip_colon(store.text(k)), &mut ctok);
+            if let Some(tidx) = find_dts_node(store, &nodes, count, store.text(v)) {
+                let mut pref = [0u8; 128];
+                let mut pl = copy(&mut pref, b"DT_CHOSEN_");
+                pl += copy(&mut pref[pl..], &ctok[..ctl]);
+                emit_define(
+                    system,
+                    &mut out,
+                    &pref[..pl],
+                    b"",
+                    &ids[tidx][..id_lens[tidx]],
+                );
+                emit_define(system, &mut out, &pref[..pl], b"_EXISTS", b"1");
+            }
+            k = store.next(v);
+        }
+        out.put(system, b"\n");
+    }
+
+    out.put(system, b"#define DT_FOREACH_HELPER(fn)");
+    let mut i = 0;
+    while i < count {
+        out.put(system, b" fn(");
+        out.put(system, &ids[i][..id_lens[i]]);
+        out.put(system, b")");
+        i += 1;
+    }
+    out.put(system, b"\n#define DT_FOREACH_OKAY_HELPER(fn)");
+    let mut i = 0;
+    while i < count {
+        if dts_status(store, nodes[i]) == b"okay" {
+            out.put(system, b" fn(");
+            out.put(system, &ids[i][..id_lens[i]]);
+            out.put(system, b")");
+        }
+        i += 1;
+    }
+    out.put(system, b"\n#define DT_FOREACH_VARGS_HELPER(fn, ...)");
+    let mut i = 0;
+    while i < count {
+        out.put(system, b" fn(");
+        out.put(system, &ids[i][..id_lens[i]]);
+        out.put(system, b", __VA_ARGS__)");
+        i += 1;
+    }
+    out.put(system, b"\n#define DT_FOREACH_OKAY_VARGS_HELPER(fn, ...)");
+    let mut i = 0;
+    while i < count {
+        if dts_status(store, nodes[i]) == b"okay" {
+            out.put(system, b" fn(");
+            out.put(system, &ids[i][..id_lens[i]]);
+            out.put(system, b", __VA_ARGS__)");
+        }
+        i += 1;
+    }
+    out.put(system, b"\n\n");
+
+    let mut ci = 0;
+    while ci < compat_total {
+        let ct = &compats[ci][..compat_lens[ci]];
+        let cnt = compat_counts[ci];
+
+        out.put(system, b"#define DT_COMPAT_HAS_OKAY_");
+        out.put(system, ct);
+        out.put(system, b" 1\n");
+
+        out.put(system, b"#define DT_FOREACH_OKAY_");
+        out.put(system, ct);
+        out.put(system, b"(fn)");
+        let mut k = 0;
+        while k < cnt {
+            let nidx = compat_nodes[ci][k];
+            out.put(system, b" fn(");
+            out.put(system, &ids[nidx][..id_lens[nidx]]);
+            out.put(system, b")");
+            k += 1;
+        }
+        out.put(system, b"\n#define DT_FOREACH_OKAY_VARGS_");
+        out.put(system, ct);
+        out.put(system, b"(fn, ...)");
+        let mut k = 0;
+        while k < cnt {
+            let nidx = compat_nodes[ci][k];
+            out.put(system, b" fn(");
+            out.put(system, &ids[nidx][..id_lens[nidx]]);
+            out.put(system, b", __VA_ARGS__)");
+            k += 1;
+        }
+        out.put(system, b"\n#define DT_FOREACH_OKAY_INST_");
+        out.put(system, ct);
+        out.put(system, b"(fn)");
+        let mut k = 0;
+        while k < cnt {
+            out.put(system, b" fn(");
+            out.number(system, k as u64);
+            out.put(system, b")");
+            k += 1;
+        }
+        out.put(system, b"\n#define DT_FOREACH_OKAY_INST_VARGS_");
+        out.put(system, ct);
+        out.put(system, b"(fn, ...)");
+        let mut k = 0;
+        while k < cnt {
+            out.put(system, b" fn(");
+            out.number(system, k as u64);
+            out.put(system, b", __VA_ARGS__)");
+            k += 1;
+        }
+        out.put(system, b"\n");
+        ci += 1;
+    }
+
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    Ok(ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_child_foreach(
+    system: &mut System,
+    out: &mut Out,
+    nid: &[u8],
+    ids: &[[u8; ID_BUF]; MAX_DTS_NODES],
+    id_lens: &[usize; MAX_DTS_NODES],
+    children: &[usize; MAX_DTS_NODES],
+    ch_count: usize,
+    okay_only: bool,
+    store: &Store,
+    nodes: &[u32; MAX_DTS_NODES],
+) {
+    let base: &[u8] = if okay_only {
+        b"_FOREACH_CHILD_STATUS_OKAY"
+    } else {
+        b"_FOREACH_CHILD"
+    };
+    let forms: [(&[u8], bool, bool); 4] = [
+        (b"(fn)", false, false),
+        (b"_SEP(fn, sep)", true, false),
+        (b"_VARGS(fn, ...)", false, true),
+        (b"_SEP_VARGS(fn, sep, ...)", true, true),
+    ];
+    let mut fi = 0;
+    while fi < forms.len() {
+        out.put(system, b"#define ");
+        out.put(system, nid);
+        out.put(system, base);
+        out.put(system, forms[fi].0);
+        let mut emitted = 0usize;
+        let mut k = 0;
+        while k < ch_count {
+            let cidx = children[k];
+            if !okay_only || dts_status(store, nodes[cidx]) == b"okay" {
+                if emitted > 0 && forms[fi].1 {
+                    out.put(system, b" DT_DEBRACKET_INTERNAL sep");
+                }
+                out.put(system, b" fn(");
+                out.put(system, &ids[cidx][..id_lens[cidx]]);
+                if forms[fi].2 {
+                    out.put(system, b", __VA_ARGS__)");
+                } else {
+                    out.put(system, b")");
+                }
+                emitted += 1;
+            }
+            k += 1;
+        }
+        out.put(system, b"\n");
+        fi += 1;
+    }
+}
+
+pub fn generate_strerror(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let src_path = op.inputs.get(0);
+    let dst_path = op.outputs.get(0);
+    let mut buf = [0u8; 32768];
+    let len = match read_entire(system, src_path, &mut buf) {
+        Some(n) => n,
+        None => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[op.id(), b": cannot read ", src_path],
+            );
+            return Ok(false);
+        }
+    };
+
+    let mut max_err = 0u64;
+    let mut pos = 0usize;
+    while pos < len {
+        let line_start = pos;
+        while pos < len && buf[pos] != b'\n' {
+            pos += 1;
+        }
+        let line = &buf[line_start..pos];
+        if pos < len {
+            pos += 1;
+        }
+        if let Some((_, num, _)) = parse_errno_line(line)
+            && num > max_err
+        {
+            max_err = num;
+        }
+    }
+
+    let file = match open_write(system, store, problems, op, dst_path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    out.put(
+        system,
+        b"/* Generated by cap-make from errno.h. */\n#include <errno.h>\n#include <stdint.h>\n#include <string.h>\n#include <zephyr/sys/util.h>\n\n#define sys_nerr ",
+    );
+    out.number(system, max_err + 1);
+    out.put(
+        system,
+        b"\nstatic const char *const sys_errlist[sys_nerr] = {\n[0] = \"Success\",\n",
+    );
+    let mut pos = 0usize;
+    while pos < len {
+        let line_start = pos;
+        while pos < len && buf[pos] != b'\n' {
+            pos += 1;
+        }
+        let line = &buf[line_start..pos];
+        if pos < len {
+            pos += 1;
+        }
+        if let Some((name, _, desc)) = parse_errno_line(line) {
+            out.put(system, b"[");
+            out.put(system, name);
+            out.put(system, b"] = ");
+            out.string(system, desc);
+            out.put(system, b",\n");
+        }
+    }
+    out.put(system, b"};\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    Ok(ok)
+}
+
+fn parse_errno_line(line: &[u8]) -> Option<(&[u8], u64, &[u8])> {
+    let mut i = skip_ws(line, 0);
+    if !line[i..].starts_with(b"#define") {
+        return None;
+    }
+    i = skip_ws(line, i + 7);
+    let name_start = i;
+    while i < line.len() && (is_alnum(line[i]) || line[i] == b'_') {
+        i += 1;
+    }
+    let name = &line[name_start..i];
+    if name.len() < 2 || name[0] != b'E' || !name[1].is_ascii_uppercase() {
+        return None;
+    }
+    i = skip_ws(line, i);
+    let num_start = i;
+    while i < line.len() && line[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start {
+        return None;
+    }
+    let num = cap_common::text::number::parse_decimal(&line[num_start..i], 65535)?;
+    let mut desc: &[u8] = name;
+    while i + 2 < line.len() {
+        if line[i] == b'/' && line[i + 1] == b'*' {
+            i += 2;
+            while i < line.len() && (line[i] == b'*' || line[i] == b'<' || line[i] == b' ') {
+                i += 1;
+            }
+            let ds = i;
+            let mut de = ds;
+            while i + 1 < line.len() {
+                if line[i] == b'*' && line[i + 1] == b'/' {
+                    de = i;
+                    break;
+                }
+                i += 1;
+            }
+            while de > ds && (line[de - 1] == b' ' || line[de - 1] == b'\t') {
+                de -= 1;
+            }
+            if de > ds {
+                desc = &line[ds..de];
+            }
+            break;
+        }
+        i += 1;
+    }
+    Some((name, num, desc))
+}
+
+fn read_entire(system: &mut System, path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let f = system.open(path, Access::Read).ok()?;
+    let mut total = 0usize;
+    loop {
+        if total >= out.len() {
+            system.close(f);
+            return None;
+        }
+        match system.read(f, &mut out[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                system.close(f);
+                return None;
+            }
+        }
+    }
+    system.close(f);
+    Some(total)
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\r' || b[i] == b'\n') {
+        i += 1;
+    }
+    i
+}
+
+const MAX_SYSCALLS: usize = 512;
+
+pub fn generate_syscalls(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    resolved: &Resolved,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let list_path = op.outputs.get(0);
+    let zephyr_gen_dir = dirname(list_path);
+    let mut syscalls_dir = [0u8; PATH];
+    let sdn = join(zephyr_gen_dir, b"syscalls", &mut syscalls_dir).unwrap_or(0);
+    let _ = system.make_directory(&syscalls_dir[..sdn]);
+
+    let headers = lookup_layered(store, resolved, b":syscall-headers");
+    let mut names = [[0u8; 96]; MAX_SYSCALLS];
+    let mut name_lens = [0usize; MAX_SYSCALLS];
+    let mut total_syscalls = 0usize;
+
+    let mut file_buf = [0u8; 512 * 1024];
+    if headers != NONE {
+        let mut h = store.first(headers);
+        while h != NONE {
+            let mut hpath = [0u8; PATH];
+            let hn = relative(store, h, store.text(h), &mut hpath);
+            let hlen = match read_entire(system, &hpath[..hn], &mut file_buf) {
+                Some(n) => n,
+                None => {
+                    problems.parts(
+                        system,
+                        store,
+                        h,
+                        b"B011",
+                        &[op.id(), b": cannot read syscall header ", &hpath[..hn]],
+                    );
+                    return Ok(false);
+                }
+            };
+            let base = basename(&hpath[..hn]);
+            let mut out_path = [0u8; PATH];
+            let opn = join(&syscalls_dir[..sdn], base, &mut out_path).unwrap_or(0);
+            let out_file = match open_write(system, store, problems, op, &out_path[..opn]) {
+                Some(f) => f,
+                None => return Ok(false),
+            };
+            let mut out = Out::new(out_file);
+            emit_syscall_header(
+                system,
+                &mut out,
+                base,
+                &file_buf[..hlen],
+                &mut names,
+                &mut name_lens,
+                &mut total_syscalls,
+            );
+            out.flush(system);
+            let ok = !out.failed;
+            system.close(out_file);
+            if !ok {
+                return Ok(false);
+            }
+            h = store.next(h);
+        }
+    }
+
+    let file = match open_write(system, store, problems, op, list_path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    out.put(
+        system,
+        b"/* Generated by cap-make from :syscall-headers. */\n",
+    );
+    out.put(
+        system,
+        b"#ifndef ZEPHYR_SYSCALL_LIST_H\n#define ZEPHYR_SYSCALL_LIST_H\n\n",
+    );
+    let mut i = 0;
+    while i < total_syscalls {
+        let mut up = [0u8; 128];
+        let ul = to_upper_token(&names[i][..name_lens[i]], &mut up);
+        out.put(system, b"#define K_SYSCALL_");
+        out.put(system, &up[..ul]);
+        out.put(system, b" ");
+        out.number(system, i as u64);
+        out.put(system, b"\n");
+        i += 1;
+    }
+    out.put(system, b"#define K_SYSCALL_BAD ");
+    out.number(system, total_syscalls as u64);
+    out.put(system, b"\n#define K_SYSCALL_LIMIT ");
+    out.number(system, (total_syscalls + 1) as u64);
+    out.put(system, b"\n\n#endif /* ZEPHYR_SYSCALL_LIST_H */\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    if !ok {
+        return Ok(false);
+    }
+
+    write_kobj_headers(system, store, problems, op, zephyr_gen_dir)
+}
+
+fn write_kobj_headers(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    op: &Operation,
+    dir: &[u8],
+) -> Result<bool, Stop> {
+    let mut p = [0u8; PATH];
+    let pn = join(dir, b"kobj-types-enum.h", &mut p).unwrap_or(0);
+    let f = match open_write(system, store, problems, op, &p[..pn]) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(f);
+    out.put(
+        system,
+        b"/* Generated by cap-make. */\n\
+K_OBJ_MEM_SLAB,\n\
+K_OBJ_MSGQ,\n\
+K_OBJ_MUTEX,\n\
+K_OBJ_PIPE,\n\
+K_OBJ_QUEUE,\n\
+K_OBJ_POLL_SIGNAL,\n\
+K_OBJ_SEM,\n\
+K_OBJ_STACK,\n\
+K_OBJ_THREAD,\n\
+K_OBJ_TIMER,\n\
+K_OBJ_THREAD_STACK_ELEMENT,\n\
+K_OBJ_NET_SOCKET,\n\
+K_OBJ_NET_IF,\n\
+K_OBJ_SYS_MUTEX,\n\
+K_OBJ_FUTEX,\n\
+K_OBJ_CONDVAR,\n\
+K_OBJ_DRIVER_UART,\n\
+K_OBJ_DRIVER_ENTROPY,\n",
+    );
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(f);
+    if !ok {
+        return Ok(false);
+    }
+
+    let pn = join(dir, b"otype-to-str.h", &mut p).unwrap_or(0);
+    let f = match open_write(system, store, problems, op, &p[..pn]) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(f);
+    out.put(
+        system,
+        b"/* Generated by cap-make. */\ncase K_OBJ_THREAD: return \"k_thread\";\n",
+    );
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(f);
+    if !ok {
+        return Ok(false);
+    }
+
+    let pn = join(dir, b"otype-to-size.h", &mut p).unwrap_or(0);
+    let f = match open_write(system, store, problems, op, &p[..pn]) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(f);
+    out.put(system, b"/* Generated by cap-make. */\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(f);
+    if !ok {
+        return Ok(false);
+    }
+
+    let pn = join(dir, b"driver-validation.h", &mut p).unwrap_or(0);
+    let f = match open_write(system, store, problems, op, &p[..pn]) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(f);
+    out.put(
+        system,
+        b"/* Generated by cap-make. */\n\
+#ifndef DRIVER_VALIDATION_GEN_H\n\
+#define DRIVER_VALIDATION_GEN_H\n\
+#define K_SYSCALL_DRIVER_GEN(ptr, op, driver_lower_case, driver_upper_case) \\\n\
+\t(K_SYSCALL_OBJ(ptr, K_OBJ_DRIVER_##driver_upper_case) || \\\n\
+\t K_SYSCALL_DRIVER_OP(ptr, driver_lower_case##_driver_api, op))\n\
+#define K_SYSCALL_DRIVER_UART(ptr, op) K_SYSCALL_DRIVER_GEN(ptr, op, uart, UART)\n\
+#define K_SYSCALL_DRIVER_ENTROPY(ptr, op) K_SYSCALL_DRIVER_GEN(ptr, op, entropy, ENTROPY)\n\
+#endif\n",
+    );
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(f);
+    Ok(ok)
+}
+
+fn emit_syscall_header(
+    system: &mut System,
+    out: &mut Out,
+    base: &[u8],
+    src: &[u8],
+    names: &mut [[u8; 96]; MAX_SYSCALLS],
+    name_lens: &mut [usize; MAX_SYSCALLS],
+    total: &mut usize,
+) {
+    let mut guard = [0u8; 96];
+    let gl = to_upper_token(base, &mut guard);
+    out.put(system, b"/* Generated by cap-make from ");
+    out.put(system, base);
+    out.put(system, b" */\n#ifndef Z_INCLUDE_SYSCALLS_");
+    out.put(system, &guard[..gl]);
+    out.put(system, b"\n#define Z_INCLUDE_SYSCALLS_");
+    out.put(system, &guard[..gl]);
+    out.put(
+        system,
+        b"\n\n#ifndef _ASMLANGUAGE\n#include <stdarg.h>\n#include <zephyr/syscall_list.h>\n#include <zephyr/syscall.h>\n#include <zephyr/linker/sections.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n",
+    );
+
+    let mut i = 0usize;
+    let len = src.len();
+    while i < len {
+        if i + 1 < len && src[i] == b'/' && src[i + 1] == b'/' {
+            while i < len && src[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && src[i] == b'/' && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if src[i] == b'"' {
+            i += 1;
+            while i < len && src[i] != b'"' {
+                if src[i] == b'\\' && i + 1 < len {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if src[i] == b'#' {
+            while i < len && src[i] != b'\n' {
+                if src[i] == b'\\' && i + 1 < len && src[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let prev_ok = i == 0 || !(is_alnum(src[i - 1]) || src[i - 1] == b'_');
+        let (matched, always_inline) =
+            if prev_ok && src[i..].starts_with(b"__syscall_always_inline") {
+                let after = i + 23;
+                let next_ok = after >= len || !(is_alnum(src[after]) || src[after] == b'_');
+                (if next_ok { 23 } else { 0 }, true)
+            } else if prev_ok && src[i..].starts_with(b"__syscall") {
+                let after = i + 9;
+                let next_ok = after >= len || !(is_alnum(src[after]) || src[after] == b'_');
+                (if next_ok { 9 } else { 0 }, false)
+            } else {
+                (0, false)
+            };
+        if matched == 0 {
+            i += 1;
+            continue;
+        }
+        i += matched;
+        let mut decl = [0u8; 2048];
+        let mut dl = 0usize;
+        let mut last_sp = true;
+        let mut aborted = false;
+        while i < len && src[i] != b';' {
+            if src[i] == b'{' {
+                aborted = true;
+                break;
+            }
+            if i + 1 < len && src[i] == b'/' && src[i + 1] == b'/' {
+                while i < len && src[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < len && src[i] == b'/' && src[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(src[i] == b'*' && src[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            let c = src[i];
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                if !last_sp && dl < decl.len() {
+                    decl[dl] = b' ';
+                    dl += 1;
+                    last_sp = true;
+                }
+            } else if dl < decl.len() {
+                decl[dl] = c;
+                dl += 1;
+                last_sp = false;
+            }
+            i += 1;
+        }
+        if i < len && src[i] == b';' {
+            i += 1;
+        }
+        if aborted {
+            continue;
+        }
+        while dl > 0 && decl[dl - 1] == b' ' {
+            dl -= 1;
+        }
+        emit_one_syscall(
+            system,
+            out,
+            &decl[..dl],
+            always_inline,
+            names,
+            name_lens,
+            total,
+        );
+    }
+
+    out.put(
+        system,
+        b"#ifdef __cplusplus\n}\n#endif\n#endif /* _ASMLANGUAGE */\n#endif\n",
+    );
+}
+
+fn emit_one_syscall(
+    system: &mut System,
+    out: &mut Out,
+    raw: &[u8],
+    always_inline: bool,
+    names: &mut [[u8; 96]; MAX_SYSCALLS],
+    name_lens: &mut [usize; MAX_SYSCALLS],
+    total: &mut usize,
+) {
+    let mut s = raw;
+    let mut noreturn = false;
+    loop {
+        while !s.is_empty() && s[0] == b' ' {
+            s = &s[1..];
+        }
+        if s.starts_with(b"FUNC_NORETURN ") {
+            noreturn = true;
+            s = &s[14..];
+        } else if s.starts_with(b"__deprecated ") {
+            s = &s[13..];
+        } else if s.starts_with(b"__attribute__") {
+            let mut j = 13;
+            while j < s.len() && s[j] != b'(' {
+                j += 1;
+            }
+            let mut d = 0i32;
+            while j < s.len() {
+                if s[j] == b'(' {
+                    d += 1;
+                } else if s[j] == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            s = &s[j..];
+        } else if s.starts_with(b"__printf_like(") {
+            let mut j = 13;
+            let mut d = 0i32;
+            while j < s.len() {
+                if s[j] == b'(' {
+                    d += 1;
+                } else if s[j] == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            s = &s[j..];
+        } else {
+            break;
+        }
+    }
+    let mut end = s.len();
+    while end > 0 && s[end - 1] != b')' {
+        end -= 1;
+    }
+    if end == 0 {
+        return;
+    }
+    let mut depth = 0i32;
+    let mut open_paren = 0usize;
+    let mut j = end;
+    while j > 0 {
+        j -= 1;
+        if s[j] == b')' {
+            depth += 1;
+        } else if s[j] == b'(' {
+            depth -= 1;
+            if depth == 0 {
+                open_paren = j;
+                break;
+            }
+        }
+    }
+    let before = trim_bytes(&s[..open_paren]);
+    let (sig_before, params) = if before.ends_with(b"__attribute__") {
+        let mut b2 = trim_bytes(&before[..before.len() - 13]);
+        let mut e2 = b2.len();
+        while e2 > 0 && b2[e2 - 1] != b')' {
+            e2 -= 1;
+        }
+        if e2 == 0 {
+            return;
+        }
+        let mut d2 = 0i32;
+        let mut o2 = 0usize;
+        let mut k = e2;
+        while k > 0 {
+            k -= 1;
+            if b2[k] == b')' {
+                d2 += 1;
+            } else if b2[k] == b'(' {
+                d2 -= 1;
+                if d2 == 0 {
+                    o2 = k;
+                    break;
+                }
+            }
+        }
+        b2 = trim_bytes(&b2[..o2]);
+        (b2, trim_bytes(&s[o2 + 1..e2 - 1]))
+    } else {
+        (before, trim_bytes(&s[open_paren + 1..end - 1]))
+    };
+
+    let mut ns = sig_before.len();
+    while ns > 0 && (is_alnum(sig_before[ns - 1]) || sig_before[ns - 1] == b'_') {
+        ns -= 1;
+    }
+    let fn_name = &sig_before[ns..];
+    let ret_type = trim_bytes(&sig_before[..ns]);
+    if fn_name.is_empty() || ret_type.is_empty() {
+        return;
+    }
+
+    if *total < MAX_SYSCALLS && fn_name.len() <= 96 {
+        let mut dup = false;
+        let mut k = 0;
+        while k < *total {
+            if name_lens[k] == fn_name.len() && &names[k][..fn_name.len()] == fn_name {
+                dup = true;
+                break;
+            }
+            k += 1;
+        }
+        if !dup {
+            names[*total][..fn_name.len()].copy_from_slice(fn_name);
+            name_lens[*total] = fn_name.len();
+            *total += 1;
+        }
+    }
+
+    if params.ends_with(b"...") {
+        return;
+    }
+
+    let mut arg_names = [[0u8; 64]; 16];
+    let mut arg_lens = [0usize; 16];
+    let mut arg_count = 0usize;
+    let is_void_params = params.is_empty() || params == b"void";
+    if !is_void_params {
+        let mut pstart = 0usize;
+        let mut pd = 0i32;
+        let mut k = 0usize;
+        while k <= params.len() {
+            let at_end = k == params.len();
+            if !at_end {
+                if params[k] == b'(' {
+                    pd += 1;
+                } else if params[k] == b')' {
+                    pd -= 1;
+                }
+            }
+            if at_end || (params[k] == b',' && pd == 0) {
+                let param = trim_bytes(&params[pstart..k]);
+                if arg_count < 16 {
+                    let an = extract_param_name(param, &mut arg_names[arg_count]);
+                    if an == 0 {
+                        return;
+                    }
+                    arg_lens[arg_count] = an;
+                    arg_count += 1;
+                }
+                pstart = k + 1;
+            }
+            k += 1;
+        }
+    }
+
+    let is_void_ret = ret_type == b"void";
+    if noreturn {
+        out.put(system, b"FUNC_NORETURN ");
+    }
+    out.put(system, b"extern ");
+    out.put(system, ret_type);
+    out.put(system, b" z_impl_");
+    out.put(system, fn_name);
+    out.put(system, b"(");
+    out.put(system, params);
+    out.put(system, b");\n\n");
+
+    if noreturn {
+        out.put(system, b"FUNC_NORETURN ");
+    }
+    if always_inline {
+        out.put(system, b"static ALWAYS_INLINE ");
+    } else {
+        out.put(system, b"__pinned_func\nstatic inline ");
+    }
+    out.put(system, ret_type);
+    out.put(system, b" ");
+    out.put(system, fn_name);
+    out.put(system, b"(");
+    out.put(system, params);
+    out.put(system, b")\n{\n\tcompiler_barrier();\n\t");
+    if !is_void_ret {
+        out.put(system, b"return ");
+    }
+    out.put(system, b"z_impl_");
+    out.put(system, fn_name);
+    out.put(system, b"(");
+    let mut ai = 0;
+    while ai < arg_count {
+        if ai > 0 {
+            out.put(system, b", ");
+        }
+        out.put(system, &arg_names[ai][..arg_lens[ai]]);
+        ai += 1;
+    }
+    out.put(system, b");\n");
+    if noreturn {
+        out.put(system, b"\tCODE_UNREACHABLE;\n");
+    }
+    out.put(system, b"}\n\n");
+}
+
+fn trim_bytes(mut s: &[u8]) -> &[u8] {
+    while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t' || s[0] == b'\r' || s[0] == b'\n') {
+        s = &s[1..];
+    }
+    while !s.is_empty()
+        && (s[s.len() - 1] == b' '
+            || s[s.len() - 1] == b'\t'
+            || s[s.len() - 1] == b'\r'
+            || s[s.len() - 1] == b'\n')
+    {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn extract_param_name(param: &[u8], out: &mut [u8; 64]) -> usize {
+    let mut i = 0;
+    while i + 2 < param.len() {
+        if param[i] == b'(' && param[i + 1] == b'*' {
+            let mut j = i + 2;
+            while j < param.len() && (param[j] == b' ' || param[j] == b'*') {
+                j += 1;
+            }
+            let s = j;
+            while j < param.len() && (is_alnum(param[j]) || param[j] == b'_') {
+                j += 1;
+            }
+            if j > s {
+                return copy(out, &param[s..j]);
+            }
+        }
+        i += 1;
+    }
+    let mut end = param.len();
+    loop {
+        while end > 0 && param[end - 1] == b' ' {
+            end -= 1;
+        }
+        if end > 0 && param[end - 1] == b']' {
+            while end > 0 && param[end - 1] != b'[' {
+                end -= 1;
+            }
+            end = end.saturating_sub(1);
+        } else {
+            break;
+        }
+    }
+    let mut start = end;
+    while start > 0 && (is_alnum(param[start - 1]) || param[start - 1] == b'_') {
+        start -= 1;
+    }
+    if end > start {
+        copy(out, &param[start..end])
+    } else {
+        0
+    }
+}
+
+pub fn generate_offsets(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    op: &Operation,
+) -> Result<bool, Stop> {
+    let obj_path = op.inputs.get(0);
+    let dst_path = op.outputs.get(0);
+    let obj_file = match system.open(obj_path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[op.id(), b": cannot open ", obj_path],
+            );
+            return Ok(false);
+        }
+    };
+    let mut input = match Input::new(system, obj_file, None, 2) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(obj_file);
+            return Ok(false);
+        }
+    };
+    let reader = match Reader::new(system, &mut input, 0) {
+        Ok(r) => r,
+        Err(_) => {
+            input.finish();
+            system.close(obj_file);
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[op.id(), b": invalid ELF object ", obj_path],
+            );
+            return Ok(false);
+        }
+    };
+
+    let dst_file = match open_write(system, store, problems, op, dst_path) {
+        Some(f) => f,
+        None => {
+            input.finish();
+            system.close(obj_file);
+            return Ok(false);
+        }
+    };
+    let mut out = Out::new(dst_file);
+    out.put(
+        system,
+        b"/* Generated by cap-make from ELF SHN_ABS symbols. */\n\
+#ifndef __GEN_OFFSETS_H__\n\
+#define __GEN_OFFSETS_H__\n\n",
+    );
+
+    let header = reader.header();
+    let mut sec_idx = 1u32;
+    while sec_idx < header.section_count {
+        if let Ok(sec) = reader.section(system, &mut input, sec_idx)
+            && sec.kind == SectionType::Symtab
+            && let Ok(strtab) = reader.section(system, &mut input, sec.link)
+        {
+            let mut syms = [Symbol::new(0, cap_common_elf::binding::Binding::Local, 0, 0, 0); 64];
+            let mut first = 0u64;
+            loop {
+                let n = match reader.symbols(system, &mut input, &sec, first, &mut syms) {
+                    Ok(n) if n > 0 => n,
+                    _ => break,
+                };
+                let mut k = 0;
+                while k < n {
+                    let s = syms[k];
+                    if s.section == Symbol::ABSOLUTE && s.kind != Symbol::FILE && s.name != 0 {
+                        let mut name = [0u8; 256];
+                        if let Ok(nl) = reader.name(system, &mut input, &strtab, s.name, &mut name)
+                            && nl > 0
+                            && !name[..nl].starts_with(b".L")
+                        {
+                            let mut hb = [0u8; 32];
+                            let hn = hex(s.value, b"0x", &mut hb);
+                            out.put(system, b"#define ");
+                            out.put(system, &name[..nl]);
+                            out.put(system, b" ");
+                            out.put(system, &hb[..hn]);
+                            out.put(system, b"\n");
+                        }
+                    }
+                    k += 1;
+                }
+                first += n as u64;
+            }
+        }
+        sec_idx += 1;
+    }
+
+    out.put(system, b"\n#endif /* __GEN_OFFSETS_H__ */\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(dst_file);
+    input.finish();
+    system.close(obj_file);
+    Ok(ok)
+}
+
+const MAX_ISR_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct IsrEntry {
+    table_idx: usize,
+    func: [u8; 128],
+    func_len: usize,
+    func_addend: i64,
+    param: [u8; 128],
+    param_len: usize,
+    param_addend: i64,
+    param_val: u64,
+}
+
+impl IsrEntry {
+    const EMPTY: IsrEntry = IsrEntry {
+        table_idx: 0,
+        func: [0; 128],
+        func_len: 0,
+        func_addend: 0,
+        param: [0; 128],
+        param_len: 0,
+        param_addend: 0,
+        param_val: 0,
+    };
+}
+
+fn target_is_64(target: &[u8]) -> bool {
+    target.starts_with(b"rv64")
+}
+
+fn target_is_purecap(target: &[u8]) -> bool {
+    if contains_sub(target, b"hybrid") || contains_sub(target, b"softcaps") {
+        return false;
+    }
+    contains_sub(target, b"xcheriot") || contains_y_ext(target)
+}
+
+fn contains_sub(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_y_ext(target: &[u8]) -> bool {
+    let mut i = 0;
+    while i < target.len() && target[i] != b'_' && target[i] != b'-' {
+        if target[i] == b'y' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn generate_isr_tables(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    resolved: &Resolved,
+    op: &Operation,
+    target: &[u8],
+) -> Result<bool, Stop> {
+    let dst_path = op.outputs.get(0);
+    let num_irqs = kconfig_u64(store, resolved, b":CONFIG_NUM_IRQS", 64) as usize;
+    let start_vec = kconfig_u64(store, resolved, b":CONFIG_GEN_IRQ_START_VECTOR", 0) as usize;
+    let multi = kconfig_on(store, resolved, b":CONFIG_MULTI_LEVEL_INTERRUPTS");
+    let bits1 = kconfig_u64(store, resolved, b":CONFIG_1ST_LEVEL_INTERRUPT_BITS", 8) as u32;
+    let bits2 = kconfig_u64(store, resolved, b":CONFIG_2ND_LEVEL_INTERRUPT_BITS", 8) as u32;
+    let has_lvl2 = kconfig_on(store, resolved, b":CONFIG_2ND_LEVEL_INTERRUPTS");
+    let lvl2_base = kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_ISR_TBL_OFFSET", 0) as usize;
+    let max_per = kconfig_u64(store, resolved, b":CONFIG_MAX_IRQ_PER_AGGREGATOR", 0) as usize;
+    let lvl2_offsets: [u64; 8] = [
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_00_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_01_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_02_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_03_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_04_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_05_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_06_OFFSET", 0),
+        kconfig_u64(store, resolved, b":CONFIG_2ND_LVL_INTR_07_OFFSET", 0),
+    ];
+
+    let is_64 = target_is_64(target);
+    let purecap = target_is_purecap(target);
+    let (entry_size, func_off, param_off): (usize, u64, u64) = match (is_64, purecap) {
+        (true, true) => (48, 16, 32),
+        (true, false) => (24, 8, 16),
+        (false, true) => (24, 8, 16),
+        (false, false) => (16, 8, 12),
+    };
+
+    let mut entries = [IsrEntry::EMPTY; MAX_ISR_ENTRIES];
+    let mut entry_count = 0usize;
+
+    let mut i = 0;
+    while i < op.inputs.count() {
+        let obj_path = op.inputs.get(i);
+        scan_object_intlist(
+            system,
+            obj_path,
+            entry_size,
+            func_off,
+            param_off,
+            start_vec,
+            multi,
+            bits1,
+            bits2,
+            has_lvl2,
+            lvl2_base,
+            max_per,
+            &lvl2_offsets,
+            &mut entries,
+            &mut entry_count,
+        );
+        i += 1;
+    }
+
+    let file = match open_write(system, store, problems, op, dst_path) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+    let mut out = Out::new(file);
+    let ptr_size: u64 = match (is_64, purecap) {
+        (true, true) => 16,
+        (true, false) => 8,
+        (false, true) => 8,
+        (false, false) => 4,
+    };
+    let align_pow: u64 = if ptr_size == 16 {
+        4
+    } else if ptr_size == 8 {
+        3
+    } else {
+        2
+    };
+    let ptr_dir: &[u8] = if purecap {
+        b".capability"
+    } else if is_64 {
+        b".dword"
+    } else {
+        b".word"
+    };
+    let total_size = (num_irqs as u64) * ptr_size * 2;
+
+    out.put(
+        system,
+        b";; Generated by cap-make from assembled .intList sections.\n",
+    );
+    out.put(
+        system,
+        b"(.section \".gnu.linkonce.sw_isr_table\" {:flags \"aw\"})\n",
+    );
+    out.put(system, b"(.align ");
+    out.number(system, align_pow);
+    out.put(
+        system,
+        b")\n(.globl _sw_isr_table)\n(.type _sw_isr_table object)\n(label _sw_isr_table)\n",
+    );
+
+    let mut slot = 0usize;
+    while slot < num_irqs {
+        let mut found: Option<usize> = None;
+        let mut k = 0;
+        while k < entry_count {
+            if entries[k].table_idx == slot {
+                found = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        match found {
+            Some(idx) => {
+                let e = &entries[idx];
+                if e.param_len > 0 {
+                    emit_ptr_directive(
+                        system,
+                        &mut out,
+                        ptr_dir,
+                        &e.param[..e.param_len],
+                        e.param_addend,
+                    );
+                } else if e.param_val == 0 {
+                    out.put(system, b"(.zero ");
+                    out.number(system, ptr_size);
+                    out.put(system, b")\n");
+                } else {
+                    emit_int_slot(system, &mut out, ptr_size, e.param_val);
+                }
+                if e.func_len > 0 {
+                    emit_ptr_directive(
+                        system,
+                        &mut out,
+                        ptr_dir,
+                        &e.func[..e.func_len],
+                        e.func_addend,
+                    );
+                } else {
+                    emit_ptr_directive(system, &mut out, ptr_dir, b"z_irq_spurious", 0);
+                }
+            }
+            None => {
+                out.put(system, b"(.zero ");
+                out.number(system, ptr_size);
+                out.put(system, b")\n");
+                emit_ptr_directive(system, &mut out, ptr_dir, b"z_irq_spurious", 0);
+            }
+        }
+        slot += 1;
+    }
+
+    out.put(system, b"(.size _sw_isr_table ");
+    out.number(system, total_size);
+    out.put(system, b")\n");
+    out.flush(system);
+    let ok = !out.failed;
+    system.close(file);
+    Ok(ok)
+}
+
+fn emit_ptr_directive(system: &mut System, out: &mut Out, dir: &[u8], sym: &[u8], addend: i64) {
+    out.put(system, b"(");
+    out.put(system, dir);
+    out.put(system, b" ");
+    if addend != 0 {
+        out.put(system, b"(+ ");
+        out.put(system, sym);
+        out.put(system, b" ");
+        if addend < 0 {
+            out.put(system, b"-");
+            out.number(system, addend.unsigned_abs());
+        } else {
+            out.number(system, addend as u64);
+        }
+        out.put(system, b")");
+    } else {
+        out.put(system, sym);
+    }
+    out.put(system, b")\n");
+}
+
+fn emit_int_slot(system: &mut System, out: &mut Out, ptr_size: u64, val: u64) {
+    if ptr_size == 16 {
+        out.put(system, b"(.dword ");
+        out.number(system, val);
+        out.put(system, b")\n(.zero 8)\n");
+    } else if ptr_size == 8 {
+        out.put(system, b"(.dword ");
+        out.number(system, val);
+        out.put(system, b")\n");
+    } else {
+        out.put(system, b"(.word ");
+        out.number(system, val);
+        out.put(system, b")\n");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_object_intlist(
+    system: &mut System,
+    obj_path: &[u8],
+    entry_size: usize,
+    func_off: u64,
+    param_off: u64,
+    start_vec: usize,
+    multi: bool,
+    bits1: u32,
+    bits2: u32,
+    has_lvl2: bool,
+    lvl2_base: usize,
+    max_per: usize,
+    lvl2_offsets: &[u64; 8],
+    entries: &mut [IsrEntry; MAX_ISR_ENTRIES],
+    entry_count: &mut usize,
+) {
+    let f = match system.open(obj_path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut input = match Input::new(system, f, None, 2) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(f);
+            return;
+        }
+    };
+    let reader = match Reader::new(system, &mut input, 0) {
+        Ok(r) => r,
+        Err(_) => {
+            input.finish();
+            system.close(f);
+            return;
+        }
+    };
+    let header = reader.header();
+    let names = match reader.section(system, &mut input, header.names) {
+        Ok(s) => s,
+        Err(_) => {
+            input.finish();
+            system.close(f);
+            return;
+        }
+    };
+
+    let mut symtab_sec = None;
+    let mut strtab_sec = None;
+    let mut si = 1u32;
+    while si < header.section_count {
+        if let Ok(sec) = reader.section(system, &mut input, si)
+            && sec.kind == SectionType::Symtab
+            && let Ok(st) = reader.section(system, &mut input, sec.link)
+        {
+            symtab_sec = Some(sec);
+            strtab_sec = Some(st);
+            break;
+        }
+        si += 1;
+    }
+
+    let mut sec_idx = 1u32;
+    while sec_idx < header.section_count {
+        let sec = match reader.section(system, &mut input, sec_idx) {
+            Ok(s) => s,
+            Err(_) => {
+                sec_idx += 1;
+                continue;
+            }
+        };
+        let mut sname = [0u8; 128];
+        let sn = reader
+            .name(system, &mut input, &names, sec.name, &mut sname)
+            .unwrap_or(0);
+        let is_intlist = &sname[..sn] == b".intList" || sname[..sn].starts_with(b".intList.");
+        if !is_intlist || sec.size == 0 || sec.kind == SectionType::Nobits {
+            sec_idx += 1;
+            continue;
+        }
+
+        let mut rela_sec = None;
+        let mut ri = 1u32;
+        while ri < header.section_count {
+            if let Ok(rs) = reader.section(system, &mut input, ri)
+                && rs.kind == SectionType::Rela
+                && rs.info == sec_idx
+            {
+                rela_sec = Some(rs);
+                break;
+            }
+            ri += 1;
+        }
+
+        let mut rels = [Relocation::new(
+            0,
+            0,
+            cap_common_elf::relocation_type::RelocationType::from_number(0),
+            0,
+        ); 64];
+        let rel_count = match rela_sec {
+            Some(rs) => reader
+                .relocations(system, &mut input, &rs, 0, &mut rels)
+                .unwrap_or(0),
+            None => 0,
+        };
+
+        let mut off = 0u64;
+        while off + (entry_size as u64) <= sec.size {
+            let mut raw = [0u8; 48];
+            if reader
+                .bytes(system, &mut input, sec.offset + off, &mut raw[..entry_size])
+                .is_err()
+            {
+                break;
+            }
+            let irq = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let flags = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            if (flags & 1) == 0 && *entry_count < MAX_ISR_ENTRIES {
+                let table_idx = compute_isr_index(
+                    irq,
+                    start_vec,
+                    multi,
+                    bits1,
+                    bits2,
+                    has_lvl2,
+                    lvl2_base,
+                    max_per,
+                    lvl2_offsets,
+                );
+                let mut e = IsrEntry::EMPTY;
+                e.table_idx = table_idx;
+                if let (Some(st), Some(strt)) = (symtab_sec, strtab_sec) {
+                    if let Some((sym_len, addend)) = find_reloc_sym(
+                        &reader,
+                        system,
+                        &mut input,
+                        &st,
+                        &strt,
+                        &rels[..rel_count],
+                        off + func_off,
+                        &mut e.func,
+                    ) {
+                        e.func_len = sym_len;
+                        e.func_addend = addend;
+                    }
+                    if let Some((sym_len, addend)) = find_reloc_sym(
+                        &reader,
+                        system,
+                        &mut input,
+                        &st,
+                        &strt,
+                        &rels[..rel_count],
+                        off + param_off,
+                        &mut e.param,
+                    ) {
+                        e.param_len = sym_len;
+                        e.param_addend = addend;
+                    } else if param_off as usize + 8 <= entry_size {
+                        let po = param_off as usize;
+                        e.param_val = u64::from_le_bytes([
+                            raw[po],
+                            raw[po + 1],
+                            raw[po + 2],
+                            raw[po + 3],
+                            raw[po + 4],
+                            raw[po + 5],
+                            raw[po + 6],
+                            raw[po + 7],
+                        ]);
+                    }
+                }
+                entries[*entry_count] = e;
+                *entry_count += 1;
+            }
+            off += entry_size as u64;
+        }
+        sec_idx += 1;
+    }
+
+    input.finish();
+    system.close(f);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_isr_index(
+    irq: u32,
+    start_vec: usize,
+    multi: bool,
+    bits1: u32,
+    bits2: u32,
+    has_lvl2: bool,
+    lvl2_base: usize,
+    max_per: usize,
+    lvl2_offsets: &[u64; 8],
+) -> usize {
+    if !multi {
+        return (irq as usize).saturating_sub(start_vec);
+    }
+    let mask1 = (1u32 << bits1) - 1;
+    let mask2 = ((1u32 << bits2) - 1) << bits1;
+    let irq1 = (irq & mask1) as usize;
+    let irq2 = ((irq & mask2) >> bits1) as usize;
+    if irq2 != 0 && has_lvl2 {
+        let mut aggr = 0usize;
+        let mut i = 0;
+        while i < 8 {
+            if lvl2_offsets[i] as usize == irq1 {
+                aggr = i;
+                break;
+            }
+            i += 1;
+        }
+        return (lvl2_base + max_per * aggr + irq2 - 1).saturating_sub(start_vec);
+    }
+    irq1.saturating_sub(start_vec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_reloc_sym(
+    reader: &Reader,
+    system: &mut System,
+    input: &mut Input,
+    symtab: &cap_common_elf::section::Section,
+    strtab: &cap_common_elf::section::Section,
+    rels: &[Relocation],
+    target_off: u64,
+    out: &mut [u8; 128],
+) -> Option<(usize, i64)> {
+    let mut i = 0;
+    while i < rels.len() {
+        if rels[i].offset == target_off {
+            let mut sym = [Symbol::new(0, cap_common_elf::binding::Binding::Local, 0, 0, 0); 1];
+            if reader
+                .symbols(system, input, symtab, rels[i].symbol as u64, &mut sym)
+                .ok()?
+                == 1
+            {
+                let n = reader.name(system, input, strtab, sym[0].name, out).ok()?;
+                return Some((n, rels[i].addend));
+            }
+        }
+        i += 1;
+    }
+    None
+}

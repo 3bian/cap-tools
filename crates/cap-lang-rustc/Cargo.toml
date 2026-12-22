@@ -1,0 +1,23 @@
+[package]
+name = "cap-lang-rustc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-lang-rustc"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-lang-rustc"
+path = "../../tests/cap-lang-rustc/main.rs"
+
+[lints]
+workspace = true

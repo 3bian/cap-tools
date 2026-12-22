@@ -1,0 +1,384 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::{compat, scratch};
+
+const KERNEL: &str = "\t.section .head.text,\"ax\"
+\t.globl _start
+_start:
+\tcall start_kernel
+\t.text
+\t.globl start_kernel
+start_kernel:
+\tld a0, jiffies
+\tret
+\t.section .text.unused,\"ax\"
+\t.globl unused
+unused:
+\tret
+\t.section .rodata,\"a\"
+banner:
+\t.word 7
+\t.data
+\t.globl jiffies_64
+jiffies_64:
+\t.dword 1
+";
+
+const SCRIPT: &str = "/* vmlinux.lds-style */
+OUTPUT_ARCH(riscv)
+ENTRY(_start)
+jiffies = jiffies_64;
+SECTIONS
+{
+\t. = 0x80200000;
+\t.head.text : { KEEP(*(.head.text)) }
+\t.text : { *(.text .text.*) }
+\t. = ALIGN(4096);
+\t.rodata : { *(.rodata .rodata.*) }
+\t.data : { *(.data .data.*) }
+}
+";
+
+fn sections(path: &std::path::Path) -> Vec<(String, u64)> {
+    let b = std::fs::read(path).unwrap();
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    assert_eq!(b[4], 2, "ELF64");
+    let shoff = u64_at(0x28) as usize;
+    let (size, count, names) = (u16_at(0x3a), u16_at(0x3c), u16_at(0x3e));
+    let strtab = u64_at(shoff + names * size + 0x18) as usize;
+    let mut out = Vec::new();
+    for k in 1..count {
+        let h = shoff + k * size;
+        let flags = u64_at(h + 8);
+        if flags & 2 == 0 {
+            continue;
+        }
+        let name = &b[strtab + u32_at(h)..];
+        let end = name.iter().position(|&c| c == 0).unwrap();
+        out.push((
+            String::from_utf8_lossy(&name[..end]).to_string(),
+            u64_at(h + 0x10),
+        ));
+    }
+    out
+}
+
+fn symbols(path: &std::path::Path) -> Vec<(String, u64)> {
+    let b = std::fs::read(path).unwrap();
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    assert_eq!(b[4], 2, "ELF64");
+    let shoff = u64_at(0x28) as usize;
+    let (size, count) = (u16_at(0x3a), u16_at(0x3c));
+    let mut out = Vec::new();
+    for k in 1..count {
+        let h = shoff + k * size;
+        if u32_at(h + 4) != 2 {
+            continue;
+        }
+        let sym_off = u64_at(h + 0x18) as usize;
+        let sym_size = u64_at(h + 0x20) as usize;
+        let link = u32_at(h + 0x28);
+        let entsize = u64_at(h + 0x38) as usize;
+        let str_off = u64_at(shoff + link * size + 0x18) as usize;
+        let mut off = 0;
+        while off + entsize <= sym_size {
+            let s = sym_off + off;
+            let name_idx = u32_at(s);
+            let name = &b[str_off + name_idx..];
+            let end = name.iter().position(|&c| c == 0).unwrap();
+            if end > 0 {
+                out.push((
+                    String::from_utf8_lossy(&name[..end]).to_string(),
+                    u64_at(s + 8),
+                ));
+            }
+            off += entsize;
+        }
+    }
+    out
+}
+
+fn entry(path: &std::path::Path) -> u64 {
+    let b = std::fs::read(path).unwrap();
+    u64::from_le_bytes(b[0x18..0x20].try_into().unwrap())
+}
+
+#[test]
+fn the_assembler_runs_cap_as_in_gnu_syntax() {
+    let dir = scratch("as");
+    std::fs::write(dir.join("k.s"), KERNEL).unwrap();
+    let r = compat(&dir, "as", &["--version"]);
+    assert_eq!(r.stdout, "GNU assembler (Cap cap-compat-as) 2.42\n");
+    let r = compat(
+        &dir,
+        "as",
+        &[
+            "--print",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "-o",
+            "k.o",
+            "k.s",
+        ],
+    );
+    assert_eq!(
+        r.stdout.trim(),
+        "cap-as --gnu --temp-dir . --target rv64imac --abi lp64 -o k.o k.s"
+    );
+    let r = compat(&dir, "as", &["-mno-relax", "-o", "k.o", "k.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert_eq!(&std::fs::read(dir.join("k.o")).unwrap()[..4], b"\x7fELF");
+    let r = compat(&dir, "as", &["-mfoo", "k.s"]);
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.contains("'-mfoo'"), "{}", r.stderr);
+}
+
+#[test]
+fn ld_flags_become_cap_ld_flags() {
+    let dir = scratch("ld-flags");
+    let r = compat(&dir, "ld", &["--version"]);
+    assert!(
+        r.stdout.starts_with("GNU ld (Cap cap-compat-ld) 2.42\n"),
+        "{}",
+        r.stdout
+    );
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "-m",
+            "elf64lriscv",
+            "-shared",
+            "-Bsymbolic",
+            "-z",
+            "notext",
+            "-z",
+            "norelro",
+            "--no-relax-gp",
+            "--gc-sections",
+            "-e",
+            "go",
+            "--defsym=x=1",
+            "-o",
+            "out.so",
+            "a.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "cap-ld --temp-dir . -o out.so -shared -Bsymbolic --no-relax-gp --gc --entry go --define x=1 a.o"
+    );
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "-r",
+            "-Ttext",
+            "0x1000",
+            "--oformat=binary",
+            "a.o",
+        ],
+    );
+    assert_eq!(
+        r.stdout.trim(),
+        "cap-ld --temp-dir . -o a.out -r --text-start 0x1000 --raw a.o"
+    );
+    for (args, named) in [
+        (&["-z", "no-such-keyword", "a.o"][..], "'no-such-keyword'"),
+        (&["--build-id=uuid", "a.o"][..], "'--build-id=uuid'"),
+        (&["-m", "elf_x86_64", "a.o"][..], "'-m'"),
+        (&["--bogus-ld-flag", "a.o"][..], "'--bogus-ld-flag'"),
+        (&["-lnothere", "a.o"][..], "'-lnothere'"),
+    ] {
+        let r = compat(&dir, "ld", args);
+        assert_eq!(r.status, 1, "{args:?}");
+        assert!(r.stderr.contains(named), "{args:?}: {}", r.stderr);
+    }
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/libk.a"), "!<arch>\n").unwrap();
+    let r = compat(&dir, "ld", &["--print", "-Llib", "-lk", "a.o"]);
+    assert!(r.stdout.trim().ends_with(" lib/libk.a a.o"), "{}", r.stdout);
+}
+
+#[test]
+fn a_vmlinux_style_script_links_where_it_says() {
+    let dir = scratch("ld-script");
+    std::fs::write(dir.join("k.s"), KERNEL).unwrap();
+    std::fs::write(dir.join("vmlinux.lds"), SCRIPT).unwrap();
+    let r = compat(&dir, "as", &["-o", "k.o", "k.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(
+        &dir,
+        "ld",
+        &["--print", "-T", "vmlinux.lds", "-o", "vmlinux", "k.o"],
+    );
+    assert_eq!(
+        r.stdout.trim(),
+        "cap-ld --temp-dir . -o vmlinux --entry _start --define jiffies=jiffies_64 \
+         --keep .head.text --section-start .head.text=0x80200000 --align .rodata=4096 \
+         --order .head.text,.text,.rodata,.data k.o"
+    );
+    let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "vmlinux", "k.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let image = dir.join("vmlinux");
+    assert_eq!(entry(&image), 0x8020_0000);
+    let s = sections(&image);
+    let names: Vec<&str> = s.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, [".head.text", ".text", ".rodata", ".data"], "{s:?}");
+    assert_eq!(s[0].1, 0x8020_0000);
+    assert_eq!(s[2].1 % 4096, 0, "{s:?}");
+    let r = compat(
+        &dir,
+        "ld",
+        &["-T", "vmlinux.lds", "--gc-sections", "-o", "gc", "k.o"],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let names: Vec<String> = sections(&dir.join("gc"))
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, [".head.text", ".text", ".data"]);
+}
+
+#[test]
+fn zephyr_linker_script_features_translate_and_link() {
+    let dir = scratch("ld-zephyr-script");
+    std::fs::write(
+        dir.join("z.s"),
+        concat!(
+            ".section .text.entry, \"ax\"\n",
+            ".globl __start\n",
+            "__start:\n",
+            "    addi a0, zero, 0\n",
+            "    ret\n",
+            ".section .z_init_EARLY_0, \"a\"\n",
+            ".word 0x11111111\n",
+            ".section .z_init_POST_KERNEL_0, \"a\"\n",
+            ".word 0x22222222\n",
+            ".section .custom_rw, \"aw\"\n",
+            ".word 0x33333333\n",
+            ".section .bss.z, \"aw\", @nobits\n",
+            ".space 16\n",
+        ),
+    )
+    .unwrap();
+    let r = compat(&dir, "as", &["-march=rv64imac", "-o", "z.o", "z.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+
+    std::fs::write(
+        dir.join("linker.cmd"),
+        concat!(
+            "OUTPUT_FORMAT(\"elf64-littleriscv\")\n",
+            "ENTRY(__start)\n",
+            "MEMORY {\n",
+            "    RAM (wx) : ORIGIN = 0x80000000, LENGTH = 0x100000\n",
+            "}\n",
+            "SECTIONS {\n",
+            "    __rom_region_start = 0x80000000;\n",
+            "    .text : {\n",
+            "        *(.text.entry)\n",
+            "        *(.text*)\n",
+            "    } > RAM\n",
+            "    initlevel : SUBALIGN(4) {\n",
+            "        __init_start = .;\n",
+            "        __init_EARLY_start = .;\n",
+            "        KEEP(*(SORT(.z_init_EARLY*)));\n",
+            "        __init_POST_KERNEL_start = .;\n",
+            "        KEEP(*(SORT(.z_init_POST_KERNEL*)));\n",
+            "        __init_end = .;\n",
+            "    } > RAM\n",
+            "    .data : {\n",
+            "        __data_start = .;\n",
+            "        KEEP(*(.custom_rw))\n",
+            "        __data_end = .;\n",
+            "    } > RAM\n",
+            "    .bss (NOLOAD) : {\n",
+            "        __bss_start = .;\n",
+            "        KEEP(*(.bss*))\n",
+            "        __bss_end = .;\n",
+            "    } > RAM\n",
+            "    PROVIDE(__data_load_start = LOADADDR(.data));\n",
+            "    HIDDEN(__data_size = __data_end - __data_start);\n",
+            "    ASSERT(__init_end >= __init_start, \"init bounds\");\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "-T",
+            "linker.cmd",
+            "--gc-sections",
+            "-u",
+            "__start",
+            "-Map=zephyr.map",
+            "-o",
+            "zephyr.elf",
+            "z.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        dir.join("zephyr.map").exists(),
+        "map file should be written"
+    );
+    let image = dir.join("zephyr.elf");
+    assert_eq!(entry(&image), 0x8000_0000);
+    let syms = symbols(&image);
+    let sym = |name: &str| -> u64 {
+        syms.iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("missing symbol {name} in {syms:?}"))
+            .1
+    };
+    assert_eq!(sym("__rom_region_start"), 0x8000_0000);
+    assert!(sym("__init_POST_KERNEL_start") > sym("__init_EARLY_start"));
+    assert!(sym("__init_end") > sym("__init_POST_KERNEL_start"));
+    assert_eq!(sym("__data_load_start"), sym("__data_start"));
+    assert_eq!(sym("__data_size"), sym("__data_end") - sym("__data_start"));
+    assert!(sym("__data_size") >= 4);
+    assert!(sym("__bss_end") >= sym("__bss_start") + 16);
+}
+
+#[test]
+fn a_script_feature_cap_ld_lacks_is_named_with_its_line() {
+    let dir = scratch("ld-unsupported");
+    for (script, named) in [
+        (
+            "SECTIONS {\n .text : AT(foo) { *(.text) }\n}\n",
+            "2: unsupported linker script feature: AT of something not a number",
+        ),
+        (
+            "SECTIONS {\n .text : { . = 0x1000; *(.text) }\n}\n",
+            "2: unsupported linker script feature: setting . inside an output section",
+        ),
+        (
+            "PHDRS {\n text PT_LOAD;\n}\n",
+            "1: unsupported linker script feature: PHDRS",
+        ),
+        (
+            "SECTIONS {\n OVERLAY : { .a { *(.a) } }\n}\n",
+            "2: unsupported linker script feature: OVERLAY",
+        ),
+    ] {
+        std::fs::write(dir.join("x.lds"), script).unwrap();
+        let r = compat(&dir, "ld", &["-T", "x.lds", "a.o"]);
+        assert_eq!(r.status, 1, "{script}");
+        assert!(
+            r.stderr.contains(&format!("x.lds:{named}")),
+            "{script}: {}",
+            r.stderr
+        );
+    }
+}

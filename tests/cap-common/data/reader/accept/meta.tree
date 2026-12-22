@@ -1,0 +1,2 @@
+(def (meta (:mut true) x) u32 int:1)
+(meta :const y)

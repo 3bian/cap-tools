@@ -1,0 +1,8 @@
+;; --target rv32imac
+(ns layout-rv32 {:stage :checked})
+(record mixed {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} b u32 {:offset 4} c u64 {:offset 8} d u16 {:offset 16}])
+(record bits-wide {:repr :c :size 16 :alignment 8} [a u8 {:offset 0} b u64 {:bits 40 :bit 8} c u64 {:bits 30 :bit 64}])
+(record words {:repr :c :size 24 :alignment 8} [a char8 {:offset 0} b usize {:offset 4} c f64 {:offset 8} d ptraddr {:offset 16}])
+(record pointers {:repr :c :size 8 :alignment 4} [a u8 {:offset 0} next (ptr pointers) {:offset 4}])
+(record packed2 {:repr :c :packed 2 :size 12 :alignment 2} [a u8 {:offset 0} b u64 {:offset 2} c u16 {:offset 10}])
+(record wide {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} b i128 {:offset 8}])

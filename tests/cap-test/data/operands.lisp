@@ -1,0 +1,12 @@
+;; Sample operands, in the tables/operands.lisp format.
+(operand rd {:bits [11 7]})
+(operand rs1 {:bits [19 15]})
+(operand imm12 {:bits [31 20], :signed true})
+(operand c_nzimm6 {:bits [[12 12] [6 2]], :signed true, :not 0})
+(operand c_index_jt {:bits [9 2], :range [0 31]})
+(operand bimm12 {:width 12, :signed true, :scale 2})
+(operand bimm12hi {:bits [[31 31] [30 25]], :part-of bimm12})
+(operand bimm12lo {:bits [[11 8] [7 7]], :part-of bimm12})
+(operand rs2 {:bits [24 20]})
+(operand rm {:bits [14 12], :values [0 1 2 3 4 7]})
+(operand fd {:bits [11 7]})

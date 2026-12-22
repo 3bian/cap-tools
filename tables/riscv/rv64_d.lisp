@@ -1,0 +1,7 @@
+(table rv64_d {:bases rv64, :modules d, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn fcvt.l.d [rd fs1 rm] #xc2200053 #xfff0007f)
+(insn fcvt.lu.d [rd fs1 rm] #xc2300053 #xfff0007f)
+(insn fmv.x.d [rd fs1] #xe2000053 #xfff0707f)
+(insn fcvt.d.l [fd rs1 rm] #xd2200053 #xfff0007f)
+(insn fcvt.d.lu [fd rs1 rm] #xd2300053 #xfff0007f)
+(insn fmv.d.x [fd rs1] #xf2000053 #xfff0707f)

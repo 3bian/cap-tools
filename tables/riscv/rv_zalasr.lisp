@@ -1,0 +1,7 @@
+(table rv_zalasr {:bases [rv32 rv64], :modules zalasr, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn lb.aq [rd rs1 rl] #x3400002f #xfdf0707f)
+(insn lh.aq [rd rs1 rl] #x3400102f #xfdf0707f)
+(insn lw.aq [rd rs1 rl] #x3400202f #xfdf0707f)
+(insn sb.rl [rs1 rs2 aq] #x3a00002f #xfa007fff)
+(insn sh.rl [rs1 rs2 aq] #x3a00102f #xfa007fff)
+(insn sw.rl [rs1 rs2 aq] #x3a00202f #xfa007fff)

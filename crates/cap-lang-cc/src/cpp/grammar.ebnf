@@ -1,0 +1,239 @@
+(* The C++ that cpp/ adds to the C grammar of parse/grammar.ebnf (draft
+   section 11.4; specification cpp-conversion: the C++23 syntax of the
+   covered subset, with intentional exclusions diagnosing X005 — see
+   openspec/changes/harden-cap-assurance/design.md). Each production below
+   is one `pub fn` of the same name in classes.rs, declarations.rs,
+   expressions.rs, namespaces.rs, outside.rs, overloads.rs, statements.rs,
+   templates.rs, unit.rs or evaluate.rs (constant evaluation, task 4);
+   supporting C++23 modules cover lambdas (lambdas.rs), range-for
+   (ranges.rs), structured bindings (bindings.rs), concepts/requires
+   (concepts.rs), parameter packs & folds (packs.rs), deduction & overload
+   ranking (deduce.rs, choose.rs, abbreviated.rs), temporaries
+   (temporaries.rs), exceptions (exceptions.rs), and coroutines
+   (coroutines.rs). The C parser reaches them through hooks, each guarded
+   by the dialect's `cpp` flag:
+
+     external_declaration  "class" | "struct" | "union" -> class_specifier
+                           "template"             -> template_declaration
+                           "concept"              -> concept definition
+                           [ "inline" ] "namespace" -> namespace_definition
+                           "using"                -> using_declaration
+                           "module" | "export" | "import" -> C++20 module forms
+                           "}" closing a namespace or `extern "C"|"C++" {`
+     storage_class_specifier "extern" string_literal -> linkage_specification
+                           ("C" and "C++"; other linkages are X005)
+                           "thread_local" | "mutable" | "friend"
+     type_specifier        "bool" -> _Bool; "std" -> standard_type
+                           (unique_ptr, shared_ptr, weak_ptr, coroutine_handle;
+                           other unheadered `std::` types are X005);
+                           "struct" typedef_name (a class);
+                           "auto" -> __auto_type (or constrained/abbreviated);
+                           "decltype" -> decltype_specifier;
+                           a namespace name -> nested_name_specifier , typedef_name
+     direct_declarator     "operator" after the name -> operator_name;
+                           "::" (or a class template's "<") after the
+                           name at namespace scope -> qualified_declarator
+                           (round 5; the definition is taken after
+                           init_declarator); after "template <>", a
+                           function template's "<" -> its template_arguments
+     type_specifier (C++)  a class followed by "::" at namespace scope
+                           (C::C, C::~C, C::operator T): the qualifier of a
+                           qualified_declarator; the type becomes void
+     declarator            "&" -> lvalue reference (`lease`);
+                           "&&" -> rvalue reference (`rref`);
+                           `T C::*p` / `R (C::*pf)(...)` -> pointer-to-member
+                           (`member-ptr` / `member-fn-ptr`)
+     function (after "(")  a token that cannot begin a parameter begins
+                           constructor arguments: "X x(a, b)"
+     init_declarator       "{" after a class object: constructor arguments;
+                           "auto [a, b] = e;" -> structured bindings
+                           (other initializers or field mismatches are X005)
+     primary_expression    "this", "true", "false", "nullptr",
+                           new_expression (`new T`, `new (ptr) T`; `new T[]`
+                           and `new (T)` are X005), delete_expression,
+                           named_cast (`static_cast`, `reinterpret_cast`,
+                           `const_cast`, `dynamic_cast`), "typeid",
+                           "throw", "noexcept(...)", "co_await", "co_yield",
+                           "requires", standard_expression (`std::move`,
+                           `std::forward`, `std::make_unique`,
+                           `std::make_shared`; other unheadered `std::` names
+                           are X005), template_call, "[" -> lambda expression
+                           (closure record `{:cpp/lambda true}`), members of
+                           the class whose member function is read, C++
+                           functions found by lookup (an overload set when
+                           more than one; overloads differing in reference
+                           parameters or taking an overloaded function's
+                           address are X005), "::" or a namespace name ->
+                           qualified_id, "operator" -> operator_name
+     binary operators      on a class object: a call of `operator@`; `<=>`
+     unary_expression      a prefix operator ("-", "!", "~", "*", "++" ...)
+                           on a class object: a call of `operator@`
+     assignment_expression an assignment operator on a class object with
+                           its `operator=` (member or free): a call
+     block_item            "using" -> using_declaration / alias;
+                           "try" / "catch", "co_return";
+                           a namespace name -> a declaration or a statement
+     iteration_statement   "for" "(" decl ":" expr ")" -> range-for
+     postfix_suffix        "." and "->" on class objects, pointers,
+                           references and owners; ".*" and "->*" for
+                           pointers to data and function members
+                           (`member-access` / `member-call`); bare
+                           non-static member function references (not called
+                           and not `&C::f`) are X005; multi-dim `operator[]`
+     compound_statement    destructor calls at "}"
+     declaration_specifiers, external_declaration, block_item
+                           "constexpr" | "consteval" | "constinit" ->
+                           constexpr_specifier (task 4, round 6)
+     external_declaration, block_item, member_declaration
+                           "static_assert" -> static_assertion
+     selection_statement   "if" "constexpr" -> if_constexpr;
+                           "if" ["!"] "consteval" -> if-consteval
+     primary_expression    a `:kind :trait` row of tables/cpp/builtins.lisp
+                           -> trait_call
+     jump_statement        destructor calls before "return"
+
+   C++ keywords are identifiers to the lexer (C keeps `new`, `class` and
+   `this` as names); the hooks compare their spelling. Class names and the
+   template parameters being read are typedef names, so the C parser's
+   typedef rule settles `T(x);` and `X x(a);` as it does in C: a
+   typedef_name after "(" begins parameters, anything else begins
+   arguments. One token of lookahead chooses every alternative here too:
+
+     ">>" closing two template argument lists is split in place: the
+          first ">" is taken and the token becomes ">".
+     a member that begins with the class's own name is left-factored: the
+          name is taken, then "(" begins a constructor and anything else a
+          declarator of a field or member function of that type.
+     "extern" is left-factored in storage_class_specifier: a
+          string_literal after it is a linkage specification ("C" or "C++").
+     "A::*p" / "R (A::*pf)(...)" declarators build pointer-to-member types;
+          other qualified declarators inside a block or class are X005. At
+          namespace scope `A::f` is a qualified_declarator (round 5).
+     "[[" is one token, an attribute; "[" in an expression begins a lambda.
+     "inline" at the top level is saved and read again when no
+          "namespace" follows it (a tentative parse over a saved range).
+     a name after "using" is left-factored: "=" begins an
+          alias_declaration, "::" a nested_name_specifier.
+     a namespace name is a typedef name to the C parser, and must be
+          followed by "::"; nested_name_specifier takes names while they
+          are namespaces and leaves the last one current.
+     a block item that begins with a namespace name is a tentative parse
+          over a saved range: the qualified name is read while saved, and
+          the item is a declaration when its last name is a type, else a
+          statement (`n::f(x);`); then the range is read again.
+     a member that begins with "operator" is a conversion function: its
+          type is read while saved, then read again as the declarator.
+
+   Two names stand for words the parser checks by meaning: class_name is
+   the class being defined (an identifier, then a typedef_name inside its
+   body), base_name a class defined before it (a typedef_name).
+
+   Member function bodies, constructor initializers and templates are
+   saved as tokens and replayed (classes when the class ends, templates
+   between top-level forms), each replay read by these same productions. *)
+
+(* Classes *)
+class_specifier          = ( "class" | "struct" ) , class_name ,
+                           ( ";" | [ base_clause ] , "{" , { member_declaration } , "}" , ";" ) ;
+base_clause              = ":" , [ "public" | "protected" | "private" ] , base_name ;
+member_declaration       = ";"
+                         | ( "public" | "protected" | "private" ) , ":"
+                         | destructor_declaration
+                         | { "virtual" | "explicit" | "inline" } ,
+                           ( destructor_declaration
+                           | conversion_declaration
+                           | class_name , ( constructor_declaration
+                                          | declaration_specifiers_rest , member_declarator ,
+                                            ( function_body | { "," , member_declarator } , ";" ) )
+                           | declaration_specifiers , member_declarator ,
+                             ( function_body | { "," , member_declarator } , ";" ) ) ;
+conversion_declaration   = "operator" , specifier_qualifier_list , { "*" } , "(" , ")" , function_tail ,
+                           ( function_body | ";" ) ;
+member_declarator        = declarator , [ function_tail , [ "=" , "0" ] ] ;
+function_tail            = { "const" | "override" | "final" | "noexcept" } ;
+function_body            = compound_statement ;
+constructor_declaration  = "(" , [ parameter_type_list ] , ")" ,
+                           ( ";" | [ constructor_initializers ] , function_body ) ;
+destructor_declaration   = "~" , class_name , "(" , ")" , function_tail , ( ";" | function_body ) ;
+constructor_initializers = ":" , identifier , ( "(" , [ argument_expression_list ] , ")"
+                                              | "{" , [ argument_expression_list ] , "}" ) ,
+                           { "," , identifier , ( "(" , [ argument_expression_list ] , ")"
+                                                | "{" , [ argument_expression_list ] , "}" ) } ;
+
+(* Types *)
+standard_type            = "std" , ":" , ":" , "unique_ptr" , "<" , type_name , ">" ;
+reference                = "&" ;
+
+(* Expressions *)
+standard_expression      = "std" , ":" , ":" ,
+                           ( "move" , "(" , assignment_expression , ")"
+                           | "make_unique" , "<" , type_name , ">" , "(" , [ argument_expression_list ] , ")" ) ;
+new_expression           = "new" , specifier_qualifier_list , [ "(" , [ argument_expression_list ] , ")" ] ;
+delete_expression        = "delete" , cast_expression ;
+named_cast               = ( "static_cast" | "reinterpret_cast" | "const_cast" ) ,
+                           "<" , type_name , ">" , "(" , expression , ")" ;
+
+(* Templates *)
+template_declaration     = "template" , "<" , [ template_parameter , { "," , template_parameter } ] , ">" ,
+                           ( class_template | function_specialisation | function_template )
+                           (* "<>": an explicit specialisation (class templates round 4,
+                           function templates round 5); a function_template whose declarator
+                           is a qualified_declarator defines a class template's member *) ;
+template_parameter       = ( "typename" | "class" ) , [ identifier ] , [ "=" , default_argument ]
+                           (* unnamed, as libc++'s `template <class, class>` *) ;
+default_argument         = type_name (* saved, not read: read at each instance, D12 *) ;
+class_template           = ( "class" | "struct" ) , identifier , [ specialisation_pattern ] , ( ";" | [ base_clause ] , "{" ,
+                           { member_declaration } , "}" , ";" ) (* saved whole, read at each instance *) ;
+specialisation_pattern   = template_arguments (* with the parameters as bare type names; the
+                           most specialised matching pattern is read, D12 round 4 *) ;
+qualified_declarator     = { identifier (* a namespace *) , ":" , ":" } , identifier (* a class *) ,
+                           [ template_arguments ] , ":" , ":" , ( [ "~" ] , identifier |
+                           operator_name ) (* then the C declarator's parameters, function_tail,
+                           [ constructor_initializers ] , compound_statement; round 5 *) ;
+function_specialisation  = declaration_specifiers , identifier (* a function template *) ,
+                           template_arguments , "(" , [ parameter_type_list ] , ")" ,
+                           compound_statement (* round 5 *) ;
+function_template        = declaration_specifiers , declarator , ( compound_statement | ";" ) ;
+template_call            = identifier (* a template *) , template_arguments ;
+member_template          = "template" , "<" , template_parameter , { "," , template_parameter } , ">" ,
+                           member_declaration (* a member function template, round 5 *) ;
+template_arguments       = "<" , [ type_name , { "," , type_name } ] , ">" ;
+template_id              = identifier (* a class template *) , template_arguments
+                           (* a type: the class instance, D12; reached from type_specifier *) ;
+
+(* Linkage *)
+linkage_specification    = string_literal (* "C" *) , [ "{" ] ;
+
+(* Namespaces and using (namespaces.rs) *)
+namespace_definition     = [ "inline" ] , "namespace" ,
+                           [ identifier , { ":" , ":" , [ "inline" ] , identifier } ] ,
+                           ( "{" | namespace_alias ) ;
+namespace_alias          = "=" , qualified_namespace , ";" ;
+qualified_namespace      = [ ":" , ":" ] , identifier , { ":" , ":" , identifier } ;
+using_declaration        = "using" , ( using_directive
+                                     | identifier , ( alias_declaration
+                                                    | ":" , ":" , nested_name_specifier , identifier )
+                                     | ":" , ":" , nested_name_specifier , identifier ) , ";" ;
+using_directive          = "namespace" , qualified_namespace ;
+alias_declaration        = "=" , type_name ;
+nested_name_specifier    = { identifier (* a namespace *) , ":" , ":" } ;
+
+(* Overloads, operators and deduced types (overloads.rs) *)
+operator_name            = "operator" , ( punctuator (* one with an Itanium code *)
+                                        | "(" , ")" | "[" , "]"
+                                        | ( "new" | "delete" ) , [ "[" , "]" ]
+                                        | specifier_qualifier_list , { "*" } ) ;
+qualified_id             = nested_name_specifier , ( identifier | operator_name ) ;
+decltype_specifier       = "decltype" , "(" , ( "auto" | expression ) , ")" ;
+
+(* Constant evaluation (task 4, round 6; evaluate.rs). The evaluator reads
+   the same tokens again through a replay and writes nothing; its results
+   fold to constants. *)
+constexpr_specifier = "constexpr" | "consteval" | "constinit" ;
+static_assertion    = "static_assert" , "(" , constant_expression ,
+                      [ "," , string_literal , { string_literal } ] , ")" ,
+                      ";" ;
+if_constexpr        = "constexpr" , "(" , constant_expression , ")" ,
+                      statement , [ "else" , statement ] ;
+trait_call          = trait_name , "(" , [ type_name , { "," , type_name } ]
+                      , ")" ;

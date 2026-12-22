@@ -1,0 +1,6 @@
+;; --target rv64imacy
+(ns layout-rvy {:stage :checked})
+(record holder {:repr :c :size 48 :alignment 16} [a u8 {:offset 0} c (cap u8) {:offset 16} n usize {:offset 32}])
+(record pointers {:repr :c :size 48 :alignment 16} [a u8 {:offset 0} next (ptr pointers) {:offset 16} o (own u32) {:offset 32}])
+(record handles {:repr :c :regions [r] :size 64 :alignment 16} [a u32 {:offset 0} i uintcap {:offset 16} s (slice u8 :region r) {:offset 32}])
+(record packed-ints {:repr :c :packed 1 :size 9 :alignment 1} [a u8 {:offset 0} b u64 {:offset 1}])

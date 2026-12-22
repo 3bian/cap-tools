@@ -1,0 +1,7 @@
+(table rv32_i {:bases rv32, :modules i, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(alias slli [rd rs1 shamtw] #x00001013 #xfe00707f {:of rv64_i::slli})
+(alias srli [rd rs1 shamtw] #x00005013 #xfe00707f {:of rv64_i::srli})
+(alias srai [rd rs1 shamtw] #x40005013 #xfe00707f {:of rv64_i::srai})
+(alias slli_rv32 [rd rs1 shamtw] #x00001013 #xfe00707f {:of rv64_i::slli})
+(alias srli_rv32 [rd rs1 shamtw] #x00005013 #xfe00707f {:of rv64_i::srli})
+(alias srai_rv32 [rd rs1 shamtw] #x40005013 #xfe00707f {:of rv64_i::srai})

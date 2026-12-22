@@ -1,0 +1,100 @@
+(ns stdin {:language :c++})
+(declare-record Base)
+(declare-record Part)
+(declare-record Whole)
+(deftype long-long i64)
+(deftype unsigned-long-long u64)
+(deftype char u8)
+(deftype wchar_t i32)
+(deftype char8_t u8)
+(deftype char16_t u16)
+(deftype char32_t u32)
+(loc "<stdin>" 1 1)
+(loc "<stdin>" 3 1)
+(record Part {:repr :c, :destructor cxx/_ZN4PartD1Ev} [name (ptr char) {:cpp/const [1]}])
+(declare cxx/_ZN4PartD1Ev [p0 (ptr Part) {:counted-by 1}] unit)
+(loc "<stdin>" 4 5)
+(defn cxx/_ZN4PartC1EPKc {:cpp/in-class true} [this (ptr Part) {:initializes true, :counted-by 1}, n (ptr char) {:cpp/const [1]}] unit
+(set! (field (deref this) name) n)
+(begin))
+(loc "<stdin>" 5 6)
+(extern c/puts {:abi :c, :zero-terminated [s], :retains :none} [s (ptr char) {:cpp/const [1]}] i32)
+(defn cxx/_ZN4PartD1Ev {:cpp/in-class true} [this (ptr Part) {:counted-by 1}] unit
+(begin
+(c/puts (field (deref this) name))))
+(defn cxx/_ZN4PartC1ERKS_ {:cpp/made "copy"} [this (ptr Part) {:initializes true, :counted-by 1}, other (lease read Part)] unit
+(set! (field (deref this) name) (field (deref other) name)))
+(defn cxx/_ZN4PartaSERKS_ {:cpp/made "copy"} [this (ptr Part) {:counted-by 1}, other (lease read Part)] (lease write Part)
+(set! (field (deref this) name) (field (deref other) name))
+(return (borrow-mut (deref this))))
+(loc "<stdin>" 9 1)
+(record Base {:repr :c, :destructor cxx/_ZN4BaseD1Ev} [value i32])
+(declare cxx/_ZN4BaseD1Ev [p0 (ptr Base) {:counted-by 1}] unit)
+(loc "<stdin>" 10 5)
+(defn cxx/_ZN4BaseC1Ei {:cpp/in-class true} [this (ptr Base) {:initializes true, :counted-by 1}, v i32] unit
+(set! (field (deref this) value) v)
+(begin))
+(loc "<stdin>" 11 6)
+(def ^{:static true, :private true, :cpp/const [0]} str.1 (array char 5) (make (array char 5) 98 97 115 101 0))
+(defn cxx/_ZN4BaseD1Ev {:cpp/in-class true} [this (ptr Base) {:counted-by 1}] unit
+(begin
+(c/puts (addr-of (index str.1 0)))))
+(defn cxx/_ZN4BaseC1ERKS_ {:cpp/made "copy"} [this (ptr Base) {:initializes true, :counted-by 1}, other (lease read Base)] unit
+(set! (field (deref this) value) (field (deref other) value)))
+(defn cxx/_ZN4BaseaSERKS_ {:cpp/made "copy"} [this (ptr Base) {:counted-by 1}, other (lease read Base)] (lease write Base)
+(set! (field (deref this) value) (field (deref other) value))
+(return (borrow-mut (deref this))))
+(loc "<stdin>" 15 1)
+(record Whole {:repr :c, :base Base, :destructor cxx/_ZN5WholeD1Ev} [__base Base, first Part, second Part])
+(declare cxx/_ZN5WholeD1Ev [p0 (ptr Whole) {:counted-by 1}] unit)
+(loc "<stdin>" 16 5)
+(def ^{:static true, :private true, :cpp/const [0]} str.2 (array char 6) (make (array char 6) 102 105 114 115 116 0))
+(def ^{:static true, :private true, :cpp/const [0]} str.3 (array char 7) (make (array char 7) 115 101 99 111 110 100 0))
+(defn cxx/_ZN5WholeC1Ev {:cpp/in-class true} [this (ptr Whole) {:initializes true, :counted-by 1}] unit
+(cxx/_ZN4BaseC1Ei (addr-of (field (deref this) __base)) (the i32 1))
+(cxx/_ZN4PartC1EPKc (addr-of (field (deref this) first)) (addr-of (index str.2 0)))
+(cxx/_ZN4PartC1EPKc (addr-of (field (deref this) second)) (addr-of (index str.3 0)))
+(begin))
+(loc "<stdin>" 17 6)
+(def ^{:static true, :private true, :cpp/const [0]} str.4 (array char 6) (make (array char 6) 119 104 111 108 101 0))
+(defn cxx/_ZN5WholeD1Ev {:cpp/in-class true} [this (ptr Whole) {:counted-by 1}] unit
+(begin
+(c/puts (addr-of (index str.4 0))))
+(cxx/_ZN4PartD1Ev (addr-of (field (deref this) second)))
+(cxx/_ZN4PartD1Ev (addr-of (field (deref this) first)))
+(cxx/_ZN4BaseD1Ev (addr-of (field (deref this) __base))))
+(loc "<stdin>" 18 9)
+(declare cxx/_ZNK5Whole5twiceEi [p0 (ptr Whole) {:counted-by 1}, p1 i32] i32)
+(defn cxx/_ZNK5Whole3getEv {:cpp/in-class true} [this (ptr Whole) {:counted-by 1}] i32
+(return (add.trap (field (field (deref this) __base) value) (cxx/_ZNK5Whole5twiceEi this (the i32 1)))))
+(loc "<stdin>" 19 9)
+(defn cxx/_ZNK5Whole5twiceEi {:cpp/in-class true} [this (ptr Whole) {:counted-by 1}, x i32] i32
+(return (mul.trap (the i32 2) x)))
+(defn cxx/_ZN5WholeC1ERKS_ {:cpp/made "copy"} [this (ptr Whole) {:initializes true, :counted-by 1}, other (lease read Whole)] unit
+(cxx/_ZN4BaseC1ERKS_ (addr-of (field (deref this) __base)) (borrow (field (deref other) __base)))
+(cxx/_ZN4PartC1ERKS_ (addr-of (field (deref this) first)) (borrow (field (deref other) first)))
+(cxx/_ZN4PartC1ERKS_ (addr-of (field (deref this) second)) (borrow (field (deref other) second))))
+(defn cxx/_ZN5WholeaSERKS_ {:cpp/made "copy"} [this (ptr Whole) {:counted-by 1}, other (lease read Whole)] (lease write Whole)
+(cxx/_ZN4BaseaSERKS_ (addr-of (field (deref this) __base)) (borrow (field (deref other) __base)))
+(cxx/_ZN4PartaSERKS_ (addr-of (field (deref this) first)) (borrow (field (deref other) first)))
+(cxx/_ZN4PartaSERKS_ (addr-of (field (deref this) second)) (borrow (field (deref other) second)))
+(return (borrow-mut (deref this))))
+(loc "<stdin>" 24 1)
+(defn cxx/_Z4bumpR5Whole {:cpp/name "bump"} [w (lease write Whole)] unit
+(loc "<stdin>" 25 5)
+(set! (field (field (deref w) __base) value) (add.trap (field (field (deref w) __base) value) (the i32 1))))
+(loc "<stdin>" 28 1)
+(def ^{:static true, :private true, :cpp/const [0]} str.5 (array char 6) (make (array char 6) 105 110 110 101 114 0))
+(defn main [] i32
+(loc "<stdin>" 29 5)
+(let [^:mut w (the Whole (uninit Whole))]
+(cxx/_ZN5WholeC1Ev (addr-of w))
+(loc "<stdin>" 30 5)
+(cxx/_Z4bumpR5Whole (borrow-mut w))
+(loc "<stdin>" 31 5)
+(begin
+(loc "<stdin>" 32 9)
+(let [^:mut inner (the Part (uninit Part))]
+(cxx/_ZN4PartC1EPKc (addr-of inner) (addr-of (index str.5 0)))))
+(loc "<stdin>" 34 5)
+(return (sub.trap (cxx/_ZNK5Whole3getEv (addr-of w)) (the i32 4)))))

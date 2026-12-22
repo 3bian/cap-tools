@@ -1,0 +1,22 @@
+;; Copyright 3bian Limited and Contributors.
+;; SPDX-License-Identifier: MIT
+
+(program cap-query "Query and edit code as facts (specification section 12).")
+(flag "--source" value "FILE" "a LISP source to query and edit (repeatable)")
+(flag "--fix" value "FILE" "apply the fixes in a file of LISP diagnostics")
+(flag "--facts" value "FILE" "after edits, write the sources' new facts to FILE")
+(flag "--dry-run" nothing "print the rows an edit would change, and change nothing")
+(position "FACTS" "fact stream files")
+(position "STATEMENT" "statements, each starting with `(`")
+(flag "-h" nothing "show this help")
+(flag "--help" nothing "show this help")
+(flag "-V" nothing "print version")
+(flag "--version" nothing "print version")
+(flag "--help-lisp" nothing "show every flag as LISP data")
+(flag "--window-pages" value "N" "pages per window ring (power of two, at least 2; default 16)")
+(flag "--spill" value "FILE" "keep evicted pages of piped input in FILE")
+(flag "--temp-dir" value "DIR" "where temporary files go (default: beside the output)")
+(flag "--message-format" value "human|lisp" "how diagnostics are printed")
+(flag "--color" value "auto|always|never" "colour in human diagnostics")
+(flag "-q" nothing "print nothing on success")
+(flag "-v" nothing "print status lines on standard error")

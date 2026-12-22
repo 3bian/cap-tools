@@ -1,0 +1,72 @@
+(* The preprocessing grammar that lex/ and preprocess/ follow: ISO C11
+   A.1 (preprocessing tokens) and A.3 (directives), one function per
+   production of the same name in lex/lexer.rs, preprocess/preprocessor.rs
+   or preprocess/condition.rs. A directive is read a line at a time: the
+   lexer gives new_line at the end of a directive line, and the open
+   if_section is a stack of conditionals in the preprocessor, since the
+   parser pulls tokens through it. GNU's forms are included:
+   include_next, warning, ident, `# 33 "file"`, `, ## __VA_ARGS__`, and
+   the __has_ operators.
+
+   Terminal classes: nondigit, digit, s_char, c_char, any (a byte),
+   other (a byte no token begins with), white_space, header_name,
+   preprocessing_token, lparen (a "(" with no white space before it),
+   digit_sequence. *)
+
+(* A.1 Preprocessing tokens *)
+token              = { white_space | comment } ,
+                     ( identifier | pp_number | character_constant | string_literal
+                     | punctuator | other ) ;
+comment            = "/*" , { any } , "*/" | "//" , { any } ;
+identifier         = nondigit , { nondigit | digit } ;
+pp_number          = ( digit | "." , digit ) ,
+                     { digit | nondigit | "." | ( "e" | "E" | "p" | "P" ) , ( "+" | "-" ) } ;
+string_literal     = [ "u8" | "u" | "U" | "L" ] , '"' , { s_char } , '"' ;
+character_constant = [ "u" | "U" | "L" ] , "'" , c_char , { c_char } , "'" ;
+punctuator         = "[" | "]" | "(" | ")" | "{" | "}" | "." | "->" | "++" | "--" | "&"
+                   | "*" | "+" | "-" | "~" | "!" | "/" | "%" | "<<" | ">>" | "<" | ">"
+                   | "<=" | ">=" | "==" | "!=" | "^" | "|" | "&&" | "||" | "?" | ":"
+                   | ";" | "..." | "=" | "*=" | "/=" | "%=" | "+=" | "-=" | "<<=" | ">>="
+                   | "&=" | "^=" | "|=" | "," | "#" | "##" | "[[" ;
+                     (* digraphs are read as what they stand for *)
+
+(* A.3 Preprocessing directives *)
+directive          = "#" , ( if_group | elif_group | else_group | endif_line
+                     | control_line | new_line ) ;
+if_group           = ( "if" , if_expression | ( "ifdef" | "ifndef" ) , identifier ) , new_line ;
+elif_group         = "elif" , if_expression , new_line ;
+else_group         = "else" , new_line ;
+endif_line         = "endif" , new_line ;
+control_line       = define | undef | include | line | diagnostic | pragma | ident ;
+define             = "define" , identifier , [ lparen , [ parameter_list ] , ")" ] ,
+                     replacement_list , new_line ;
+parameter_list     = ( identifier , [ "..." ] | "..." ) ,
+                     { "," , ( identifier , [ "..." ] | "..." ) } ;
+replacement_list   = { preprocessing_token } ;
+undef              = "undef" , identifier , new_line ;
+include            = ( "include" | "include_next" ) , header_name , new_line ;
+line               = ( "line" , digit_sequence | digit_sequence ) , [ string_literal ] , new_line ;
+diagnostic         = ( "error" | "warning" ) , { preprocessing_token } , new_line ;
+pragma             = "pragma" , { preprocessing_token } , new_line ;
+ident              = ( "ident" | "sccs" ) , { preprocessing_token } , new_line ;
+new_line           = ? the end of the directive line ? ;
+
+(* 6.10.1: #if expressions, in intmax_t and uintmax_t *)
+if_expression      = if_logical_or , [ "?" , if_expression , ":" , if_expression ] ;
+if_logical_or      = if_logical_and , { "||" , if_logical_and } ;
+if_logical_and     = if_inclusive_or , { "&&" , if_inclusive_or } ;
+if_inclusive_or    = if_exclusive_or , { "|" , if_exclusive_or } ;
+if_exclusive_or    = if_and , { "^" , if_and } ;
+if_and             = if_equality , { "&" , if_equality } ;
+if_equality        = if_relational , { ( "==" | "!=" ) , if_relational } ;
+if_relational      = if_shift , { ( "<" | ">" | "<=" | ">=" ) , if_shift } ;
+if_shift           = if_additive , { ( "<<" | ">>" ) , if_additive } ;
+if_additive        = if_multiplicative , { ( "+" | "-" ) , if_multiplicative } ;
+if_multiplicative  = if_unary , { ( "*" | "/" | "%" ) , if_unary } ;
+if_unary           = ( "+" | "-" | "~" | "!" ) , if_unary | if_primary ;
+if_primary         = pp_number | character_constant | "(" , if_expression , ")"
+                   | "defined" , ( identifier | "(" , identifier , ")" )
+                   | has_operator | identifier ;
+has_operator       = ( "__has_attribute" | "__has_c_attribute" | "__has_builtin" ) ,
+                     "(" , identifier , [ ":" , ":" , identifier ] , ")"
+                   | ( "__has_include" | "__has_include_next" ) , "(" , header_name , ")" ;

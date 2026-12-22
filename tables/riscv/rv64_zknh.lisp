@@ -1,0 +1,5 @@
+(table rv64_zknh {:bases rv64, :modules zknh, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn sha512sum0 [rd rs1] #x10401013 #xfff0707f)
+(insn sha512sum1 [rd rs1] #x10501013 #xfff0707f)
+(insn sha512sig0 [rd rs1] #x10601013 #xfff0707f)
+(insn sha512sig1 [rd rs1] #x10701013 #xfff0707f)

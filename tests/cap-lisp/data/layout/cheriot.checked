@@ -1,0 +1,5 @@
+;; --target rv32emc_xcheriot
+(ns layout-cheriot {:stage :checked})
+(record holder {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} c (cap u8) {:offset 8} n usize {:offset 16}])
+(record pointers {:repr :c :regions [r] :size 24 :alignment 8} [a u8 {:offset 0} next (ptr pointers) {:offset 8} l (lease read u32 :region r) {:offset 16}])
+(record mixed {:repr :c :size 24 :alignment 8} [a u8 {:offset 0} b u64 {:offset 8} c (cap u8) {:offset 16}])

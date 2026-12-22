@@ -1,0 +1,7 @@
+(table rv_zfhmin {:bases [rv32 rv64], :modules zfhmin, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn flh [fd rs1 imm12] #x00001007 #x0000707f)
+(insn fsh [imm12hi rs1 fs2 imm12lo] #x00001027 #x0000707f)
+(insn fcvt.s.h [fd fs1 rm] #x40200053 #xfff0007f)
+(insn fcvt.h.s [fd fs1 rm] #x44000053 #xfff0007f)
+(insn fmv.x.h [rd fs1] #xe4000053 #xfff0707f)
+(insn fmv.h.x [fd rs1] #xf4000053 #xfff0707f)

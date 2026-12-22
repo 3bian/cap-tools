@@ -1,0 +1,40 @@
+(ns ops)
+;; The atoms, volatiles, labels and layout expressions of tasks 7.14 and
+;; 7.14.1, lowered for rv64imac, rv32imac and RVY (memory_ops.rs keeps the
+;; goldens).
+(record pair [a u8, b u32, c u16])
+(record counters [hits (atom u32), small (atom u16)])
+(def tally (atom u32) 0)
+(def byte (atom u8) 0)
+(defn off-b [] usize (offsetof pair b))
+(defn off-c [] usize (offsetof pair c))
+(defn off-1 [] usize (offsetof (tuple u8 u64) 1))
+(defn v-load [p (ptr (volatile u16))] u16 (deref (deref p)))
+(defn v-store [p (ptr (volatile u16)), v u16] u16 (vreset! p v))
+(defn v-twice [p (ptr (volatile u32))] unit (deref (deref p)) (deref (deref p)) unit)
+(defn v-swap [p (ptr (volatile u32))] u32 (vswap! p add.wrap 1))
+(defn a-load [] u32 (deref tally))
+(defn a-load-8 [p (ptr (atom u8))] u8 (deref (deref p)))
+(defn a-store [v u32] u32 (reset! tally v))
+(defn a-store-bool [p (ptr (atom bool))] bool (reset! p true))
+(defn a-swap [v u32] u32 (reset-vals! tally v))
+(defn a-swap-i32 [p (ptr (atom i32)), v i32] i32 (reset-vals! p v))
+(defn a-cas [e u32, n u32] bool (compare-and-set! tally e n))
+(defn a-cas-usize [p (ptr (atom usize)), e usize, n usize] bool (compare-and-set! p e n))
+(defn a-bump [n u32] u32 (swap! tally add.wrap n))
+(defn a-bump-vals [n u32] (tuple u32 u32) (swap-vals! tally add.wrap n))
+(defn twice [x u32] u32 (mul.wrap x 2))
+(defn a-twice [] u32 (swap! tally twice))
+(defn a-field [c (ptr counters)] u32 (swap! (field c hits) add.wrap 1))
+(defn a-local [] u32 (let [a (the (atom u32) 5)] (reset! a 6) (deref a)))
+(defn a-addr [] (ptr (atom u32)) (addr-of tally))
+(defn go-3 [n usize] u32
+  (let [^:mut i (the u32 0)]
+    (tagbody
+      (let [t (the (array label 3) (make (array label 3) (label-address one) (label-address two) (label-address three)))]
+        (go-indirect (index t n)))
+      one (set! i 1) (go three)
+      two (set! i 2)
+      three)
+    i))
+(defn asm-forms [] unit (asm [] "nop" (addi t0 t0 0)))

@@ -1,0 +1,38 @@
+(* The reader grammar, specification section 3.2, as written there, with
+   task 7.15's Clojure-style punctuation: vectors, maps, commas as space,
+   `~` and `~@` for unquote, and typed numbers. *)
+file      = { space } , { datum , { space } } ;
+datum     = list | quoted | string | bytes | atom ;
+list      = "(" , { space | datum } , ")"
+          | "[" , { space | datum } , "]"
+          | "{" , { space | datum } , "}" ;
+quoted    = ( "'" | "`" | "~" | "~@" ) , { space } , datum
+          | "^" , { space } , datum , space , { space } , datum ;   (* metadata, read as (meta M X) (task 7.18.13); the grammar asks for a space between the two *)
+string    = '"' , { char | escape } , '"' ;
+escape    = "\a" | "\b" | "\t" | "\n" | "\r" | '\"' | "\\" | "\x" , hex , { hex } , ";" ;
+bytes     = "(" , "byte-array" , { space } , "[" , { space | integer } , "]" , { space } , ")" ;
+atom      = run ;                       (* classified after scanning, see 3.3 *)
+run       = nondelim , { nondelim } ;
+space     = " " | TAB | LF | CR | "," | line | block | skip ;
+line      = ";" , { any - LF } ;
+block     = "#|" , { any | block } , "|#" ;
+skip      = "#;" , { space } , datum ;
+
+integer   = [ "#b" | "#o" | "#d" | "#x" ] , [ "+" | "-" ] , digit , { digit } ;
+decimal   = [ "+" | "-" ] , digits , [ "." , { digit } ] , [ "e" , [ "+" | "-" ] , digits ] ;
+typed     = [ "+" | "-" ] , digit , { digit } , int-type
+          | decimal , float-type ;
+int-type  = "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" ;
+float-type = "f16" | "bf16" | "f32" | "f64" | "f128" ;
+boolean   = "true" | "false" ;
+character = "#\" , ( any | "space" | "newline" | "tab" | "null" | "x" , hex , { hex } ) ;
+symbol    = initial , { subsequent }                       (* (corrected): R7RS <identifier> *)
+          | explicit-sign
+          | explicit-sign , sign-subsequent , { subsequent }
+          | explicit-sign , "." , dot-subsequent , { subsequent }
+          | "." , dot-subsequent , { subsequent } ;
+initial         = letter | "!" | "$" | "%" | "&" | "*" | "/" | ":" | "<" | "=" | ">" | "?" | "_" ;
+subsequent      = initial | digit | explicit-sign | "." | "@" | "~" | "#" | "^" ;
+explicit-sign   = "+" | "-" ;
+sign-subsequent = initial | explicit-sign | "@" ;
+dot-subsequent  = sign-subsequent | "." ;

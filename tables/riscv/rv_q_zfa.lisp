@@ -1,0 +1,8 @@
+(table rv_q_zfa {:bases [rv32 rv64], :modules [q zfa], :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn fli.q [fd rs1] #xf6100053 #xfff0707f)
+(insn fminm.q [fd fs1 fs2] #x2e002053 #xfe00707f)
+(insn fmaxm.q [fd fs1 fs2] #x2e003053 #xfe00707f)
+(insn fround.q [fd fs1 rm] #x46400053 #xfff0007f)
+(insn froundnx.q [fd fs1 rm] #x46500053 #xfff0007f)
+(insn fleq.q [rd fs1 fs2] #xa6004053 #xfe00707f)
+(insn fltq.q [rd fs1 fs2] #xa6005053 #xfe00707f)

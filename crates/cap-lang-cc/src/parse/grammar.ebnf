@@ -1,0 +1,161 @@
+(* The C grammar that parse/ follows: ISO C11 Annex A.2 (phrase structure)
+   plus the GNU extensions of specification section 15, rewritten so that one
+   token of lookahead chooses every alternative (draft section 2.2). Each
+   production is one function of the same name in expressions.rs,
+   declarations.rs, statements.rs or unit.rs; the order below is the order
+   of the functions in each file. Every rewrite against Annex A is listed in
+   docs/errata.md ("13.1-13.2 C preprocessor and parser").
+
+   Terminal classes, made by the lexer: identifier, typedef_name (an
+   identifier that names a type in scope, classified when the parser looks
+   at it), constant, string_literal. Keywords are written in their ISO
+   spelling; the lexer gives the GNU spellings (__asm__, __typeof__,
+   __inline__, __const, __volatile__, __restrict, __signed__, __alignof__,
+   __attribute) the same keyword. "[[" is one token (it never begins
+   anything else in C).
+
+   Where two alternatives could start with the same token, the first one
+   listed takes it; each such place is marked "first wins". In a { } loop of
+   specifiers, a typedef_name is a specifier only while no type specifier
+   has been seen. *)
+
+(* A.2.4 External definitions *)
+translation_unit      = { external_declaration } ;
+external_declaration  = ";"
+                      | "__extension__" , external_declaration
+                      | static_assert_declaration
+                      | asm_statement
+                      | declaration_specifiers ,
+                        ( ";" | init_declarator , ( function_definition | { "," , init_declarator } , ";" ) ) ;
+function_definition   = compound_statement ;
+
+(* A.2.2 Declarations *)
+declaration           = static_assert_declaration
+                      | declaration_specifiers , [ init_declarator_list ] , ";" ;
+declaration_specifiers = ( storage_class_specifier | type_specifier | type_qualifier
+                         | function_specifier | alignment_specifier | attribute_specifier ) ,
+                         { storage_class_specifier | type_specifier | type_qualifier
+                         | function_specifier | alignment_specifier | attribute_specifier } ;
+init_declarator_list  = init_declarator , { "," , init_declarator } ;
+init_declarator       = declarator , [ asm_label ] , { attribute_specifier } , [ "=" , initializer ] ;
+asm_label             = "asm" , "(" , string_literal , { string_literal } , ")" ;
+storage_class_specifier = "typedef" | "extern" | "static" | "_Thread_local" | "auto" | "register" ;
+type_specifier        = "void" | "char" | "short" | "int" | "long" | "float" | "double"
+                      | "signed" | "unsigned" | "_Bool" | "_Complex" | "__int128" | "__auto_type"
+                      | struct_or_union_specifier | enum_specifier | typedef_name | typeof_specifier ;
+struct_or_union_specifier = ( "struct" | "union" ) , { attribute_specifier } ,
+                            ( identifier , [ struct_body ] | struct_body ) ;
+struct_body           = "{" , struct_declaration_list , "}" , { attribute_specifier } ; (* first wins *)
+struct_declaration_list = { struct_declaration } ;
+struct_declaration    = "__extension__" , struct_declaration
+                      | static_assert_declaration
+                      | specifier_qualifier_list , [ struct_declarator_list ] , ";" ;
+specifier_qualifier_list = ( type_specifier | type_qualifier | alignment_specifier | attribute_specifier ) ,
+                           { type_specifier | type_qualifier | alignment_specifier | attribute_specifier } ;
+struct_declarator_list = struct_declarator , { "," , struct_declarator } ;
+struct_declarator     = declarator , [ ":" , constant_expression ] , { attribute_specifier }
+                      | ":" , constant_expression ;
+enum_specifier        = "enum" , { attribute_specifier } ,
+                        ( identifier , [ ":" , type_name ] , [ "{" , enumerator_list , "}" ]
+                        | [ ":" , type_name ] , "{" , enumerator_list , "}" ) ;
+enumerator_list       = enumerator , [ "," , [ enumerator_list ] ] ;
+enumerator            = identifier , { attribute_specifier } , [ "=" , constant_expression ] ;
+type_qualifier        = "const" | "restrict" | "volatile" | cheri_cast_qualifier | atomic_type_specifier ;
+cheri_cast_qualifier  = "__cheri_addr" | "__cheri_fromcap" | "__cheri_tocap" ;
+atomic_type_specifier = "_Atomic" , [ "(" , type_name , ")" ] ;
+function_specifier    = "inline" | "_Noreturn" ;
+alignment_specifier   = "_Alignas" , "(" , ( type_name | constant_expression ) , ")" ;
+typeof_specifier      = "typeof" , "(" , ( type_name | expression ) , ")" ;
+declarator            = pointer , [ direct_declarator ] | direct_declarator ;
+direct_declarator     = ( identifier | "(" , parenthesized_declarator | "[" , array_declarator ) ,
+                        { declarator_suffix } ;
+parenthesized_declarator = declarator , ")" | [ parameter_type_list ] , ")" ;
+declarator_suffix     = "[" , array_declarator | "(" , [ parameter_type_list ] , ")" ;
+array_declarator      = { "static" | type_qualifier } , [ assignment_expression ] , "]" ;
+pointer               = "*" , { type_qualifier | attribute_specifier } , [ pointer ] ;
+parameter_type_list   = parameter_declaration , [ "," , ( "..." | parameter_type_list ) ] | "..." ;
+parameter_declaration = declaration_specifiers , [ declarator ] , { attribute_specifier } ;
+type_name             = specifier_qualifier_list , [ declarator ] ;
+initializer           = assignment_expression | "{" , [ initializer_list ] , "}" ;
+initializer_list      = [ designation ] , initializer , [ "," , [ initializer_list ] ] ;
+designation           = designator , { designator } , "=" ;
+designator            = "[" , constant_expression , [ "..." , constant_expression ] , "]"
+                      | "." , identifier ;
+static_assert_declaration = "_Static_assert" , "(" , constant_expression ,
+                            [ "," , string_literal , { string_literal } ] , ")" , ";" ;
+attribute_specifier   = "__attribute__" , "(" , "(" , [ attribute ] , { "," , [ attribute ] } , ")" , ")"
+                      | "[[" , [ attribute ] , { "," , [ attribute ] } , "]" , "]" ;
+attribute             = identifier , [ ":" , ":" , identifier ] ,
+                        [ "(" , [ argument_expression_list ] , ")" ] ;
+
+(* A.2.1 Expressions *)
+primary_expression    = identifier | constant | string_literal , { string_literal }
+                      | "(" , ( compound_statement | expression ) , ")"
+                      | generic_selection | builtin_expression ;
+generic_selection     = "_Generic" , "(" , assignment_expression , "," , generic_assoc_list , ")" ;
+generic_assoc_list    = generic_association , { "," , generic_association } ;
+generic_association   = ( type_name | "default" ) , ":" , assignment_expression ;
+builtin_expression    = "__builtin_va_arg" , "(" , assignment_expression , "," , type_name , ")"
+                      | "__builtin_offsetof" , "(" , type_name , "," , member_designator , ")"
+                      | "__builtin_types_compatible_p" , "(" , type_name , "," , type_name , ")" ;
+member_designator     = identifier , { "." , identifier | "[" , expression , "]" } ;
+postfix_expression    = primary_expression , { postfix_suffix } ;
+postfix_suffix        = "[" , expression , "]" | "(" , [ argument_expression_list ] , ")"
+                      | "." , identifier | "->" , identifier | "++" | "--" ;
+argument_expression_list = assignment_expression , { "," , assignment_expression } ;
+unary_expression      = postfix_expression
+                      | ( "++" | "--" ) , unary_expression
+                      | unary_operator , cast_expression
+                      | ( "sizeof" | "_Alignof" ) , ( "(" , sizeof_operand | unary_expression ) (* first wins *)
+                      | "&&" , identifier
+                      | "__extension__" , cast_expression ;
+sizeof_operand        = type_name , ")" , [ compound_literal , { postfix_suffix } ]
+                      | ( compound_statement | expression ) , ")" , { postfix_suffix } ;
+unary_operator        = "&" | "*" | "+" | "-" | "~" | "!" ;
+cast_expression       = "(" , parenthesized_expression | unary_expression ; (* first wins *)
+parenthesized_expression = type_name , ")" , ( compound_literal , { postfix_suffix } | cast_expression )
+                      | ( compound_statement | expression ) , ")" , { postfix_suffix } ;
+compound_literal      = "{" , [ initializer_list ] , "}" ;
+multiplicative_expression = cast_expression , { ( "*" | "/" | "%" ) , cast_expression } ;
+additive_expression   = multiplicative_expression , { ( "+" | "-" ) , multiplicative_expression } ;
+shift_expression      = additive_expression , { ( "<<" | ">>" ) , additive_expression } ;
+relational_expression = shift_expression , { ( "<" | ">" | "<=" | ">=" ) , shift_expression } ;
+equality_expression   = relational_expression , { ( "==" | "!=" ) , relational_expression } ;
+and_expression        = equality_expression , { "&" , equality_expression } ;
+exclusive_or_expression = and_expression , { "^" , and_expression } ;
+inclusive_or_expression = exclusive_or_expression , { "|" , exclusive_or_expression } ;
+logical_and_expression = inclusive_or_expression , { "&&" , inclusive_or_expression } ;
+logical_or_expression = logical_and_expression , { "||" , logical_and_expression } ;
+conditional_expression = logical_or_expression ,
+                         [ "?" , [ expression ] , ":" , conditional_expression ] ;
+assignment_expression = conditional_expression , [ assignment_operator , assignment_expression ] ;
+assignment_operator   = "=" | "*=" | "/=" | "%=" | "+=" | "-=" | "<<=" | ">>=" | "&=" | "^=" | "|=" ;
+expression            = assignment_expression , { "," , assignment_expression } ;
+constant_expression   = conditional_expression ;
+
+(* A.2.3 Statements *)
+statement             = labeled_statement | compound_statement | expression_statement
+                      | selection_statement | iteration_statement | jump_statement | asm_statement ;
+labeled_statement     = "case" , constant_expression , [ "..." , constant_expression ] , ":" , statement
+                      | "default" , ":" , statement ;
+compound_statement    = "{" , { block_item } , "}" ;
+block_item            = "__extension__" , block_item
+                      | "__label__" , identifier , { "," , identifier } , ";"
+                      | declaration | statement ;
+expression_statement  = ";" | expression , ( ";" | ":" , statement ) ; (* ":" only after one identifier: a label *)
+selection_statement   = "if" , "(" , expression , ")" , statement , [ "else" , statement ] (* first wins *)
+                      | "switch" , "(" , expression , ")" , statement ;
+iteration_statement   = "while" , "(" , expression , ")" , statement
+                      | "do" , statement , "while" , "(" , expression , ")" , ";"
+                      | "for" , "(" , ( declaration | [ expression ] , ";" ) , [ expression ] , ";" ,
+                        [ expression ] , ")" , statement ;
+jump_statement        = "goto" , ( identifier | "*" , expression ) , ";"
+                      | "continue" , ";" | "break" , ";" | "return" , [ expression ] , ";" ;
+asm_statement         = "asm" , { asm_qualifier } , "(" , string_literal , { string_literal } ,
+                        [ ":" , [ asm_operands ] , [ ":" , [ asm_operands ] ,
+                          [ ":" , [ asm_clobbers ] , [ ":" , [ asm_goto_labels ] ] ] ] ] , ")" , ";" ;
+asm_qualifier         = "volatile" | "inline" | "goto" ;
+asm_operands          = asm_operand , { "," , asm_operand } ;
+asm_operand           = [ "[" , identifier , "]" ] , string_literal , "(" , expression , ")" ;
+asm_clobbers          = string_literal , { "," , string_literal } ;
+asm_goto_labels       = identifier , { "," , identifier } ;

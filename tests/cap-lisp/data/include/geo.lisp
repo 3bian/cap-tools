@@ -1,0 +1,5 @@
+(ns geo)
+(record Point [x i32, y i32])
+(declare dist [p (ptr Point)] i32)
+(def ^:const ORIGIN_X i32 7)
+(declare hidden [] unit)

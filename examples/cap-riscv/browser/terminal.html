@@ -1,0 +1,77 @@
+<!-- Copyright 3bian Limited and Contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cap-riscv Terminal</title>
+<style>
+  body { background: #111; color: #ddd; font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+  code, #status { font-family: ui-monospace, monospace; font-size: 0.9rem; }
+  #status[data-state="connected"] { color: #6d6; }
+  #status[data-state="waiting"] { color: #dd6; }
+  #status[data-state="closed"] { color: #d66; }
+  #terminal { background: #000; border: 1px solid #444; font-family: ui-monospace, monospace; height: 24rem; outline: none; overflow-y: auto; padding: 0.5rem; white-space: pre-wrap; word-break: break-all; }
+  #terminal:focus { border-color: #8cf; }
+</style>
+</head>
+<body>
+<h1>Terminal</h1>
+<p>The guest's <code>uart0</code>. Click the terminal and type: each key goes to the guest as a <code>data</code> message, and what the guest sends back is shown here.</p>
+<p id="status"></p>
+<div id="terminal" tabindex="0"></div>
+<script src="common.js"></script>
+<script>
+  "use strict";
+  const terminal = document.getElementById("terminal");
+  let text = new TextDecoder();
+  let channel = "uart0";
+
+  function show(bytes) {
+    let screen = terminal.textContent;
+    for (const character of text.decode(bytes, { stream: true })) {
+      if (character === "\r") continue;
+      if (character === "\b") screen = screen.slice(0, -1);
+      else screen += character;
+    }
+    terminal.textContent = screen.slice(-100000);
+    terminal.scrollTop = terminal.scrollHeight;
+  }
+
+  const uart = CapSim.connect({
+    port: 9101,
+    onStatus: CapSim.statusElement(document.getElementById("status")),
+    onOpen() {
+      text = new TextDecoder();
+      terminal.textContent = "";
+    },
+    onMessage(message) {
+      if (message.kind === "data" && message.fields.bytes) {
+        channel = message.channel;
+        show(message.fields.bytes);
+      }
+    },
+  });
+
+  terminal.addEventListener("keydown", (event) => {
+    let key = null;
+    if (event.key === "Enter") key = "\r";
+    else if (event.key === "Backspace") key = "\x7f";
+    else if (event.ctrlKey && event.key.length === 1 && /[a-z]/i.test(event.key)) {
+      key = String.fromCharCode(event.key.toUpperCase().charCodeAt(0) - 64);
+    } else if (event.key.length === 1 && !event.metaKey) key = event.key;
+    if (key === null) return;
+    event.preventDefault();
+    uart.send({ channel, kind: "data", fields: { bytes: new TextEncoder().encode(key) } });
+  });
+  terminal.addEventListener("paste", (event) => {
+    event.preventDefault();
+    const pasted = event.clipboardData.getData("text").replace(/\r?\n/g, "\r");
+    uart.send({ channel, kind: "data", fields: { bytes: new TextEncoder().encode(pasted) } });
+  });
+  terminal.focus();
+</script>
+</body>
+</html>

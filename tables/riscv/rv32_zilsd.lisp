@@ -1,0 +1,3 @@
+(table rv32_zilsd {:bases rv32, :modules zilsd, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(alias ld [rd_e rs1 imm12] #x00003003 #x000070ff {:of rv64_i::ld})
+(alias sd [imm12hi rs1 rs2_e imm12lo] #x00003023 #x0010707f {:of rv64_i::sd})

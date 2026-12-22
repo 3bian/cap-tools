@@ -1,0 +1,247 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::*;
+
+const BASE: u64 = 0x40;
+const FRAME: u64 = 0x18;
+
+fn part(dir: &Path, name: &str, library: bool, build: &dyn Fn(&mut Obj)) {
+    let mut o = Obj::new(32);
+    o.cheri = Some("cheriot");
+    build(&mut o);
+    let input = format!("{name}.in.o");
+    o.save(dir, &input);
+    let out = format!(
+        "{name}.{}.o",
+        if library { "library" } else { "compartment" }
+    );
+    link_ok(dir, &["--compartment", &input, "-o", &out]);
+}
+
+fn ordinary(o: &mut Obj) {
+    o.text(".text", &[0x13, 0, 0, 0, 0x13, 0, 0, 0])
+        .section(".data", ALLOC | WRITE, 4, &[1, 2, 3, 4])
+        .section(".compartment_exports", ALLOC, 4, &[0; 4]);
+}
+
+fn inputs(dir: &Path, ram: u64) -> Vec<String> {
+    part(dir, "scheduler", false, &ordinary);
+    part(dir, "allocator", false, &ordinary);
+    part(dir, "hello", false, &|o: &mut Obj| {
+        ordinary(o);
+        o.global("__export_hello__Z9say_hellov", ".compartment_exports", 0);
+    });
+    part(dir, "token_library", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0])
+            .section(".compartment_exports", ALLOC, 4, &[0; 4]);
+    });
+    part(dir, "switcher", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0, 0x13, 0, 0, 0])
+            .section(".cheriot_compartment_header", ALLOC, 1, &[0; 24])
+            .section(".cheriot_export_table", ALLOC, 8, &[0; 20])
+            .absolute("__cheriot_switcher_trusted_stack_base_size", BASE)
+            .absolute("__cheriot_switcher_trusted_stack_frame_size", FRAME);
+    });
+    part(dir, "loader", true, &|o: &mut Obj| {
+        o.section(".loader_start", ALLOC | EXEC, 4, &[0x13, 0, 0, 0])
+            .text(".text", &[0x13, 0, 0, 0]);
+    });
+    let project = format!(
+        ";; The resolved project (cap-make configuration).
+(chosen {{:board sail, :firmware fw, :mode :debug}})
+(board sail {{:revoker :hardware,
+             :devices {{:uart {{:address 268435456, :size 256}}}},
+             :memory {{:ram {{:origin 2147483648, :size {ram}}}}}}})
+(compartment scheduler {{:role :scheduler}})
+(compartment allocator {{:role :allocator}})
+(library token_library {{:role :token-library}})
+(library switcher {{:role :switcher}})
+(library loader {{:role :loader}})
+(compartment hello {{}})
+(firmware fw {{:compartments [hello],
+              :threads [{{:name hello, :compartment hello, :entry say_hello,
+                         :priority 1, :stack-size 512, :trusted-stack-frames 2}}]}})
+(member hello {{:kind :compartment}})
+(member scheduler {{:kind :compartment}})
+(member allocator {{:kind :compartment}})
+(member token_library {{:kind :library}})
+(member switcher {{:kind :library}})
+(member loader {{:kind :library}})
+"
+    );
+    std::fs::write(dir.join("resolved.lisp"), project).unwrap();
+    [
+        "scheduler.compartment.o",
+        "allocator.compartment.o",
+        "token_library.library.o",
+        "switcher.library.o",
+        "loader.library.o",
+        "hello.compartment.o",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn firmware(dir: &Path, objects: &[String], out: &str) -> (i32, String) {
+    let mut args = vec!["--firmware", "resolved.lisp", "-o", out];
+    for o in objects {
+        args.push(o.as_str());
+    }
+    link(dir, &args)
+}
+
+fn u16_at(b: &[u8], at: usize) -> u64 {
+    Field::get(b, at, 2)
+}
+
+fn u32_at(b: &[u8], at: usize) -> u64 {
+    Field::get(b, at, 4)
+}
+
+#[test]
+fn trusted_stack_sized_from_the_switcher() {
+    let dir = scratch("firmware-trusted");
+    let objects = inputs(&dir, 0x40000);
+    let (status, err) = firmware(&dir, &objects, "fw.elf");
+    assert_eq!(status, 0, "{err}");
+    let elf = Elf::read(&dir.join("fw.elf"));
+    let trusted = elf.section(".thread_trusted_stack_0");
+    assert_eq!(trusted.size, BASE + 2 * FRAME);
+    assert_eq!(trusted.address % 8, 0);
+    let stack = elf.section(".thread_stack_0");
+    assert_eq!((stack.size, stack.address % 16), (512, 0));
+    let t = elf.contents(".thread_config");
+    assert_eq!(t.len(), 2 + 18);
+    assert_eq!(u16_at(t, 0), 1);
+    assert_eq!(u16_at(t, 2), 1);
+    let entry = elf
+        .symbols(".symtab")
+        .into_iter()
+        .find(|s| s.name == "__export_hello__Z9say_hellov")
+        .unwrap();
+    assert_eq!(u32_at(t, 4), entry.value);
+    assert_eq!((u32_at(t, 8), u16_at(t, 12)), (stack.address, 512));
+    assert_eq!(
+        (u32_at(t, 14), u16_at(t, 18)),
+        (trusted.address, BASE + 2 * FRAME)
+    );
+    let h = elf.contents(".compartment_headers");
+    assert_eq!(h.len(), 6 + 24 + 3 * 30 + 4 + 2 + 2 + 6 + 34);
+    let magic = 6 + 24 + 3 * 30;
+    assert_eq!(u32_at(h, magic), 0x196823d6);
+    assert_eq!((u16_at(h, magic + 4), u16_at(h, magic + 6)), (0, 1));
+    let hello = magic + 14;
+    let code = elf.section(".hello_code");
+    assert_eq!(u32_at(h, hello), code.address);
+    assert_eq!(u16_at(h, hello + 4), code.size.div_ceil(8));
+    assert_eq!(elf.section("scheduler_code").size % 8, 0);
+}
+
+#[test]
+fn same_inputs_same_image() {
+    let dir = scratch("firmware-same");
+    let objects = inputs(&dir, 0x40000);
+    let (s1, e1) = firmware(&dir, &objects, "a.elf");
+    let (s2, e2) = firmware(&dir, &objects, "b.elf");
+    assert_eq!((s1, s2), (0, 0), "{e1}{e2}");
+    assert_eq!(
+        std::fs::read(dir.join("a.elf")).unwrap(),
+        std::fs::read(dir.join("b.elf")).unwrap()
+    );
+}
+
+#[test]
+fn a_firmware_that_does_not_fit_is_refused() {
+    let dir = scratch("firmware-fit");
+    let objects = inputs(&dir, 0x100);
+    let (status, err) = firmware(&dir, &objects, "fw.elf");
+    assert_ne!(status, 0);
+    assert!(err.contains("K003"), "{err}");
+    assert!(
+        err.contains("region `ram` (0x100 bytes at 0x80000000)"),
+        "{err}"
+    );
+    assert!(!dir.join("fw.elf").exists());
+}
+
+#[test]
+fn a_member_without_its_object_is_refused() {
+    let dir = scratch("firmware-member");
+    let objects = inputs(&dir, 0x40000);
+    let without: Vec<String> = objects
+        .into_iter()
+        .filter(|o| o != "hello.compartment.o")
+        .collect();
+    let (status, err) = firmware(&dir, &without, "fw.elf");
+    assert_ne!(status, 0);
+    assert!(
+        err.contains("K004") && err.contains("no object for the part hello"),
+        "{err}"
+    );
+}
+
+#[test]
+fn initialisers_are_sorted_by_priority_across_compartments() {
+    let dir = scratch("firmware-init");
+    let objects = inputs(&dir, 0x40000);
+    part(&dir, "hello", false, &|o: &mut Obj| {
+        ordinary(o);
+        o.global("__export_hello__Z9say_hellov", ".compartment_exports", 0);
+        o.section(".cheriot_initialiser.200", ALLOC, 4, &[2, 0, 0, 0]);
+        o.section(".cheriot_initialiser", ALLOC, 4, &[3, 0, 0, 0]);
+        o.section(".cheriot_initialiser.100", ALLOC, 4, &[1, 0, 0, 0]);
+    });
+    let (status, err) = firmware(&dir, &objects, "fw.elf");
+    assert_eq!(status, 0, "{err}");
+    let image = std::fs::read(dir.join("fw.elf")).unwrap();
+    let want = [1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+    assert!(
+        image.windows(want.len()).any(|w| w == want),
+        "initialisers out of order"
+    );
+}
+
+#[test]
+fn firmware_grants_no_ambient_authority_and_rejects_undeclared_parts() {
+    let dir = scratch("firmware-no-ambient");
+    let mut objects = inputs(&dir, 0x40000);
+    let (status, err) = firmware(&dir, &objects, "fw.elf");
+    assert_eq!(status, 0, "{err}");
+    let elf = Elf::read(&dir.join("fw.elf"));
+
+    let syms = elf.symbols(".symtab");
+    for forbidden in ["__ddc", "ddc_root", "__root_cap", "__export_mem_undeclared"] {
+        assert!(
+            !syms.iter().any(|s| s.name == forbidden),
+            "unexpected ambient symbol `{forbidden}` in firmware image"
+        );
+    }
+
+    for name in [".hello_code", ".hello_globals", ".thread_stack_0"] {
+        let s = elf.section(name);
+        if s.size > 0 {
+            let len = s.size as u32;
+            let mask = cap_common_riscv::capability::cheriot::Capability::representable_mask(len);
+            let repr_len =
+                cap_common_riscv::capability::cheriot::Capability::representable_length(len);
+            assert_eq!(len, repr_len, "section `{name}` size not representable");
+            assert_eq!(
+                s.address & !u64::from(mask),
+                0,
+                "section `{name}` base {:#x} not aligned to representable mask {mask:#x}",
+                s.address
+            );
+        }
+    }
+
+    part(&dir, "rogue", false, &ordinary);
+    objects.push("rogue.compartment.o".to_string());
+    let (status, err) = firmware(&dir, &objects, "rogue.elf");
+    assert_ne!(status, 0);
+    assert!(
+        err.contains("K004") && err.contains("no such compartment"),
+        "{err}"
+    );
+}

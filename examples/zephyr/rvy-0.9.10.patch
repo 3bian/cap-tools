@@ -1,0 +1,1078 @@
+Patch adapting CHERI-Alliance/CHERI-zephyr (commit 3910bda93c4215e2fea9a5941585b12f2e7fdb60)
+for RVY 0.9.10-draft purecap builds with Cap (3bian Limited and Contributors, 2026).
+
+SPDX-License-Identifier: Apache-2.0
+Modified from upstream CHERI-Zephyr files. Full upstream copyright notices and
+the Apache License 2.0 text are preserved in ../../THIRD_PARTY_NOTICES.md.
+
+diff --git a/arch/riscv/core/fatal.c b/arch/riscv/core/fatal.c
+index a5e8e004..ef0812f4 100644
+--- a/arch/riscv/core/fatal.c
++++ b/arch/riscv/core/fatal.c
+@@ -65,7 +65,7 @@ uintptr_t z_riscv_get_sp_before_exc(const struct arch_esf *esf)
+ 
+ const char *z_riscv_mcause_str(unsigned long cause)
+ {
+-	static const char *const mcause_str[29] = {
++	static const char *const mcause_str[35] = {
+ 		[0] = "Instruction address misaligned",
+ 		[1] = "Instruction Access fault",
+ 		[2] = "Illegal instruction",
+@@ -86,13 +86,17 @@ const char *z_riscv_mcause_str(unsigned long cause)
+ #ifdef __CHERI_PURE_CAPABILITY__
+ 	/* see CHERI spec - riscv */
+ #ifndef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
+-		[26] "Load capability page fault",
+-		[27] "Store/AMO capability page fault",
++		[26] = "Load capability page fault",
++		[27] = "Store/AMO capability page fault",
+ #else
+-		[26] "unknown",
+-		[27] "unknown",
++		[26] = "unknown",
++		[27] = "unknown",
+ #endif
+-		[28] "CHERI exception",
++		[28] = "CHERI exception",
++		[29 ... 31] = "unknown",
++		[32] = "CHERI instruction fetch fault",
++		[33] = "CHERI load fault",
++		[34] = "CHERI store/AMO fault",
+ #endif
+ 	};
+ 
+@@ -187,17 +191,8 @@ FUNC_NORETURN void z_riscv_fatal_error_csf(unsigned int reason, const struct arc
+ 
+ #ifdef __CHERI_PURE_CAPABILITY__
+ #ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
+-	unsigned long mtval2;
+-
+-	__asm__ volatile("csrr %0, mtval2" : "=r"(mtval2));
+-#endif
+-#endif
+-
+-#ifdef __CHERI_PURE_CAPABILITY__
+-#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
+-	/* log specific CHERI 0.9.5 spec violation */
+-	LOG_ERR(" mtval2type: %ld, %s", mtval2, z_riscv_cap95_type_str(mtval2));
+-	LOG_ERR(" mtval2cause: %ld, %s", mtval2, z_riscv_cap95_cause_str(mtval2));
++	/* RVY 0.9.10-draft reports CHERI faults in mcause 32..34 and address in mtval */
++	LOG_ERR("  mtval: %lx", mtval);
+ #else
+ 	/* log specific CHERI violation */
+ 	LOG_ERR(" mtval: %ld, %s", mtval, z_riscv_cap_cause_str(mtval));
+diff --git a/arch/riscv/core/ipi_clint.c b/arch/riscv/core/ipi_clint.c
+index 5508d8e8..6d551e0b 100644
+--- a/arch/riscv/core/ipi_clint.c
++++ b/arch/riscv/core/ipi_clint.c
+@@ -77,12 +77,12 @@ void arch_flush_fpu_ipi(unsigned int cpu)
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ void sched_ipi_handler(const void *unused)
+diff --git a/arch/riscv/core/isr.S b/arch/riscv/core/isr.S
+index 92ce4cc6..66d9e0ad 100644
+--- a/arch/riscv/core/isr.S
++++ b/arch/riscv/core/isr.S
+@@ -72,18 +72,18 @@
+ #ifdef __CHERI_PURE_CAPABILITY__
+ /* store cap at cap */
+ #define STORE_CALLEE_SAVED() \
+-	RV_E(	csc cs0, ___callee_saved_t_cs0_OFFSET(csp) );\
+-	RV_E(	csc cs1, ___callee_saved_t_cs1_OFFSET(csp) );\
+-	RV_I(	csc cs2, ___callee_saved_t_cs2_OFFSET(csp) );\
+-	RV_I(	csc cs3, ___callee_saved_t_cs3_OFFSET(csp) );\
+-	RV_I(	csc cs4, ___callee_saved_t_cs4_OFFSET(csp) );\
+-	RV_I(	csc cs5, ___callee_saved_t_cs5_OFFSET(csp) );\
+-	RV_I(	csc cs6, ___callee_saved_t_cs6_OFFSET(csp) );\
+-	RV_I(	csc cs7, ___callee_saved_t_cs7_OFFSET(csp) );\
+-	RV_I(	csc cs8, ___callee_saved_t_cs8_OFFSET(csp) );\
+-	RV_I(	csc cs9, ___callee_saved_t_cs9_OFFSET(csp) );\
+-	RV_I(	csc cs10, ___callee_saved_t_cs10_OFFSET(csp));\
+-	RV_I(	csc cs11, ___callee_saved_t_cs11_OFFSET(csp))
++	RV_E(	M_CSC cs0, ___callee_saved_t_cs0_OFFSET(csp) );\
++	RV_E(	M_CSC cs1, ___callee_saved_t_cs1_OFFSET(csp) );\
++	RV_I(	M_CSC cs2, ___callee_saved_t_cs2_OFFSET(csp) );\
++	RV_I(	M_CSC cs3, ___callee_saved_t_cs3_OFFSET(csp) );\
++	RV_I(	M_CSC cs4, ___callee_saved_t_cs4_OFFSET(csp) );\
++	RV_I(	M_CSC cs5, ___callee_saved_t_cs5_OFFSET(csp) );\
++	RV_I(	M_CSC cs6, ___callee_saved_t_cs6_OFFSET(csp) );\
++	RV_I(	M_CSC cs7, ___callee_saved_t_cs7_OFFSET(csp) );\
++	RV_I(	M_CSC cs8, ___callee_saved_t_cs8_OFFSET(csp) );\
++	RV_I(	M_CSC cs9, ___callee_saved_t_cs9_OFFSET(csp) );\
++	RV_I(	M_CSC cs10, ___callee_saved_t_cs10_OFFSET(csp));\
++	RV_I(	M_CSC cs11, ___callee_saved_t_cs11_OFFSET(csp))
+ #else
+ #define STORE_CALLEE_SAVED() \
+ 	RV_E(	sr s0, ___callee_saved_t_s0_OFFSET(sp)	);\
+@@ -104,7 +104,7 @@
+ 	.macro get_current_cpu dst
+ #if defined(CONFIG_SMP) || defined(CONFIG_USERSPACE)
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	M_CSPECIALR \dst, mscratchc
++	M_CSPECIALR \dst, M_MSCRATCH
+ 	#else
+ 	csrr \dst, mscratch
+ 	#endif
+@@ -192,16 +192,16 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	/* retrieve address of _current_cpu preserving s0 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ct2, cs0 /* temp save */
+-	M_CSPECIALR cs0, mscratchc /* read */
+-	M_CSPECIALW mscratchc, ct2 /* write */
++	M_CSPECIALR cs0, M_MSCRATCH /* read */
++	M_CSPECIALW M_MSCRATCH, ct2 /* write */
+ 	#else
+ 	csrrw s0, mscratch, s0 /* read and write to CSR */
+ 	#endif
+ 
+ 	/* preserve t0 and t1 temporarily */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	csc ct0, _curr_cpu_arch_user_exc_ctmp0(cs0) /* store cap at cap */
+-	csc ct1, _curr_cpu_arch_user_exc_ctmp1(cs0) /* store cap at cap */
++	M_CSC ct0, _curr_cpu_arch_user_exc_ctmp0(cs0) /* store cap at cap */
++	M_CSC ct1, _curr_cpu_arch_user_exc_ctmp1(cs0) /* store cap at cap */
+ 	#else
+ 	sr t0, _curr_cpu_arch_user_exc_tmp0(s0)
+ 	sr t1, _curr_cpu_arch_user_exc_tmp1(s0)
+@@ -216,7 +216,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	/* in user space we were: switch to our privileged stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ct0, csp
+-	clc csp, _curr_cpu_arch_user_exc_csp(cs0) /* load cap at cap */
++	M_CLC csp, _curr_cpu_arch_user_exc_csp(cs0) /* load cap at cap */
+ 	#else
+ 	mv t0, sp
+ 	lr sp, _curr_cpu_arch_user_exc_sp(s0)
+@@ -227,15 +227,15 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	 * later but it is safe to store our saved user sp here. */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	/* store cap at cap */
+-	csc ct0, (-__struct_arch_esf_SIZEOF + __struct_arch_esf_csp_OFFSET)(csp)
++	M_CSC ct0, (-__struct_arch_esf_SIZEOF + __struct_arch_esf_csp_OFFSET)(csp)
+ 	#else
+ 	sr t0, (-__struct_arch_esf_SIZEOF + __struct_arch_esf_sp_OFFSET)(sp)
+ 	#endif
+ 
+ 	/* Make sure tls pointer is sane */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+-	clc ctp, _thread_offset_to_tls(ct0) /* load cap at cap */
++	M_CLC ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLC ctp, _thread_offset_to_tls(ct0) /* load cap at cap */
+ 	#else
+ 	lr t0, ___cpu_t_current_OFFSET(s0)
+ 	lr tp, _thread_offset_to_tls(t0)
+@@ -253,7 +253,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	.option pop
+ #elif defined(CONFIG_RISCV_CURRENT_VIA_GP)
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc cgp, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLC cgp, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+ 	#else
+ 	lr gp, ___cpu_t_current_OFFSET(s0)
+ 	#endif
+@@ -264,7 +264,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	/* ToDo - build with a userspace app and check this is converted correctly */
+ 	lui t0, %tprel_hi(is_user_mode) /* load upper immediate */
+ 	M_CINCOFFSET ct0, ctp, t0, %tprel_cincoffset(is_user_mode)
+-	csb zero, %tprel_lo(is_user_mode)(ct0)
++	M_CSB zero, %tprel_lo(is_user_mode)(ct0)
+ 	#else
+ 	lui t0, %tprel_hi(is_user_mode)
+ 	add t0, t0, tp, %tprel_add(is_user_mode)
+@@ -273,8 +273,8 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 1:
+ 	/* retrieve original t0/t1 values */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, _curr_cpu_arch_user_exc_ctmp0(cs0) /* load cap at cap */
+-	clc ct1, _curr_cpu_arch_user_exc_ctmp1(cs0) /* load cap at cap */
++	M_CLC ct0, _curr_cpu_arch_user_exc_ctmp0(cs0) /* load cap at cap */
++	M_CLC ct1, _curr_cpu_arch_user_exc_ctmp1(cs0) /* load cap at cap */
+ 	#else
+ 	lr t0, _curr_cpu_arch_user_exc_tmp0(s0)
+ 	lr t1, _curr_cpu_arch_user_exc_tmp1(s0)
+@@ -283,8 +283,8 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	/* retrieve original s0 and restore _current_cpu in mscratch */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ct2, cs0 /* temp save */
+-	M_CSPECIALR cs0, mscratchc /* read */
+-	M_CSPECIALW mscratchc, ct2 /* write */
++	M_CSPECIALR cs0, M_MSCRATCH /* read */
++	M_CSPECIALW M_MSCRATCH, ct2 /* write */
+ 	#else
+ 	csrrw s0, mscratch, s0 /* read and write to CSR */
+ 	#endif
+@@ -303,7 +303,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	 * register to store the values but don't want to loose the values
+ 	 * of those about to be saved.
+ 	 */
+-	DO_CALLER_SAVED(csc)		; /* store cap reg at cap, use csc*/
++	DO_CALLER_SAVED(M_CSC)		; /* store cap reg at cap, use csc*/
+ 	#else
+ 	addi sp, sp, -__struct_arch_esf_SIZEOF
+ 	DO_CALLER_SAVED(sr)		;
+@@ -312,7 +312,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 
+ 	/* Save s0 in the esf and load it with &_current_cpu. */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	csc cs0, __struct_arch_esf_cs0_OFFSET(csp) /* store cap reg at cap */
++	M_CSC cs0, __struct_arch_esf_cs0_OFFSET(csp) /* store cap reg at cap */
+ 	get_current_cpu cs0
+ 	#else
+ 	sr s0, __struct_arch_esf_s0_OFFSET(sp)
+@@ -331,8 +331,8 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 
+ 	/* Save MEPC register */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	M_CSPECIALR ct0, mepcc
+-	csc ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* store cap reg at cap */
++	M_CSPECIALR ct0, M_MEPC
++	M_CSC ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* store cap reg at cap */
+ 	#else
+ 	csrr t0, mepc
+ 	sr t0, __struct_arch_esf_mepc_OFFSET(sp)
+@@ -369,7 +369,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	 */
+ 	bnez t2, 1f
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clw t2, 0(ct0)		/* ct0 = mepcc - load integer word */
++	M_CLW t2, 0(ct0)		/* ct0 = mepcc - load integer word */
+ 	#else
+ 	lw t2, 0(t0)		/* t0 = mepc */
+ 	#endif
+@@ -454,10 +454,10 @@ is_fp:	/* Process the FP trap and quickly return from exception */
+ 2:
+ no_fp:	/* increment _current->arch.exception_depth */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+-	clb t1, _thread_offset_to_exception_depth(ct0) /* load byte at cap */
++	M_CLC ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLB t1, _thread_offset_to_exception_depth(ct0) /* load byte at cap */
+ 	add t1, t1, 1
+-	csb t1, _thread_offset_to_exception_depth(ct0) /* store byte at cap */
++	M_CSB t1, _thread_offset_to_exception_depth(ct0) /* store byte at cap */
+ 	#else
+ 	lr t0, ___cpu_t_current_OFFSET(s0)
+ 	lb t1, _thread_offset_to_exception_depth(t0)
+@@ -544,7 +544,7 @@ no_fp:	/* increment _current->arch.exception_depth */
+ 	bnez t0, 1f
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	clr a0, ___cpu_t_current_OFFSET(cs0) /*load integer reg at cap (macro) */
+-	ccall z_riscv_pmp_stackguard_enable
++	M_CCALL z_riscv_pmp_stackguard_enable
+ 	#else
+ 	lr a0, ___cpu_t_current_OFFSET(s0)
+ 	call z_riscv_pmp_stackguard_enable
+@@ -582,9 +582,9 @@ is_kernel_syscall:
+ 	 * instructions, because the ecall instruction is always 4 bytes.
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
++	M_CLC ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
+ 	M_CINCOFFSETIMM ct0, ct0, 4
+-	csc ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* save cap at cap */
++	M_CSC ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* save cap at cap */
+ 	#else
+ 	lr t0, __struct_arch_esf_mepc_OFFSET(sp)
+ 	addi t0, t0, 4
+@@ -601,7 +601,7 @@ is_kernel_syscall:
+ 
+ 	/* Determine what to do. Operation code is in t0. */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, __struct_arch_esf_ct0_OFFSET(csp)
++	M_CLC ct0, __struct_arch_esf_ct0_OFFSET(csp)
+ 	#else
+ 	lr t0, __struct_arch_esf_t0_OFFSET(sp)
+ 	#endif
+@@ -618,8 +618,8 @@ is_kernel_syscall:
+ 	li t1, RV_ECALL_SCHEDULE
+ 	bne t0, t1, skip_schedule
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
+-	clc ca1, __struct_arch_esf_ca1_OFFSET(csp) /* load cap at cap */
++	M_CLC ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
++	M_CLC ca1, __struct_arch_esf_ca1_OFFSET(csp) /* load cap at cap */
+ 	#else
+ 	lr a0, __struct_arch_esf_a0_OFFSET(sp)
+ 	lr a1, __struct_arch_esf_a1_OFFSET(sp)
+@@ -632,13 +632,13 @@ is_kernel_syscall:
+ 	 * Add the exception_depth back to the previous thread.
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clb t1, _thread_offset_to_exception_depth(ca0) /* load byte at cap */
++	M_CLB t1, _thread_offset_to_exception_depth(ca0) /* load byte at cap */
+ 	add t1, t1, -1
+-	csb t1, _thread_offset_to_exception_depth(ca0) /* store byte at cap */
++	M_CSB t1, _thread_offset_to_exception_depth(ca0) /* store byte at cap */
+ 
+-	clb t1, _thread_offset_to_exception_depth(ca1) /* load byte at cap */
++	M_CLB t1, _thread_offset_to_exception_depth(ca1) /* load byte at cap */
+ 	add t1, t1, 1
+-	csb t1, _thread_offset_to_exception_depth(ca1) /* store byte at cap */
++	M_CSB t1, _thread_offset_to_exception_depth(ca1) /* store byte at cap */
+ 	#else
+ 	lb t1, _thread_offset_to_exception_depth(a0)
+ 	add t1, t1, -1
+@@ -662,7 +662,7 @@ skip_schedule:
+ do_fault:
+ 	/* Handle RV_ECALL_RUNTIME_EXCEPT. Retrieve reason in a0, esf in A1. */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
++	M_CLC ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
+ 1:	M_CMOVE ca1, csp
+ 	#else
+ 	lr a0, __struct_arch_esf_a0_OFFSET(sp)
+@@ -674,7 +674,7 @@ do_fault:
+ 	 * so it shows up properly in the CSF.
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc cs0, __struct_arch_esf_cs0_OFFSET(csp) /* load cap at cap */
++	M_CLC cs0, __struct_arch_esf_cs0_OFFSET(csp) /* load cap at cap */
+ 	#else
+ 	lr s0, __struct_arch_esf_s0_OFFSET(sp)
+ 	#endif
+@@ -697,7 +697,7 @@ do_fault:
+ #ifdef CONFIG_EXTRA_EXCEPTION_INFO
+ 	/* Store csf's addr into esf (a1 still holds the pointer to the esf at this point) */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	csc ca2 __struct_arch_esf_csf_OFFSET(ca1) /*store cap at cap */
++	M_CSC ca2 __struct_arch_esf_csf_OFFSET(ca1) /*store cap at cap */
+ 	#else
+ 	sr a2 __struct_arch_esf_csf_OFFSET(a1)
+ 	#endif
+@@ -724,8 +724,8 @@ do_irq_offload:
+ 	 * so we load them with a1/a0 (reversed).
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca1, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
+-	clc ca0, __struct_arch_esf_ca1_OFFSET(csp) /* load cap at cap */
++	M_CLC ca1, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
++	M_CLC ca0, __struct_arch_esf_ca1_OFFSET(csp) /* load cap at cap */
+ 	#else
+ 	lr a1, __struct_arch_esf_a0_OFFSET(sp)
+ 	lr a0, __struct_arch_esf_a1_OFFSET(sp)
+@@ -733,9 +733,9 @@ do_irq_offload:
+ 
+ 	/* Increment _current_cpu->nested */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clw t1, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
++	M_CLW t1, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
+ 	addi t2, t1, 1
+-	csw t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
++	M_CSW t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
+ 	bnez t1, 1f
+ 	#else
+ 	lw t1, ___cpu_t_nested_OFFSET(s0)
+@@ -747,7 +747,7 @@ do_irq_offload:
+ 	/* Switch to interrupt stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ct0, csp
+-	clc csp, ___cpu_t_irq_stack_OFFSET(cs0) /* load cap at cap */
++	M_CLC csp, ___cpu_t_irq_stack_OFFSET(cs0) /* load cap at cap */
+ 	#else
+ 	mv t0, sp
+ 	lr sp, ___cpu_t_irq_stack_OFFSET(s0)
+@@ -756,7 +756,7 @@ do_irq_offload:
+ 	/* Save thread stack pointer on interrupt stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM csp, csp, -16
+-	csc ct0, 0(csp) /* save cap at cap */
++	M_CSC ct0, 0(csp) /* save cap at cap */
+ 	#else
+ 	addi sp, sp, -16
+ 	sr t0, 0(sp)
+@@ -782,7 +782,7 @@ is_user_syscall:
+ 	 * PMP for kernel mode stack guard.
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLC ca0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+ 	M_CCALL z_riscv_pmp_stackguard_enable
+ 	#else
+ 	lr a0, ___cpu_t_current_OFFSET(s0)
+@@ -798,9 +798,9 @@ is_user_syscall:
+ 	 * prevent triggering the same ecall again upon exiting the ISR.
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct1, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
++	M_CLC ct1, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
+ 	M_CINCOFFSETIMM ct1, ct1, 4
+-	csc ct1, __struct_arch_esf_mepcc_OFFSET(csp) /* save cap at cap */
++	M_CSC ct1, __struct_arch_esf_mepcc_OFFSET(csp) /* save cap at cap */
+ 	#else
+ 	lr t1, __struct_arch_esf_mepc_OFFSET(sp)
+ 	addi t1, t1, 4
+@@ -809,13 +809,13 @@ is_user_syscall:
+ 
+ 	/* Restore argument registers from user stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
+-	clc ca1, __struct_arch_esf_ca1_OFFSET(csp)
+-	clc ca2, __struct_arch_esf_ca2_OFFSET(csp)
+-	clc ca3, __struct_arch_esf_ca3_OFFSET(csp)
+-	clc ca4, __struct_arch_esf_ca4_OFFSET(csp)
+-	clc ca5, __struct_arch_esf_ca5_OFFSET(csp)
+-	clc ct0, __struct_arch_esf_ct0_OFFSET(csp)
++	M_CLC ca0, __struct_arch_esf_ca0_OFFSET(csp) /* load cap at cap */
++	M_CLC ca1, __struct_arch_esf_ca1_OFFSET(csp)
++	M_CLC ca2, __struct_arch_esf_ca2_OFFSET(csp)
++	M_CLC ca3, __struct_arch_esf_ca3_OFFSET(csp)
++	M_CLC ca4, __struct_arch_esf_ca4_OFFSET(csp)
++	M_CLC ca5, __struct_arch_esf_ca5_OFFSET(csp)
++	M_CLC ct0, __struct_arch_esf_ct0_OFFSET(csp)
+ 	#else
+ 	lr a0, __struct_arch_esf_a0_OFFSET(sp)
+ 	lr a1, __struct_arch_esf_a1_OFFSET(sp)
+@@ -831,7 +831,7 @@ is_user_syscall:
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM csp, csp, -8 /* twice as big for CHERI cap */
+ 	M_CMOVE ct1, csp
+-	csc ct1, 0(csp)
++	M_CSC ct1, 0(csp)
+ 	#else
+ 	addi sp, sp, -4
+ 	mv t1, sp
+@@ -864,7 +864,7 @@ valid_syscall_id:
+ 
+ 	slli t1, t0, RV_REGCAPSHIFT	# Determine offset from indice value
+ 	M_CINCOFFSET ct2, ct2, t1		# Table addr + offset = function addr
+-	clc ct2, 0(ct2)			# Load function address
++	M_CLC ct2, 0(ct2)			# Load function address
+ 	#else
+ 	la t2, _k_syscall_table
+ 
+@@ -890,7 +890,7 @@ valid_syscall_id:
+ 
+ 	/* Update a0 (return value) on the stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	csc ca0, __struct_arch_esf_ca0_OFFSET(csp) /* save cap at cap */
++	M_CSC ca0, __struct_arch_esf_ca0_OFFSET(csp) /* save cap at cap */
+ 	#else
+ 	sr a0, __struct_arch_esf_a0_OFFSET(sp)
+ 	#endif
+@@ -914,7 +914,7 @@ is_interrupt:
+ 	li t1, MSTATUS_MPP
+ 	and t0, t0, t1
+ 	bnez t0, 1f
+-	clc ca0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLC ca0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+ 	M_CCALL z_riscv_pmp_stackguard_enable
+ 	#else
+ 	lr t0, __struct_arch_esf_mstatus_OFFSET(sp)
+@@ -936,9 +936,9 @@ is_interrupt:
+ 
+ 	/* Increment _current_cpu->nested */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clw t1, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
++	M_CLW t1, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
+ 	addi t2, t1, 1
+-	csw t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
++	M_CSW t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
+ 	#else
+ 	lw t1, ___cpu_t_nested_OFFSET(s0)
+ 	addi t2, t1, 1
+@@ -950,7 +950,7 @@ is_interrupt:
+ 	/* Switch to interrupt stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ct0, csp
+-	clc csp, ___cpu_t_irq_stack_OFFSET(cs0) /* load cap at cap */
++	M_CLC csp, ___cpu_t_irq_stack_OFFSET(cs0) /* load cap at cap */
+ 	#else
+ 	mv t0, sp
+ 	lr sp, ___cpu_t_irq_stack_OFFSET(s0)
+@@ -961,7 +961,7 @@ is_interrupt:
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM csp, csp, -16
+-	csc ct0, 0(csp) /* save cap at cap */
++	M_CSC ct0, 0(csp) /* save cap at cap */
+ 	#else
+ 	addi sp, sp, -16
+ 	sr t0, 0(sp)
+@@ -1016,14 +1016,14 @@ on_irq_stack:
+ 
+ 	/* Load argument in a0 register */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, 0(ct0) /* load cap at cap */
++	M_CLC ca0, 0(ct0) /* load cap at cap */
+ 	#else
+ 	lr a0, 0(t0)
+ 	#endif
+ 
+ 	/* Load ISR function address in register t1 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct1, RV_REGCAPSIZE(ct0)
++	M_CLC ct1, RV_REGCAPSIZE(ct0)
+ 	#else
+ 	lr t1, RV_REGSIZE(t0)
+ 	#endif
+@@ -1048,9 +1048,9 @@ on_irq_stack:
+ irq_done:
+ 	/* Decrement _current_cpu->nested */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clw t2, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
++	M_CLW t2, ___cpu_t_nested_OFFSET(cs0) /* load word at cap */
+ 	addi t2, t2, -1
+-	csw t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
++	M_CSW t2, ___cpu_t_nested_OFFSET(cs0) /* store word at cap */
+ 	#else
+ 	lw t2, ___cpu_t_nested_OFFSET(s0)
+ 	addi t2, t2, -1
+@@ -1060,7 +1060,7 @@ irq_done:
+ 
+ 	/* nested count is back to 0: Return to thread stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc csp, 0(csp) /* load cap at cap */
++	M_CLC csp, 0(csp) /* load cap at cap */
+ 	#else
+ 	lr sp, 0(sp)
+ 	#endif
+@@ -1079,7 +1079,7 @@ check_reschedule:
+ 
+ 	/* Get pointer to current thread on this CPU */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca1, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLC ca1, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+ 	#else
+ 	lr a1, ___cpu_t_current_OFFSET(s0)
+ 	#endif
+@@ -1091,10 +1091,10 @@ check_reschedule:
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM csp, csp, -16
+-	csc ca1, 0(csp) /* store cap at cap */
++	M_CSC ca1, 0(csp) /* store cap at cap */
+ 	M_CMOVE ca0, cnull
+ 	M_CCALL z_get_next_switch_handle
+-	clc ca1, 0(csp) /* load cap at cap */
++	M_CLC ca1, 0(csp) /* load cap at cap */
+ 	M_CINCOFFSETIMM csp, csp, 16
+ 	#else
+ 	addi sp, sp, -16
+@@ -1137,7 +1137,7 @@ no_reschedule:
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CMOVE ca0, csp
+ 	M_CINCOFFSETIMM ca0, csp, __struct_arch_esf_soc_context_OFFSET
+-	cjal cra, __soc_restore_context
++	M_CJAL cra, __soc_restore_context
+ 	#else
+ 	addi a0, sp, __struct_arch_esf_soc_context_OFFSET
+ 	jal ra, __soc_restore_context
+@@ -1156,10 +1156,10 @@ no_reschedule:
+ 
+ 	/* decrement _current->arch.exception_depth */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
+-	clb t1, _thread_offset_to_exception_depth(ct0) /* load byte at cap */
++	M_CLC ct0, ___cpu_t_current_OFFSET(cs0) /* load cap at cap */
++	M_CLB t1, _thread_offset_to_exception_depth(ct0) /* load byte at cap */
+ 	add t1, t1, -1
+-	csb t1, _thread_offset_to_exception_depth(ct0) /* store byte at cap */
++	M_CSB t1, _thread_offset_to_exception_depth(ct0) /* store byte at cap */
+ 	#else
+ 	lr t0, ___cpu_t_current_OFFSET(s0)
+ 	lb t1, _thread_offset_to_exception_depth(t0)
+@@ -1171,7 +1171,7 @@ fp_trap_exit:
+ 
+ 	/* Restore MEPC and MSTATUS registers */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
++	M_CLC ct0, __struct_arch_esf_mepcc_OFFSET(csp) /* load cap at cap */
+ 	M_CINCOFFSETIMM ct2,csp, __struct_arch_esf_mstatus_OFFSET /*0 offset with macro */
+ 	clr t2, 0(ct2) /*load integer at cap (macro) */
+ 	#else
+@@ -1190,7 +1190,7 @@ fp_trap_exit:
+ #endif /* CONFIG_CLIC_SUPPORT_INTERRUPT_LEVEL */
+ 
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	M_CSPECIALW mepcc, ct0
++	M_CSPECIALW M_MEPC, ct0
+ 	#else
+ 	csrw mepc, t0
+ 	#endif
+@@ -1209,7 +1209,7 @@ fp_trap_exit:
+ #if defined(CONFIG_PMP_STACK_GUARD) && defined(CONFIG_MULTITHREADING)
+ 	/* Remove kernel stack guard and Reconfigure PMP for user mode */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc ca0, ___cpu_t_current_OFFSET(cs0)
++	M_CLC ca0, ___cpu_t_current_OFFSET(cs0)
+ 	M_CCALL z_riscv_pmp_usermode_enable
+ 	#else
+ 	lr a0, ___cpu_t_current_OFFSET(s0)
+@@ -1222,7 +1222,7 @@ fp_trap_exit:
+ 	lui t0, %tprel_hi(is_user_mode) /* load upper immediate */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSET ct0, ctp, t0, %tprel_cincoffset(is_user_mode)
+-	csb t1, %tprel_lo(is_user_mode)(ct0)	/* cap store byte */
++	M_CSB t1, %tprel_lo(is_user_mode)(ct0)	/* cap store byte */
+ 	#else
+ 	add t0, t0, tp, %tprel_add(is_user_mode)
+ 	sb t1, %tprel_lo(is_user_mode)(t0)
+@@ -1231,7 +1231,7 @@ fp_trap_exit:
+ 	/* preserve stack pointer for next exception entry */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM ct0, csp, __struct_arch_esf_SIZEOF
+-	csc ct0, _curr_cpu_arch_user_exc_csp(cs0) /* store cap at cap */
++	M_CSC ct0, _curr_cpu_arch_user_exc_csp(cs0) /* store cap at cap */
+ 	#else
+ 	add t0, sp, __struct_arch_esf_SIZEOF
+ 	sr t0, _curr_cpu_arch_user_exc_sp(s0)
+@@ -1245,7 +1245,7 @@ fp_trap_exit:
+ 	 */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CINCOFFSETIMM ct0, csp, __struct_arch_esf_SIZEOF
+-	csc ct0, __struct_arch_esf_csp_OFFSET(csp) /* store cap at cap */
++	M_CSC ct0, __struct_arch_esf_csp_OFFSET(csp) /* store cap at cap */
+ 	#else
+ 	addi t0, sp, __struct_arch_esf_SIZEOF
+ 	sr t0, __struct_arch_esf_sp_OFFSET(sp)
+@@ -1255,7 +1255,7 @@ fp_trap_exit:
+ 
+ 	/* Restore s0 (it is no longer ours) */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc cs0, __struct_arch_esf_cs0_OFFSET(csp) /* load cap at cap */
++	M_CLC cs0, __struct_arch_esf_cs0_OFFSET(csp) /* load cap at cap */
+ 	#else
+ 	lr s0, __struct_arch_esf_s0_OFFSET(sp)
+ 	#endif
+@@ -1265,7 +1265,7 @@ fp_trap_exit:
+ #else
+ 	/* Restore caller-saved registers from thread stack */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	DO_CALLER_SAVED(clc)
++	DO_CALLER_SAVED(M_CLC)
+ 	#else
+ 	DO_CALLER_SAVED(lr)
+ 	#endif
+@@ -1273,7 +1273,7 @@ fp_trap_exit:
+ #ifdef CONFIG_USERSPACE
+ 	/* retrieve saved stack pointer */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	clc csp, __struct_arch_esf_csp_OFFSET(csp) /* load cap at cap */
++	M_CLC csp, __struct_arch_esf_csp_OFFSET(csp) /* load cap at cap */
+ 	#else
+ 	lr sp, __struct_arch_esf_sp_OFFSET(sp)
+ 	#endif
+diff --git a/arch/riscv/core/reset.S b/arch/riscv/core/reset.S
+index 849a01d6..0b3a723f 100644
+--- a/arch/riscv/core/reset.S
++++ b/arch/riscv/core/reset.S
+@@ -82,7 +82,7 @@ boot_first_core:
+ 	/* Populate z_interrupt_stacks with 0xaaaaaaaa */
+ 	li t2, 0xaaaaaaaa
+ 	aa_loop:
+-		csw t2, 0x00(ct0)
++		M_CSW t2, 0x00(ct0)
+ 		M_CINCOFFSETIMM ct0, ct0, 4
+ 		blt t0, t1, aa_loop
+ 	#else
+@@ -137,10 +137,10 @@ cheribss:
+ 	beq s1, s0, 2f
+ 1:
+ #ifdef CONFIG_64BIT
+-	csd	zero, 0(cs0)
++	M_CSD	zero, 0(cs0)
+ 	M_CINCOFFSETIMM cs0, cs0, 8
+ #else
+-	csw	zero, 0(cs0)
++	M_CSW	zero, 0(cs0)
+ 	M_CINCOFFSETIMM cs0, cs0, 4
+ #endif
+ 	bltu	s0, s1, 1b
+@@ -160,10 +160,17 @@ cheribss:
+ 1:
+ 
+ initrelocs:
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	/* Recover reset root cap stashed in mscratch by vector.S and clear mscratch. */
++	M_CSPECIALR cs0, M_MSCRATCH
++	M_CMOVE	ct0, cnull
++	M_CSPECIALW M_MSCRATCH, ct0
++#else
+ 	/* Save rootcap DDC and clear kernel's DDC. */
+ 	M_CSPECIALR cs0, ddc /* save in cs0 */
+ 	M_CMOVE	ct0, cnull
+ 	M_CSPECIALW ddc, ct0
++#endif
+ 
+ 	/* Initialize cap relocs and set up cap table. */
+ 
+@@ -234,9 +241,9 @@ boot_secondary_core:
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+ 	M_CLLC ct0, riscv_cpu_wake_flag
+ 	li t1, -1
+-	csw t1, 0(ct0)
++	M_CSW t1, 0(ct0)
+ 	M_CLLC ct0, riscv_cpu_boot_flag
+-	csw zero, 0(ct0)
++	M_CSW zero, 0(ct0)
+ 	#else
+ 	la t0, riscv_cpu_wake_flag
+ 	li t1, -1
+@@ -252,7 +259,7 @@ wait_secondary_wake_flag:
+ 
+ 	/* Set up stack */
+ 	M_CLLC ct0, riscv_cpu_sp /* load addr relative to pcc */
+-	clc ct0, 0(ct0) /* load contents at 0 offset, assumes stack saved here already */
++	M_CLC ct0, 0(ct0) /* load contents at 0 offset, assumes stack saved here already */
+ 	M_CMOVE csp, ct0 /* move to csp */
+ 
+ 	M_CLLC ct0, riscv_cpu_boot_flag
+diff --git a/arch/riscv/core/smp.c b/arch/riscv/core/smp.c
+index 81b2718e..c0e1c729 100644
+--- a/arch/riscv/core/smp.c
++++ b/arch/riscv/core/smp.c
+@@ -67,7 +67,11 @@ void arch_secondary_cpu_init(int hartid)
+ 	}
+ #ifdef __CHERI_PURE_CAPABILITY__
+ 	/* CHERI extends mscratch register to mscratchc */
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	csr_cap_write(mscratch, &_kernel.cpus[cpu_num]);
++#else
+ 	csr_cap_write(mscratchc, &_kernel.cpus[cpu_num]);
++#endif
+ #else
+ 	csr_write(mscratch, &_kernel.cpus[cpu_num]);
+ #endif
+diff --git a/arch/riscv/core/switch.S b/arch/riscv/core/switch.S
+index 6e0f0515..b973bc5a 100644
+--- a/arch/riscv/core/switch.S
++++ b/arch/riscv/core/switch.S
+@@ -63,7 +63,7 @@ SECTION_FUNC(TEXT, z_riscv_switch)
+ 
+ 	/* Save the old thread's callee-saved registers */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	DO_CALLEE_SAVED(csc, ca1) /* store cap reg at cap, use csc*/
++	DO_CALLEE_SAVED(M_CSC, ca1) /* store cap reg at cap */
+ 	#else
+ 	DO_CALLEE_SAVED(sr, a1)
+ 	#endif
+@@ -166,7 +166,7 @@ not_user_task:
+ 
+ 	/* Restore the new thread's callee-saved registers */
+ 	#ifdef __CHERI_PURE_CAPABILITY__
+-	DO_CALLEE_SAVED(clc, ca0)
++	DO_CALLEE_SAVED(M_CLC, ca0)
+ 	#else
+ 	DO_CALLEE_SAVED(lr, a0)
+ 	#endif
+diff --git a/arch/riscv/core/thread.c b/arch/riscv/core/thread.c
+index 2cb4b9cb..b9158f89 100644
+--- a/arch/riscv/core/thread.c
++++ b/arch/riscv/core/thread.c
+@@ -239,7 +239,11 @@ FUNC_NORETURN void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, v
+ 
+ 	csr_write(mstatus, status);
+ #ifdef __CHERI_PURE_CAPABILITY__
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	csr_cap_write(mepc, z_thread_entry);
++#else
+ 	csr_cap_write(mepcc, z_thread_entry);
++#endif
+ #else
+ 	csr_write(mepc, z_thread_entry);
+ #endif
+diff --git a/arch/riscv/include/cheri/cheri_riscv_asm_defines.h b/arch/riscv/include/cheri/cheri_riscv_asm_defines.h
+index ec9bd489..424a9bef 100644
+--- a/arch/riscv/include/cheri/cheri_riscv_asm_defines.h
++++ b/arch/riscv/include/cheri/cheri_riscv_asm_defines.h
+@@ -185,25 +185,24 @@
+ /* instructions */
+ #ifdef __CHERI_PURE_CAPABILITY__
+ #ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
+-/* 0.9.5 spec */
+-#define M_CLLC          llc /* integer and cap */
++/* 0.9.10-draft RVY spec */
++#define M_CLLC          lla /* integer and cap */
+ #define M_CSPECIALW     csrw
+ #define M_CSPECIALR     csrr
+-#define M_CGETBASE      gcBase
+-#define M_CSETADDR      scAddr
+-#define M_CSETBOUNDS    scBndsr
+-#define M_CGETTAG       gcTag
+-#define M_CGETPERM      gcPerm
+-#define M_CANDPERM      acPerm
+-#define M_CMOVE         cmv
++#define M_CGETBASE      ybaser
++#define M_CSETADDR      yaddrw
++#define M_CSETBOUNDS    ybndsrw
++#define M_CGETTAG       ytagr
++#define M_CGETPERM      ypermr
++#define M_CMOVE         ymv
+ #define M_CJR           jalr /* integer and cap */
+-#define M_CINCOFFSET    cadd
+-#define M_CINCOFFSETIMM caddi
++#define M_CINCOFFSET    yadd
++#define M_CINCOFFSETIMM yaddi
+ #define M_CTAIL         tail /* integer and cap */
+ #define M_CJAL          jal  /* integer and cap */
+ #define M_CJALR         jalr /* integer and cap */
+ #define M_CCALL         call /* integer and cap */
+-#define M_CMOVE_PCC     cmv
++#define M_CMOVE_PCC     ymv
+ 
+ #define M_CFLD fld /* integer and cap */
+ #define M_CFSD fsd /* integer and cap */
+@@ -211,30 +210,36 @@
+ #define M_CFSW fsw /* integer and cap */
+ 
+ #define M_CSW  sw  /* integer and cap */
++#define M_CSD  sd  /* integer and cap */
++#define M_CSB  sb  /* integer and cap */
+ #define M_CRET ret /* integer and cap */
+ #define M_CLW  lw  /* integer and cap */
+ #define M_CLD  ld  /* integer and cap */
+-#define M_CSC  sc  /* integer and cap */
+-#define M_CLC  lc  /* integer and cap */
++#define M_CSC  sy  /* integer and cap */
++#define M_CLC  ly  /* integer and cap */
+ #define M_CLB  lb  /* integer and cap */
+ #define M_CLBU lbu
+ 
+ #ifdef _ASMLANGUAGE
+ /* assembly only */
+ /* clang-format off */
++	/* RVY 0.9.10 ypermc clears bits set in rs2, whereas M_CANDPERM keeps bits set in rs2. */
++	.macro M_CANDPERM cd, cs1, rs2
++	not \rs2, \rs2
++	ypermc \cd, \cs1, \rs2
++	not \rs2, \rs2
++	.endm
++
+ 	.macro M_CLGC cd, sym
+-	 1 : auipc \cd, % captab_pcrel_hi(\sym)
+-	 clc \cd, % pcrel_lo(1b)(\cd)
++	lla \cd, \sym
+ 	.endm
+ /* clang-format on */
+ #else
+ /* c only */
+ #define M_CLGC(cd, sym)                                                                            \
+ 	({                                                                                         \
+-		asm volatile("1: auipc cd, %captab_pcrel_hi(sym)\n\t"                              \
+-			     "clc cd, %pcrel_lo(1b)(cd)\n\t"                                       \
+-			     : "=r"(cd)                                                            \
+-			     : "r"(sym));                                                          \
++		asm volatile("lla %0, " #sym "\n\t"                                                \
++			     : "=r"(cd));                                                          \
+ 		cd;                                                                                \
+ 	})
+ 
+@@ -292,13 +297,17 @@
+ /*--------------------------------------------------------------------------------*/
+ #ifdef __CHERI_PURE_CAPABILITY__
+ #ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
+-/* 0.9.5 spec */
+-#define M_MTCC mtvecc
+-#define M_MTDC mtdc
++/* 0.9.10-draft RVY spec: mtvec/mepc/mscratch are widened directly to YLEN */
++#define M_MTCC     mtvec
++#define M_MEPC     mepc
++#define M_MSCRATCH mscratch
++#define M_MTDC     mtdc
+ #else
+ /* camb 8.0 spec */
+-#define M_MTCC mtcc
+-#define M_MTDC mtdc
++#define M_MTCC     mtcc
++#define M_MEPC     mepcc
++#define M_MSCRATCH mscratchc
++#define M_MTDC     mtdc
+ #endif
+ #else
+ /*riscv spec */
+diff --git a/arch/riscv/include/kernel_arch_func.h b/arch/riscv/include/kernel_arch_func.h
+index 3f03f86f..c8c0624d 100644
+--- a/arch/riscv/include/kernel_arch_func.h
++++ b/arch/riscv/include/kernel_arch_func.h
+@@ -41,7 +41,11 @@ static ALWAYS_INLINE void arch_kernel_init(void)
+ #endif
+ #if defined(CONFIG_SMP) || defined(CONFIG_USERSPACE)
+ #ifdef __CHERI_PURE_CAPABILITY__
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	csr_cap_write(mscratch, &_kernel.cpus[0]);
++#else
+ 	csr_cap_write(mscratchc, &_kernel.cpus[0]);
++#endif
+ #else
+ 	csr_write(mscratch, &_kernel.cpus[0]);
+ #endif
+diff --git a/drivers/interrupt_controller/intc_plic.c b/drivers/interrupt_controller/intc_plic.c
+index c18107ec..d4b4d3ed 100644
+--- a/drivers/interrupt_controller/intc_plic.c
++++ b/drivers/interrupt_controller/intc_plic.c
+@@ -545,12 +545,12 @@ static ALWAYS_INLINE uint16_t *get_irq_hit_count_total(const struct device *dev,
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ void plic_irq_handler(const struct device *dev)
+diff --git a/drivers/serial/uart_ns16550.c b/drivers/serial/uart_ns16550.c
+index 92de2540..7b7bf746 100644
+--- a/drivers/serial/uart_ns16550.c
++++ b/drivers/serial/uart_ns16550.c
+@@ -1305,12 +1305,12 @@ static void uart_ns16550_irq_callback_set(const struct device *dev,
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ void uart_ns16550_isr(const struct device *dev)
+diff --git a/drivers/serial/uart_xlnx_uartlite.c b/drivers/serial/uart_xlnx_uartlite.c
+index 0e1410cb..34fd97ec 100644
+--- a/drivers/serial/uart_xlnx_uartlite.c
++++ b/drivers/serial/uart_xlnx_uartlite.c
+@@ -373,7 +373,7 @@ static void xlnx_uartlite_irq_callback_set(const struct device *dev,
+ }
+ 
+ #ifdef CONFIG_CHERI
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ 
+diff --git a/drivers/timer/riscv_machine_timer.c b/drivers/timer/riscv_machine_timer.c
+index ebe502fd..b8635af6 100644
+--- a/drivers/timer/riscv_machine_timer.c
++++ b/drivers/timer/riscv_machine_timer.c
+@@ -157,12 +157,12 @@ static uint64_t mtime(void)
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ void timer_isr(const void *arg)
+diff --git a/include/zephyr/arch/riscv/arch.h b/include/zephyr/arch/riscv/arch.h
+index 05baaf90..7afa1d4c 100644
+--- a/include/zephyr/arch/riscv/arch.h
++++ b/include/zephyr/arch/riscv/arch.h
+@@ -263,12 +263,12 @@ extern void z_irq_spurious(const void *unused);
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ extern void timer_isr(const void *arg);
+diff --git a/include/zephyr/arch/riscv/arch_inlines.h b/include/zephyr/arch/riscv/arch_inlines.h
+index e90a15c7..9f7c030e 100644
+--- a/include/zephyr/arch/riscv/arch_inlines.h
++++ b/include/zephyr/arch/riscv/arch_inlines.h
+@@ -24,7 +24,11 @@ static ALWAYS_INLINE _cpu_t *arch_curr_cpu(void)
+ {
+ #if defined(CONFIG_SMP) || defined(CONFIG_USERSPACE)
+ #ifdef __CHERI_PURE_CAPABILITY__
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	return (_cpu_t *)csr_cap_read(mscratch);
++#else
+ 	return (_cpu_t *)csr_cap_read(mscratchc);
++#endif
+ #else
+ 	return (_cpu_t *)csr_read(mscratch);
+ #endif
+diff --git a/include/zephyr/sw_isr_table.h b/include/zephyr/sw_isr_table.h
+index 06b1a7ce..e4a5cb15 100644
+--- a/include/zephyr/sw_isr_table.h
++++ b/include/zephyr/sw_isr_table.h
+@@ -35,12 +35,12 @@ extern "C" {
+  */
+ #ifdef CONFIG_CHERI
+ /* only check if configured for CHERI */
+-BUILD_ASSERT(CONFIG_CHERI > CONFIG_ISR_TABLE_USE_SYMBOLS,
++BUILD_ASSERT(CONFIG_CHERI == CONFIG_ISR_TABLE_USE_SYMBOLS,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is necessary for CHERI");
+ #endif
+ #ifdef CONFIG_ISR_TABLE_USE_SYMBOLS
+ /* The CONFIG_ISR_TABLE_USE_SYMBOLS option is only available for RISCV at present */
+-BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS > CONFIG_RISCV,
++BUILD_ASSERT(CONFIG_ISR_TABLE_USE_SYMBOLS == CONFIG_RISCV,
+ 	     "CONFIG_ISR_TABLE_USE_SYMBOLS is only available for RISCV");
+ #ifdef CONFIG_RISCV
+ void timer_isr(const void *arg);
+diff --git a/include/zephyr/sys/util.h b/include/zephyr/sys/util.h
+index 97120974..44372834 100644
+--- a/include/zephyr/sys/util.h
++++ b/include/zephyr/sys/util.h
+@@ -326,7 +326,8 @@ extern "C" {
+  * as the source of provenance - typecast to size_t associated with align
+  */
+ #define ROUND_UP(x, align)                                                                         \
+-	((((uintptr_t)(x) + ((size_t)(align) - 1)) / (size_t)(align)) * (size_t)(align))
++	((uintptr_t)(x) +                                                                          \
++	 (((size_t)(align) - ((size_t)(uintptr_t)(x) % (size_t)(align))) % (size_t)(align)))
+ #else
+ #define ROUND_UP(x, align)                                                                         \
+ 	((((unsigned long)(x) + ((unsigned long)(align) - 1)) / (unsigned long)(align)) *          \
+@@ -337,8 +338,8 @@ extern "C" {
+  * @brief Value of @p x rounded down to the previous multiple of @p align.
+  */
+ #ifdef __CHERI_PURE_CAPABILITY__
+-/* maintain pointer type otherwise will result in pointer that can not be dereferenced */
+-#define ROUND_DOWN(x, align) (((uintptr_t)(x) / (uintptr_t)(align)) * (uintptr_t)(align))
++/* maintain pointer provenance without leaving capability representable bounds */
++#define ROUND_DOWN(x, align) ((uintptr_t)(x) - ((size_t)(uintptr_t)(x) % (size_t)(align)))
+ #else
+ #define ROUND_DOWN(x, align)                                                                       \
+ 	(((unsigned long)(x) / (unsigned long)(align)) * (unsigned long)(align))
+diff --git a/soc/common/riscv-privileged/vector.S b/soc/common/riscv-privileged/vector.S
+index fd1b5062..6a30bf9e 100644
+--- a/soc/common/riscv-privileged/vector.S
++++ b/soc/common/riscv-privileged/vector.S
+@@ -107,6 +107,14 @@ M_CMOVE	cgp, cnull
+ 
+ /* Bound PCC */
+ #ifdef __CHERI_PURE_CAPABILITY__
++#ifdef CONFIG_RISCV_ISA_ZCHERIPURECAP_ABI
++	/* RVY 0.9.10 purecap has no DDC CSR; stash reset root PCC in mscratch
++	 * before bounding PCC so reset.S can derive data/MMIO root capabilities.
++	 */
++	auipc cs0, 0
++	M_CSETADDR cs0, cs0, zero
++	M_CSPECIALW M_MSCRATCH, cs0
++#endif
+ boundpcc:
+ 	/* Create a reduced PCC. */
+ 	/* this needs doing before set trap vector because cllc uses the bounds of pcc */

@@ -1,0 +1,26 @@
+[package]
+name = "cap-lang-asm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-lang-asm"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-lang-asm"
+path = "../../tests/cap-lang-asm/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-as = { path = "../cap-as" }
+cap-common = { path = "../cap-common" }
+cap-common-elf = { path = "../cap-common-elf" }
+cap-common-riscv = { path = "../cap-common-riscv" }

@@ -1,0 +1,7 @@
+(table rv_zicfiss {:bases [rv32 rv64], :modules zicfiss, :status ratified, :source [riscv-opcodes "a97ddb2"]})
+(insn ssamoswap.w [rd rs1 rs2 aq rl] #x4800202f #xf800707f)
+(alias sspopchk.x1 [] #xcdc0c073 #xffffffff {:of rv_zimop::mop.r.N})
+(alias sspopchk.x5 [] #xcdc2c073 #xffffffff {:of rv_zimop::mop.r.N})
+(alias ssrdp [rd_n0] #xcdc04073 #xfffff07f {:of rv_zimop::mop.r.N})
+(alias sspush.x1 [] #xce104073 #xffffffff {:of rv_zimop::mop.rr.N})
+(alias sspush.x5 [] #xce504073 #xffffffff {:of rv_zimop::mop.rr.N})

@@ -1,0 +1,20 @@
+;; Copyright 3bian Limited and Contributors.
+;; SPDX-License-Identifier: MIT
+
+(case flag "cap-query unknown-flag" reject "--cap-no-such-flag")
+(case flag "cap-query --source" accept "--source" value "FILE")
+(case flag "cap-query --fix" accept "--fix" value "FILE")
+(case flag "cap-query --facts" accept "--facts" value "FILE")
+(case flag "cap-query --dry-run" accept "--dry-run")
+(case flag "cap-query -h" accept "-h")
+(case flag "cap-query --help" accept "--help")
+(case flag "cap-query -V" accept "-V")
+(case flag "cap-query --version" accept "--version")
+(case flag "cap-query --help-lisp" accept "--help-lisp")
+(case flag "cap-query --window-pages" accept "--window-pages" value "N")
+(case flag "cap-query --spill" accept "--spill" value "FILE")
+(case flag "cap-query --temp-dir" accept "--temp-dir" value "DIR")
+(case flag "cap-query --message-format" accept "--message-format" value "human|lisp")
+(case flag "cap-query --color" accept "--color" value "auto|always|never")
+(case flag "cap-query -q" accept "-q")
+(case flag "cap-query -v" accept "-v")
