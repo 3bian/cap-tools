@@ -32,7 +32,11 @@ pub fn bytes_to_elements(n: Length, size: u64) -> Length {
     }
     if n.is_constant() && size > 1 {
         let s = size as i64;
-        return Length::constant((n.constant + s - 1) / s);
+        if s > 0
+            && let Some(sum) = n.constant.checked_add(s - 1)
+        {
+            return Length::constant(sum / s);
+        }
     }
     Length::unknown(Reason::MissingBound)
 }
@@ -496,13 +500,19 @@ impl Function {
             }
             return;
         }
-        if left.base != NONE && left.minus == NONE {
-            state.known.below(left.base, right.plus(-left.constant));
+        if left.base != NONE
+            && left.minus == NONE
+            && let Some(neg) = left.constant.checked_neg()
+        {
+            state.known.below(left.base, right.plus(neg));
         }
-        if left.is_constant() && right.base != NONE && right.minus == NONE {
-            state
-                .known
-                .at_least(right.base, left.constant - right.constant + 1);
+        if left.is_constant()
+            && right.base != NONE
+            && right.minus == NONE
+            && let Some(diff) = left.constant.checked_sub(right.constant)
+            && let Some(least) = diff.checked_add(1)
+        {
+            state.known.at_least(right.base, least);
         }
         state.known.sort();
     }
@@ -1214,11 +1224,13 @@ impl Function {
             out.put(b" ");
             out.number(l.constant);
             out.put(b")");
-        } else if l.constant < 0 {
+        } else if l.constant < 0
+            && let Some(neg) = l.constant.checked_neg()
+        {
             out.put(b"(sub.wrap ");
             out.put(inner.get());
             out.put(b" ");
-            out.number(-l.constant);
+            out.number(neg);
             out.put(b")");
         } else {
             out.put(inner.get());
@@ -1682,7 +1694,7 @@ fn boolean(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<Option<b
 
 fn constant_or_one(index: &Length) -> i64 {
     if index.is_constant() && index.constant >= 0 {
-        index.constant + 1
+        index.constant.saturating_add(1)
     } else {
         1
     }
