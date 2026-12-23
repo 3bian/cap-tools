@@ -5,7 +5,11 @@ use crate::devices::DeviceModel;
 use crate::devices::MappedDevice;
 use crate::error::Error;
 use crate::error::Phrase;
+use crate::error::codes;
 use crate::machine::memory::Memory;
+use crate::machine::processor::AccessKind;
+use crate::machine::protection::GUARDS;
+use crate::machine::protection::GuardRegion;
 use crate::machine::trap::InterruptCause;
 use crate::protocol::message::Messages;
 use crate::protocol::sizes;
@@ -30,6 +34,8 @@ pub struct Bus {
     devices: [MappedDevice; DEVICES],
     device_count: usize,
     pub end_code: Option<u64>,
+    guards: [GuardRegion; GUARDS],
+    guard_count: usize,
     pub live: bool,
     pub memory: Memory,
     pub next_event: Option<u64>,
@@ -49,6 +55,8 @@ impl Bus {
         devices: [MappedDevice::EMPTY; DEVICES],
         device_count: 0,
         end_code: None,
+        guards: [GuardRegion::BLANK; GUARDS],
+        guard_count: 0,
         live: false,
         memory: Memory::BLANK,
         next_event: None,
@@ -66,6 +74,7 @@ impl Bus {
         self.cycle = 0;
         self.deadline = None;
         self.end_code = None;
+        self.guard_count = 0;
         self.live = false;
         self.memory = memory;
         self.next_event = None;
@@ -98,6 +107,42 @@ impl Bus {
 
     pub fn device_mut(&mut self, index: usize) -> &mut MappedDevice {
         &mut self.devices[index]
+    }
+
+    pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
+        if self.guard_count >= GUARDS {
+            let mut help = Phrase::of(&[b"a machine holds at most "]);
+            help.decimal(GUARDS as u64);
+            help.add(b" guard regions");
+            return Err(Error::refused(b"too many `--guard` regions")
+                .with_code(codes::FLAG_VALUE)
+                .with_help(help.bytes()));
+        }
+        self.guards[self.guard_count] = guard;
+        self.guard_count += 1;
+        Ok(())
+    }
+
+    pub fn guard_count(&self) -> usize {
+        self.guard_count
+    }
+
+    pub fn guard(&self, index: usize) -> GuardRegion {
+        self.guards[index]
+    }
+
+    pub fn allows_guard(&self, address: u64, length: u64, access: AccessKind) -> bool {
+        if self.guard_count == 0 {
+            return true;
+        }
+        let mut index = 0;
+        while index < self.guard_count {
+            if !self.guards[index].allows(address, length, access) {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     fn refuse(kind: &[u8], base: u64, what: &[u8]) -> Phrase {

@@ -12,7 +12,7 @@ It can be four machines:
 - **RV64**: a 64-bit RISC-V processor.
 - **RV64Y**: RV64 with CHERI's Y extension, which adds 128-bit capabilities.
 
-Everything runs inside the one program: devices, debuggers, tracing and recording. cap-riscv is written in Rust and needs nothing outside this repository. It will join ess, the Cap toolchain, where Cap builds firmware and cap-riscv runs it.
+Everything runs inside the one program: devices, debuggers, tracing and recording. cap-riscv is written in Rust and needs nothing outside this repository. It is part of Compilation Analysis and Proof (CAP), where CAP builds firmware and cap-riscv runs it.
 
 ## Quick Start
 

@@ -32,6 +32,8 @@ use crate::machine::MachineOptions;
 use crate::machine::Timing;
 use crate::machine::addresses as address;
 use crate::machine::core_timing::CoreTiming;
+use crate::machine::protection::GUARDS;
+use crate::machine::protection::GuardRegion;
 use crate::machine::trap::DebugCause;
 use crate::machines;
 use crate::machines::MachineChoice;
@@ -83,6 +85,12 @@ pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
         b"ADDRESS",
         b"Serve GDB's remote protocol on [HOST:]PORT",
     ),
+    OptionDefinition::value(
+        b"guard",
+        b"SPEC",
+        b"Guard region: ADDR,SIZE[,perm=none|r|rx]",
+    )
+    .repeated(),
     OptionDefinition::value(b"harts", b"N", b"Number of harts, 1 to 64").with_default(b"1"),
     OptionDefinition::value(b"initrd", b"FILE", b"Initial ramdisk image"),
     OptionDefinition::value(b"memory", b"SIZE", b"RAM size").with_default(b"128MiB"),
@@ -360,11 +368,28 @@ impl MachineStage {
             text.add(b"` is not supported");
             return Err(Error::refused(text.bytes()).with_help(b"use 128, 256 or 512"));
         }
+        let guard_total = command_line.value_count(b"guard");
+        if guard_total > GUARDS {
+            let mut help = Phrase::of(&[b"a machine holds at most "]);
+            help.decimal(GUARDS as u64);
+            help.add(b" guard regions");
+            return Err(Error::refused(b"too many `--guard` regions")
+                .with_code(codes::FLAG_VALUE)
+                .with_help(help.bytes()));
+        }
+        let mut guards = [GuardRegion::BLANK; GUARDS];
+        let mut guard_index = 0;
+        while guard_index < guard_total {
+            guards[guard_index] = GuardRegion::parse(command_line.value_at(b"guard", guard_index))?;
+            guard_index += 1;
+        }
         Ok(MachineOptions {
             capabilities: choice.capabilities(),
             clock: required_value(command_line, b"clock")?,
             core,
             cycles: command_line.integer(b"cycles")?,
+            guards,
+            guard_count: guard_total,
             harts: harts as usize,
             illegal_instruction_value: choice.illegal_instruction_value(),
             isa,

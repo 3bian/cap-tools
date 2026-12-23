@@ -49,6 +49,8 @@ use crate::machine::hart::RetireRecord;
 use crate::machine::processor::AccessKind;
 use crate::machine::processor::Processor;
 use crate::machine::processor::RESERVATION_SHIFT;
+use crate::machine::protection::GUARDS;
+use crate::machine::protection::GuardRegion;
 use crate::machine::trap::CapabilityException;
 use crate::machine::trap::DebugCause;
 use crate::machine::trap::ExceptionCause;
@@ -145,6 +147,11 @@ impl Machine {
             options.uart_register_spacing,
         )?;
         self.bus.watching_stores = options.harts > 1;
+        let mut guard_index = 0;
+        while guard_index < options.guard_count {
+            self.bus.add_guard(options.guards[guard_index])?;
+            guard_index += 1;
+        }
         self.decoder.init(&options.isa, b".")?;
         self.breakpoint_hit = false;
         self.breakpoint_count = 0;
@@ -184,6 +191,10 @@ impl Machine {
     pub fn release(&mut self) {
         self.bus.release();
         self.decoder.clear();
+    }
+
+    pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
+        self.bus.add_guard(guard)
     }
 
     pub fn add_breakpoint(&mut self, address: u64) -> bool {
@@ -1120,6 +1131,7 @@ impl Machine {
     fn fetch_allowed(&self, physical: u64) -> bool {
         let hart = &self.harts[self.current];
         self.bus.memory.contains(physical, 2)
+            && self.bus.allows_guard(physical, 2, AccessKind::Execute)
             && hart.csrs.physical_memory_protection.allows(
                 physical,
                 2,
@@ -1492,6 +1504,8 @@ pub struct MachineOptions {
     pub clock: u64,
     pub core: CoreTiming,
     pub cycles: Option<u64>,
+    pub guards: [GuardRegion; GUARDS],
+    pub guard_count: usize,
     pub harts: usize,
     pub illegal_instruction_value: bool,
     pub isa: Isa,
@@ -1514,6 +1528,8 @@ impl MachineOptions {
         clock: 1,
         core: CoreTiming::Plain,
         cycles: None,
+        guards: [GuardRegion::BLANK; GUARDS],
+        guard_count: 0,
         harts: 1,
         illegal_instruction_value: false,
         isa: Isa::BLANK,

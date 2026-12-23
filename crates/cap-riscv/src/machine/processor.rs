@@ -81,7 +81,9 @@ impl<'machine> Processor<'machine> {
         let physical = self.translate(address, AccessKind::Store)?;
         let privilege = self.data_privilege();
         let protection = &self.hart.csrs.physical_memory_protection;
-        if !protection.allows(physical, length, AccessKind::Load, privilege)
+        if !self.bus.allows_guard(physical, length, AccessKind::Load)
+            || !self.bus.allows_guard(physical, length, AccessKind::Store)
+            || !protection.allows(physical, length, AccessKind::Load, privilege)
             || !protection.allows(physical, length, AccessKind::Store, privilege)
         {
             return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
@@ -389,7 +391,13 @@ impl<'machine> Processor<'machine> {
         if load && store {
             let privilege = self.data_privilege();
             let protection = &self.hart.csrs.physical_memory_protection;
-            if !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Load, privilege)
+            if !self
+                .bus
+                .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Load)
+                || !self
+                    .bus
+                    .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Store)
+                || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Load, privilege)
                 || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Store, privilege)
             {
                 return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
@@ -823,12 +831,14 @@ impl<'machine> Processor<'machine> {
         access: AccessKind,
         address: u64,
     ) -> Result<(), Trap> {
-        if self.hart.csrs.physical_memory_protection.allows(
-            physical,
-            length,
-            access,
-            self.data_privilege(),
-        ) {
+        if self.bus.allows_guard(physical, length, access)
+            && self.hart.csrs.physical_memory_protection.allows(
+                physical,
+                length,
+                access,
+                self.data_privilege(),
+            )
+        {
             Ok(())
         } else {
             Err(Trap::exception(access.access_fault(), address))
@@ -922,7 +932,8 @@ impl<'machine> Processor<'machine> {
         if Processor::crosses_page(address, length) {
             let mut index = 0;
             while index < length {
-                self.translate(address + index, AccessKind::Store)?;
+                let physical = self.translate(address + index, AccessKind::Store)?;
+                self.check_protection(physical, 1, AccessKind::Store, address + index)?;
                 index += 1;
             }
             index = 0;

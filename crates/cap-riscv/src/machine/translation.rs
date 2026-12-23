@@ -140,12 +140,14 @@ fn walk(
     loop {
         let index = (virtual_address >> (12 + index_bits * level)) & index_mask;
         let entry_address = table + index * entry_size;
-        if !csrs.physical_memory_protection.allows(
-            entry_address,
-            entry_size,
-            AccessKind::Load,
-            Privilege::Supervisor,
-        ) {
+        if !bus.allows_guard(entry_address, entry_size, AccessKind::Load)
+            || !csrs.physical_memory_protection.allows(
+                entry_address,
+                entry_size,
+                AccessKind::Load,
+                Privilege::Supervisor,
+            )
+        {
             return Err(Trap::exception(access.access_fault(), virtual_address));
         }
         let entry = match bus.read(entry_address, entry_size) {
@@ -244,12 +246,14 @@ fn walk(
             && entry & PTE_YD == 0;
         if need_a || need_d || need_yd {
             if csrs.menvcfg & ENVIRONMENT_ADUE != 0 {
-                if !csrs.physical_memory_protection.allows(
-                    entry_address,
-                    entry_size,
-                    AccessKind::Store,
-                    Privilege::Supervisor,
-                ) {
+                if !bus.allows_guard(entry_address, entry_size, AccessKind::Store)
+                    || !csrs.physical_memory_protection.allows(
+                        entry_address,
+                        entry_size,
+                        AccessKind::Store,
+                        Privilege::Supervisor,
+                    )
+                {
                     return Err(Trap::exception(access.access_fault(), virtual_address));
                 }
                 let mut updated = entry | ACCESSED;
