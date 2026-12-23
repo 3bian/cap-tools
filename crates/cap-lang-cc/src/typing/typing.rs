@@ -761,6 +761,8 @@ impl Typing {
                     | b"gnu/nodebug"
                     | b"clang/nodebug"
                     | b"aligned"
+                    | b"gnu/aligned"
+                    | b"clang/aligned"
                     | b"transparent_union"
                     | b"warn_unused_result"
                     | b"nonnull"
@@ -1030,6 +1032,11 @@ impl Typing {
         if node.kind == cap_common::lisp::kind::Kind::Symbol {
             if let Some(s) = symbol(system, nodes, index)? {
                 let sb = s.get();
+                if !self.cpp && sb.len() > 7 && &sb[..7] == b"struct." {
+                    let _ = self.types.tagged(Kind::Record, &s);
+                } else if !self.cpp && sb.len() > 6 && &sb[..6] == b"union." {
+                    let _ = self.types.tagged(Kind::Union, &s);
+                }
                 if self.cpp && sb.starts_with(b"cxx/") {
                     self.reach_use(sb);
                 } else if let Some(e) = self.decls.find(system, &s)?
@@ -1764,7 +1771,6 @@ impl Typing {
             let e = self.types.get(t);
             if (e.kind == Kind::Record || e.kind == Kind::Union)
                 && (!e.complete || e.forward)
-                && (e.plain || e.forward)
                 && !e.volatile
                 && !e.atomic
                 && !self.types.declared_before(t)
@@ -2471,7 +2477,12 @@ impl Typing {
         if part == NO_NODE {
             let mut ty = fixed.unwrap_or(U32);
             if self.cpp {
-                ty = self.enum_type(&name, ty)?;
+                let r = if self.types.get(self.types.plain(ty)).kind == Kind::Bool {
+                    U8
+                } else {
+                    ty
+                };
+                ty = self.enum_type(&name, r)?;
             }
             return self.decls.add(
                 system,
@@ -2609,6 +2620,11 @@ impl Typing {
                     U64
                 }
             }
+        };
+        let repr = if named_cpp_enum && self.types.get(self.types.plain(repr)).kind == Kind::Bool {
+            U8
+        } else {
+            repr
         };
         let ty = if named_cpp_enum {
             let ty = self.enum_type(&name, repr)?;
@@ -2843,7 +2859,7 @@ impl Typing {
                         }
                     }
                 }
-                b"aligned" => {
+                b"aligned" | b"gnu/aligned" | b"clang/aligned" => {
                     let a = self.alignment(system, nodes, v)?;
                     if !self.has_key(out, b"align") {
                         out.put(b", :align ");
@@ -3589,6 +3605,33 @@ impl Typing {
         Ok(())
     }
 
+    fn pure_initializer(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        init: u32,
+    ) -> Result<bool, Fault> {
+        if init == NO_NODE {
+            return Ok(true);
+        }
+        if is_vector(system, nodes, init)? {
+            let mut c = first(system, nodes, init)?;
+            while c != NO_NODE {
+                let v = if is_head(system, nodes, c, b"designate")? {
+                    child(system, nodes, c, 2)?
+                } else {
+                    c
+                };
+                if !self.pure_initializer(system, nodes, v)? {
+                    return Ok(false);
+                }
+                c = next(system, nodes, c)?;
+            }
+            return Ok(true);
+        }
+        self.pure(system, nodes, init)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn global_text(
         &mut self,
@@ -3600,6 +3643,59 @@ impl Typing {
         ty: u32,
         init: u32,
     ) -> Result<(), Fault> {
+        if self.cpp
+            && init != NO_NODE
+            && !self.in_constexpr_global
+            && !self.pure_initializer(system, nodes, init)?
+        {
+            self.w(system, b"(def ")?;
+            self.write_meta(system, attrs)?;
+            self.w(system, name.get())?;
+            self.w(system, b" ")?;
+            self.spell(system, ty)?;
+            self.w(system, b" ")?;
+            self.zero(system, ty)?;
+            self.w(system, b")\n")?;
+            let mut sname = [0u8; 256];
+            let nb = name.get();
+            let mut sn = 0usize;
+            while sn < nb.len() && sn < sname.len() {
+                let ch = nb[sn];
+                sname[sn] = if ch.is_ascii_alphanumeric() || ch == b'_' {
+                    ch
+                } else {
+                    b'_'
+                };
+                sn += 1;
+            }
+            let saved_local = self.local_count;
+            let saved_counter = self.counter;
+            let saved_hoisted = self.hoisted_count;
+            let saved_hoisted_next = self.hoisted_next;
+            self.local_count = 0;
+            self.counter = 0;
+            self.hoisted_count = 0;
+            self.hoisted_next = 0;
+            self.w(system, b"(defn __cxx_dyn_init_")?;
+            self.w(system, &sname[..sn])?;
+            self.w(system, b" {:private true} [] unit\n(set! ")?;
+            self.w(system, name.get())?;
+            self.w(system, b" ")?;
+            let r = self.initializer(system, nodes, init, ty, false);
+            self.local_count = saved_local;
+            self.counter = saved_counter;
+            self.hoisted_count = saved_hoisted;
+            self.hoisted_next = saved_hoisted_next;
+            r?;
+            self.w(
+                system,
+                b"))\n(def ^{:private true, :used true, :section \".init_array\"} __cap_dyn_init_array_",
+            )?;
+            self.w(system, &sname[..sn])?;
+            self.w(system, b" (fn [] unit) __cxx_dyn_init_")?;
+            self.w(system, &sname[..sn])?;
+            return self.w(system, b")\n");
+        }
         self.w(system, b"(def ")?;
         if constant {
             self.w(system, b"^:const ")?;
@@ -3655,7 +3751,8 @@ impl Typing {
         init: u32,
         ty: u32,
     ) -> Result<(), Fault> {
-        self.initializer(system, nodes, init, ty, true)
+        let plain = self.types.unqualified(ty)?;
+        self.initializer(system, nodes, init, plain, true)
     }
 
     pub fn sized(
@@ -4870,7 +4967,7 @@ impl Typing {
         Ok(self.checked(t, r))
     }
 
-    fn cpp_numeric_limits_constant(&self, name: &[u8]) -> Option<i128> {
+    pub(super) fn cpp_numeric_limits_constant(&self, name: &[u8]) -> Option<i128> {
         let rest = if name.starts_with(b"cxx/_ZNSt3__114numeric_limitsI") {
             &name[b"cxx/_ZNSt3__114numeric_limitsI".len()..]
         } else if name.starts_with(b"cxx/_ZNSt14numeric_limitsI") {

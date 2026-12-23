@@ -513,8 +513,19 @@ impl Typing {
                 Err(self.uncovered(&[b"`[]` on a value that is not a pointer or array"]))
             }
             b"addr-of" => {
+                if let Some((_, _, fty)) = self.member_ptr_target(system, nodes, a)? {
+                    return self.types.member_ptr(fty);
+                }
                 let x = self.type_of(system, nodes, a)?;
                 self.types.pointer(x)
+            }
+            b"member-access" => {
+                let mp = self.type_of(system, nodes, b)?;
+                let fty = self.types.get(mp).inner;
+                if fty != 0 {
+                    return Ok(fty);
+                }
+                Err(self.uncovered(&[b"pointer-to-member access"]))
             }
             b"field" => {
                 let x = self.type_of(system, nodes, a)?;
@@ -1145,6 +1156,31 @@ impl Typing {
                         return Ok(());
                     }
                 }
+                if is_head(system, nodes, index, b"if")? {
+                    let cond = child(system, nodes, index, 1)?;
+                    let then = next(system, nodes, cond)?;
+                    let els = next(system, nodes, then)?;
+                    if els != NO_NODE
+                        && self.cpp_is_place(system, nodes, then)?
+                        && self.cpp_is_place(system, nodes, els)?
+                    {
+                        self.w(system, b"(if ")?;
+                        self.condition(system, nodes, cond)?;
+                        self.w(system, b" (")?;
+                        self.w(system, bw)?;
+                        self.w(system, b" ")?;
+                        self.place(system, nodes, then)?;
+                        self.w(system, b") (")?;
+                        self.w(system, bw)?;
+                        self.w(system, b" ")?;
+                        self.place(system, nodes, els)?;
+                        self.w(system, b"))")?;
+                        if need_cast {
+                            self.w(system, b")")?;
+                        }
+                        return Ok(());
+                    }
+                }
                 if self.cpp_is_place(system, nodes, index)? {
                     self.w(system, b"(")?;
                     self.w(system, bw)?;
@@ -1239,10 +1275,109 @@ impl Typing {
                 if self.cpp && self.emit_variant_conversion(system, nodes, index, from, to)? {
                     return Ok(());
                 }
+                if self.cpp && self.emit_optional_conversion(system, nodes, index, from, to)? {
+                    return Ok(());
+                }
             }
             return Err(self.uncovered(&[b"a conversion between record, union or array types"]));
         }
         self.emit(system, nodes, index)
+    }
+
+    fn emit_optional_conversion(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        from: u32,
+        to: u32,
+    ) -> Result<bool, Fault> {
+        let base_name = match Name::from(b"__base") {
+            Some(n) => n,
+            None => return Ok(false),
+        };
+        let engaged_name = match Name::from(b"__engaged_") {
+            Some(n) => n,
+            None => return Ok(false),
+        };
+        let val_name = match Name::from(b"__val_") {
+            Some(n) => n,
+            None => return Ok(false),
+        };
+        let mut chain = [0u32; 16];
+        let mut depth = 0usize;
+        let mut cur = to;
+        let mut union_fld_name = Name::new();
+        let mut union_ty = 0u32;
+        let mut val_ty = 0u32;
+        let mut engaged_ty = 0u32;
+        while depth < 16 {
+            chain[depth] = cur;
+            depth += 1;
+            if let Some(ef) = self.decls.field(system, cur, &engaged_name)?
+                && let Some(uf) = self.decls.nth_field(system, cur, 0)?
+                && self.types.get(uf.ty).kind == Kind::Union
+                && let Some(vf) = self.decls.field(system, uf.ty, &val_name)?
+            {
+                let want_from = self.types.unqualified(from)?;
+                let want_val = self.types.unqualified(vf.ty)?;
+                if want_from == want_val || self.rank(from, vf.ty).is_some() {
+                    union_fld_name = uf.name;
+                    union_ty = uf.ty;
+                    val_ty = vf.ty;
+                    engaged_ty = ef.ty;
+                    break;
+                }
+                return Ok(false);
+            }
+            match self.decls.field(system, cur, &base_name)? {
+                Some(bf) => cur = bf.ty,
+                None => return Ok(false),
+            }
+        }
+        if union_ty == 0 {
+            return Ok(false);
+        }
+        let mut d = 0usize;
+        while d + 1 < depth {
+            self.w(system, b"(make ")?;
+            self.spell(system, chain[d])?;
+            self.w(system, b" {:")?;
+            self.w(system, base_name.get())?;
+            self.w(system, b" ")?;
+            d += 1;
+        }
+        self.w(system, b"(make ")?;
+        self.spell(system, chain[depth - 1])?;
+        self.w(system, b" {:")?;
+        self.w(system, union_fld_name.get())?;
+        self.w(system, b" (make ")?;
+        self.spell(system, union_ty)?;
+        self.w(system, b" {:")?;
+        self.w(system, val_name.get())?;
+        self.w(system, b" ")?;
+        self.value(system, nodes, index, val_ty)?;
+        self.w(system, b"}), :")?;
+        self.w(system, engaged_name.get())?;
+        self.w(system, b" ")?;
+        self.literal(system, engaged_ty, 1)?;
+        self.w(system, b"})")?;
+        let mut cd = depth - 1;
+        while cd > 0 {
+            cd -= 1;
+            let mut fi = 0u32;
+            while let Some(fld) = self.decls.nth_field(system, chain[cd], fi)? {
+                if fld.name.get() != base_name.get() {
+                    self.w(system, b", :")?;
+                    self.w(system, fld.name.get())?;
+                    self.w(system, b" ")?;
+                    self.zero(system, fld.ty)?;
+                }
+                fi += 1;
+            }
+            self.w(system, b"})")?;
+        }
+        Ok(true)
     }
 
     fn emit_variant_conversion(
@@ -1756,7 +1891,7 @@ impl Typing {
                 self.place(system, nodes, a)?;
                 self.w(system, b")")
             }
-            b"deref" | b"index" => self.place(system, nodes, index),
+            b"deref" | b"index" | b"member-access" => self.place(system, nodes, index),
             b"field" => {
                 if !self.cpp_is_place(system, nodes, a)? {
                     let x = self.type_of(system, nodes, a)?;
@@ -1795,6 +1930,15 @@ impl Typing {
                 self.place(system, nodes, index)
             }
             b"addr-of" => {
+                if let Some((rec_ty, fld_name, _)) = self.member_ptr_target(system, nodes, a)? {
+                    self.w(system, b"(cast ")?;
+                    self.spell(system, t)?;
+                    self.w(system, b" (offsetof ")?;
+                    self.spell(system, rec_ty)?;
+                    self.w(system, b" ")?;
+                    self.w(system, fld_name.get())?;
+                    return self.w(system, b"))");
+                }
                 if is_head(system, nodes, a, b"deref")? && !self.cpp_owned(system, nodes, a)? {
                     let p = child(system, nodes, a, 1)?;
                     return self.emit(system, nodes, p);
@@ -1803,9 +1947,7 @@ impl Typing {
                 if self.types.get(x).kind == Kind::Function {
                     return self.emit(system, nodes, a);
                 }
-                self.w(system, b"(addr-of ")?;
-                self.place(system, nodes, a)?;
-                self.w(system, b")")
+                self.emit_addr_of(system, nodes, a)
             }
             b"call" => self.call(system, nodes, index),
             b"set!" | b"set-op!" | b"pre-inc" | b"pre-dec" | b"post-inc" | b"post-dec" => {
@@ -2182,6 +2324,64 @@ impl Typing {
         self.w(system, b"))")
     }
 
+    fn member_ptr_target(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        a: u32,
+    ) -> Result<Option<(u32, Name, u32)>, Fault> {
+        if !self.cpp {
+            return Ok(None);
+        }
+        let s = match symbol(system, nodes, a)? {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        if self.local(&s).is_some() || self.decls.find(system, &s)?.is_some() {
+            return Ok(None);
+        }
+        let bytes = s.get();
+        let mut dot = bytes.len();
+        while dot > 0 {
+            dot -= 1;
+            if bytes[dot] == b'.' {
+                break;
+            }
+        }
+        if dot == 0 || bytes[dot] != b'.' || dot + 1 >= bytes.len() {
+            return Ok(None);
+        }
+        let cls_name = match Name::from(&bytes[..dot]) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let fld_name = match Name::from(&bytes[dot + 1..]) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let mut rec_ty = self.types.named_record(cls_name.get());
+        if rec_ty.is_none() {
+            rec_ty = self.types.find_tagged(Kind::Record, &cls_name);
+        }
+        if rec_ty.is_none()
+            && let Some(e) = self.decls.find(system, &cls_name)?
+            && e.meaning == Meaning::Typedef
+        {
+            let k = self.types.get(e.ty).kind;
+            if k == Kind::Record || k == Kind::Union {
+                rec_ty = Some(e.ty);
+            }
+        }
+        let rec_ty = match rec_ty {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        if let Some(fld) = self.decls.field(system, rec_ty, &fld_name)? {
+            return Ok(Some((rec_ty, fld_name, fld.ty)));
+        }
+        Ok(None)
+    }
+
     pub fn place(
         &mut self,
         system: &mut System,
@@ -2207,6 +2407,10 @@ impl Typing {
                 Some(e) if e.meaning == Meaning::Global || e.meaning == Meaning::ConstGlobal => {
                     self.w(system, e.cap.get())
                 }
+                Some(e) if e.meaning == Meaning::Function => {
+                    let cn = self.callee_name(system, &s)?;
+                    self.w(system, cn.get())
+                }
                 Some(e) if e.meaning == Meaning::Constant && self.types.is_enumeration(e.ty) => {
                     self.w(system, e.cap.get())
                 }
@@ -2227,6 +2431,28 @@ impl Typing {
         let b = next(system, nodes, a)?;
         match h.get() {
             b"meta" => self.place(system, nodes, b),
+            b"member-access" => {
+                let mp = self.type_of(system, nodes, b)?;
+                let fty = self.types.get(mp).inner;
+                if fty == 0 {
+                    return Err(self.uncovered(&[b"pointer-to-member access"]));
+                }
+                let fptr = self.types.pointer(fty)?;
+                self.w(system, b"(deref (cast ")?;
+                self.spell(system, fptr)?;
+                self.w(system, b" (addr-of (index (cast (ptr u8) ")?;
+                if is_head(system, nodes, a, b"deref")? {
+                    let p = child(system, nodes, a, 1)?;
+                    self.emit(system, nodes, p)?;
+                } else {
+                    self.w(system, b"(addr-of ")?;
+                    self.place(system, nodes, a)?;
+                    self.w(system, b")")?;
+                }
+                self.w(system, b") ")?;
+                self.value(system, nodes, b, ISIZE)?;
+                self.w(system, b"))))")
+            }
             b"generic" => {
                 let s = self.select(system, nodes, index)?;
                 self.place(system, nodes, s)
@@ -2791,6 +3017,12 @@ impl Typing {
                         }
                         arg = next(system, nodes, arg)?;
                     }
+                    return Ok(true);
+                }
+                if self.cpp
+                    && let Some(callee) = symbol(system, nodes, f)?
+                    && self.cpp_numeric_limits_constant(callee.get()).is_some()
+                {
                     return Ok(true);
                 }
             }
@@ -4419,9 +4651,7 @@ impl Typing {
                 if self.types.get(vt).kind != Kind::Pointer
                     && self.types.unqualified(vt)? == self.types.unqualified(inner)?
                 {
-                    self.w(system, b"(addr-of ")?;
-                    self.place(system, nodes, v)?;
-                    self.w(system, b")")?;
+                    self.emit_addr_of(system, nodes, v)?;
                     ref_init = true;
                 }
             }
@@ -4433,6 +4663,38 @@ impl Typing {
             *cursor = next(system, nodes, c)?;
         }
         self.w(system, b"})")
+    }
+
+    fn emit_addr_of(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<(), Fault> {
+        if is_head(system, nodes, index, b"if")? {
+            let cond = child(system, nodes, index, 1)?;
+            let then = next(system, nodes, cond)?;
+            let els = next(system, nodes, then)?;
+            if els != NO_NODE {
+                if let Some(cv) = self.constant_value(system, nodes, cond)? {
+                    return self.emit_addr_of(system, nodes, if cv != 0 { then } else { els });
+                }
+                self.w(system, b"(if ")?;
+                self.condition(system, nodes, cond)?;
+                self.w(system, b" ")?;
+                self.emit_addr_of(system, nodes, then)?;
+                self.w(system, b" ")?;
+                self.emit_addr_of(system, nodes, els)?;
+                return self.w(system, b")");
+            }
+        }
+        if is_head(system, nodes, index, b"deref")? && !self.cpp_owned(system, nodes, index)? {
+            let p = child(system, nodes, index, 1)?;
+            return self.emit(system, nodes, p);
+        }
+        self.w(system, b"(addr-of ")?;
+        self.place(system, nodes, index)?;
+        self.w(system, b")")
     }
 
     fn find_field_step(

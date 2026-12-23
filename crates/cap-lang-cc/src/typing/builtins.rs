@@ -31,7 +31,7 @@ pub fn capability(name: &[u8]) -> Option<Capability> {
     }
     let mut r = close + 2;
     let result_start = r;
-    while r < op.len() && op[r] != b' ' {
+    while r < op.len() && op[r] != b' ' && op[r] != b'\t' && op[r] != b'\n' && op[r] != b'\r' {
         r += 1;
     }
     Some(Capability {
@@ -73,24 +73,75 @@ pub fn builtin_for(op: &[u8], count: usize) -> Option<&'static [u8]> {
         return None;
     }
     let mut at = 0;
-    while at < BUILTINS.len() {
-        let mut end = at;
-        while end < BUILTINS.len() && BUILTINS[end] != b'\n' {
-            end += 1;
-        }
-        let line: &'static [u8] = &BUILTINS[at..end];
-        at = end + 1;
-        if !line.starts_with(b"(builtin ")
-            || find(line, b":kind :capability").is_none()
-            || find(line, &template[..length]).is_none()
+    while let Some((form, next_at)) = next_form(BUILTINS, at) {
+        at = next_at;
+        if !form.starts_with(b"(builtin ")
+            || find(form, b":kind :capability").is_none()
+            || find(form, &template[..length]).is_none()
         {
             continue;
         }
         let mut n = 9;
-        while n < line.len() && line[n] != b' ' {
+        while n < form.len()
+            && form[n] != b' '
+            && form[n] != b'\t'
+            && form[n] != b'\n'
+            && form[n] != b'\r'
+        {
             n += 1;
         }
-        return Some(&line[9..n]);
+        return Some(&form[9..n]);
+    }
+    None
+}
+
+fn next_form(table: &'static [u8], mut at: usize) -> Option<(&'static [u8], usize)> {
+    while at < table.len() {
+        while at < table.len()
+            && (table[at] == b' ' || table[at] == b'\t' || table[at] == b'\n' || table[at] == b'\r')
+        {
+            at += 1;
+        }
+        if at >= table.len() {
+            return None;
+        }
+        if table[at] == b';' {
+            while at < table.len() && table[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        if table[at] != b'(' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut depth = 0u32;
+        let mut in_str = false;
+        while at < table.len() {
+            let b = table[at];
+            if in_str {
+                if b == b'\\' && at + 1 < table.len() {
+                    at += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    at += 1;
+                    break;
+                }
+            }
+            at += 1;
+        }
+        return Some((&table[start..at], at));
     }
     None
 }
@@ -108,20 +159,15 @@ fn put(out: &mut [u8; 64], at: usize, part: &[u8]) -> usize {
 
 fn row(table: &'static [u8], prefix: &[u8], name: &[u8]) -> Option<&'static [u8]> {
     let mut at = 0;
-    while at < table.len() {
-        let mut end = at;
-        while end < table.len() && table[end] != b'\n' {
-            end += 1;
-        }
-        let line: &'static [u8] = &table[at..end];
-        at = end + 1;
+    while let Some((form, next_at)) = next_form(table, at) {
+        at = next_at;
         let n = prefix.len() + name.len();
-        if line.len() > n
-            && line.starts_with(prefix)
-            && &line[prefix.len()..n] == name
-            && line[n] == b' '
+        if form.len() > n
+            && form.starts_with(prefix)
+            && &form[prefix.len()..n] == name
+            && (form[n] == b' ' || form[n] == b'\t' || form[n] == b'\n' || form[n] == b'\r')
         {
-            return Some(line);
+            return Some(form);
         }
     }
     None

@@ -426,9 +426,9 @@ fn preprocess(system: &mut System, pp: &mut Preprocessor, out: &mut Output) -> R
             &b""[..]
         } else if inside {
             if t.space { &b" "[..] } else { &b""[..] }
-        } else if t.file != file || t.line != line {
+        } else if t.file != file || (t.line != line && t.first) {
             &b"\n"[..]
-        } else if t.space {
+        } else if t.space || t.line != line {
             &b" "[..]
         } else {
             &b""[..]

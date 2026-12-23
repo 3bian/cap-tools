@@ -71,9 +71,15 @@ fn flag_cases() {
 #[test]
 fn flags_file_matches_the_program() {
     let r = cc(&["--help-lisp"], "");
+    let raw = std::fs::read_to_string(root().join("tests/cap-lang-cc/flags.lisp")).unwrap();
+    let expected: String = raw
+        .lines()
+        .skip_while(|l| l.is_empty() || l.starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     assert_eq!(
-        r.stdout,
-        std::fs::read_to_string(root().join("tests/cap-lang-cc/flags.lisp")).unwrap(),
+        r.stdout, expected,
         "update tests/cap-lang-cc/flags.lisp from `cap-lang-cc --help-lisp`"
     );
 }

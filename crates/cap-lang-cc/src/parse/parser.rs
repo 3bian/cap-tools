@@ -176,6 +176,10 @@ impl Parser {
                             .cpp
                             .member_typedef_visible(self.cpp.class, &self.pp.text[..n])
                             != crate::cpp::state::NONE
+                            || self
+                                .cpp
+                                .nested_class_visible(self.cpp.class, &self.pp.text[..n])
+                                != crate::cpp::state::NONE
                             || {
                                 let mut found_tag = false;
                                 let mut cur = self.cpp.class;

@@ -626,6 +626,8 @@ impl Parser {
                 self.cpp.initialized = false;
             } else if hoist_static
                 && !self.is(b"{")
+                && !self.cpp.evaluation.folded
+                && self.cpp.evaluation.specifier != crate::cpp::evaluate::CONSTEXPR
                 && self.cpp.variable_count > 0
                 && self.cpp.variables[self.cpp.variable_count - 1].class != crate::cpp::state::NONE
             {
@@ -654,8 +656,22 @@ impl Parser {
                 if full {
                     self.cpp_full_open()?;
                 }
+                let saved_folded = self.cpp.evaluation.folded;
+                let saved_non_scalar = self.cpp.evaluation.non_scalar;
+                let saved_fold = self.cpp.evaluation.fold;
+                let saved_last_struct = self.cpp.evaluation.last_struct;
+                let saved_last_array_len = self.cpp.evaluation.last_array_len;
+                let saved_specifier = self.cpp.evaluation.specifier;
                 self.initializer(system)?;
                 if self.dialect.cpp {
+                    if saved_folded && !self.cpp.evaluation.folded {
+                        self.cpp.evaluation.folded = saved_folded;
+                        self.cpp.evaluation.non_scalar = saved_non_scalar;
+                        self.cpp.evaluation.fold = saved_fold;
+                        self.cpp.evaluation.last_struct = saved_last_struct;
+                        self.cpp.evaluation.last_array_len = saved_last_array_len;
+                        self.cpp.evaluation.specifier = saved_specifier;
+                    }
                     self.cpp.initialized = true;
                     self.cpp_initialized(system, &name, start, full)?;
                 }
@@ -668,6 +684,28 @@ impl Parser {
                         && (crate::cpp::declarations::find(ib, b"(call ").is_some()
                             || crate::cpp::declarations::find(ib, b"(new ").is_some());
                     if is_runtime {
+                        if saved_specifier == crate::cpp::evaluate::CONSTEXPR {
+                            let mut hbuf = crate::cpp::support::Line::new();
+                            let hlen = (start - c).min(crate::cpp::support::LINE as u64);
+                            self.cpp_copy(system, c, c + hlen, &mut hbuf)?;
+                            if let Some(sp) =
+                                crate::cpp::declarations::find(hbuf.get(), b":static true, ")
+                            {
+                                self.out.remove(system, c + sp as u64, c + sp as u64 + 14)?;
+                            } else if let Some(sp) =
+                                crate::cpp::declarations::find(hbuf.get(), b", :static true")
+                            {
+                                self.out.remove(system, c + sp as u64, c + sp as u64 + 14)?;
+                            } else if let Some(sp) =
+                                crate::cpp::declarations::find(hbuf.get(), b"{:static true} ")
+                            {
+                                self.out.remove(system, c + sp as u64, c + sp as u64 + 15)?;
+                            }
+                            self.out.remove(system, c, c + 5)?;
+                            self.out.insert(system, c, b"(local ")?;
+                            self.write(system, b")")?;
+                            return Ok((c, false));
+                        }
                         let vi = self.cpp.variable_count - 1;
                         let sym_span = self.cpp.variables[vi].static_symbol;
                         self.out.truncate(start - 1);
@@ -996,8 +1034,12 @@ impl Parser {
         let kind: &[u8] = if union { b"union." } else { b"struct." };
         self.advance(system)?;
         let a0 = self.mark();
-        while self.starts_attribute() {
-            self.attribute_specifier(system)?;
+        while self.starts_attribute() || self.is_keyword(Keyword::Alignas) {
+            if self.is_keyword(Keyword::Alignas) {
+                self.alignment_specifier(system)?;
+            } else {
+                self.attribute_specifier(system)?;
+            }
         }
         let mut tag = [0u8; WORD + 32];
         let named = self.is_name();
@@ -1051,6 +1093,9 @@ impl Parser {
                 self.wrap(system, after, b" ")?;
             }
             self.write(system, b")")?;
+            if self.dialect.cpp {
+                self.cpp_register_c_record(system, a0, union)?;
+            }
             self.hoist(system, a0)?;
             s.anonymous = !named;
         } else {
@@ -1202,8 +1247,12 @@ impl Parser {
             self.advance(system)?;
         }
         let a0 = self.mark();
-        while self.starts_attribute() {
-            self.attribute_specifier(system)?;
+        while self.starts_attribute() || self.is_keyword(Keyword::Alignas) {
+            if self.is_keyword(Keyword::Alignas) {
+                self.alignment_specifier(system)?;
+            } else {
+                self.attribute_specifier(system)?;
+            }
         }
         if scoped {
             self.write(system, b", :cpp/scoped true")?;
@@ -1521,6 +1570,11 @@ impl Parser {
         n: u64,
         name: &mut Name,
     ) -> Result<u64, Error> {
+        if self.dialect.cpp
+            && let Some(p) = self.cpp_member_pointer_declarator(system, c, n, name)?
+        {
+            return Ok(p);
+        }
         if self.is(b"*") || (self.dialect.cpp && (self.is(b"&") || self.is(b"&&"))) {
             let pointer = self.is(b"*");
             let (prefix, whole) = if pointer {
@@ -1838,8 +1892,22 @@ impl Parser {
         if self.dialect.cpp && self.is(b"=") {
             self.advance(system)?;
             self.write(system, b", :cpp/default ")?;
+            let d0 = self.mark();
             self.cpp_full_open()?;
             self.assignment_expression(system)?;
+            if !self.cpp.dependent && !self.cpp.generic {
+                let mut pty = crate::cpp::support::Line::new();
+                self.cpp_copy(system, c, e0, &mut pty)?;
+                let pcls = self.cpp.class_unqualified(pty.get());
+                let pcls = if pcls != crate::cpp::state::NONE {
+                    pcls
+                } else {
+                    self.class_through(pty.get())
+                };
+                if pcls != crate::cpp::state::NONE {
+                    let _ = self.cpp_implicit_construct(system, pcls, d0)?;
+                }
+            }
             self.cpp_full_close(system, false)?;
         }
         let e1 = self.mark();
