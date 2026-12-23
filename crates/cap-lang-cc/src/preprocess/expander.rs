@@ -169,6 +169,21 @@ impl Expander {
         to.set(system, at + 1, (flags & !1) | space as u8)
     }
 
+    pub fn set_leading(
+        system: &mut System,
+        to: &mut Buffer,
+        at: u64,
+        space: bool,
+        first: bool,
+    ) -> Result<(), Error> {
+        let flags = to.get(system, at + 1)?;
+        to.set(
+            system,
+            at + 1,
+            (flags & !5) | (space as u8) | ((first as u8) << 2),
+        )
+    }
+
     pub fn push(&mut self, frame: Frame, at: &Token) -> Result<(), Error> {
         if self.depth == FRAMES {
             return Err(Error::at(
