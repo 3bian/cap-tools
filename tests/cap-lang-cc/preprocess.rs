@@ -453,6 +453,48 @@ fn has_attribute_knows_the_cheriot_attributes() {
 }
 
 #[test]
+fn parameter_initial_macro_preserves_leading_newline() {
+    let source = "\
+#define ID(x) x
+#define EMPTY(x)
+#define WRAP(op) ID(op a); ID(op b)
+#define AFTER_EMPTY(a, b) a b
+#define OP ly
+.text
+WRAP(OP)
+#if 0
+ignored
+#endif
+AFTER_EMPTY(EMPTY(1), ID(ret))
+";
+    let r = cc(&["-E"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let lines: Vec<&str> = r
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines, [".text", "ly a; ly b", "ret"], "{}", r.stdout);
+}
+
+#[test]
+fn assembler_paste_allows_juxtaposed_non_c_tokens() {
+    let source = "\
+#define INIT_CALLS_LEVEL(level) *(.initcall##level##.init) *(.initcall##level##s.init)
+INIT_CALLS_LEVEL(0)
+";
+    let r = cc(&["-E", "--assembler"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "*(.initcall0.init) *(.initcall0s.init)",
+        "{}",
+        r.stdout
+    );
+}
+
+#[test]
 fn has_builtin_knows_the_cheri_builtins() {
     let out = expand(
         &[],

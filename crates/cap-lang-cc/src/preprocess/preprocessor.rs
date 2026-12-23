@@ -870,11 +870,19 @@ impl Preprocessor {
                 let (_, p2, n2) = self.body_token(system, next)?;
                 if p2 > 0 && p2 - 1 < count {
                     let space = if first { site.space } else { t.space };
-                    let s =
-                        self.stringify(system, starts[p2 - 1], ends[p2 - 1], site, id, space)?;
+                    let leading = first && site.first;
+                    let s = self.stringify(
+                        system,
+                        starts[p2 - 1],
+                        ends[p2 - 1],
+                        site,
+                        id,
+                        space,
+                        leading,
+                    )?;
                     first = false;
                     if paste_next {
-                        self.paste(system, last, s, site)?;
+                        last = self.paste(system, last, s, site)?;
                         paste_next = false;
                     } else {
                         last = Some(s);
@@ -891,8 +899,8 @@ impl Preprocessor {
             if param > 0 && param - 1 < count {
                 let p = param - 1;
                 let following_paste = next < d.end && self.body_is_paste(system, next)?;
-                let space = if first { site.space } else { t.space };
-                first = false;
+                let was_first = first;
+                let space = if was_first { site.space } else { t.space };
                 let empty = starts[p] == ends[p];
                 let va = paste_next && d.variadic && p + 1 == d.parameters;
                 let comma = match last {
@@ -920,8 +928,11 @@ impl Preprocessor {
                             m.file = site.file;
                             m.line = site.line;
                             m.column = site.column;
+                            m.space = space;
+                            m.first = was_first && site.first;
                             Expander::write(system, &mut self.expander.tokens, &m, &[])?;
                             last = Some(start);
+                            first = false;
                         }
                         paste_next = false;
                     } else {
@@ -936,13 +947,18 @@ impl Preprocessor {
                                 &mut u,
                                 &mut self.text,
                             )?;
+                            u.first = false;
                             if k == 0 {
                                 u.space = space;
+                                if was_first {
+                                    u.first = site.first;
+                                    first = false;
+                                }
                             }
                             if k == 0 && paste_next {
                                 let start = self.expander.tokens.length();
                                 Expander::write(system, &mut self.expander.tokens, &u, &self.text)?;
-                                self.paste(system, last, start, site)?;
+                                last = self.paste(system, last, start, site)?;
                                 paste_next = false;
                             } else {
                                 last = Some(self.expander.tokens.length());
@@ -963,8 +979,13 @@ impl Preprocessor {
                             &mut u,
                             &mut self.text,
                         )?;
+                        u.first = false;
                         if k == 0 {
                             u.space = space;
+                            if was_first {
+                                u.first = site.first;
+                                first = false;
+                            }
                         }
                         last = Some(self.expander.tokens.length());
                         Expander::write(system, &mut self.expander.tokens, &u, &self.text)?;
@@ -987,7 +1008,7 @@ impl Preprocessor {
             let start = self.expander.tokens.length();
             Expander::write(system, &mut self.expander.tokens, &t, &self.text)?;
             if paste_next {
-                self.paste(system, last, start, site)?;
+                last = self.paste(system, last, start, site)?;
                 paste_next = false;
             } else {
                 last = Some(start);
@@ -1013,6 +1034,7 @@ impl Preprocessor {
         site: &Token,
         id: u64,
         space: bool,
+        first: bool,
     ) -> Result<u64, Error> {
         let mut t = Token::new(Kind::StringLiteral);
         t.file = site.file;
@@ -1021,6 +1043,7 @@ impl Preprocessor {
         t.offset = site.offset;
         t.expansion = id;
         t.space = space;
+        t.first = first;
         let at = self.expander.tokens.length();
         Expander::write(system, &mut self.expander.tokens, &t, &[])?;
         self.expander.tokens.add(system, b"\"")?;
@@ -1077,20 +1100,21 @@ impl Preprocessor {
         left: Option<u64>,
         right: u64,
         site: &Token,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<u64>, Error> {
         let l = match left {
             Some(l) => l,
-            None => return Ok(()),
+            None => return Ok(Some(right)),
         };
         let lt = Expander::head(system, &mut self.expander.tokens, l)?;
         let rt = Expander::head(system, &mut self.expander.tokens, right)?;
         if lt.kind == Kind::Placemarker {
             self.expander.tokens.remove(system, l, right)?;
-            return Expander::set_space(system, &mut self.expander.tokens, l, lt.space);
+            Expander::set_leading(system, &mut self.expander.tokens, l, lt.space, lt.first)?;
+            return Ok(Some(l));
         }
         if rt.kind == Kind::Placemarker {
             self.expander.tokens.truncate(right);
-            return Ok(());
+            return Ok(Some(l));
         }
         let n = lt.length + rt.length;
         if n > MEMORY {
@@ -1107,6 +1131,10 @@ impl Preprocessor {
         let p = lexer.token(system, &mut self.text)?;
         let end = lexer.token(system, &mut self.text)?;
         if p.length != n || end.kind != Kind::End || p.space {
+            if self.assembly {
+                Expander::set_space(system, &mut self.expander.tokens, right, false)?;
+                return Ok(Some(right));
+            }
             return Err(Error::at(
                 b"X007",
                 site,
@@ -1124,7 +1152,8 @@ impl Preprocessor {
         result.length = n;
         result.noexpand = false;
         self.expander.tokens.truncate(l);
-        Expander::write(system, &mut self.expander.tokens, &result, &joined[..n])
+        Expander::write(system, &mut self.expander.tokens, &result, &joined[..n])?;
+        Ok(Some(l))
     }
 
     fn builtin(&mut self, system: &mut System, b: Builtin, site: &Token) -> Result<(), Error> {
