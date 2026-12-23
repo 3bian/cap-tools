@@ -11,7 +11,7 @@ and semantics tables) are satisfied.
 
 ---
 
-## 1. RISC-V Opcodes (`riscv/riscv-opcodes`) — BSD-3-Clause
+## 1. RISC-V Opcodes (`riscv/riscv-opcodes`) - BSD-3-Clause
 
 **Used in:**
 - `tables/riscv/*.lisp` (embedded into binaries by `crates/cap-common-riscv/src/tables.rs`)
@@ -49,7 +49,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 2. Sail RISC-V Model (`riscv/sail-riscv`) — BSD-2-Clause
+## 2. Sail RISC-V Model (`riscv/sail-riscv`) - BSD-2-Clause
 
 **Used in:**
 - `tables/semantics/riscv.lisp` (Sail-derived instruction semantics, embedded into binaries by `crates/cap-common-riscv/src/semantics.rs`)
@@ -94,7 +94,7 @@ Copyright (c) 2017-2025
    Robert Norton-Wright
    Scott Johnson (Aril Inc.)
    Shaked Flur
-   Thibaut Pérami
+   Thibaut Perami
    Thomas Bauereiss
    VRULL GmbH, for contributions by its employees
    William McSpaddden
@@ -143,7 +143,7 @@ SUCH DAMAGE.
 
 ---
 
-## 3. CHERIoT Sail Model (`CHERIoT-Platform/cheriot-sail`) — BSD-2-Clause
+## 3. CHERIoT Sail Model (`CHERIoT-Platform/cheriot-sail`) - BSD-2-Clause
 
 **Used in:**
 - `tables/cheriot.lisp` (instruction encodings, embedded by `crates/cap-common-riscv/src/tables.rs`)
@@ -211,7 +211,7 @@ SUCH DAMAGE.
 
 ---
 
-## 4. CHERIoT RTOS (`CHERIoT-Platform/cheriot-rtos`) — MIT
+## 4. CHERIoT RTOS (`CHERIoT-Platform/cheriot-rtos`) - MIT
 
 **Used in:**
 - `examples/cheriot-rtos/examples/hello-world/hello.cc` (copied from `cheriot-rtos`)
@@ -247,12 +247,12 @@ SOFTWARE.
 
 ---
 
-## 5. CHERI-Zephyr (`CHERI-Alliance/CHERI-zephyr`) — Apache-2.0
+## 5. CHERI-Zephyr (`CHERI-Alliance/CHERI-zephyr`) - Apache-2.0
 
 **Used in:**
 - `examples/zephyr/rvy-0.9.10.patch` (unified diff modifying 18 upstream files from `CHERI-Alliance/CHERI-zephyr` commit `3910bda93c4215e2fea9a5941585b12f2e7fdb60` to support the RVY `0.9.10-draft` ISA and purecap ABI with Cap)
 
-**Notice of modifications (Apache-2.0 §4(b)):** `examples/zephyr/rvy-0.9.10.patch` modifies the following upstream CHERI-Zephyr files for RVY `0.9.10-draft` instruction mnemonics, CSRs, mcause codes (`32..34`), and purecap assembly/build compatibility:
+**Notice of modifications (Apache-2.0 Section 4(b)):** `examples/zephyr/rvy-0.9.10.patch` modifies the following upstream CHERI-Zephyr files for RVY `0.9.10-draft` instruction mnemonics, CSRs, mcause codes (`32..34`), and purecap assembly/build compatibility:
 `arch/riscv/core/{fatal.c,ipi_clint.c,isr.S,reset.S,smp.c,switch.S,thread.c}`,
 `arch/riscv/include/cheri/cheri_riscv_asm_defines.h`,
 `arch/riscv/include/kernel_arch_func.h`,
@@ -264,7 +264,7 @@ SOFTWARE.
 `include/zephyr/sys/util.h`, and
 `soc/common/riscv-privileged/vector.S`.
 
-**Retained upstream copyright notices (Apache-2.0 §4(c)):**
+**Retained upstream copyright notices (Apache-2.0 Section 4(c)):**
 - Copyright (c) 2010, 2011-2015 Wind River Systems, Inc.
 - Copyright (c) 2016-2017 Jean-Paul Etienne
 - Copyright (c) 2017 NXP
@@ -281,13 +281,12 @@ Licensed under the Apache License, Version 2.0 (full text included in Section 9 
 
 ---
 
-## 6. CHERIoT-LLVM (`CHERIoT-Platform/llvm-project`) — Apache-2.0 WITH LLVM-exception
+## 6. CHERIoT-LLVM (`CHERIoT-Platform/llvm-project`) - Apache-2.0 WITH LLVM-exception
 
 **Referenced / ABI & interface facts derived in:**
 - `tables/cheriot.lisp` (atomic capability instruction encodings from `RISCVInstrInfoXCheri.td`)
 - `tables/cheriot/attributes.lisp` (CHERIoT attribute metadata)
 - `tables/cpp/predefines.lisp`, `tables/cpp/has.lisp`, `tables/cpp/builtins.lisp`, `tables/cpp/oracle/*` (preprocessor macro / `__has_*` compatibility tables)
-- `docs/reference/cheriot-abi.md`
 
 **Upstream:** `https://github.com/CHERIoT-Platform/llvm-project` (branch `cheriot`, commit `fd016fee6eb60898d6dc27adbb18333104eb27ac`).
 Licensed under the Apache License, Version 2.0 with LLVM Exceptions (`Apache-2.0 WITH LLVM-exception`; Apache-2.0 text in Section 9 below, plus the LLVM Exception):
@@ -312,18 +311,18 @@ Software.
 
 ---
 
-## 7. Specifications & Hardware References — CC-BY-4.0 / Solderpad
+## 7. Specifications & Hardware References - CC-BY-4.0 / Solderpad
 
-- **RISC-V CHERI Specification (`riscv/riscv-cheri`, commit `717e468ba43a6fd6c770d8246b486fc2479c6c5f`)** — Creative Commons Attribution 4.0 International (`CC-BY-4.0`, `https://creativecommons.org/licenses/by/4.0/`).
+- **RISC-V CHERI Specification (`riscv/riscv-cheri`, commit `717e468ba43a6fd6c770d8246b486fc2479c6c5f`)** - Creative Commons Attribution 4.0 International (`CC-BY-4.0`, `https://creativecommons.org/licenses/by/4.0/`).
   Used as specification reference and adapted into Cap LISP format in `tables/semantics/riscv.lisp`, `tables/capability/operations.lisp`, and `crates/cap-common-riscv/src/capability/y.rs`. Modifications: transcribed and condensed into Cap's S-expression semantics and Rust capability representation.
-- **RISC-V ELF psABI Specification (`riscv-non-isa/riscv-elf-psabi-doc`, commit `d1085d8b6cbd794c1a2be5dc03df7bfd3eea66db`)** — Creative Commons Attribution 4.0 International (`CC-BY-4.0`).
-  Referenced for relocation numbers and ABI definitions in `tables/relocations.lisp` and `docs/cap-draft-0.11.md`.
-- **lowRISC CVA6-CHERI (`lowRISC/cva6-cheri`, commit `c1eda9b54e7684c2c39926118405f5b1b93e4f17`)** — Solderpad Hardware License / Apache-2.0.
+- **RISC-V ELF psABI Specification (`riscv-non-isa/riscv-elf-psabi-doc`, commit `d1085d8b6cbd794c1a2be5dc03df7bfd3eea66db`)** - Creative Commons Attribution 4.0 International (`CC-BY-4.0`).
+  Referenced for relocation numbers and ABI definitions in `tables/relocations.lisp`.
+- **lowRISC CVA6-CHERI (`lowRISC/cva6-cheri`, commit `c1eda9b54e7684c2c39926118405f5b1b93e4f17`)** - Solderpad Hardware License / Apache-2.0.
   Referenced for RVY `0.9.10-draft` instruction encodings decoded by CVA6-CHERI in `tables/rvy.lisp`.
 
 ---
 
-## 8. Rust Standard Library & Compiler Runtime (`rust-lang/rust`) — MIT OR Apache-2.0
+## 8. Rust Standard Library & Compiler Runtime (`rust-lang/rust`) - MIT OR Apache-2.0
 
 **Used in:**
 - Compiled host binaries of Cap link the Rust standard library (`std`, `alloc`, `core`, `compiler_builtins`) through `crates/cap-common/src/system/`. (Cap has zero external Cargo crate dependencies in `Cargo.lock`.)
