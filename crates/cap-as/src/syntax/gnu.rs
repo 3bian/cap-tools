@@ -1984,23 +1984,25 @@ impl Gnu {
                     }
                 }
             }
-            let inner = trim(&text[k + 1..text.len() - 1]);
-            if is_register(inner) && (k == 0 || text[k - 1] != b'%') {
-                let before = trim(&text[..k]);
-                let offset = if before.is_empty() {
-                    Expr::number(0)
-                } else {
-                    let v = self.evaluate(asm, before)?;
-                    self.expr_of(asm, &v)?
-                };
-                let base = asm.intern(inner)?;
-                let mut o = Operand::expr(offset);
-                o.kind = Kind::Mem;
-                o.base = base;
-                if !s.push(o) {
-                    return Err(self.fault(b"R010", &[b"too many operands"]));
+            if depth == 0 && k + 1 < text.len() {
+                let inner = trim(&text[k + 1..text.len() - 1]);
+                if is_register(inner) && (k == 0 || text[k - 1] != b'%') {
+                    let before = trim(&text[..k]);
+                    let offset = if before.is_empty() {
+                        Expr::number(0)
+                    } else {
+                        let v = self.evaluate(asm, before)?;
+                        self.expr_of(asm, &v)?
+                    };
+                    let base = asm.intern(inner)?;
+                    let mut o = Operand::expr(offset);
+                    o.kind = Kind::Mem;
+                    o.base = base;
+                    if !s.push(o) {
+                        return Err(self.fault(b"R010", &[b"too many operands"]));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         let mut c = Cursor { text, at: 0 };
