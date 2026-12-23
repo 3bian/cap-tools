@@ -902,6 +902,9 @@ impl Parser {
         found: Candidates,
         adl: bool,
     ) -> Result<(), Error> {
+        if self.is(b"(") && self.cpp_consteval_call_named(system, m, word)? {
+            return Ok(());
+        }
         let use_token = self.t;
         if found.overflow {
             return Err(Error::at(

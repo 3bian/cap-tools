@@ -1204,6 +1204,7 @@ impl Mangler {
         special: bool,
         constant: bool,
         volatile_: bool,
+        ref_qual: u8,
         l: &Lisp,
         params: usize,
         t: &Typedefs,
@@ -1214,6 +1215,11 @@ impl Mangler {
         }
         if constant {
             self.out.put(b"K");
+        }
+        if ref_qual == 1 {
+            self.out.put(b"R");
+        } else if ref_qual == 2 {
+            self.out.put(b"O");
         }
         self.class_of(class, t);
         if special {
@@ -1240,6 +1246,7 @@ impl Mangler {
         name: &[u8],
         constant: bool,
         volatile_: bool,
+        ref_qual: u8,
         args: &Lisp,
         first: usize,
         l: &Lisp,
@@ -1253,6 +1260,11 @@ impl Mangler {
         }
         if constant {
             self.out.put(b"K");
+        }
+        if ref_qual == 1 {
+            self.out.put(b"R");
+        } else if ref_qual == 2 {
+            self.out.put(b"O");
         }
         self.class_of(class, t);
         let k = class_named(t, class);

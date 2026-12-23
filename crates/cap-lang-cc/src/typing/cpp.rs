@@ -800,6 +800,25 @@ impl Typing {
             }
         }
         if self.cpp_is_place(system, nodes, a)? || is_head(system, nodes, a, b"set!")? {
+            if is_read {
+                let at = self.type_of(system, nodes, a)?;
+                let ae = self.types.get(at);
+                let ie = self.types.get(t.inner);
+                let a_scalar = ae.kind == Kind::Int || ae.kind == Kind::Float || ae.kind == Kind::Bool;
+                let i_scalar = ie.kind == Kind::Int || ie.kind == Kind::Float || ie.kind == Kind::Bool;
+                if a_scalar
+                    && i_scalar
+                    && (ae.kind != ie.kind
+                        || ae.size != ie.size
+                        || ae.signed != ie.signed
+                        || ae.intcap != ie.intcap)
+                {
+                    self.w(system, b"(borrow ")?;
+                    self.value(system, nodes, a, t.inner)?;
+                    self.w(system, b")")?;
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         }
         let at = self.type_of(system, nodes, a)?;

@@ -131,41 +131,21 @@ impl Parser {
         system: &mut System,
         k: usize,
     ) -> Result<usize, Error> {
+        let want_const = self.cpp.method != NONE && self.cpp.member_at(self.cpp.method).constant;
+        self.cpp_choose_member_with_const(system, k, want_const)
+    }
+
+    pub(crate) fn cpp_choose_member_with_const(
+        &mut self,
+        system: &mut System,
+        k: usize,
+        want_const: bool,
+    ) -> Result<usize, Error> {
         let member = self.cpp.member_at(k);
         let (choice, found) = self.cpp_member_choice(system, k)?;
         let mut picked = choice.best;
         if choice.best != NONE && choice.tied != NONE && !choice.unknown {
-            let mb = self.cpp.member_at(found.found[choice.best]);
-            let mt = self.cpp.member_at(found.found[choice.tied]);
-            if mb.constant != mt.constant {
-                let want_const =
-                    self.cpp.method != NONE && self.cpp.member_at(self.cpp.method).constant;
-                picked = if mb.constant == want_const {
-                    choice.best
-                } else {
-                    choice.tied
-                };
-            } else if mb.volatile_ != mt.volatile_ {
-                picked = if !mb.volatile_ {
-                    choice.best
-                } else {
-                    choice.tied
-                };
-            } else if mb.mangled().ends_with(b"Dn") != mt.mangled().ends_with(b"Dn") {
-                picked = if !mb.mangled().ends_with(b"Dn") {
-                    choice.best
-                } else {
-                    choice.tied
-                };
-            } else if mb.reads != mt.reads {
-                picked = if mb.reads > mt.reads {
-                    choice.best
-                } else {
-                    choice.tied
-                };
-            } else {
-                picked = NONE;
-            }
+            picked = self.cpp_break_member_tie(&choice, &found, want_const, true);
         }
         if picked == NONE || choice.unknown {
             let cl = self.cpp.class_at(member.class);
@@ -192,6 +172,150 @@ impl Parser {
         Ok(best)
     }
 
+    fn cpp_break_member_tie(
+        &self,
+        choice: &Choice,
+        found: &Candidates,
+        want_const: bool,
+        resolve_non_const: bool,
+    ) -> usize {
+        let mut pool = [NONE; CANDIDATES];
+        let mut n = choice.tie_count;
+        let mut i = 0;
+        while i < n {
+            pool[i] = choice.ties[i];
+            i += 1;
+        }
+        if n > 1 {
+            let mut keep = [NONE; CANDIDATES];
+            let mut kn = 0;
+            let mut j = 0;
+            while j < n {
+                if self.cpp.member_at(found.found[pool[j]]).ref_qual != 2 {
+                    keep[kn] = pool[j];
+                    kn += 1;
+                }
+                j += 1;
+            }
+            if kn > 0 && kn < n {
+                pool = keep;
+                n = kn;
+            }
+        }
+        if n > 1 && (want_const || resolve_non_const) {
+            let mut keep = [NONE; CANDIDATES];
+            let mut kn = 0;
+            let mut j = 0;
+            while j < n {
+                if self.cpp.member_at(found.found[pool[j]]).constant == want_const {
+                    keep[kn] = pool[j];
+                    kn += 1;
+                }
+                j += 1;
+            }
+            if kn > 0 && kn < n {
+                pool = keep;
+                n = kn;
+            }
+        }
+        if n > 1 {
+            let mut keep = [NONE; CANDIDATES];
+            let mut kn = 0;
+            let mut j = 0;
+            while j < n {
+                if !self.cpp.member_at(found.found[pool[j]]).volatile_ {
+                    keep[kn] = pool[j];
+                    kn += 1;
+                }
+                j += 1;
+            }
+            if kn > 0 && kn < n {
+                pool = keep;
+                n = kn;
+            }
+        }
+        if n > 1 {
+            let mut keep = [NONE; CANDIDATES];
+            let mut kn = 0;
+            let mut j = 0;
+            while j < n {
+                if !self.cpp.member_at(found.found[pool[j]]).mangled().ends_with(b"Dn") {
+                    keep[kn] = pool[j];
+                    kn += 1;
+                }
+                j += 1;
+            }
+            if kn > 0 && kn < n {
+                pool = keep;
+                n = kn;
+            }
+        }
+        if n > 1 {
+            let mut max_reads = 0u32;
+            let mut j = 0;
+            while j < n {
+                let r = self.cpp.member_at(found.found[pool[j]]).reads;
+                if j == 0 || r > max_reads {
+                    max_reads = r;
+                }
+                j += 1;
+            }
+            let mut keep = [NONE; CANDIDATES];
+            let mut kn = 0;
+            let mut j = 0;
+            while j < n {
+                if self.cpp.member_at(found.found[pool[j]]).reads == max_reads {
+                    keep[kn] = pool[j];
+                    kn += 1;
+                }
+                j += 1;
+            }
+            if kn > 0 && kn < n {
+                pool = keep;
+                n = kn;
+            }
+        }
+        if n == 1 { pool[0] } else { NONE }
+    }
+
+    pub(crate) fn cpp_receiver_const(&mut self, system: &mut System, object: &Line) -> bool {
+        if object.length == 0 {
+            return self.cpp.method != NONE && self.cpp.member_at(self.cpp.method).constant;
+        }
+        if self.cpp.method != NONE
+            && self.cpp.member_at(self.cpp.method).constant
+            && (object.get() == b"this"
+                || super::declarations::find(object.get(), b"(deref this)").is_some())
+        {
+            return true;
+        }
+        if object.get().starts_with(b"(addr-of ") && object.get().ends_with(b")") {
+            let mut inner = &object.get()[9..object.get().len() - 1];
+            if inner.starts_with(b"(deref ") && inner.ends_with(b")") {
+                inner = &inner[7..inner.len() - 1];
+            }
+            if let Ok(vid) = self.pp.intern(system, inner) {
+                let vi = self.cpp.variable(vid, self.scope.depth);
+                if vi != NONE && self.cpp.variables[vi].ty.1 > self.cpp.variables[vi].ty.0 {
+                    let mut vty = Line::new();
+                    if self
+                        .cpp_get(system, self.cpp.variables[vi].ty, &mut vty)
+                        .is_ok()
+                    {
+                        let s = vty.get();
+                        if s.starts_with(b"(const ")
+                            || s.starts_with(b"(lease read ")
+                            || s.starts_with(b"(ptr (const ")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn cpp_chosen_overload(
         &mut self,
         system: &mut System,
@@ -211,21 +335,11 @@ impl Parser {
             return Ok(NONE);
         }
         let picked = if choice.tied != NONE {
-            let mb = self.cpp.member_at(found.found[choice.best]);
-            let mt = self.cpp.member_at(found.found[choice.tied]);
-            if receiver_const && mb.constant != mt.constant {
-                if mb.constant {
-                    choice.best
-                } else {
-                    choice.tied
-                }
-            } else if !mb.volatile_ && mt.volatile_ {
-                choice.best
-            } else if mb.volatile_ && !mt.volatile_ {
-                choice.tied
-            } else {
+            let p = self.cpp_break_member_tie(&choice, &found, receiver_const, false);
+            if p == NONE {
                 return Ok(NONE);
             }
+            p
         } else {
             choice.best
         };
@@ -308,6 +422,8 @@ impl Parser {
         let mut choice = Choice {
             best: NONE,
             tied: NONE,
+            ties: [NONE; CANDIDATES],
+            tie_count: 0,
             unknown: false,
         };
         let mut best_ranks = [ELLIPSIS; PARAMS];
@@ -321,9 +437,15 @@ impl Parser {
                 if choice.best == NONE || better(&ranks, &best_ranks) {
                     choice.best = i;
                     choice.tied = NONE;
+                    choice.ties[0] = i;
+                    choice.tie_count = 1;
                     best_ranks = ranks;
                 } else if !better(&best_ranks, &ranks) {
                     choice.tied = i;
+                    if choice.tie_count < CANDIDATES {
+                        choice.ties[choice.tie_count] = i;
+                        choice.tie_count += 1;
+                    }
                 }
             }
             i += 1;
@@ -476,7 +598,8 @@ impl Parser {
         let base = self.mark();
         self.cpp_argument_list(system, b")", true)?;
         self.expect(system, b")")?;
-        let chosen = self.cpp_choose_member(system, k)?;
+        let receiver_const = self.cpp.member_at(k).constant || self.cpp_receiver_const(system, object);
+        let chosen = self.cpp_choose_member_with_const(system, k, receiver_const)?;
         self.cpp.mark_member_used(chosen);
         let member = self.cpp.member_at(chosen);
         let mut p = 0;
@@ -739,6 +862,8 @@ impl Parser {
 pub(crate) struct Choice {
     pub best: usize,
     pub tied: usize,
+    pub ties: [usize; CANDIDATES],
+    pub tie_count: usize,
     pub unknown: bool,
 }
 

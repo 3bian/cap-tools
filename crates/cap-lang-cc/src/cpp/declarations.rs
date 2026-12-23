@@ -2010,129 +2010,12 @@ impl Parser {
             && (k == NONE
                 || self.cpp.member_at(k).deleted
                 || self.cpp.member_at(k).template != NONE)
+            && let Some(chosen_k2) =
+                self.cpp_instantiate_constructor(system, var.class, &name.token, true)?
         {
-            let mut cands = [NONE; 16];
-            let mut cand_count = 0usize;
-            let mut mi = 0usize;
-            while mi < self.cpp.member_count && cand_count < cands.len() {
-                let m = self.cpp.member_at(mi);
-                if m.class == var.class
-                    && m.role == super::state::Role::Constructor
-                    && m.template != NONE
-                    && !m.deleted
-                {
-                    cands[cand_count] = mi;
-                    cand_count += 1;
-                }
-                mi += 1;
-            }
-            if cand_count > 0 {
-                let mut args = super::deduce::Arguments {
-                    count: self.cpp.argument_count,
-                    starts: [0; super::state::PARAMS],
-                    ends: [0; super::state::PARAMS],
-                    types: Line::new(),
-                    rvalues: 0,
-                };
-                args.types.put(self.cpp.argument_types.get());
-                let mut chosen_k2 = NONE;
-                let mut last_err: Option<Error> = None;
-                let mut ci = 0usize;
-                while ci < cand_count {
-                    let ck = cands[ci];
-                    let saved_members = self.cpp.member_count;
-                    let saved_hoisted = self.hoisted.length();
-                    let saved_scope = self.scope.depth;
-                    let resume = self.cpp_resume_point(system)?;
-                    let member = self.cpp.member_at(ck);
-                    let mut sig = Line::new();
-                    self.cpp_get(system, member.signature, &mut sig)?;
-                    let mut ps = self.params(system, member.template)?;
-                    let mut types = Line::new();
-                    let none = Line::new();
-                    let mut ok = true;
-                    let mut count = 0usize;
-                    let saved_class = self.cpp.class;
-                    self.cpp.class = var.class;
-                    match self.cpp_deduce(
-                        system,
-                        &mut ps,
-                        sig.get(),
-                        &args,
-                        (&none, 0),
-                        member.template,
-                        &name.token,
-                        &mut types,
-                    ) {
-                        Ok(c) => count = c,
-                        Err(e) => {
-                            last_err = Some(e);
-                            ok = false;
-                        }
-                    }
-                    if ok {
-                        let tp = self.cpp.template_at(member.template);
-                        if count < tp.count && tp.pack == NONE {
-                            match self.cpp_defaults(
-                                system,
-                                member.template,
-                                count,
-                                &mut types,
-                                &name.token,
-                            ) {
-                                Ok(row) => {
-                                    if self.cpp.instance_count == row + 1 {
-                                        self.cpp.instance_count = row;
-                                    }
-                                }
-                                Err(e) => {
-                                    last_err = Some(e);
-                                    ok = false;
-                                }
-                            }
-                        }
-                    }
-                    self.cpp.class = saved_class;
-                    if ok {
-                        match self.cpp_member_instance_of(system, ck, &types, &name.token) {
-                            Ok(k2) => {
-                                let m2 = self.cpp.member_at(k2);
-                                let mut k2_sig = Line::new();
-                                self.cpp_get(system, m2.signature, &mut k2_sig)?;
-                                if m2.deleted
-                                    || (cand_count > 1
-                                        && find(k2_sig.get(), b"(member-type ").is_some())
-                                {
-                                    ok = false;
-                                } else {
-                                    chosen_k2 = k2;
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                last_err = Some(e);
-                                ok = false;
-                            }
-                        }
-                    }
-                    if !ok && ci + 1 < cand_count {
-                        self.cpp.member_count = saved_members;
-                        self.hoisted.truncate(saved_hoisted);
-                        while self.scope.depth > saved_scope {
-                            let _ = self.scope.leave(system);
-                        }
-                        self.cpp_back_to(system, &resume)?;
-                    }
-                    ci += 1;
-                }
-                if chosen_k2 != NONE {
-                    self.cpp.mark_member_used(chosen_k2);
-                    k = chosen_k2;
-                    instantiated_ctor = true;
-                } else if let Some(e) = last_err {
-                    return Err(e);
-                }
-            }
+            self.cpp.mark_member_used(chosen_k2);
+            k = chosen_k2;
+            instantiated_ctor = true;
         }
         if direct
             && !copying
@@ -2373,6 +2256,46 @@ impl Parser {
         if !class.construct && !direct {
             return Ok(());
         }
+        if !direct && !copying && !self.cpp.initialized {
+            let mut gname = Line::new();
+            let g0 = self.mark();
+            self.cpp_item_name(system, name.spelling(), true)?;
+            let g1 = self.mark();
+            self.cpp_copy(system, g0, g1, &mut gname)?;
+            self.out.truncate(g0);
+            let mut static_init = Line::new();
+            if !gname.overflow
+                && self.cpp_static_self_init(
+                    system,
+                    var.class,
+                    gname.get(),
+                    &mut static_init,
+                    0,
+                )?
+                && !static_init.overflow
+            {
+                let end = self.mark();
+                let mut tail = [0u8; 2];
+                let tstart = end.saturating_sub(2);
+                let tn = self.out.copy(system, tstart, &mut tail)?;
+                let close_pos = if tn >= 1 && tail[tn - 1] == b')' {
+                    Some(end - 1)
+                } else if tn >= 2 && tail[tn - 1] == b'\n' && tail[tn - 2] == b')' {
+                    Some(end - 2)
+                } else {
+                    None
+                };
+                if let Some(pos) = close_pos {
+                    let mut insert = Line::new();
+                    insert.put(b" ");
+                    insert.put(static_init.get());
+                    if !insert.overflow {
+                        self.out.insert(system, pos, insert.get())?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let mut k = self.cpp_constructor(var.class);
         if !copying {
             if let Some(chosen) = self.cpp_chosen_constructor(system, k, direct)? {
@@ -2609,6 +2532,139 @@ impl Parser {
             return self.cpp_body_assigns_this(system, c, delegate_body, fields, depth + 1);
         }
         Ok(false)
+    }
+
+    pub(crate) fn cpp_instantiate_constructor(
+        &mut self,
+        system: &mut System,
+        cls: usize,
+        token: &crate::lex::token::Token,
+        require_success: bool,
+    ) -> Result<Option<usize>, Error> {
+        let mut cands = [NONE; 16];
+        let mut cand_count = 0usize;
+        let mut mi = 0usize;
+        while mi < self.cpp.member_count && cand_count < cands.len() {
+            let m = self.cpp.member_at(mi);
+            if m.class == cls
+                && m.role == super::state::Role::Constructor
+                && m.template != NONE
+                && !m.deleted
+            {
+                cands[cand_count] = mi;
+                cand_count += 1;
+            }
+            mi += 1;
+        }
+        if cand_count == 0 {
+            return Ok(None);
+        }
+        let saved_arg_count = self.cpp.argument_count;
+        let saved_arg_bounds = self.cpp.argument_bounds;
+        let mut saved_arg_types = Line::new();
+        saved_arg_types.put(self.cpp.argument_types.get());
+        let mut args = super::deduce::Arguments {
+            count: self.cpp.argument_count,
+            starts: [0; super::state::PARAMS],
+            ends: [0; super::state::PARAMS],
+            types: Line::new(),
+            rvalues: 0,
+        };
+        args.types.put(self.cpp.argument_types.get());
+        let mut chosen_k2 = NONE;
+        let mut last_err: Option<Error> = None;
+        let mut ci = 0usize;
+        while ci < cand_count {
+            let ck = cands[ci];
+            let saved_members = self.cpp.member_count;
+            let saved_hoisted = self.hoisted.length();
+            let saved_scope = self.scope.depth;
+            let resume = self.cpp_resume_point(system)?;
+            let member = self.cpp.member_at(ck);
+            let mut sig = Line::new();
+            self.cpp_get(system, member.signature, &mut sig)?;
+            let mut ps = self.params(system, member.template)?;
+            let mut types = Line::new();
+            let none = Line::new();
+            let mut ok = true;
+            let mut count = 0usize;
+            let saved_class = self.cpp.class;
+            self.cpp.class = cls;
+            match self.cpp_deduce(
+                system,
+                &mut ps,
+                sig.get(),
+                &args,
+                (&none, 0),
+                member.template,
+                token,
+                &mut types,
+            ) {
+                Ok(c) => count = c,
+                Err(e) => {
+                    last_err = Some(e);
+                    ok = false;
+                }
+            }
+            if ok {
+                let tp = self.cpp.template_at(member.template);
+                if count < tp.count && tp.pack == NONE {
+                    match self.cpp_defaults(system, member.template, count, &mut types, token) {
+                        Ok(row) => {
+                            if self.cpp.instance_count == row + 1 {
+                                self.cpp.instance_count = row;
+                            }
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            self.cpp.class = saved_class;
+            if ok {
+                match self.cpp_member_instance_of(system, ck, &types, token) {
+                    Ok(k2) => {
+                        let m2 = self.cpp.member_at(k2);
+                        let mut k2_sig = Line::new();
+                        self.cpp_get(system, m2.signature, &mut k2_sig)?;
+                        if m2.deleted
+                            || (cand_count > 1 && find(k2_sig.get(), b"(member-type ").is_some())
+                        {
+                            ok = false;
+                        } else {
+                            chosen_k2 = k2;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        ok = false;
+                    }
+                }
+            }
+            if !ok && (ci + 1 < cand_count || !require_success) {
+                self.cpp.member_count = saved_members;
+                self.hoisted.truncate(saved_hoisted);
+                while self.scope.depth > saved_scope {
+                    let _ = self.scope.leave(system);
+                }
+                self.cpp_back_to(system, &resume)?;
+            }
+            ci += 1;
+        }
+        self.cpp.argument_count = saved_arg_count;
+        self.cpp.argument_bounds = saved_arg_bounds;
+        self.cpp.argument_types.clear();
+        self.cpp.argument_types.put(saved_arg_types.get());
+        if chosen_k2 != NONE {
+            return Ok(Some(chosen_k2));
+        }
+        if require_success && let Some(e) = last_err {
+            return Err(e);
+        }
+        Ok(None)
     }
 
     pub(crate) fn cpp_chosen_constructor(

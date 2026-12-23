@@ -356,10 +356,6 @@ fn the_rest_of_cxx_is_x005_naming_it() {
             "int f(int &x);\nint f(long x);\nint g() { long y = 1; return f(y); }",
             "differ in which parameters are references",
         ),
-        (
-            "struct P { int x; }; struct A : P { A() : P() {} };",
-            "initialising a class that has no constructor",
-        ),
         ("int f() { int y = n::x; return y; }", "qualified names"),
         ("int f() { return n::x; }", "qualified names"),
         ("int g(int); int f() { return g(n::x); }", "qualified names"),
@@ -410,6 +406,7 @@ fn the_rest_of_cxx_is_x005_naming_it() {
         "struct A { virtual ~A() = 0; };",
         "struct A { int f() = delete; };",
         "struct S { int& r; };",
+        "struct P { int x; }; struct A : P { A() : P() {} };",
     ] {
         let r = cc(&["--language", "c++"], &format!("{source}\n"));
         if r.status != 0 {
@@ -1095,4 +1092,220 @@ fn excluded_cpp23_categories_diagnose_x005_cleanly() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn ref_qualified_member_overloads_mangle_and_resolve() {
+    let source = "\
+template <class T>
+struct Opt {
+    T val;
+    const T& value() const& { return val; }
+    T& value() & { return val; }
+    T&& value() && { return static_cast<T&&>(val); }
+    const T&& value() const&& { return static_cast<const T&&>(val); }
+};
+
+int use_opt(Opt<int>& o, const Opt<int>& co) {
+    return o.value() + co.value();
+}
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("_ZNR3OptIiE5valueEv"),
+        "expected & ref-qualified mangling:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("_ZNKR3OptIiE5valueEv"),
+        "expected const& ref-qualified mangling:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn class_with_more_than_eight_bases_does_not_overflow_virtual_base_mask() {
+    let source = "\
+struct B0 { int f0; };
+struct B1 { int f1; };
+struct B2 { int f2; };
+struct B3 { int f3; };
+struct B4 { int f4; };
+struct B5 { int f5; };
+struct B6 { int f6; };
+struct B7 { int f7; };
+struct B8 { int f8; };
+struct B9 { int f9; };
+struct Many : B0, B1, B2, B3, B4, B5, B6, B7, B8, B9 {};
+int read_last(const Many& m) { return m.f9; }
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+}
+
+#[test]
+fn templated_field_and_base_ctor_initializers_instantiate() {
+    let source = "\
+struct Tag {};
+template <class T, int I>
+struct Elem {
+    T val;
+    Elem(Tag) : val() {}
+    template <class U>
+    Elem(U u) : val(u) {}
+    T get() const { return val; }
+};
+template <class T1, class T2>
+struct Pair : Elem<T1, 0>, Elem<T2, 1> {
+    typedef Elem<T1, 0> Base1;
+    typedef Elem<T2, 1> Base2;
+    template <class U1, class U2>
+    Pair(U1 a, U2 b) : Base1(a), Base2(b) {}
+    T1 first() const { return Base1::get(); }
+};
+template <class T, class D>
+struct Holder {
+    Pair<T*, D> ptr_;
+    template <bool Dummy = true>
+    Holder(T* p, D d) : ptr_(p, d) {}
+    T* get() const { return ptr_.first(); }
+};
+struct Del {};
+int* wrap(int* p) {
+    Del d;
+    Holder<int, Del> h(p, d);
+    return h.get();
+}
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(zero-init Pair<"),
+        "expected templated Pair ctor to be called rather than zero-init:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("(set! (field (deref this) val) u)"),
+        "expected Elem templated ctor to initialize val from u:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn default_initialized_global_sentinel_uses_static_self_init() {
+    let source = "\
+struct Cell {
+    Cell *prev;
+    Cell *next;
+    Cell() { this->reset(); }
+    void reset() { prev = next = this; }
+};
+template <class T>
+struct Sentinel {
+    T sentinel = {};
+};
+Sentinel<Cell> global_list;
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(addr-of global_list)"),
+        "expected static self-init pointing to global_list:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn consteval_string_view_default_arg_folds_global_initializer() {
+    let source = "\
+namespace std {
+struct string_view {
+    const char *p;
+    unsigned long n;
+    constexpr string_view(const char *s) : p(s), n(0) {}
+    constexpr const char *data() const { return p; }
+    constexpr unsigned long length() const { return n; }
+};
+}
+namespace {
+consteval unsigned long long approx_year(std::string_view date = \"Jan  1 2024\") {
+    unsigned long long year = 0;
+    const char *start = date.data() + date.length() - 4;
+    for (int i = 0; i < 4; i++) {
+        year = year * 10 + (start[i] - '0');
+    }
+    year -= 1900;
+    return year * 365 * 24 * 60 * 60;
+}
+static_assert(approx_year(\" 2024\") == 124ULL * 365 * 24 * 60 * 60);
+struct Ts { unsigned int secs; unsigned int frac; };
+Ts current_time = { static_cast<unsigned int>(approx_year()), 0 };
+}
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("3910464000"),
+        "expected consteval call to fold to 3910464000:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("__cap_dyn_init_array_"),
+        "expected pure static initializer with no .init_array:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn static_local_with_destructor_uses_once_guard() {
+    let source = "\
+struct Table {
+    int count;
+    Table() : count(1) {}
+    ~Table() { count = 0; }
+};
+Table &singleton() {
+    static Table inst;
+    return inst;
+}
+";
+    let r = cc(&["--language", "c++"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("__cap_guard_"),
+        "expected static local with destructor to be guarded by __cap_guard_:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("__cap_static_"),
+        "expected static local with destructor to be hoisted to __cap_static_:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn const_ref_binding_different_scalar_width_materializes_converted_rvalue() {
+    let source = "\
+template <class T>
+const T &pick_min(const T &a, const T &b) {
+    return b < a ? b : a;
+}
+unsigned long f(int x, unsigned short y) {
+    return pick_min<unsigned long>(x, y);
+}
+";
+    let parsed = cc(&["--language", "c++"], source);
+    assert_eq!(parsed.status, 0, "{}", parsed.stderr);
+    let r = cc(&["type"], &parsed.stdout);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let out = r.stdout;
+    assert!(
+        !out.contains("(cast (lease read "),
+        "const ref binding across different scalar types must convert before borrowing, not cast the lease:\n{out}"
+    );
+    assert!(
+        out.contains("(borrow (cast u64 y))") || out.contains("(borrow (cast usize y))"),
+        "expected converted temporary borrow for uint16_t -> const unsigned long &:\n{out}"
+    );
 }

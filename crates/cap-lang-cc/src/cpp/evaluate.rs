@@ -60,6 +60,8 @@ pub struct Constant {
     pub value: Value,
 }
 
+pub const STR_PTR_BASE: i128 = 0x4000_0000;
+
 #[derive(Clone, Copy)]
 pub struct Constexpr {
     pub name: u32,
@@ -71,6 +73,12 @@ pub struct Constexpr {
     pub body: Range,
     pub ref_mask: u32,
     pub is_void: bool,
+    pub is_consteval: bool,
+    pub str_mask: u32,
+    pub default_str: [u8; 32],
+    pub default_str_len: usize,
+    pub mangled: [u8; 128],
+    pub mangled_len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +205,9 @@ pub struct Evaluation {
     init_list_param: u32,
     init_list_vals: [Value; 32],
     init_list_len: usize,
+    str_param: u32,
+    str_buf: [u8; 64],
+    str_len: usize,
     const_arrays: [(u32, [Value; 32], usize); 32],
     const_array_classes: [usize; 32],
     const_array_count: usize,
@@ -239,6 +250,12 @@ impl Evaluation {
                 body: Range::new(),
                 ref_mask: 0,
                 is_void: false,
+                is_consteval: false,
+                str_mask: 0,
+                default_str: [0; 32],
+                default_str_len: 0,
+                mangled: [0; 128],
+                mangled_len: 0,
             }; CONSTEXPRS],
             function_count: 0,
             locals: [Local {
@@ -255,6 +272,9 @@ impl Evaluation {
             init_list_param: NO_NAME,
             init_list_vals: [zero; 32],
             init_list_len: 0,
+            str_param: NO_NAME,
+            str_buf: [0; 64],
+            str_len: 0,
             const_arrays: [(NO_NAME, [zero; 32], 0); 32],
             const_array_classes: [NONE; 32],
             const_array_count: 0,
@@ -1080,6 +1100,12 @@ impl Parser {
                     body: Range::new(),
                     ref_mask: 0,
                     is_void: true,
+                    is_consteval: false,
+                    str_mask: 0,
+                    default_str: [0; 32],
+                    default_str_len: 0,
+                    mangled: [0; 128],
+                    mangled_len: 0,
                 };
                 let mut ok = true;
                 if self.is(b"(") {
@@ -1437,7 +1463,25 @@ impl Parser {
         params: usize,
         result: usize,
     ) -> Result<(), Error> {
-        let s = self.cpp.evaluation.specifier;
+        let mut s = self.cpp.evaluation.specifier;
+        if s != CONSTEXPR && s != CONSTEVAL {
+            let map = l.nth(form, 2);
+            if map != NIL && l.shape(map) == Shape::Map {
+                let mut k = l.first(map);
+                while k != NIL {
+                    let v = l.next(k);
+                    if v != NIL && l.bytes(k) == b":cpp/constexpr" {
+                        let b = l.bytes(v);
+                        if b == b"\"constexpr\"" {
+                            s = CONSTEXPR;
+                        } else if b == b"\"consteval\"" {
+                            s = CONSTEVAL;
+                        }
+                    }
+                    k = if v == NIL { NIL } else { l.next(v) };
+                }
+            }
+        }
         if (s != CONSTEXPR && s != CONSTEVAL)
             || self.cpp.class != NONE
             || self.cpp.instance != NONE
@@ -1473,6 +1517,7 @@ impl Parser {
                 k = if v == NIL { NIL } else { l.next(v) };
             }
         }
+        let mangled_bytes = l.bytes(l.nth(form, 1));
         let mut row = Constexpr {
             name: self.pp.intern(system, short)?,
             namespace: self.cpp.namespace,
@@ -1483,7 +1528,16 @@ impl Parser {
             body: Range::new(),
             ref_mask: 0,
             is_void: false,
+            is_consteval: s == CONSTEVAL,
+            str_mask: 0,
+            default_str: [0; 32],
+            default_str_len: 0,
+            mangled: [0; 128],
+            mangled_len: 0,
         };
+        let ml = mangled_bytes.len().min(row.mangled.len());
+        row.mangled[..ml].copy_from_slice(&mangled_bytes[..ml]);
+        row.mangled_len = ml;
         let mut evaluable = true;
         if result != NIL {
             match self.integer_kind(system, l.bytes(result))? {
@@ -1506,6 +1560,52 @@ impl Parser {
                         bits: 0,
                         signed: false,
                     };
+                }
+                None if super::declarations::find(l.bytes(ty), b"basic_string_view<").is_some()
+                    || super::declarations::find(l.bytes(ty), b"string_view").is_some()
+                    || super::declarations::find(l.bytes(ty), b"(ptr (const char))").is_some()
+                    || super::declarations::find(l.bytes(ty), b"(ptr char)").is_some() =>
+                {
+                    row.kinds[row.count] = Value {
+                        v: 0,
+                        bits: 64,
+                        signed: false,
+                    };
+                    if row.count < 32 {
+                        row.str_mask |= 1u32 << row.count;
+                    }
+                    let pmap = l.next(ty);
+                    if pmap != NIL && l.shape(pmap) == Shape::Map {
+                        let mut mk = l.first(pmap);
+                        while mk != NIL {
+                            let mv = l.next(mk);
+                            if mv != NIL && l.bytes(mk) == b":cpp/default" {
+                                let raw = l.bytes(mv);
+                                let mut qi = 0usize;
+                                while qi < raw.len() && raw[qi] != b'"' {
+                                    qi += 1;
+                                }
+                                if qi < raw.len() {
+                                    let sstart = qi + 1;
+                                    let mut send = sstart;
+                                    while send < raw.len() && raw[send] != b'"' {
+                                        if raw[send] == b'\\' && send + 1 < raw.len() {
+                                            send += 2;
+                                        } else {
+                                            send += 1;
+                                        }
+                                    }
+                                    if send < raw.len() {
+                                        let inner = &raw[sstart..send];
+                                        let dl = inner.len().min(row.default_str.len());
+                                        row.default_str[..dl].copy_from_slice(&inner[..dl]);
+                                        row.default_str_len = dl;
+                                    }
+                                }
+                            }
+                            mk = if mv == NIL { NIL } else { l.next(mv) };
+                        }
+                    }
                 }
                 None => evaluable = false,
             }
@@ -1727,6 +1827,148 @@ impl Parser {
                 line.number(v.v as u64);
             }
             self.write(system, line.get())?;
+            return Ok(true);
+        }
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(false)
+    }
+
+    pub(crate) fn cpp_consteval_call_named(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        word: &[u8],
+    ) -> Result<bool, Error> {
+        if !self.is(b"(")
+            || self.cpp.recording
+            || self.cpp.dependent
+            || self.cpp.evaluation.active
+        {
+            return Ok(false);
+        }
+        let mut f = NONE;
+        if let Ok(cid) = self.pp.intern(system, word) {
+            let cand = self.eval_function(cid, NONE);
+            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
+                f = cand;
+            }
+        }
+        if f == NONE {
+            return Ok(false);
+        }
+        self.cpp_consteval_eval(system, m, f)
+    }
+
+    pub(crate) fn cpp_consteval_call(
+        &mut self,
+        system: &mut System,
+        m: u64,
+    ) -> Result<bool, Error> {
+        if !self.is(b"(")
+            || self.cpp.recording
+            || self.cpp.dependent
+            || self.cpp.evaluation.active
+        {
+            return Ok(false);
+        }
+        let end_m = self.mark();
+        if end_m <= m || end_m - m > 256 {
+            return Ok(false);
+        }
+        let mut callee = Line::new();
+        self.cpp_copy(system, m, end_m, &mut callee)?;
+        let cb = callee.get();
+        let mut f = NONE;
+        if let Ok(cid) = self.pp.intern(system, cb) {
+            let cand = self.eval_function(cid, NONE);
+            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
+                f = cand;
+            }
+        }
+        if f == NONE {
+            let mut i = self.cpp.evaluation.function_count;
+            while i > 0 {
+                i -= 1;
+                let row = self.cpp.evaluation.functions[i];
+                if row.is_consteval
+                    && row.mangled_len > 0
+                    && (&row.mangled[..row.mangled_len] == cb
+                        || (cb.starts_with(b"(overload ")
+                            && super::declarations::find(cb, &row.mangled[..row.mangled_len])
+                                .is_some()))
+                {
+                    f = i;
+                    break;
+                }
+            }
+        }
+        if f == NONE {
+            return Ok(false);
+        }
+        self.cpp_consteval_eval(system, m, f)
+    }
+
+    fn cpp_consteval_eval(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        f: usize,
+    ) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        if let Err(e) = self.advance(system) {
+            self.cpp_stop();
+            return Err(e);
+        }
+        if let Err(e) = self.cpp_skip_until(system, b")", b")") {
+            self.cpp_stop();
+            return Err(e);
+        }
+        if let Err(e) = self.advance(system) {
+            self.cpp_stop();
+            return Err(e);
+        }
+        let r = self.cpp_range(start);
+        let row = self.cpp.evaluation.functions[f];
+        let outer = self.cpp.evaluation.active;
+        let specifier = self.cpp.evaluation.specifier;
+        self.cpp.evaluation.active = true;
+        self.cpp.evaluation.unknown = None;
+        self.cpp.evaluation.non_scalar = false;
+        if !outer {
+            self.cpp.evaluation.steps = 0;
+        }
+        let floor = self.cpp_bounded(system, r, NONE)?;
+        let v = self.eval_call(system, true, f);
+        let _ = self.cpp_bounded_end(system, floor, v.is_ok(), b"a `consteval` call");
+        let unknown = self.cpp.evaluation.unknown.is_some();
+        self.cpp.evaluation.active = outer;
+        self.cpp.evaluation.specifier = specifier;
+        if let Ok(val) = v
+            && !unknown
+        {
+            self.out.truncate(m);
+            let mut line = Line::new();
+            line.put(b"(the ");
+            if row.result.bits == 64 {
+                line.put(if row.result.signed {
+                    b"long-long "
+                } else {
+                    b"unsigned-long-long "
+                });
+            } else if row.result.bits == 32 && !row.result.signed {
+                line.put(b"unsigned ");
+            } else {
+                line.put(b"int ");
+            }
+            if val.v < 0 {
+                line.put(b"-");
+                line.number((-val.v) as u64);
+            } else {
+                line.number(val.v as u64);
+            }
+            line.put(b")");
+            self.write(system, line.get())?;
+            self.cpp.operand.at = u64::MAX;
             return Ok(true);
         }
         self.cpp_replay(system, r.start, r.end, NONE)?;
@@ -3201,11 +3443,15 @@ impl Parser {
             self.eval_unknown(b"a local that is not an integer");
         }
         loop {
+            let mut is_ptr = false;
             while self.is(b"*")
                 || self.is(b"&")
                 || self.is(b"&&")
                 || self.is_keyword(Keyword::Const)
             {
+                if self.is(b"*") {
+                    is_ptr = true;
+                }
                 self.advance(system)?;
             }
             if !self.is_name() {
@@ -3308,7 +3554,15 @@ impl Parser {
                 self.cpp.evaluation.last_struct = Some(cs);
             }
             if let Some((bits, signed)) = kind {
-                v = convert(v.v, bits, signed);
+                if is_ptr {
+                    v = Value {
+                        v: v.v,
+                        bits: 64,
+                        signed: false,
+                    };
+                } else {
+                    v = convert(v.v, bits, signed);
+                }
             }
             if live {
                 if let Some(mut cs) = self.cpp.evaluation.last_struct {
@@ -4105,6 +4359,18 @@ impl Parser {
                             }
                         }
                     }
+                    if !resolved && v.v >= STR_PTR_BASE {
+                        let off = (v.v - STR_PTR_BASE) + idx.v;
+                        if off >= 0 && (off as usize) < self.cpp.evaluation.str_len {
+                            v = Value {
+                                v: self.cpp.evaluation.str_buf[off as usize] as i8 as i128,
+                                bits: 8,
+                                signed: true,
+                            };
+                            self.cpp.evaluation.last_struct = None;
+                            resolved = true;
+                        }
+                    }
                     if !resolved {
                         self.eval_unknown(b"array subscript in constant evaluation");
                     }
@@ -4193,6 +4459,31 @@ impl Parser {
                 }
                 if self.is(b"(") {
                     let fname = &field_buf[..field_len];
+                    if is_dot
+                        && place != NONE
+                        && self.cpp.evaluation.str_param != NO_NAME
+                        && self.cpp.evaluation.locals[place].name == self.cpp.evaluation.str_param
+                        && (fname == b"data" || fname == b"length" || fname == b"size")
+                    {
+                        self.advance(system)?;
+                        self.expect(system, b")")?;
+                        self.cpp.evaluation.place = NONE;
+                        self.cpp.evaluation.last_struct = None;
+                        v = if fname == b"data" {
+                            Value {
+                                v: STR_PTR_BASE,
+                                bits: 64,
+                                signed: false,
+                            }
+                        } else {
+                            Value {
+                                v: self.cpp.evaluation.str_len as i128,
+                                bits: 64,
+                                signed: false,
+                            }
+                        };
+                        continue;
+                    }
                     if is_dot && fname == b"size" && self.cpp.evaluation.array_id != NO_NAME {
                         let arr_id = self.cpp.evaluation.array_id;
                         self.advance(system)?;
@@ -6618,6 +6909,12 @@ impl Parser {
             },
             ref_mask: 0,
             is_void: false,
+            is_consteval: false,
+            str_mask: 0,
+            default_str: [0; 32],
+            default_str_len: 0,
+            mangled: [0; 128],
+            mangled_len: 0,
         };
         if result != NIL {
             match self.integer_kind(system, l.bytes(result))? {
@@ -6661,6 +6958,9 @@ impl Parser {
         let mut init_vals = [Value::int(0); 32];
         let mut init_len = 0usize;
         let mut init_arg_idx = NONE;
+        let mut str_arg = [0u8; 64];
+        let mut str_arg_len = 0usize;
+        let mut str_arg_idx = NONE;
         let mut n = 0;
         if !self.is(b")") {
             loop {
@@ -6682,6 +6982,32 @@ impl Parser {
                     if n < PARAMS {
                         args[n] = Value::int(0);
                     }
+                } else if self.t.kind == Kind::StringLiteral
+                    && n < 32
+                    && (row.str_mask & (1u32 << n)) != 0
+                {
+                    str_arg_idx = n;
+                    str_arg_len = 0;
+                    while self.t.kind == Kind::StringLiteral {
+                        let raw = self.text();
+                        if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
+                            let inner = &raw[1..raw.len() - 1];
+                            let mut j = 0usize;
+                            while j < inner.len() && str_arg_len < str_arg.len() {
+                                str_arg[str_arg_len] = inner[j];
+                                str_arg_len += 1;
+                                j += 1;
+                            }
+                        }
+                        self.advance(system)?;
+                    }
+                    if n < PARAMS {
+                        args[n] = Value {
+                            v: STR_PTR_BASE,
+                            bits: 64,
+                            signed: false,
+                        };
+                    }
                 } else {
                     let a = self.eval_assignment(system, live)?;
                     if n < PARAMS {
@@ -6700,6 +7026,23 @@ impl Parser {
         self.cpp.evaluation.place = NONE;
         if !live {
             return Ok(Value::int(0));
+        }
+        if n < row.count
+            && n < 32
+            && (row.str_mask & (1u32 << n)) != 0
+            && row.default_str_len > 0
+        {
+            str_arg_idx = n;
+            str_arg_len = row.default_str_len.min(str_arg.len());
+            str_arg[..str_arg_len].copy_from_slice(&row.default_str[..str_arg_len]);
+            if n < PARAMS {
+                args[n] = Value {
+                    v: STR_PTR_BASE,
+                    bits: 64,
+                    signed: false,
+                };
+            }
+            n += 1;
         }
         if n != row.count {
             return Err(Error::at(
@@ -6739,10 +7082,18 @@ impl Parser {
         let saved_il_param = self.cpp.evaluation.init_list_param;
         let saved_il_vals = self.cpp.evaluation.init_list_vals;
         let saved_il_len = self.cpp.evaluation.init_list_len;
+        let saved_str_param = self.cpp.evaluation.str_param;
+        let saved_str_buf = self.cpp.evaluation.str_buf;
+        let saved_str_len = self.cpp.evaluation.str_len;
         if init_arg_idx < n {
             self.cpp.evaluation.init_list_param = row.params[init_arg_idx];
             self.cpp.evaluation.init_list_vals = init_vals;
             self.cpp.evaluation.init_list_len = init_len;
+        }
+        if str_arg_idx < n {
+            self.cpp.evaluation.str_param = row.params[str_arg_idx];
+            self.cpp.evaluation.str_buf = str_arg;
+            self.cpp.evaluation.str_len = str_arg_len;
         }
         self.cpp.evaluation.local_count = mark + n;
         self.cpp.evaluation.calls += 1;
@@ -6760,6 +7111,9 @@ impl Parser {
         self.cpp.evaluation.init_list_param = saved_il_param;
         self.cpp.evaluation.init_list_vals = saved_il_vals;
         self.cpp.evaluation.init_list_len = saved_il_len;
+        self.cpp.evaluation.str_param = saved_str_param;
+        self.cpp.evaluation.str_buf = saved_str_buf;
+        self.cpp.evaluation.str_len = saved_str_len;
         let flow = flow?;
         let mut ri = 0;
         while ri < n && ri < 32 {
