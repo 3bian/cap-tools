@@ -47,6 +47,7 @@ impl Provenance {
 pub struct Value {
     pub pointer: bool,
     pub mask: u32,
+    pub must: u32,
     pub origin: u8,
     pub length: Length,
     pub behind: Length,
@@ -84,6 +85,7 @@ impl Value {
         Value {
             pointer: false,
             mask: 0,
+            must: 0,
             origin: 0,
             length: Length::unknown(Reason::MissingBound),
             behind: Length::unknown(Reason::MissingBound),
@@ -124,6 +126,7 @@ impl Value {
         v.zt = self.zt && other.zt;
         v.null = self.null && other.null;
         v.mask = self.mask | other.mask;
+        v.must = self.must & other.must;
         v.fresh = self.fresh | other.fresh;
         if v.origin == 0 {
             v.origin = other.origin;

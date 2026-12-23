@@ -192,7 +192,7 @@ impl Function {
                 f.detail(d.get());
                 self.remove_free(&mut f, &site);
                 self.report(f)?;
-            } else if st == MAYBE && v.mask == 1 << s {
+            } else if st == MAYBE && v.mask == 1 << s && v.must == 1 << s {
                 let wrong = if freeing {
                     Wrong::FreedTwice
                 } else {
@@ -678,6 +678,7 @@ impl Function {
             state.exposure.called &= !(1 << s);
             state.exposure.moved &= !(1 << s);
             v.mask = 1 << s;
+            v.must = 1 << s;
             v.fresh = 1 << s;
             if size.is_some() {
                 v.from = s as u8;
@@ -1062,6 +1063,7 @@ impl Function {
                         let a = args[c.returns_param as usize];
                         result.pointer = true;
                         result.mask = a.mask;
+                        result.must = a.must;
                         result.origin = a.origin;
                         result.length = if c.result_one {
                             Length::constant(1)
@@ -1319,6 +1321,11 @@ impl Function {
         out.pointer = false;
         out.mask = if ty.shape == Shape::Uintcap {
             v.mask
+        } else {
+            0
+        };
+        out.must = if ty.shape == Shape::Uintcap {
+            v.must
         } else {
             0
         };
