@@ -694,3 +694,82 @@ fn guard_spec_formatting_matches_cap_riscv_syntax() {
     assert_eq!(count, 1);
     assert_eq!(guards[0], (0x8004_2000, 0x1000));
 }
+
+#[test]
+fn freebsd_kobj_headers_and_links_generate_cleanly() {
+    let d = scratch("freebsd-kobj");
+    write(
+        &d,
+        &[
+            (
+                "inc/arch/tag.h",
+                "#define ARCH_TAG 42\n",
+            ),
+            (
+                "demo_if.m",
+                "INTERFACE demo;\n\
+                 HEADER {\n\
+                 #define DEMO_HDR 1\n\
+                 };\n\
+                 CODE {\n\
+                 static int skipped(void) { return 0; }\n\
+                 };\n\
+                 METHOD int ping {\n\
+                     device_t dev;\n\
+                     int val;\n\
+                 };\n\
+                 STATICMETHOD void reset {\n\
+                     driver_t *drv;\n\
+                 };\n",
+            ),
+            (
+                "main.c",
+                "#include <opt_demo.h>\n\
+                 #include <machine/tag.h>\n\
+                 typedef void *device_t;\n\
+                 typedef void *driver_t;\n\
+                 typedef void *kobjop_t;\n\
+                 typedef struct { void *ops; } *kobj_t;\n\
+                 struct kobjop_desc { int id; };\n\
+                 #define KOBJOPLOOKUP(OPS, OP) do { _m = (OPS); } while (0)\n\
+                 #include <demo_if.h>\n\
+                 int _start(void) { return OPT_DEMO + ARCH_TAG + DEMO_HDR; }\n",
+            ),
+            (
+                "project.lisp",
+                "(project demo-bsd\n\
+                   {:target \"rv64imac\"\n\
+                    :output :elf\n\
+                    :flags [\"-nostdinc\" \"-ffreestanding\"]\n\
+                    :ignore [:spatial :temporal]\n\
+                    :include-links {:machine \"inc/arch\"}\n\
+                    :generated-headers {:opt_demo.h \"#define OPT_DEMO 1\\n\"}\n\
+                    :kobj-interfaces [\"demo_if.m\"]\n\
+                    :link {:entry \"_start\"}})\n\
+                 (compartment app {:sources [\"main.c\"]})\n\
+                 (firmware demo_bsd {:compartments [app]})\n",
+            ),
+        ],
+    );
+    let (status, out, err) = run(&d, &["plan", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("generate.headers"), "{out}");
+    assert!(out.contains("generate.links"), "{out}");
+    assert!(out.contains("generate.kobj"), "{out}");
+
+    let (status, _, err) = run(&d, &["build", "--build-dir", "out", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    let opt = std::fs::read_to_string(d.join("out/include/generated/opt_demo.h")).unwrap();
+    assert_eq!(opt, "#define OPT_DEMO 1\n");
+    let tag = std::fs::read_to_string(d.join("out/include/generated/machine/tag.h")).unwrap();
+    assert_eq!(tag, "#define ARCH_TAG 42\n");
+    let kobj = std::fs::read_to_string(d.join("out/include/generated/demo_if.h")).unwrap();
+    assert!(kobj.contains("#ifndef _demo_if_h_"), "{kobj}");
+    assert!(kobj.contains("#define DEMO_HDR 1"), "{kobj}");
+    assert!(!kobj.contains("skipped"), "{kobj}");
+    assert!(kobj.contains("typedef int demo_ping_t(device_t dev, int val);"), "{kobj}");
+    assert!(kobj.contains("static __inline int DEMO_PING(device_t dev, int val)"), "{kobj}");
+    assert!(kobj.contains("KOBJOPLOOKUP(((kobj_t)dev)->ops, demo_ping);"), "{kobj}");
+    assert!(kobj.contains("static __inline void DEMO_RESET(driver_t *drv)"), "{kobj}");
+    assert!(kobj.contains("KOBJOPLOOKUP(drv->ops, demo_reset);"), "{kobj}");
+}

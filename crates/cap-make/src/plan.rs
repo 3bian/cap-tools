@@ -255,6 +255,9 @@ pub struct Plan {
     gen_z_inc_len: usize,
     autoconf: [u8; PATH],
     autoconf_len: usize,
+    function_sections: bool,
+    data_sections: bool,
+    medany: bool,
     library: bool,
     thread_count: u64,
     thread_max_priority: u64,
@@ -326,6 +329,9 @@ impl Plan {
             gen_z_inc_len: 0,
             autoconf: [0; PATH],
             autoconf_len: 0,
+            function_sections: false,
+            data_sections: false,
+            medany: false,
             library: false,
             thread_count: 0,
             thread_max_priority: 0,
@@ -703,15 +709,31 @@ impl Plan {
         let has_dts = self.board != NONE && store.lookup(self.board, b":dts") != NONE;
         let strerror_node = crate::zephyr::lookup_layered(store, resolved, b":strerror-from");
         let syscalls_node = crate::zephyr::lookup_layered(store, resolved, b":syscall-headers");
-        if has_kconfig || has_version || has_dts || strerror_node != NONE || syscalls_node != NONE {
+        let headers_node = crate::zephyr::lookup_layered(store, resolved, b":generated-headers");
+        let links_node = crate::zephyr::lookup_layered(store, resolved, b":include-links");
+        let kobj_node = crate::zephyr::lookup_layered(store, resolved, b":kobj-interfaces");
+        self.function_sections = has_flag_layered(store, self.sdk, self.project, self.firmware, b"-ffunction-sections");
+        self.data_sections = has_flag_layered(store, self.sdk, self.project, self.firmware, b"-fdata-sections");
+        self.medany = has_flag_layered(store, self.sdk, self.project, self.firmware, b"medany");
+        if has_kconfig
+            || has_version
+            || has_dts
+            || strerror_node != NONE
+            || syscalls_node != NONE
+            || headers_node != NONE
+            || links_node != NONE
+            || kobj_node != NONE
+        {
             self.gen_inc_len =
                 join(places.build, b"include/generated", &mut self.gen_inc).unwrap_or(0);
-            self.gen_z_inc_len = join(
-                places.build,
-                b"include/generated/zephyr",
-                &mut self.gen_z_inc,
-            )
-            .unwrap_or(0);
+            if has_kconfig || has_version || has_dts || strerror_node != NONE || syscalls_node != NONE {
+                self.gen_z_inc_len = join(
+                    places.build,
+                    b"include/generated/zephyr",
+                    &mut self.gen_z_inc,
+                )
+                .unwrap_or(0);
+            }
         }
         if has_kconfig {
             self.autoconf_len = join(
@@ -792,6 +814,61 @@ impl Plan {
                 &[b"generate", b"syscalls"],
                 origin,
             )?;
+            add_output(self.last(), &dst[..dn])?;
+        }
+        if headers_node != NONE {
+            let mut dst = [0u8; PATH];
+            let dn = self.generated(
+                places.build,
+                b"include/generated/.headers.stamp",
+                &mut dst,
+            );
+            self.start(
+                Stage::Generate,
+                Tool::Internal,
+                b"cap-make",
+                &[b"generate", b"headers"],
+                origin,
+            )?;
+            add_output(self.last(), &dst[..dn])?;
+        }
+        if links_node != NONE {
+            let mut dst = [0u8; PATH];
+            let dn = self.generated(
+                places.build,
+                b"include/generated/.links.stamp",
+                &mut dst,
+            );
+            self.start(
+                Stage::Generate,
+                Tool::Internal,
+                b"cap-make",
+                &[b"generate", b"links"],
+                origin,
+            )?;
+            add_output(self.last(), &dst[..dn])?;
+        }
+        if kobj_node != NONE {
+            let mut dst = [0u8; PATH];
+            let dn = self.generated(
+                places.build,
+                b"include/generated/.kobj.stamp",
+                &mut dst,
+            );
+            self.start(
+                Stage::Generate,
+                Tool::Internal,
+                b"cap-make",
+                &[b"generate", b"kobj"],
+                origin,
+            )?;
+            let mut e = store.first(kobj_node);
+            while e != NONE {
+                let mut src = [0u8; PATH];
+                let sn = relative(store, e, store.text(e), &mut src);
+                add_input(self.last(), &src[..sn])?;
+                e = store.next(e);
+            }
             add_output(self.last(), &dst[..dn])?;
         }
 
@@ -1112,10 +1189,22 @@ impl Plan {
             &[b"lower", owner, stem],
             origin,
         )?;
+        let medany = self.medany;
+        let function_sections = self.function_sections;
+        let data_sections = self.data_sections;
         let o = self.last();
         add_arguments(o, &[b"--target", &target_buf[..target_len]])?;
         if y_draft {
             add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
+        }
+        if medany {
+            add_arguments(o, &[b"--code-model", b"medany"])?;
+        }
+        if function_sections {
+            add_arguments(o, &[b"--function-sections"])?;
+        }
+        if data_sections {
+            add_arguments(o, &[b"--data-sections"])?;
         }
         add_arguments(o, &[b"-o", &assembly[..asn], source])?;
         add_input(o, source)?;
@@ -1591,6 +1680,25 @@ fn target_needs_y_draft(target: &[u8]) -> bool {
     while i < target.len() && target[i] != b'_' && target[i] != b'-' {
         if target[i] == b'y' {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_flag_layered(store: &Store, sdk: u32, project: u32, firmware: u32, want: &[u8]) -> bool {
+    let layers: [u32; 3] = [sdk, project, firmware];
+    let mut i = 0;
+    while i < layers.len() {
+        if layers[i] != NONE {
+            let list = store.lookup(layers[i], b":flags");
+            let mut e = if list == NONE { NONE } else { store.first(list) };
+            while e != NONE {
+                if store.shape(e) == Shape::Text && store.text(e) == want {
+                    return true;
+                }
+                e = store.next(e);
+            }
         }
         i += 1;
     }

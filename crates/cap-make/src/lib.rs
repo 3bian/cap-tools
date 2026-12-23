@@ -6,6 +6,7 @@
 pub mod build;
 pub mod commands;
 pub mod evaluate;
+pub mod freebsd;
 pub mod generate;
 pub mod load;
 pub mod merge;
