@@ -163,6 +163,7 @@ impl Codes {
             b'K' => include_bytes!("../../../../tables/explain/K.lisp"),
             b'L' => include_bytes!("../../../../tables/explain/L.lisp"),
             b'M' => include_bytes!("../../../../tables/explain/M.lisp"),
+            b'P' => include_bytes!("../../../../tables/explain/P.lisp"),
             b'Q' => include_bytes!("../../../../tables/explain/Q.lisp"),
             b'R' => include_bytes!("../../../../tables/explain/R.lisp"),
             b'S' => include_bytes!("../../../../tables/explain/S.lisp"),

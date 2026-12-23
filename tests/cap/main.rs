@@ -10,6 +10,7 @@ mod fmt;
 mod incremental;
 mod inprocess;
 mod lint;
+mod policy;
 mod reader;
 
 #[allow(dead_code)]

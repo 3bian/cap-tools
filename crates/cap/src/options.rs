@@ -5,6 +5,7 @@ use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
+use cap_common::report::color::Color;
 use cap_common::system::system::System;
 use cap_common::target::target::{TARGET_FLAGS, Target};
 use cap_compat::words::Words;
@@ -297,6 +298,57 @@ pub static LINT_FLAGS: [Flag; 3] = [
     ),
 ];
 
+pub static POLICY_FLAGS: [Flag; 8] = [
+    Flag::new(
+        b"FILES",
+        Takes::Position,
+        b"",
+        b"Cap LISP, .proof.lisp, .facts, or project.lisp files",
+    ),
+    Flag::new(
+        b"--rules",
+        Takes::Value,
+        b"FILE",
+        b"load custom (policy ...) rules from FILE; repeatable",
+    ),
+    Flag::new(
+        b"--no-semantic",
+        Takes::Nothing,
+        b"",
+        b"disable semantic :pre unsatisfiability checking",
+    ),
+    Flag::new(
+        b"--strict",
+        Takes::Nothing,
+        b"",
+        b"promote all policy warnings to errors",
+    ),
+    Flag::new(
+        b"--allow",
+        Takes::Value,
+        b"CODE",
+        b"suppress policy code(s), comma-separated; repeatable",
+    ),
+    Flag::new(
+        b"--deny",
+        Takes::Value,
+        b"CODE",
+        b"promote policy code(s) to error, comma-separated; repeatable",
+    ),
+    Flag::new(
+        b"--facts",
+        Takes::Value,
+        b"FILE",
+        b"write policy_finding facts to FILE",
+    ),
+    Flag::new(
+        b"--no-color",
+        Takes::Nothing,
+        b"",
+        b"disable colour in human diagnostics",
+    ),
+];
+
 pub static NO_FLAGS: [Flag; 0] = [];
 
 pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]) {
@@ -350,6 +402,11 @@ pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]
         Command::Query => (&NO_FLAGS, b"cap query", b"Run cap-query."),
         Command::Test => (&NO_FLAGS, b"cap test", b"Run cap-test."),
         Command::Make => (&NO_FLAGS, b"cap make", b"Run cap-make."),
+        Command::Policy => (
+            &POLICY_FLAGS,
+            b"cap policy",
+            b"Audit contracts, proofs and trust boundaries (cap explain P001).",
+        ),
         Command::Prove => (
             &NO_FLAGS,
             b"cap prove",
@@ -437,6 +494,11 @@ pub struct Options {
     pub watch: bool,
     pub pretty: bool,
     pub clojure: bool,
+    pub policy_rules: Words,
+    pub policy_allow: Words,
+    pub policy_deny: Words,
+    pub no_semantic: bool,
+    pub strict: bool,
 }
 
 fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
@@ -491,6 +553,11 @@ impl Options {
             watch: false,
             pretty: false,
             clojure: false,
+            policy_rules: Words::new(),
+            policy_allow: Words::new(),
+            policy_deny: Words::new(),
+            no_semantic: false,
+            strict: false,
         }
     }
 
@@ -694,6 +761,21 @@ impl Options {
             } else if flag == b"--to" {
                 self.to = Language::from_name(v);
                 self.to.is_some()
+            } else if flag == b"--rules" {
+                !v.is_empty() && self.policy_rules.add(v)
+            } else if flag == b"--allow" {
+                !v.is_empty() && self.policy_allow.add(v)
+            } else if flag == b"--deny" {
+                !v.is_empty() && self.policy_deny.add(v)
+            } else if flag == b"--no-semantic" {
+                self.no_semantic = true;
+                true
+            } else if flag == b"--strict" {
+                self.strict = true;
+                true
+            } else if flag == b"--no-color" {
+                self.common.color = Color::Never;
+                true
             } else {
                 false
             };

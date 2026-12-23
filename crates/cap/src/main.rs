@@ -246,6 +246,7 @@ fn run(system: &mut System) -> i32 {
         Command::Help => help(system, &o, &tool),
         Command::Install => cap::install::run(system, &o, &tool),
         Command::Lint => cap::lint::run(system, &o, &tool),
+        Command::Policy => cap::policy::run(system, &o),
         Command::Version => {
             help::version(system);
             0

@@ -1,0 +1,512 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use std::path::Path;
+use std::process::Output;
+
+use crate::{cap, scratch, text};
+
+fn combined(r: &Output) -> String {
+    format!("{}{}", text(&r.stdout), text(&r.stderr))
+}
+
+#[test]
+fn explain_covers_p001_through_p012() {
+    let dir = scratch("policy-explain");
+    for n in 1..=12 {
+        let code = format!("P{n:03}");
+        let r = cap(&dir, &["explain", &code]);
+        assert_eq!(r.status.code(), Some(0), "{code}: {}", text(&r.stderr));
+        let out = text(&r.stdout);
+        assert!(out.starts_with(&format!("{code}: ")), "{code}: {out}");
+        assert!(out.trim().len() > 20, "{code}: {out}");
+    }
+}
+
+#[test]
+fn policy_help_lists_options() {
+    let dir = scratch("policy-help");
+    let r = cap(&dir, &["policy", "--help"]);
+    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
+    let out = text(&r.stdout);
+    for flag in [
+        "--rules",
+        "--strict",
+        "--allow",
+        "--deny",
+        "--no-semantic",
+        "--facts",
+    ] {
+        assert!(out.contains(flag), "missing {flag} in:\n{out}");
+    }
+}
+
+#[test]
+fn p001_vacuous_postconditions() {
+    let dir = scratch("policy-p001");
+    std::fs::write(
+        dir.join("vacuous_true.lisp"),
+        "(ns vacuous_true {:language :c})\n(defn f {:post true} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "vacuous_true.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P001"), "{out}");
+
+    std::fs::write(
+        dir.join("vacuous_eq.lisp"),
+        "(ns vacuous_eq {:language :c})\n(defn f {:post (= x x)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "vacuous_eq.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P001"), "{out}");
+
+    std::fs::write(
+        dir.join("valid_post.lisp"),
+        "(ns valid_post {:language :c})\n(defn f {:pre (>= x 0), :post (>= ret 0)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "valid_post.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P001"), "{out}");
+}
+
+#[test]
+fn p002_unsatisfiable_preconditions() {
+    let dir = scratch("policy-p002");
+    std::fs::write(
+        dir.join("pre_false.lisp"),
+        "(ns pre_false {:language :c})\n(defn f {:pre false, :post (>= ret 0)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "pre_false.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P002"), "{out}");
+
+    std::fs::write(
+        dir.join("pre_unsat.lisp"),
+        "(ns pre_unsat {:language :c})\n(defn f {:pre (and (< x 0) (> x 10)), :post (>= ret 0)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "pre_unsat.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P002"), "{out}");
+
+    let r = cap(&dir, &["policy", "--no-semantic", "pre_unsat.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P002"), "{out}");
+
+    std::fs::write(
+        dir.join("pre_sat.lisp"),
+        "(ns pre_sat {:language :c})\n(defn f {:pre (and (>= x 0) (< x 10)), :post (>= ret 0)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "pre_sat.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P002"), "{out}");
+}
+
+#[test]
+fn p003_proof_axioms() {
+    let dir = scratch("policy-p003");
+    std::fs::write(
+        dir.join("with_axiom.proof.lisp"),
+        "(theorem trusted-lemma\n  :hyps [(>= x 0)]\n  :goal (>= x 0)\n  :proof (axiom external-lemma))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "with_axiom.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P003"), "{out}");
+
+    std::fs::write(
+        dir.join("clean.proof.lisp"),
+        "(theorem inc-post\n  :hyps [(>= x 0) (<= x 100) (= result (+ x 1))]\n  :goal (>= result x)\n  :proof (farkas [(2 :ge 1)] 1))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "clean.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P003"), "{out}");
+}
+
+#[test]
+fn p004_unsafe_blocks_and_level_overrides() {
+    let dir = scratch("policy-p004");
+    std::fs::write(
+        dir.join("unsafe_block.lisp"),
+        "(ns unsafe_block {:language :c})\n(defn f [x i32] i32\n  (unsafe {:ignore [:spatial] :safety \"test\"} x))\n",
+    )
+    .unwrap();
+
+    let r = cap(&dir, &["policy", "unsafe_block.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P004"), "{out}");
+
+    let r = cap(&dir, &["policy", "--allow", "P004", "unsafe_block.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P004"), "{out}");
+
+    let r = cap(&dir, &["policy", "--deny", "P004", "unsafe_block.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P004"), "{out}");
+
+    let r = cap(&dir, &["policy", "--strict", "unsafe_block.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P004"), "{out}");
+}
+
+#[test]
+fn p005_extern_asm_and_assembly_sources() {
+    let dir = scratch("policy-p005");
+    std::fs::write(
+        dir.join("ext.lisp"),
+        "(ns ext {:language :c})\n(extern ext_fn [x i32] i32)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "ext.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P005"), "{out}");
+
+    std::fs::write(
+        dir.join("inline_asm.lisp"),
+        "(ns inline_asm {:language :c})\n(defn f [] unit (asm {:volatile true} [] \"nop\"))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "inline_asm.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P005"), "{out}");
+
+    std::fs::write(
+        dir.join("project.lisp"),
+        "(project asm_proj {})\n(compartment boot {:sources [\"start.S\"]})\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "project.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P005"), "{out}");
+}
+
+#[test]
+fn p006_entry_requires_contracts() {
+    let dir = scratch("policy-p006");
+    std::fs::write(
+        dir.join("entry_missing.lisp"),
+        "(ns entry_missing {:language :c})\n(defn handle {:compartment \"svc\", :entry true} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "entry_missing.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P006"), "{out}");
+
+    std::fs::write(
+        dir.join("entry_ok.lisp"),
+        "(ns entry_ok {:language :c})\n(defn handle {:compartment \"svc\", :entry true, :pre (>= x 0), :post (>= ret 0)} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "entry_ok.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P006"), "{out}");
+}
+
+#[test]
+fn p007_contracted_defn_requires_theorem() {
+    let dir = scratch("policy-p007");
+    let src =
+        "(ns foo_mod {:language :c})\n(defn foo {:pre (>= x 0), :post (>= ret 0)} [x i32] i32 x)\n";
+
+    let missing = dir.join("missing");
+    std::fs::create_dir_all(&missing).unwrap();
+    std::fs::write(missing.join("foo.lisp"), src).unwrap();
+    std::fs::write(
+        missing.join("foo.proof.lisp"),
+        "(theorem other\n  :hyps [(>= x 0)]\n  :goal (>= x 0)\n  :proof (farkas [(0 1)] 1))\n",
+    )
+    .unwrap();
+    let r = cap(&missing, &["policy", "foo.lisp", "foo.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P007"), "{out}");
+
+    let matched = dir.join("matched");
+    std::fs::create_dir_all(&matched).unwrap();
+    std::fs::write(matched.join("foo.lisp"), src).unwrap();
+    std::fs::write(
+        matched.join("foo.proof.lisp"),
+        "(theorem foo\n  :hyps [(>= x 0)]\n  :goal (>= x 0)\n  :proof (farkas [(0 1)] 1))\n",
+    )
+    .unwrap();
+    let r = cap(&matched, &["policy", "foo.lisp", "foo.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P007"), "{out}");
+}
+
+#[test]
+fn p008_theorem_without_rv64_refines() {
+    let dir = scratch("policy-p008");
+    let src =
+        "(ns foo_mod {:language :c})\n(defn foo {:pre (>= x 0), :post (>= ret 0)} [x i32] i32 x)\n";
+
+    let unrefined = dir.join("unrefined");
+    std::fs::create_dir_all(&unrefined).unwrap();
+    std::fs::write(unrefined.join("foo.lisp"), src).unwrap();
+    std::fs::write(
+        unrefined.join("foo.proof.lisp"),
+        "(theorem foo\n  :hyps [(>= x 0)]\n  :goal (>= x 0)\n  :proof (farkas [(0 1)] 1))\n",
+    )
+    .unwrap();
+    let r = cap(&unrefined, &["policy", "foo.lisp", "foo.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P008"), "{out}");
+
+    let refined = dir.join("refined");
+    std::fs::create_dir_all(&refined).unwrap();
+    std::fs::write(refined.join("foo.lisp"), src).unwrap();
+    std::fs::write(
+        refined.join("foo.proof.lisp"),
+        "(theorem foo\n  :hyps [(>= x 0)]\n  :goal (>= x 0)\n  :proof (farkas [(0 1)] 1))\n\
+         (rv64-refines foo :isa rv64imc :object \"foo.o\" :symbol foo :params [x] :pre [] :spec x :proofs [(refl)])\n\
+         (rv64-refines :isa rv64imc :object \"foo.o\" :symbol foo :params [x] :pre [] :spec x :proofs [(refl)])\n",
+    )
+    .unwrap();
+    let r = cap(&refined, &["policy", "foo.lisp", "foo.proof.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P008"), "{out}");
+}
+
+#[test]
+fn p009_entry_raw_pointer_requires_bounds() {
+    let dir = scratch("policy-p009");
+    std::fs::write(
+        dir.join("raw_ptr.lisp"),
+        "(ns raw_ptr {:language :c})\n\
+         (defn recv {:compartment \"net\", :entry true, :pre (>= n 0), :post (>= ret 0)} [buf (ptr u8), n usize] i32\n\
+           (the i32 0))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "raw_ptr.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P009"), "{out}");
+
+    std::fs::write(
+        dir.join("counted_ptr.lisp"),
+        "(ns counted_ptr {:language :c})\n\
+         (defn recv {:compartment \"net\", :entry true, :pre (>= n 0), :post (>= ret 0)} [buf (ptr u8) {:counted-by n}, n usize] i32\n\
+           (the i32 0))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "counted_ptr.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P009"), "{out}");
+}
+
+#[test]
+fn p010_compartment_mmio_and_shared_objects() {
+    let dir = scratch("policy-p010");
+
+    let mmio = dir.join("mmio");
+    std::fs::create_dir_all(&mmio).unwrap();
+    std::fs::write(
+        mmio.join("project.lisp"),
+        "(project mmio_demo {})\n\
+         (compartment uart_drv\n\
+           {:mmio [{:name uart, :base #x10001000, :size #x1000}]\n\
+            :sources [\"uart.lisp\"]})\n",
+    )
+    .unwrap();
+    let r = cap(&mmio, &["policy", "project.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P010"), "{out}");
+
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        shared.join("project.lisp"),
+        "(project shared_demo {})\n\
+         (compartment shared_drv\n\
+           {:shared-objects [{:name ring_buf, :size 64}]\n\
+            :sources [\"ring.lisp\"]})\n",
+    )
+    .unwrap();
+    let r = cap(&shared, &["policy", "project.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(out.contains("P010"), "{out}");
+
+    let clean = dir.join("clean");
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::write(
+        clean.join("project.lisp"),
+        "(project clean_demo {})\n\
+         (compartment app {:defines [\"CHERIOT_NO_AMBIENT_MALLOC\"] :sources [\"app.lisp\"]})\n",
+    )
+    .unwrap();
+    let r = cap(&clean, &["policy", "project.lisp"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P010"), "{out}");
+}
+
+#[test]
+fn p011_unsafe_region_budget() {
+    let dir = scratch("policy-p011");
+    let project = "(project budget_demo {})\n\
+                   (compartment app {:sources [\"app.lisp\"]})\n\
+                   (firmware budget_fw\n\
+                     {:unsafe-regions 1\n\
+                      :compartments [app]})\n";
+
+    let over = dir.join("over");
+    std::fs::create_dir_all(&over).unwrap();
+    std::fs::write(over.join("project.lisp"), project).unwrap();
+    std::fs::write(
+        over.join("build.facts"),
+        "(relation unsafe_region [unit u64, node u64, function str, ignores sym] {:key [unit node ignores]})\n\
+         (facts unsafe_region [0 10 \"f\" temporal])\n\
+         (facts unsafe_region [0 20 \"g\" spatial])\n",
+    )
+    .unwrap();
+    let r = cap(&over, &["policy", "project.lisp", "build.facts"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P011"), "{out}");
+
+    let within = dir.join("within");
+    std::fs::create_dir_all(&within).unwrap();
+    std::fs::write(within.join("project.lisp"), project).unwrap();
+    std::fs::write(
+        within.join("build.facts"),
+        "(relation unsafe_region [unit u64, node u64, function str, ignores sym] {:key [unit node ignores]})\n\
+         (facts unsafe_region [0 10 \"f\" temporal])\n",
+    )
+    .unwrap();
+    let r = cap(&within, &["policy", "project.lisp", "build.facts"]);
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P011"), "{out}");
+}
+
+#[test]
+fn p012_custom_policy_rules() {
+    let dir = scratch("policy-p012");
+    std::fs::write(
+        dir.join("rules.lisp"),
+        "(policy parser-hardening\n\
+           {:match {:name-prefix \"parse_\"}\n\
+            :forbid [:extern :unsafe]\n\
+            :require {:pre true, :post true, :total true}\n\
+            :max-unsafe 0\n\
+            :level :error})\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("bad_parser.lisp"),
+        "(ns bad_parser {:language :c})\n\
+         (defn parse_header [x i32] i32\n\
+           (unsafe {:ignore [:spatial] :safety \"raw\"} x))\n",
+    )
+    .unwrap();
+    let r = cap(
+        &dir,
+        &["policy", "--rules", "rules.lisp", "bad_parser.lisp"],
+    );
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(1), "{out}");
+    assert!(out.contains("P012"), "{out}");
+
+    std::fs::write(
+        dir.join("good_parser.lisp"),
+        "(ns good_parser {:language :c})\n\
+         (defn parse_header {:pre (>= x 0), :post (>= ret 0), :total true} [x i32] i32 x)\n\
+         (defn helper_fn [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let r = cap(
+        &dir,
+        &["policy", "--rules", "rules.lisp", "good_parser.lisp"],
+    );
+    let out = combined(&r);
+    assert_eq!(r.status.code(), Some(0), "{out}");
+    assert!(!out.contains("P012"), "{out}");
+}
+
+#[test]
+fn facts_output_emits_valid_policy_finding_rows() {
+    let dir = scratch("policy-facts");
+    std::fs::write(
+        dir.join("bad.lisp"),
+        "(ns bad {:language :c})\n\
+         (defn f {:post true} [x i32] i32\n\
+           (unsafe {:ignore [:spatial] :safety \"test\"} x))\n",
+    )
+    .unwrap();
+    let r = cap(&dir, &["policy", "--facts", "out.facts", "bad.lisp"]);
+    assert_eq!(r.status.code(), Some(1), "{}", combined(&r));
+    let facts_path = dir.join("out.facts");
+    assert!(facts_path.is_file(), "expected out.facts to be written");
+    let bytes = std::fs::read(&facts_path).unwrap();
+    let forms = crate::reader::forms(&bytes).unwrap();
+    assert!(!forms.is_empty(), "out.facts had no LISP forms");
+    let facts_text = text(&bytes);
+    assert!(
+        facts_text.contains("policy_finding"),
+        "missing policy_finding rows:\n{facts_text}"
+    );
+}
+
+#[test]
+fn no_color_and_color_never_emit_no_ansi_escapes() {
+    let dir = scratch("policy-color");
+    std::fs::write(
+        dir.join("bad.lisp"),
+        "(ns bad {:language :c})\n(defn f {:post true} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    for flags in [
+        vec!["policy", "--no-color", "bad.lisp"],
+        vec!["policy", "--color", "never", "bad.lisp"],
+    ] {
+        let r = cap(&dir, &flags);
+        let out = combined(&r);
+        assert_eq!(r.status.code(), Some(1), "{flags:?}: {out}");
+        assert!(out.contains("P001"), "{flags:?}: {out}");
+        assert!(!r.stdout.contains(&0x1b), "ANSI in stdout for {flags:?}");
+        assert!(!r.stderr.contains(&0x1b), "ANSI in stderr for {flags:?}");
+    }
+}
+
+#[test]
+fn real_cheriot_manifests_run_cleanly() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for manifest in [
+        "examples/cheriot-rtos/examples/hello-rust/project.lisp",
+        "examples/cheriot-network-stack/examples/01.SNTP/project.lisp",
+    ] {
+        let r = cap(&root, &["policy", manifest]);
+        assert_eq!(r.status.code(), Some(0), "{manifest}: {}", combined(&r));
+    }
+}

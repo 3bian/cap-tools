@@ -125,7 +125,7 @@ pub fn parse(table: &'static [u8]) -> Option<Rule> {
         body: 0,
     };
     let mut at = 0;
-    while at < table.len() && table[at] == b';' {
+    while at < table.len() && (table[at] == b';' || table[at] == b'\n' || table[at] == b'\r') {
         while at < table.len() && table[at] != b'\n' {
             at += 1;
         }

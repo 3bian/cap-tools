@@ -182,8 +182,8 @@ fn every_help_fits_one_screen_and_reads_back() {
     let dir = scratch("help");
     let mut screens = vec![vec!["--help"], vec!["help"]];
     for c in [
-        "build", "check", "convert", "lint", "query", "test", "fmt", "targets", "explain", "help",
-        "version", "install",
+        "build", "check", "convert", "lint", "policy", "query", "test", "fmt", "targets",
+        "explain", "help", "version", "install",
     ] {
         screens.push(vec!["help", c]);
         screens.push(vec![c, "--help"]);
@@ -198,7 +198,7 @@ fn every_help_fits_one_screen_and_reads_back() {
         let limit = if args.contains(&"build") || args.contains(&"check") {
             36
         } else {
-            28
+            30
         };
         assert!(out.lines().count() <= limit, "{args:?}: {out}");
         assert!(out.lines().all(|l| l.len() <= 80), "{args:?}: {out}");
@@ -216,6 +216,7 @@ fn every_help_fits_one_screen_and_reads_back() {
             .any(|f| f.contains(&format!(" {a}\n")) && f.contains(&format!(" {b}\n")))
     };
     assert!(has("command", "build"), "{o:?}");
+    assert!(has("command", "policy"), "{o:?}");
     assert!(has("flag", "--release"), "{o:?}");
     assert!(has("flag", "--to"), "{o:?}");
     let opt = crate::run_in(&crate::bin().join("cap-opt"), &dir, &["--help-lisp"], &[]);

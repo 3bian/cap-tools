@@ -111,14 +111,21 @@
 (code W017 "cpp-uncovered: a header's form not covered, left out or converted without its body")
 (code W018 "stray-origin-note: an origin note no form follows")
 (code W019 "signature-cycle: a function worked out without a callee's signature")
-(code W020 "capability-bounds: an element access bounded only by a capability, on a target without them")
-(code W021 "unproven-initializes: a part written where the check cannot tell it is written in full")
-(code W022 "capability-lifetime: an access kept alive only by a capability, on a target that does not revoke freed memory")
-(code W030 "raii-conditional-leak: an acquired resource may leak on one or more control-flow paths")
-(code W031 "raii-escaping-owner: an acquired resource escapes into an untracked container or global")
-(code W032 "raii-allocator-mismatch: a resource is released by a function that does not match its allocator")
+(code W020
+  "capability-bounds: an element access bounded only by a capability, on a target without them")
+(code W021
+  "unproven-initializes: a part written where the check cannot tell it is written in full")
+(code W022
+  "capability-lifetime: an access kept alive only by a capability, on a target that does not revoke freed memory")
+(code W030
+  "raii-conditional-leak: an acquired resource may leak on one or more control-flow paths")
+(code W031
+  "raii-escaping-owner: an acquired resource escapes into an untracked container or global")
+(code W032
+  "raii-allocator-mismatch: a resource is released by a function that does not match its allocator")
 (code W033 "raii-longjmp-bypass: a non-local jump may bypass deterministic RAII cleanup")
-(code W034 "raii-unknown-destructor: a resource has no known deterministic destructor or release contract")
+(code W034
+  "raii-unknown-destructor: a resource has no known deterministic destructor or release contract")
 (code W035 "temporal-unproven: temporal safety could not be proven statically")
 (code W036 "spatial-unproven: spatial bounds safety could not be proven statically")
 (code X001 "temporal violation")
@@ -132,3 +139,15 @@
 (code V002 "proof certificate rejected by cap-kernel")
 (code V003 "RV64I machine code failed translation validation")
 (code V004 "verification contract or termination measure is invalid")
+(code P001 "vacuous postcondition")
+(code P002 "contradictory precondition")
+(code P003 "unchecked axiom or proof hole")
+(code P004 "suppressed safety check")
+(code P005 "unverified FFI or assembly boundary")
+(code P006 "missing contract on entry point")
+(code P007 "contracted function missing passing proof")
+(code P008 "proved function missing ELF translation validation")
+(code P009 "unbounded raw pointer on entry point")
+(code P010 "over-broad CHERIoT compartment authority")
+(code P011 "unsafe region budget exceeded")
+(code P012 "custom policy rule violation")

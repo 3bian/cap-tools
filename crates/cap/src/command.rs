@@ -13,6 +13,7 @@ pub enum Command {
     Install,
     Lint,
     Make,
+    Policy,
     Prove,
     Query,
     Targets,
@@ -41,7 +42,7 @@ const fn entry(
     }
 }
 
-pub static COMMANDS: [Entry; 15] = [
+pub static COMMANDS: [Entry; 16] = [
     entry(
         b"build",
         Command::Build,
@@ -77,6 +78,12 @@ pub static COMMANDS: [Entry; 15] = [
         Command::Make,
         b"COMMAND PROJECT.lisp",
         b"run cap-make: build CHERIoT firmware",
+    ),
+    entry(
+        b"policy",
+        Command::Policy,
+        b"[OPTIONS] FILES...",
+        b"audit contracts, proofs and trust boundaries",
     ),
     entry(
         b"prove",
