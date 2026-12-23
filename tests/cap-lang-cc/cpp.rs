@@ -1012,11 +1012,6 @@ fn excluded_cpp23_categories_diagnose_x005_cleanly() {
             "`std::unique_ptr::release`",
         ),
         (
-            "array new expression",
-            "int *f() { return new int[4]; }\n",
-            "`new` of arrays and pointers",
-        ),
-        (
             "parenthesised new(T)",
             "int *f() { return new (int); }\n",
             "parenthesised `new (T)`",

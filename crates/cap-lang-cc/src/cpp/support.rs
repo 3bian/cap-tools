@@ -8,7 +8,7 @@ use crate::lex::token::Token;
 use crate::parse::parser::Parser;
 use cap_common::system::system::System;
 
-pub const LINE: usize = 2048;
+pub const LINE: usize = 4096;
 
 pub struct Line {
     pub bytes: [u8; LINE],

@@ -20,7 +20,7 @@ use cap_common::system::system::System;
 use cap_common::text::field::Field;
 use cap_common::window::arena::{Arena, BytePool};
 
-pub const BASES: usize = 8;
+pub const BASES: usize = 16;
 
 pub const CLASSES: usize = 4096;
 pub const MEMBERS: usize = 8192;
@@ -63,7 +63,7 @@ impl ClassEnumerator {
 }
 pub const ASM_NAMES: usize = 1024;
 pub const MANGLED: usize = 256;
-pub const PARAMETERS: usize = 16;
+pub const PARAMETERS: usize = 32;
 pub const AUTOS: usize = 256;
 pub const TYPEDEFS: usize = 8192;
 pub const LEFT_OUT: usize = 4096;
@@ -738,6 +738,7 @@ pub struct Cpp {
     pub member_count: usize,
     pub function_arena: Option<Arena>,
     pub function_count: usize,
+    pub current_function: usize,
     pub template_arena: Option<Arena>,
     pub template_count: usize,
     pub instance_arena: Option<Arena>,
@@ -1031,6 +1032,7 @@ impl Cpp {
             returned: 0,
             item: 0,
             method: NONE,
+            current_function: NONE,
             class: NONE,
             instance: NONE,
             making: NONE,
@@ -1936,6 +1938,12 @@ impl Cpp {
         short: usize,
         class: usize,
     ) -> Option<usize> {
+        if self.pool.is_none() {
+            self.pool = BytePool::new(65536);
+        }
+        if self.typedef_arena.is_none() {
+            self.typedef_arena = Arena::new(TYPEDEF_BYTES, 64);
+        }
         let i = self.typedef_count;
         let mut rec = [0u8; TYPEDEF_BYTES];
         encode_typedef(&mut self.pool, name, ty, space, short, class, &mut rec);

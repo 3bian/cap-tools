@@ -939,6 +939,29 @@ impl Parser {
                     }
                 }
             }
+        } else if self.is(b"<") {
+            let _ = self.skip_angles(system);
+            if self.is(b"{") {
+                cast = true;
+            } else if self.is(b"(") {
+                self.advance(system)?;
+                cast = !self.is(b"*")
+                    && !self.is(b"&")
+                    && !self.is(b"&&")
+                    && !self.is(b")")
+                    && !self.starts_type();
+            } else if self.is(b":") {
+                self.advance(system)?;
+                if self.is(b":") {
+                    self.advance(system)?;
+                    if self.is_name() {
+                        self.advance(system)?;
+                        if self.is(b"(") || self.is(b"{") || self.is(b".") || self.is(b"->") {
+                            cast = true;
+                        }
+                    }
+                }
+            }
         }
         let r = self.cpp_range(start);
         self.cpp_replay(system, r.start, r.end, NONE)?;

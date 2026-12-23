@@ -2729,12 +2729,94 @@ impl Parser {
         }
         let at = self.t;
         self.cpp_complete_pending_class(system, o.class, &at)?;
-        let (mut k, mut steps) = self.cpp.member(o.class, name);
+        let mut lookup_class = o.class;
+        let mut qualified_base = false;
+        let mut qname_buf = [0u8; super::state::NAME];
+        let mut qname_len = 0usize;
+        {
+            let qsave = self.cpp_record(system)?;
+            self.advance(system)?;
+            let mut is_qual = false;
+            if self.is(b":") {
+                self.advance(system)?;
+                is_qual = self.is(b":");
+            } else if self.is(b"<") {
+                let mut depth = 1u32;
+                self.advance(system)?;
+                while depth > 0 && self.t.kind != Kind::End {
+                    if self.is(b"<") {
+                        depth += 1;
+                    } else if self.is(b">") {
+                        depth -= 1;
+                    } else if self.is(b">>") {
+                        depth = depth.saturating_sub(2);
+                    }
+                    self.advance(system)?;
+                }
+                if self.is(b":") {
+                    self.advance(system)?;
+                    is_qual = self.is(b":");
+                }
+            }
+            let qr = self.cpp_range(qsave);
+            self.cpp_replay(system, qr.start, qr.end, NONE)?;
+            if is_qual {
+                let mut qual_cls = NONE;
+                let cls_ns = self.cpp.class_at(o.class).namespace;
+                let mut tmpl = self.cpp.class_template(name);
+                if tmpl == NONE && cls_ns != GLOBAL {
+                    tmpl = self.cpp.class_template_in(cls_ns, name);
+                }
+                self.advance(system)?;
+                if self.is(b"<") && tmpl != NONE {
+                    qual_cls = self.template_id(system, tmpl, &at)?;
+                } else if self.is(b"<") {
+                    self.skip_angles(system)?;
+                } else {
+                    qual_cls = self.cpp_class_or_typedef(name);
+                }
+                self.expect(system, b":")?;
+                self.expect(system, b":")?;
+                if self.cpp_is(b"template") {
+                    self.advance(system)?;
+                }
+                if !self.is_name() {
+                    return Err(self.expected(b"a member name after `::`"));
+                }
+                let (mw, mn) = self.cpp_word();
+                let copy_n = mn.min(qname_buf.len());
+                qname_buf[..copy_n].copy_from_slice(&mw[..copy_n]);
+                qname_len = copy_n;
+                if qual_cls != NONE {
+                    self.cpp_complete_pending_class(system, qual_cls, &at)?;
+                    lookup_class = qual_cls;
+                    qualified_base = true;
+                }
+            }
+        }
+        let name: &[u8] = if qname_len > 0 {
+            &qname_buf[..qname_len]
+        } else {
+            name
+        };
+        let (mut k, mut steps) = self.cpp.member(lookup_class, name);
+        if k != NONE && lookup_class != o.class {
+            let base_dist = self.base_steps(o.class, lookup_class);
+            if base_dist > 0 {
+                steps += base_dist;
+            }
+        }
         if k == NONE {
-            let st = self.cpp.static_member_template(o.class, name);
+            let st = self.cpp.static_member_template(lookup_class, name);
             if st != NONE {
                 self.out.truncate(m);
                 self.template_call(system, st)?;
+                return Ok(true);
+            }
+            if self.cpp_class_enumerator(lookup_class, name) {
+                self.out.truncate(m);
+                self.cpp_class_constant_write(system, lookup_class, name)?;
+                self.advance(system)?;
                 return Ok(true);
             }
             return Err(Error::at(
@@ -2744,23 +2826,35 @@ impl Parser {
                     b"no member `",
                     name,
                     b"` in class `",
-                    self.cpp.class_at(o.class).name(),
+                    self.cpp.class_at(lookup_class).name(),
                     b"`",
                 ],
             ));
         }
         self.advance(system)?;
         if self.is(b"<") {
-            let (kt, st) = self.cpp.member_prefer(o.class, name, true);
+            let (kt, st) = self.cpp.member_prefer(lookup_class, name, true);
             if kt != NONE {
                 k = kt;
                 steps = st;
+                if lookup_class != o.class {
+                    let base_dist = self.base_steps(o.class, lookup_class);
+                    if base_dist > 0 {
+                        steps += base_dist;
+                    }
+                }
             }
         } else if self.is(b"(") {
-            let (kn, sn) = self.cpp_pick_member_call(system, o.class, name)?;
+            let (kn, sn) = self.cpp_pick_member_call(system, lookup_class, name)?;
             if kn != NONE {
                 k = kn;
                 steps = sn;
+                if lookup_class != o.class {
+                    let base_dist = self.base_steps(o.class, lookup_class);
+                    if base_dist > 0 {
+                        steps += base_dist;
+                    }
+                }
             }
         }
         let deduced = self.cpp.member_at(k).template != NONE && self.is(b"(");
@@ -2865,11 +2959,21 @@ impl Parser {
             self.generic_call(system, m, &base_obj, k, o.class)?;
             return Ok(true);
         }
-        let dispatch = arrow || o.reach == Reach::Reference;
+        let dispatch = !qualified_base && (arrow || o.reach == Reach::Reference);
         let (kt_fb, st_fb) = if !explicit && !self.cpp.generic && !self.cpp.dependent {
-            self.cpp.member_prefer(o.class, name, true)
+            self.cpp.member_prefer(lookup_class, name, true)
         } else {
             (NONE, 0)
+        };
+        let st_fb = if kt_fb != NONE && lookup_class != o.class {
+            let base_dist = self.base_steps(o.class, lookup_class);
+            if base_dist > 0 {
+                st_fb + base_dist
+            } else {
+                st_fb
+            }
+        } else {
+            st_fb
         };
         if kt_fb != NONE && self.cpp.member_at(kt_fb).template != NONE {
             let hoisted_mark = self.hoisted.length();
@@ -3191,11 +3295,73 @@ impl Parser {
         }
         let mut s = Specifiers::new(self.mark());
         self.specifier_qualifier_list(system, &mut s)?;
-        if self.is(b"[") || self.is(b"*") {
-            return Err(self.cpp_not_covered(b"`new` of arrays and pointers"));
+        if self.is(b"*") {
+            return Err(self.cpp_not_covered(b"`new` of pointers"));
         }
         let mut ty = Line::new();
         self.cpp_copy(system, s.type_start, s.end, &mut ty)?;
+        if self.is(b"[") {
+            self.advance(system)?;
+            let c0 = self.mark();
+            self.expression(system)?;
+            let c1 = self.mark();
+            let mut count = Line::new();
+            self.cpp_copy(system, c0, c1, &mut count)?;
+            self.expect(system, b"]")?;
+            self.out.truncate(m);
+            if placement.length == 0 {
+                self.runtime_declarations(system)?;
+            }
+            if self.is(b"(") {
+                self.advance(system)?;
+                self.expect(system, b")")?;
+            } else if self.is(b"{") {
+                self.advance(system)?;
+                self.expect(system, b"}")?;
+            }
+            let class = self.class_through(ty.get());
+            let mut local = Line::new();
+            self.cpp_temporary(b"__cap_new.", &mut local);
+            let mut line = Line::new();
+            line.put(b"(begin (local ");
+            line.put(local.get());
+            line.put(b" (ptr ");
+            line.put(ty.get());
+            line.put(b") (cast (ptr ");
+            line.put(ty.get());
+            line.put(b") ");
+            if placement.length > 0 {
+                line.put(placement.get());
+                line.put(b"))");
+            } else {
+                line.put(b"(call ");
+                line.put(if self.long64 {
+                    b"cxx/_Znam"
+                } else {
+                    b"cxx/_Znaj"
+                });
+                line.put(b" (mul (sizeof ");
+                line.put(ty.get());
+                line.put(b") (cast ");
+                line.put(if self.long64 {
+                    b"unsigned-long"
+                } else {
+                    b"unsigned"
+                });
+                line.put(b" ");
+                line.put(count.get());
+                line.put(b")))))");
+            }
+            line.put(b" ");
+            line.put(local.get());
+            line.put(b")");
+            if line.overflow || count.overflow || ty.overflow {
+                return Err(self.cpp_long());
+            }
+            self.write(system, line.get())?;
+            self.operand(m, class, Reach::Pointer);
+            return Ok(());
+        }
         self.out.truncate(m);
         if placement.length == 0 {
             self.runtime_declarations(system)?;
@@ -3569,7 +3735,13 @@ impl Parser {
         } else {
             b"cxx/_Znwj"
         };
+        let new_arr_sym: &[u8] = if self.long64 {
+            b"cxx/_Znam"
+        } else {
+            b"cxx/_Znaj"
+        };
         let mut has_new = false;
+        let mut has_new_arr = false;
         let mut has_del = false;
         let mut fi = 0usize;
         while fi < self.cpp.function_count {
@@ -3577,10 +3749,12 @@ impl Parser {
             let m = f.mangled();
             if m == new_sym {
                 has_new = true;
+            } else if m == new_arr_sym {
+                has_new_arr = true;
             } else if m == b"cxx/_ZdlPv" {
                 has_del = true;
             }
-            if has_new && has_del {
+            if has_new && has_new_arr && has_del {
                 break;
             }
             fi += 1;
@@ -3592,6 +3766,14 @@ impl Parser {
                 b"(declare cxx/_Znwj [size unsigned] (ptr void))\n"
             };
             self.hoisted.add(system, new)?;
+        }
+        if !has_new_arr {
+            let new_arr: &[u8] = if self.long64 {
+                b"(declare cxx/_Znam [size unsigned-long] (ptr void))\n"
+            } else {
+                b"(declare cxx/_Znaj [size unsigned] (ptr void))\n"
+            };
+            self.hoisted.add(system, new_arr)?;
         }
         if !has_del {
             self.hoisted

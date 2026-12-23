@@ -298,9 +298,6 @@ impl Parser {
         system: &mut System,
         s: &mut Specifiers,
     ) -> Result<bool, Error> {
-        if self.cpp.class != NONE {
-            return Ok(false);
-        }
         let mut name = Line::new();
         let start = self.cpp_record(system)?;
         let found = self.cpp_class_body_ahead(system, &mut name);
@@ -314,8 +311,16 @@ impl Parser {
         let read = self.class_specifier(system);
         self.cpp.class_in_declaration = false;
         read?;
-        self.hoist(system, a0)?;
-        let c = self.cpp.class_named(name.get(), self.scope.depth);
+        if self.cpp.dependent || self.cpp.generic {
+            self.out.truncate(a0);
+        } else {
+            self.hoist(system, a0)?;
+        }
+        let c = if self.cpp.class != NONE {
+            self.cpp.nested_class_visible(self.cpp.class, name.get())
+        } else {
+            self.cpp.class_named(name.get(), self.scope.depth)
+        };
         if c == NONE {
             return Err(self.expected(b"a defined class"));
         }
@@ -2233,7 +2238,11 @@ impl Parser {
             return Ok(());
         }
         let generic = self.cpp.generic;
+        let prev_declaring = self.cpp.declaring;
+        let prev_declaring_count = self.cpp.declaring_count;
         self.cpp.generic = true;
+        self.cpp.declaring = tp.parameters;
+        self.cpp.declaring_count = tp.count;
         let before = self.cpp.member_count;
         let start = self.cpp_record(system)?;
         self.cpp.trailing = Range::new();
@@ -2251,6 +2260,8 @@ impl Parser {
         self.cpp.trailing = Range::new();
         tp.tokens = self.cpp_range(start);
         self.cpp.generic = generic;
+        self.cpp.declaring = prev_declaring;
+        self.cpp.declaring_count = prev_declaring_count;
         self.scope.leave(system)?;
         read?;
         let before_autos = tp.count;
@@ -2258,7 +2269,11 @@ impl Parser {
         if tp.count > before_autos {
             self.cpp.member_count = before;
             let generic2 = self.cpp.generic;
+            let prev_declaring2 = self.cpp.declaring;
+            let prev_declaring_count2 = self.cpp.declaring_count;
             self.cpp.generic = true;
+            self.cpp.declaring = tp.parameters;
+            self.cpp.declaring_count = tp.count;
             self.scope.enter(&token)?;
             let mut ai = 0;
             while ai < tp.count {
@@ -2289,6 +2304,8 @@ impl Parser {
             tp.trailing = self.cpp.trailing;
             self.cpp.trailing = Range::new();
             self.cpp.generic = generic2;
+            self.cpp.declaring = prev_declaring2;
+            self.cpp.declaring_count = prev_declaring_count2;
             self.scope.leave(system)?;
             read2?;
             end2?;
@@ -2313,6 +2330,7 @@ impl Parser {
             ));
         }
         let name = self.cpp.member_at(before);
+        let is_ctor = name.role == Role::Constructor;
         keep(&mut tp.name, &mut tp.length, name.name());
         tp.owner = c;
         tp.member = before;
@@ -2322,6 +2340,7 @@ impl Parser {
             if other.owner == c
                 && other.name() == tp.name()
                 && other.count == tp.count
+                && !is_ctor
                 && !(super::concepts::constrained(&tp) && super::concepts::constrained(&other))
             {
                 return Err(Error::at(
@@ -4437,7 +4456,7 @@ impl Parser {
         match member.role {
             Role::Constructor => {
                 self.write(system, b"(begin")?;
-                self.constructor_initializers(system, c)?;
+                self.constructor_initializers(system, c, true)?;
                 self.write(system, b"\n")?;
                 self.compound_statement(system)?;
                 self.write(system, b")")
@@ -4639,7 +4658,12 @@ impl Parser {
         Ok(())
     }
 
-    pub fn constructor_initializers(&mut self, system: &mut System, c: usize) -> Result<(), Error> {
+    pub fn constructor_initializers(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        parse_list: bool,
+    ) -> Result<(), Error> {
         let mut base_args: [(u64, u64); 8] = [(0, 0); 8];
         let mut base_given = [false; 8];
         let mut vbase_cls: [usize; 8] = [NONE; 8];
@@ -4648,6 +4672,8 @@ impl Parser {
         let mut vbase_path_lens: [usize; 8] = [0; 8];
         let mut vbase_count = 0usize;
         let mut fields: [(u64, u64); 64] = [(0, 0); 64];
+        let mut field_ctors: [usize; 64] = [NONE; 64];
+        let mut field_counts: [usize; 64] = [0; 64];
         let mut given = [false; 64];
         let cl_copy = self.cpp.class_at(c);
         let mut direct_bases: [usize; 8] = [NONE; 8];
@@ -4663,7 +4689,7 @@ impl Parser {
             direct_bases[0] = cl_copy.base;
             direct_count = 1;
         }
-        if self.is(b":") {
+        if parse_list && self.is(b":") {
             self.advance(system)?;
             loop {
                 let (w, n) = self.cpp_word();
@@ -4678,9 +4704,11 @@ impl Parser {
                 }
                 self.advance(system)?;
                 let m = self.mark();
+                self.cpp.argument_count = 0;
+                self.cpp.argument_types.clear();
                 if !self.is(close) {
                     self.scope.depth += 1;
-                    let r = self.argument_expression_list(system);
+                    let r = self.cpp_argument_list(system, close, false);
                     self.scope.depth -= 1;
                     r?;
                 }
@@ -4786,7 +4814,121 @@ impl Parser {
                                 &[b"too many fields to initialise"],
                             ));
                         }
-                        fields[f] = args;
+                        let mut final_args = args;
+                        let mut picked_ctor = NONE;
+                        let arg_n = self.cpp.argument_count;
+                        if args.1 > args.0 {
+                            let mut fm_cls = NONE;
+                            let mut fi_idx = 0usize;
+                            let mut mi_scan = 0usize;
+                            while mi_scan < self.cpp.member_count {
+                                let ms = self.cpp.member_at(mi_scan);
+                                if ms.class == c && ms.role == Role::Field {
+                                    if fi_idx == f {
+                                        if ms.field_reach == Reach::Value {
+                                            fm_cls = ms.field_class;
+                                        }
+                                        break;
+                                    }
+                                    fi_idx += 1;
+                                }
+                                mi_scan += 1;
+                            }
+                            if fm_cls != NONE && self.cpp.class_at(fm_cls).construct {
+                                let fk = self.cpp_constructor(fm_cls);
+                                if fk != NONE {
+                                    let mut raw_text = Line::new();
+                                    self.cpp_get(system, args, &mut raw_text)?;
+                                    if arg_n == 1 {
+                                        let mut at_canon = Line::new();
+                                        let mut at_raw = self.cpp.argument_types.get();
+                                        loop {
+                                            if at_raw.starts_with(b"(lease read ")
+                                                && at_raw.ends_with(b")")
+                                            {
+                                                at_raw = &at_raw[12..at_raw.len() - 1];
+                                            } else if at_raw.starts_with(b"(lease write ")
+                                                && at_raw.ends_with(b")")
+                                            {
+                                                at_raw = &at_raw[13..at_raw.len() - 1];
+                                            } else if at_raw.starts_with(b"(rref ")
+                                                && at_raw.ends_with(b")")
+                                            {
+                                                at_raw = &at_raw[6..at_raw.len() - 1];
+                                            } else if at_raw.starts_with(b"(const ")
+                                                && at_raw.ends_with(b")")
+                                            {
+                                                at_raw = &at_raw[7..at_raw.len() - 1];
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        self.canonical_types(at_raw, &mut at_canon, 0);
+                                        let same_cls = at_canon.get()
+                                            == self.cpp.class_at(fm_cls).lisp()
+                                            || at_raw == self.cpp.class_at(fm_cls).lisp()
+                                            || self.cpp.class_unqualified(at_raw) == fm_cls;
+                                        if same_cls {
+                                            let is_rval = self
+                                                .cpp
+                                                .argument_types
+                                                .get()
+                                                .starts_with(b"(rref ")
+                                                || raw_text.get().starts_with(b"(move ")
+                                                || raw_text.get().starts_with(b"(deref (call ");
+                                            let cands = self.cpp.overloads(fk);
+                                            let mut move_k = NONE;
+                                            let mut copy_k = NONE;
+                                            let mut ci = 0usize;
+                                            while ci < cands.count {
+                                                let ck = cands.found[ci];
+                                                if !self.cpp.member_at(ck).deleted {
+                                                    if self.cpp_is_move_constructor(ck) {
+                                                        move_k = ck;
+                                                    } else if self.cpp_is_copy_constructor(ck) {
+                                                        copy_k = ck;
+                                                    }
+                                                }
+                                                ci += 1;
+                                            }
+                                            if is_rval && move_k != NONE {
+                                                picked_ctor = move_k;
+                                            } else if copy_k != NONE {
+                                                picked_ctor = copy_k;
+                                            } else if move_k != NONE {
+                                                picked_ctor = move_k;
+                                            }
+                                        }
+                                    }
+                                    if picked_ctor == NONE
+                                        && let Some(ch) =
+                                            self.cpp_chosen_constructor(system, fk, true)?
+                                    {
+                                        picked_ctor = ch;
+                                    }
+                                    if picked_ctor != NONE {
+                                        let pm = self.cpp.member_at(picked_ctor);
+                                        if pm.references != 0 {
+                                            let mut wrapped = Line::new();
+                                            super::choose::borrowed(
+                                                raw_text.get(),
+                                                &self.cpp.argument_bounds,
+                                                arg_n,
+                                                pm.references,
+                                                pm.reads,
+                                                &mut wrapped,
+                                            );
+                                            if !wrapped.overflow {
+                                                final_args = self.cpp_put(system, wrapped.get())?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        fields[f] = final_args;
+                        field_ctors[f] = picked_ctor;
+                        field_counts[f] = arg_n;
                         given[f] = true;
                     }
                 }
@@ -4934,7 +5076,14 @@ impl Parser {
                         line.put(b"))");
                     } else {
                         line.put(b"\n(call ");
-                        if let Some(ch) = chosen_default {
+                        if field_has_args && f < 64 && field_ctors[f] != NONE {
+                            let ch = field_ctors[f];
+                            self.cpp.mark_member_used(ch);
+                            let cm = self.cpp.member_at(ch);
+                            line.put(cm.mangled());
+                            default_sig = cm.signature;
+                            emitted_field = true;
+                        } else if let Some(ch) = chosen_default {
                             self.cpp.mark_member_used(ch);
                             let cm = self.cpp.member_at(ch);
                             line.put(cm.mangled());
@@ -4950,6 +5099,14 @@ impl Parser {
                         if field_has_args {
                             line.put(b" ");
                             self.cpp_get(system, fields[f], &mut line)?;
+                            if default_sig.1 > default_sig.0 && f < 64 {
+                                let _ = self.cpp_defaults_into(
+                                    system,
+                                    default_sig,
+                                    field_counts[f],
+                                    &mut line,
+                                )?;
+                            }
                         } else if default_sig.1 > default_sig.0 {
                             let _ = self.cpp_defaults_into(system, default_sig, 0, &mut line)?;
                         }
@@ -5240,7 +5397,7 @@ impl Parser {
         line.put(INITIALIZES);
         line.put(b"] void (begin");
         self.write(system, line.get())?;
-        self.constructor_initializers(system, c)?;
+        self.constructor_initializers(system, c, false)?;
         self.write(system, b"))\n")?;
         self.flush(system)
     }
@@ -5279,7 +5436,7 @@ impl Parser {
         if m.role == Role::Constructor && params.length == 0 {
             self.method_head(system, m_idx, b"(defn ")?;
             self.write(system, b" (begin")?;
-            self.constructor_initializers(system, c)?;
+            self.constructor_initializers(system, c, false)?;
             self.write(system, b"))\n")?;
             return self.flush(system);
         }
@@ -5558,6 +5715,112 @@ impl Parser {
             }
         }
         same_mangled_params(a, b)
+    }
+
+    pub(crate) fn cpp_register_c_record(
+        &mut self,
+        system: &mut System,
+        a0: u64,
+        union: bool,
+    ) -> Result<(), Error> {
+        let end = self.mark();
+        if end <= a0 || (end - a0) as usize >= super::support::LINE {
+            return Ok(());
+        }
+        let mut buf = Line::new();
+        self.cpp_copy(system, a0, end, &mut buf)?;
+        if buf.overflow {
+            return Ok(());
+        }
+        let mut l = Lisp::new();
+        let form = match l.read(buf.get()) {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        let lisp_node = l.nth(form, 1);
+        if lisp_node == NIL || l.shape(lisp_node) != Shape::Atom {
+            return Ok(());
+        }
+        let lisp_bytes = l.bytes(lisp_node);
+        if self.cpp.class(lisp_bytes) != NONE {
+            return Ok(());
+        }
+        let short_name = if let Some(rest) = lisp_bytes.strip_prefix(b"struct.") {
+            rest
+        } else if let Some(rest) = lisp_bytes.strip_prefix(b"union.") {
+            rest
+        } else {
+            lisp_bytes
+        };
+        let mut cl = Class::new();
+        keep(&mut cl.name, &mut cl.length, short_name);
+        keep(&mut cl.lisp, &mut cl.lisp_length, lisp_bytes);
+        cl.complete = true;
+        cl.union = union;
+        cl.namespace = self.cpp.namespace;
+        let c = match self.cpp.push_class(&cl) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let mut vec = l.next(lisp_node);
+        while vec != NIL && l.shape(vec) != Shape::Vector {
+            vec = l.next(vec);
+        }
+        if vec == NIL {
+            return Ok(());
+        }
+        let mut item = l.first(vec);
+        while item != NIL {
+            let ty_node = l.next(item);
+            if ty_node == NIL {
+                break;
+            }
+            let mut next_item = l.next(ty_node);
+            if next_item != NIL && l.shape(next_item) == Shape::Map {
+                next_item = l.next(next_item);
+            }
+            if l.shape(item) == Shape::Atom {
+                let fname = l.bytes(item);
+                if fname == b"_" {
+                    let sub_c = self.cpp.class(l.bytes(ty_node));
+                    if sub_c != NONE {
+                        let mc = self.cpp.member_count;
+                        let mut mi = 0;
+                        while mi < mc {
+                            let am = self.cpp.member_at(mi);
+                            if am.class == sub_c && am.role == Role::Field {
+                                let sname = am.name();
+                                if !sname.is_empty() && sname != b"_" {
+                                    let mut mem = Member::new();
+                                    mem.class = c;
+                                    mem.role = Role::Field;
+                                    mem.defaulted = true;
+                                    keep(&mut mem.name, &mut mem.length, sname);
+                                    mem.signature = am.signature;
+                                    mem.field_class = am.field_class;
+                                    mem.field_reach = am.field_reach;
+                                    let _ = self.cpp.push_member(&mem);
+                                }
+                            }
+                            mi += 1;
+                        }
+                    }
+                } else if !fname.is_empty() {
+                    let mut mem = Member::new();
+                    mem.class = c;
+                    mem.role = Role::Field;
+                    keep(&mut mem.name, &mut mem.length, fname);
+                    let sig = self.cpp_put(system, l.bytes(ty_node))?;
+                    mem.signature = sig;
+                    let (fc, fr) = self.cpp_reach(&l, ty_node);
+                    mem.field_class = fc;
+                    mem.field_reach = fr;
+                    let _ = self.cpp.push_member(&mem);
+                }
+            }
+            item = next_item;
+        }
+        Ok(())
     }
 }
 

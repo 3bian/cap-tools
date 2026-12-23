@@ -48,6 +48,24 @@ impl Parser {
 
     pub(crate) fn cpp_external(&mut self, system: &mut System) -> Result<bool, Error> {
         self.cpp.qualified = super::state::Qualified::new();
+        if self.is_keyword(Keyword::Extern) {
+            let start = self.cpp_record(system)?;
+            self.advance(system)?;
+            let is_block = if self.t.kind == Kind::StringLiteral {
+                self.advance(system)?;
+                self.is(b"{")
+            } else {
+                false
+            };
+            let range = self.cpp_range(start);
+            self.cpp_replay(system, range.start, range.end, super::state::NONE)?;
+            if is_block {
+                self.advance(system)?;
+                let m = self.mark();
+                self.linkage_specification(system, m)?;
+                return Ok(true);
+            }
+        }
         self.cpp.evaluation.specifier = 0;
         self.cpp.trailing = super::state::Range::new();
         if self.is(b"}") && self.cpp.open_count > 0 {
@@ -93,7 +111,12 @@ impl Parser {
                 return Ok(true);
             }
         }
-        if !plain && self.cpp_plain_ahead() && self.cpp_in_header(&self.t) {
+        if !plain
+            && !self.cpp.dependent
+            && !self.cpp.generic
+            && self.cpp_plain_ahead()
+            && self.cpp_in_header(&self.t)
+        {
             self.cpp_declaration_or_skip(system, Skip::Plain)?;
             return Ok(true);
         }
@@ -105,7 +128,7 @@ impl Parser {
                 self.namespace_definition(system, true)?;
                 return Ok(true);
             }
-            let depth = self.cpp_replay(system, range.start, range.end, super::state::NONE)?;
+            let depth = self.cpp_replay(system, range.start, range.end, self.cpp.instance)?;
             let _ = depth;
             if self.cpp_abbreviated_ahead(system)? {
                 self.cpp_abbreviated(system)?;
@@ -116,11 +139,7 @@ impl Parser {
         if self.is_keyword(Keyword::Struct) {
             let start = self.cpp_record(system)?;
             self.advance(system)?;
-            while self.starts_attribute() {
-                let m0 = self.mark();
-                self.attribute_specifier(system)?;
-                self.out.truncate(m0);
-            }
+            self.cpp_class_attributes(system)?;
             if self.is_name() {
                 self.advance(system)?;
             }
@@ -418,6 +437,10 @@ impl Parser {
         self.cpp.thread_local = false;
         self.cpp.fn_noexcept = false;
         self.cpp.in_coroutine = false;
+        if self.scope.depth == 0 {
+            self.cpp.block_count = 0;
+            self.cpp.specialising = false;
+        }
         self.cpp_between(system)
     }
 }

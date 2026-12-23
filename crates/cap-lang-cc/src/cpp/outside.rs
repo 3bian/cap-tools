@@ -42,7 +42,17 @@ impl Parser {
             return Ok(());
         }
         let template = self.cpp.class_template(first.get());
-        if !(self.is(b":") || (self.is(b"<") && template != NONE)) {
+        let double_colon = if self.is(b":") {
+            let start = self.cpp_record(system)?;
+            self.advance(system)?;
+            let is_dc = self.is(b":");
+            let r = self.cpp_range(start);
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            is_dc
+        } else {
+            false
+        };
+        if !(double_colon || (self.is(b"<") && template != NONE)) {
             return Ok(());
         }
         let mut q = Qualified::new();
@@ -214,7 +224,7 @@ impl Parser {
             self.template_arguments(system, PARAMETERS, &mut types)?;
             return Ok((self.cpp.generic_owner, NONE));
         }
-        if !self.cpp.generic {
+        if !self.cpp.generic && !self.cpp.dependent {
             return Ok((self.template_id(system, t, at)?, NONE));
         }
         let mut types = Line::new();

@@ -150,12 +150,27 @@ impl Parser {
             .global_in(ns, name.get(), self.scope.depth, USING_STEPS);
         if !taken && g != NONE {
             let mut line = Line::new();
-            if self.cpp.enumerator(g, name.get()) {
+            let is_enum = self.cpp.enumerator(g, name.get());
+            if is_enum {
                 self.cpp_put_item(g, name.get(), &mut line);
             } else {
                 self.cpp_put_variable(g, name.get(), &mut line);
             }
             self.cpp_write_line(system, &line)?;
+            if !is_enum {
+                let idx = self.pp.intern(system, name.get())?;
+                let vi = self.cpp.variable(idx, 0);
+                if vi != NONE {
+                    let var = self.cpp.variables[vi];
+                    if var.reach == Reach::Reference {
+                        self.wrap(system, m, b"(deref ")?;
+                        self.write(system, b")")?;
+                    }
+                    if var.class != NONE {
+                        self.operand(m, var.class, var.reach);
+                    }
+                }
+            }
             return self.advance(system);
         }
         if !taken {
@@ -1117,23 +1132,33 @@ impl Parser {
             }
             while ai > 0 {
                 ai -= 1;
-                if seen[ai] != NONE
+                if bounds[ai].1 > bounds[ai].0
                     && (fun.classes[ai] == NO_PARAM
                         || (fun.classes[ai] & 0x00ff_ffff) as usize != seen[ai])
-                    && bounds[ai].1 > bounds[ai].0
                 {
                     let mut converted = false;
                     if fun.classes[ai] != NO_PARAM {
                         let target = (fun.classes[ai] & 0x00ff_ffff) as usize;
-                        converted = self.cpp_implicit_convert_to(
-                            system,
-                            seen[ai],
-                            target,
-                            bounds[ai].0,
-                            bounds[ai].1,
-                        )?;
+                        if seen[ai] != NONE {
+                            converted = self.cpp_implicit_convert_to(
+                                system,
+                                seen[ai],
+                                target,
+                                bounds[ai].0,
+                                bounds[ai].1,
+                            )?;
+                        }
+                        if !converted {
+                            converted = self.cpp_construct_from_span(
+                                system,
+                                target,
+                                bounds[ai].0,
+                                bounds[ai].1,
+                                false,
+                            )?;
+                        }
                     }
-                    if !converted {
+                    if !converted && seen[ai] != NONE {
                         let _ = self.cpp_implicit_conversion(
                             system,
                             seen[ai],
@@ -1833,6 +1858,9 @@ impl Parser {
                 let f = self.cpp.function_at(found.found[fi]);
                 let p0_ok = if f.classes[0] == NO_PARAM {
                     right != NONE
+                        && f.classes[1] != NO_PARAM
+                        && ((f.classes[1] & 0x00ff_ffff) as usize == right
+                            || self.base_steps(right, (f.classes[1] & 0x00ff_ffff) as usize) > 0)
                 } else {
                     let p0 = (f.classes[0] & 0x00ff_ffff) as usize;
                     p0 == left || self.base_steps(left, p0) > 0

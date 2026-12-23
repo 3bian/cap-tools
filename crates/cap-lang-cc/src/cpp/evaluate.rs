@@ -301,16 +301,26 @@ pub fn is_trait(word: &[u8]) -> bool {
     }
     let table = crate::typing::builtins::BUILTINS;
     let head: &[u8] = b"(builtin ";
-    let tail: &[u8] = b" {:kind :trait, :lisp :evaluate";
+    let tail: &[u8] = b"{:kind :trait, :lisp :evaluate";
     let mut at = 0;
     while at + head.len() + word.len() + tail.len() <= table.len() {
         if table[at] == b'(' && (at == 0 || table[at - 1] == b'\n') {
             let n = at + head.len();
-            if &table[at..n] == head
-                && &table[n..n + word.len()] == word
-                && &table[n + word.len()..n + word.len() + tail.len()] == tail
-            {
-                return true;
+            if &table[at..n] == head && &table[n..n + word.len()] == word {
+                let mut p = n + word.len();
+                let mut had_ws = false;
+                while p < table.len()
+                    && (table[p] == b' '
+                        || table[p] == b'\t'
+                        || table[p] == b'\n'
+                        || table[p] == b'\r')
+                {
+                    had_ws = true;
+                    p += 1;
+                }
+                if had_ws && p + tail.len() <= table.len() && &table[p..p + tail.len()] == tail {
+                    return true;
+                }
             }
         }
         at += 1;
@@ -898,6 +908,22 @@ impl Parser {
                     signed: false,
                 }));
             }
+            let (mk, _) = self.cpp.member(c, mw);
+            if mk != NONE {
+                let mem = self.cpp.member_at(mk);
+                if mem.role == Role::Method
+                    && mem.static_
+                    && mem.template == NONE
+                    && mem.body.1 > mem.body.0
+                    && mem.signature.1 > mem.signature.0
+                    && let Some(row) = self.eval_member_constexpr(system, mk)?
+                {
+                    let inst = self.cpp.instance_of(mem.class);
+                    return Ok(Some(
+                        self.eval_call_row(system, live, row, mem.class, inst)?,
+                    ));
+                }
+            }
             self.skip_balanced(system)?;
             if live && (mw == b"max" || mw == b"min" || mw == b"lowest") {
                 let mut nl_arg = Line::new();
@@ -1300,7 +1326,11 @@ impl Parser {
                 line.number(v.v as u64);
             }
             self.write(system, line.get())?;
-        } else if self.scope.depth == 0 && self.cpp.evaluation.last_array_len == 0 {
+        } else if (self.scope.depth == 0
+            || self.cpp.evaluation.specifier == CONSTEXPR
+            || self.cpp.evaluation.specifier == CONSTINIT)
+            && self.cpp.evaluation.last_array_len == 0
+        {
             let mut cs_opt = None;
             if let Ok(id) = self.pp.intern(system, name) {
                 cs_opt = self.lookup_const_struct(id, self.cpp.class);
@@ -1327,7 +1357,9 @@ impl Parser {
                         {
                             let f = self.cpp.fulls[self.cpp.full_count - 1];
                             self.cpp.temp_count = f.first;
-                            self.cpp.full_count -= 1;
+                            if self.scope.depth == 0 {
+                                self.cpp.full_count -= 1;
+                            }
                         }
                         self.cpp.operand.at = u64::MAX;
                         self.write(system, line.get())?;
@@ -2026,7 +2058,7 @@ impl Parser {
         })
     }
 
-    fn cpp_is_enum_lisp(&self, t: &[u8]) -> bool {
+    pub(crate) fn cpp_is_enum_lisp(&self, t: &[u8]) -> bool {
         self.cpp_enum_tag_from_lisp(t) != NONE
     }
 
@@ -2116,6 +2148,31 @@ impl Parser {
         };
         if l.shape(n) == Shape::Atom {
             let t = l.bytes(n);
+            if t.starts_with(b"enum.") || self.cpp_is_enum_lisp(t) {
+                let bare = t.strip_prefix(b"enum.").unwrap_or(t);
+                let mut found = (0u64, 0u64);
+                let mut ti = self.cpp.tag_count;
+                while ti > 0 {
+                    ti -= 1;
+                    if self.cpp.tags[ti].1 == b"enum." {
+                        let mut lisp = Line::new();
+                        self.cpp_tag_lisp(ti, &mut lisp);
+                        let tag_name = &self.cpp.tags[ti].0[..self.cpp.tags[ti].2];
+                        if lisp.get() == t || tag_name == bare || tag_name == t {
+                            found = self.cpp.tag_underlying[ti];
+                            if found.1 > found.0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found.1 > found.0 {
+                    let mut u = Line::new();
+                    self.cpp_get(system, found, &mut u)?;
+                    return self.cpp_size(system, u.get(), nesting + 1);
+                }
+                return Ok(Some((4, 4)));
+            }
             if let Some((bits, _)) = self.scalar_kind(t) {
                 let b = if bits == 1 { 1 } else { bits as u64 / 8 };
                 return Ok(Some((b, b)));
@@ -2142,7 +2199,12 @@ impl Parser {
             if e == NIL || k == NIL {
                 return Ok(None);
             }
-            let count = match Literal::integer(l.bytes(k)) {
+            let kn = if l.is(k, b"the") && l.nth(k, 2) != NIL {
+                l.nth(k, 2)
+            } else {
+                k
+            };
+            let count = match Literal::integer(l.bytes(kn)) {
                 Some(i) => i.value,
                 None => return Ok(None),
             };
@@ -2199,9 +2261,10 @@ impl Parser {
             b.put(base_cl.lisp());
             match self.cpp_size(system, b.get(), nesting + 1)? {
                 Some((s, a)) => {
-                    let off = cur_bit.div_ceil(8).div_ceil(a) * a;
+                    let ba = if k.packed { 1 } else { a };
+                    let off = cur_bit.div_ceil(8).div_ceil(ba) * ba;
                     cur_bit = (off + s) * 8;
-                    align = if a > align { a } else { align };
+                    align = if ba > align { ba } else { align };
                 }
                 None => return Ok(None),
             }
@@ -2243,10 +2306,11 @@ impl Parser {
                                 align = a;
                             }
                         } else {
-                            let off = cur_bit.div_ceil(8).div_ceil(a) * a;
+                            let fa = if k.packed { 1 } else { a };
+                            let off = cur_bit.div_ceil(8).div_ceil(fa) * fa;
                             cur_bit = (off + s) * 8;
-                            if a > align {
-                                align = a;
+                            if fa > align {
+                                align = fa;
                             }
                         }
                     }
@@ -5123,6 +5187,21 @@ impl Parser {
                         self.expect(system, b")")?;
                         return self.eval_cast(system, t.get(), v, live);
                     }
+                    b"__builtin_bswap16" | b"__builtin_bswap32" | b"__builtin_bswap64" => {
+                        let mut op = [0u8; 32];
+                        let on = word.len().min(32);
+                        op[..on].copy_from_slice(&word[..on]);
+                        self.advance(system)?;
+                        self.expect(system, b"(")?;
+                        let arg = self.eval_assignment(system, live)?;
+                        self.expect(system, b")")?;
+                        let res: u64 = match &op[..on] {
+                            b"__builtin_bswap16" => (arg.v as u16).swap_bytes() as u64,
+                            b"__builtin_bswap32" => (arg.v as u32).swap_bytes() as u64,
+                            _ => (arg.v as u64).swap_bytes(),
+                        };
+                        return Ok(Value::int(res as i128));
+                    }
                     b"__builtin_clz"
                     | b"__builtin_clzl"
                     | b"__builtin_clzll"
@@ -5577,6 +5656,22 @@ impl Parser {
                     if vv != NONE {
                         let vcls = self.cpp.variables[vv].class;
                         if vcls != NONE {
+                            if self.is(b".") || self.is(b"->") {
+                                let saved = self.cpp_record(system)?;
+                                self.advance(system)?;
+                                if self.is_name() {
+                                    let (mw, ml) = self.cpp_word();
+                                    if let Some(iv) =
+                                        self.cpp_class_enumerator_value(vcls, &mw[..ml])
+                                    {
+                                        self.cpp_stop();
+                                        self.advance(system)?;
+                                        return Ok(Value::int(iv));
+                                    }
+                                }
+                                let r = self.cpp_range(saved);
+                                self.cpp_replay(system, r.start, r.end, NONE)?;
+                            }
                             let cls_row = self.cpp.class_at(vcls);
                             let cl = cls_row.lisp();
                             if (cl.starts_with(b"std.__1.integral_constant<")
@@ -6919,7 +7014,7 @@ impl Parser {
         } else {
             None
         };
-        let (polymorphic, final_, destructor, aggregate, constructible) = match k {
+        let (polymorphic, final_, destructor, aggregate, mut constructible) = match k {
             Some(k) => (
                 k.polymorphic,
                 k.final_,
@@ -6929,6 +7024,39 @@ impl Parser {
             ),
             None => (false, false, false, array, true),
         };
+        if c != NONE && !constructible {
+            let mut mi = 0usize;
+            while mi < self.cpp.member_count {
+                let m = self.cpp.member_at(mi);
+                if m.class == c && m.role == Role::Constructor && !m.deleted && m.template == NONE {
+                    let mut msig = Line::new();
+                    self.cpp_get(system, m.signature, &mut msig)?;
+                    let mut ml = Lisp::new();
+                    if let Some(mf) = ml.read(msig.get()) {
+                        let mps = super::classes::fn_parameters(&ml, mf);
+                        if mps != NIL {
+                            let p0 = ml.first(mps);
+                            let p_arg = if p0 != NIL && ml.bytes(p0) == b"this" {
+                                super::lisp::parameter(&ml, p0).1
+                            } else {
+                                p0
+                            };
+                            if p_arg == NIL {
+                                constructible = true;
+                                break;
+                            }
+                            let (p1_ty, _) = super::lisp::parameter(&ml, p_arg);
+                            if p1_ty != NIL && super::choose::default_of(&ml, ml.next(p1_ty)) != NIL
+                            {
+                                constructible = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                mi += 1;
+            }
+        }
         let trivial = match k {
             Some(k) => !k.polymorphic && !k.construct && !k.destructor,
             None => scalar || array,
@@ -7224,6 +7352,9 @@ impl Parser {
         if fa && (fb == b"nullptr_t" || fb.ends_with(b".nullptr_t")) && m.is(t_ptr, b"ptr") {
             return Ok(Some(true));
         }
+        if l.is(f_ptr, b"ptr") && ta && tb == b"_Bool" && !to_mut_ref {
+            return Ok(Some(true));
+        }
         if l.is(f_ptr, b"ptr") && m.is(t_ptr, b"ptr") {
             let mut fe = l.nth(f_ptr, 1);
             let mut te = m.nth(t_ptr, 1);
@@ -7302,8 +7433,16 @@ impl Parser {
                                 if mres != NIL {
                                     let mut cres = Line::new();
                                     self.canonical_types(ml.bytes(mres), &mut cres, 0);
-                                    if !cres.overflow && cres.get() == m.bytes(t) {
-                                        return Ok(Some(true));
+                                    if !cres.overflow {
+                                        if cres.get() == m.bytes(t) {
+                                            return Ok(Some(true));
+                                        }
+                                        if cres.get() != from
+                                            && self.cpp.class(cres.get()) == NONE
+                                            && self.converts(system, cres.get(), to)? == Some(true)
+                                        {
+                                            return Ok(Some(true));
+                                        }
                                     }
                                 }
                             }
@@ -7360,49 +7499,106 @@ impl Parser {
                     && mem.role == Role::Constructor
                     && !mem.explicit_
                     && !mem.deleted
-                    && mem.template == NONE
                 {
-                    let mut msig = Line::new();
-                    self.cpp_get(system, mem.signature, &mut msig)?;
-                    let mut ml = Lisp::new();
-                    if let Some(mf) = ml.read(msig.get()) {
-                        let mps = super::classes::fn_parameters(&ml, mf);
-                        if mps != NIL {
-                            let p0 = ml.first(mps);
-                            let p_arg = if p0 != NIL && ml.bytes(p0) == b"this" {
-                                super::lisp::parameter(&ml, p0).1
-                            } else {
-                                p0
-                            };
-                            if p_arg != NIL {
-                                let (p1_ty, after_p1) = super::lisp::parameter(&ml, p_arg);
-                                let rest_default = after_p1 == NIL
-                                    || super::choose::default_of(&ml, ml.next(after_p1)) != NIL;
-                                if p1_ty != NIL && rest_default {
-                                    let mut cp = Line::new();
-                                    self.canonical_types(ml.bytes(p1_ty), &mut cp, 0);
-                                    if !cp.overflow {
-                                        let mut pl = Lisp::new();
-                                        if let Some(mut pn) = pl.read(cp.get()) {
-                                            if pl.is(pn, b"lease") && pl.nth(pn, 2) != NIL {
-                                                pn = pl.nth(pn, 2);
-                                            }
-                                            while (pl.is(pn, b"const") || pl.is(pn, b"volatile"))
-                                                && pl.nth(pn, 1) != NIL
-                                            {
-                                                pn = pl.nth(pn, 1);
-                                            }
-                                            if pl.bytes(pn) == l.bytes(f)
-                                                || (fnum
-                                                    && pl.shape(pn) == Shape::Atom
-                                                    && (self.scalar_kind(pl.bytes(pn)).is_some()
-                                                        || is_floating(pl.bytes(pn))))
-                                            {
-                                                return Ok(Some(true));
+                    if mem.template == NONE {
+                        let mut msig = Line::new();
+                        self.cpp_get(system, mem.signature, &mut msig)?;
+                        let mut ml = Lisp::new();
+                        if let Some(mf) = ml.read(msig.get()) {
+                            let mps = super::classes::fn_parameters(&ml, mf);
+                            if mps != NIL {
+                                let p0 = ml.first(mps);
+                                let p_arg = if p0 != NIL && ml.bytes(p0) == b"this" {
+                                    super::lisp::parameter(&ml, p0).1
+                                } else {
+                                    p0
+                                };
+                                if p_arg != NIL {
+                                    let (p1_ty, after_p1) = super::lisp::parameter(&ml, p_arg);
+                                    let rest_default = after_p1 == NIL
+                                        || super::choose::default_of(&ml, ml.next(after_p1)) != NIL;
+                                    if p1_ty != NIL && rest_default {
+                                        let mut cp = Line::new();
+                                        self.canonical_types(ml.bytes(p1_ty), &mut cp, 0);
+                                        if !cp.overflow {
+                                            let mut pl = Lisp::new();
+                                            if let Some(mut pn) = pl.read(cp.get()) {
+                                                if pl.is(pn, b"lease") && pl.nth(pn, 2) != NIL {
+                                                    pn = pl.nth(pn, 2);
+                                                }
+                                                while (pl.is(pn, b"const")
+                                                    || pl.is(pn, b"volatile"))
+                                                    && pl.nth(pn, 1) != NIL
+                                                {
+                                                    pn = pl.nth(pn, 1);
+                                                }
+                                                if pl.bytes(pn) == l.bytes(f)
+                                                    || (fnum
+                                                        && pl.shape(pn) == Shape::Atom
+                                                        && (self
+                                                            .scalar_kind(pl.bytes(pn))
+                                                            .is_some()
+                                                            || is_floating(pl.bytes(pn))))
+                                                {
+                                                    return Ok(Some(true));
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+                    } else {
+                        let tp = self.cpp.template_at(mem.template);
+                        let sig_span = if mem.signature.1 > mem.signature.0 {
+                            mem.signature
+                        } else {
+                            tp.signature
+                        };
+                        if sig_span.1 > sig_span.0 && tp.pack == NONE {
+                            let mut msig = Line::new();
+                            self.cpp_get(system, sig_span, &mut msig)?;
+                            let mut ps = self.params(system, mem.template)?;
+                            let mut dargs = super::deduce::Arguments::new();
+                            dargs.types.put(from);
+                            dargs.count = 1;
+                            let mut deduced = Line::new();
+                            let none = Line::new();
+                            let saved_cls = self.cpp.class;
+                            let saved_ns = self.cpp.namespace;
+                            self.cpp.class = tc;
+                            self.cpp.namespace = self.cpp.class_at(tc).namespace;
+                            let ded = self.cpp_deduce(
+                                system,
+                                &mut ps,
+                                msig.get(),
+                                &dargs,
+                                (&none, 0),
+                                mem.template,
+                                &tp.token,
+                                &mut deduced,
+                            );
+                            let ok = if ded.is_ok() {
+                                if super::concepts::constrained(&tp) {
+                                    match self.cpp_constraints_hold(
+                                        system,
+                                        mem.template,
+                                        &deduced,
+                                        &tp.token,
+                                    ) {
+                                        Ok(true) => true,
+                                        _ => false,
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            self.cpp.class = saved_cls;
+                            self.cpp.namespace = saved_ns;
+                            if ok {
+                                return Ok(Some(true));
                             }
                         }
                     }
@@ -7558,7 +7754,9 @@ impl Parser {
                     }
                     let fv = cs.fields[*fi];
                     *fi += 1;
-                    if fv.v < 0 {
+                    if fv.bits == 1 {
+                        out.put(if fv.v != 0 { b"true" } else { b"false" });
+                    } else if fv.v < 0 {
                         out.put(b"(the int -");
                         out.number(fv.v.unsigned_abs() as u64);
                         out.put(b")");

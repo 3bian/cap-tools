@@ -23,7 +23,7 @@ pub const SPAN_BYTES: usize = 8;
 pub const GUIDE_BYTES: usize = 48;
 pub const FUNCTION_BYTES: usize = 160;
 pub const INSTANCE_BYTES: usize = 88 + PARAMETERS * 4 + 16;
-pub const CLASS_BYTES: usize = 160;
+pub const CLASS_BYTES: usize = 192;
 pub const MEMBER_BYTES: usize = 200;
 pub const TEMPLATE_BYTES: usize = 224 + PARAMETERS * 60;
 
@@ -635,10 +635,11 @@ pub fn encode_class(pool: &mut Option<BytePool>, c: &Class, out: &mut [u8; CLASS
         put_u32_idx(out, 80 + i * 4, c.bases[i]);
         i += 1;
     }
-    out[112] = c.using_target_count;
+    let after_bases = 80 + BASES * 4;
+    out[after_bases] = c.using_target_count;
     let mut ui = 0;
     while ui < 4 {
-        Field::put32(out, 116 + ui * 4, c.using_targets[ui] as u32);
+        Field::put32(out, after_bases + 4 + ui * 4, c.using_targets[ui] as u32);
         ui += 1;
     }
 }
@@ -695,10 +696,11 @@ pub fn decode_class(pool: &Option<BytePool>, rec: &[u8; CLASS_BYTES]) -> Class {
         c.bases[i] = get_u32_idx(rec, 80 + i * 4);
         i += 1;
     }
-    c.using_target_count = rec[112];
+    let after_bases = 80 + BASES * 4;
+    c.using_target_count = rec[after_bases];
     let mut ui = 0;
     while ui < 4 {
-        c.using_targets[ui] = Field::get32(rec, 116 + ui * 4) as u16;
+        c.using_targets[ui] = Field::get32(rec, after_bases + 4 + ui * 4) as u16;
         ui += 1;
     }
     c

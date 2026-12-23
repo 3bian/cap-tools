@@ -139,7 +139,10 @@ impl Parser {
                 self.advance(system)?;
                 return Ok(true);
             }
-            let mct = self.cpp.member_class_template(active_class, self.text());
+            let mut mct = self.cpp.member_class_template(active_class, self.text());
+            if mct == NONE {
+                mct = self.cpp.member_alias_template(active_class, self.text());
+            }
             if mct != NONE {
                 return self.cpp_template_type_member(system, s, mct);
             }
@@ -352,12 +355,17 @@ impl Parser {
                 if self.is(b"{") {
                     self.cpp_replay(system, r.start, r.end, NONE)?;
                     let a0 = self.mark();
+                    let c0 = self.cpp.class_count;
                     self.cpp.class_in_declaration = true;
                     let read = self.class_specifier(system);
                     self.cpp.class_in_declaration = false;
                     read?;
                     self.hoist(system, a0)?;
-                    let c = self.cpp.class_count - 1;
+                    let c = if c0 < self.cpp.class_count {
+                        c0
+                    } else {
+                        self.cpp.class_count - 1
+                    };
                     let k = self.cpp.class_at(c);
                     self.write(system, k.lisp())?;
                     s.written = true;
@@ -913,6 +921,7 @@ impl Parser {
         let mut angles = 0u32;
         let mut prev_colon = false;
         let mut saw_double_colon = false;
+        let mut paren_tokens = 0usize;
         let mut steps = 0usize;
         while steps < 16 && self.t.kind != Kind::End {
             if depth == 0
@@ -925,7 +934,15 @@ impl Parser {
             {
                 break;
             }
-            if angles == 0 && saw_double_colon && self.is(b"*") {
+            if depth > 0 && self.is(b",") {
+                break;
+            }
+            if angles == 0
+                && depth <= 1
+                && (depth == 0 || paren_tokens == 3)
+                && saw_double_colon
+                && self.is(b"*")
+            {
                 found = true;
                 break;
             }
@@ -933,6 +950,9 @@ impl Parser {
             prev_colon = self.is(b":") && !saw_double_colon;
             if self.is(b"(") || self.is(b"[") {
                 depth += 1;
+                if depth == 1 {
+                    paren_tokens = 0;
+                }
             } else if self.is(b")") || self.is(b"]") {
                 if depth == 0 {
                     break;
@@ -944,6 +964,8 @@ impl Parser {
                 angles = angles.saturating_sub(1);
             } else if depth == 0 && self.is(b">>") {
                 angles = angles.saturating_sub(2);
+            } else if depth == 1 {
+                paren_tokens += 1;
             }
             self.advance(system)?;
             steps += 1;
@@ -992,6 +1014,8 @@ impl Parser {
         let mut full_ty = Line::new();
         if is_fn {
             self.expect(system, b")")?;
+        }
+        if is_fn && self.is(b"(") {
             self.expect(system, b"(")?;
             let mut params = Line::new();
             let mut pi = 0;
@@ -1084,6 +1108,142 @@ impl Parser {
         }
         self.cpp_write_line(system, &out)?;
         Ok(true)
+    }
+
+    pub(crate) fn cpp_member_pointer_declarator(
+        &mut self,
+        system: &mut System,
+        c: u64,
+        n: u64,
+        name: &mut Name,
+    ) -> Result<Option<u64>, Error> {
+        if !self.is(b"(") && self.t.kind != Kind::TypedefName {
+            return Ok(None);
+        }
+        let rec = self.cpp_record(system)?;
+        let mut found = false;
+        if self.is(b"(") {
+            self.advance(system)?;
+        }
+        if self.is_name() {
+            self.advance(system)?;
+            if self.is(b":") {
+                self.advance(system)?;
+                if self.is(b":") {
+                    self.advance(system)?;
+                    if self.is(b"*") {
+                        found = true;
+                    }
+                }
+            }
+        }
+        let r = self.cpp_range(rec);
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        if !found {
+            return Ok(None);
+        }
+        let mut base_ty = Line::new();
+        self.cpp_copy(system, c, c + n, &mut base_ty)?;
+        let has_paren = self.is(b"(");
+        if has_paren {
+            self.advance(system)?;
+        }
+        let (cw, cn) = self.cpp_word();
+        let class = self.cpp_class_or_typedef(&cw[..cn]);
+        let mut cname = Line::new();
+        if class != NONE {
+            cname.put(self.cpp.class_at(class).lisp());
+        } else {
+            cname.put(&cw[..cn]);
+        }
+        self.advance(system)?;
+        self.expect(system, b":")?;
+        self.expect(system, b":")?;
+        self.expect(system, b"*")?;
+        while self.is_keyword(Keyword::Const) || self.is_keyword(Keyword::Volatile) {
+            self.advance(system)?;
+        }
+        if self.is_name() {
+            let (spelled, length) = self.pp.word(&self.t);
+            name.text = spelled;
+            name.length = length;
+            name.index = self.t.name;
+            name.given = true;
+            name.token = self.t;
+            self.advance(system)?;
+        }
+        if has_paren {
+            self.expect(system, b")")?;
+        }
+        let mut full_ty = Line::new();
+        if has_paren && self.is(b"(") {
+            self.advance(system)?;
+            let mut params = Line::new();
+            let mut pi = 0;
+            while !self.is(b")") && self.t.kind != Kind::End {
+                if pi > 0 {
+                    self.expect(system, b",")?;
+                    params.put(b" ");
+                }
+                if self.is(b"...") {
+                    self.advance(system)?;
+                    params.put(b"...");
+                    break;
+                }
+                let pm = self.mark();
+                self.type_name(system)?;
+                if self.is_name() {
+                    self.advance(system)?;
+                }
+                let mut piece = Line::new();
+                self.cpp_copy(system, pm, self.mark(), &mut piece)?;
+                self.out.truncate(pm);
+                if pi == 0 && self.is(b")") && piece.get() == b"void" {
+                    break;
+                }
+                params.put(piece.get());
+                pi += 1;
+            }
+            self.expect(system, b")")?;
+            let mut is_const = false;
+            loop {
+                if self.is_keyword(Keyword::Const) {
+                    is_const = true;
+                    self.advance(system)?;
+                } else if self.is_keyword(Keyword::Volatile) || self.is(b"&") || self.is(b"&&") {
+                    self.advance(system)?;
+                } else if self.cpp_noexcept(system)? {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            full_ty.put(b"(member-fn-ptr ");
+            if is_const {
+                full_ty.put(b"(const ");
+                full_ty.put(cname.get());
+                full_ty.put(b")");
+            } else {
+                full_ty.put(cname.get());
+            }
+            full_ty.put(b" [");
+            full_ty.put(params.get());
+            full_ty.put(b"] ");
+            full_ty.put(base_ty.get());
+            full_ty.put(b")");
+        } else {
+            full_ty.put(b"(member-ptr ");
+            full_ty.put(cname.get());
+            full_ty.put(b" ");
+            full_ty.put(base_ty.get());
+            full_ty.put(b")");
+        }
+        if full_ty.overflow || base_ty.overflow {
+            return Err(self.cpp_long());
+        }
+        self.out.truncate(c);
+        self.cpp_write_line(system, &full_ty)?;
+        Ok(Some(0))
     }
 
     pub(crate) fn cpp_direct(&mut self, system: &mut System) -> Result<bool, Error> {
@@ -1851,27 +2011,22 @@ impl Parser {
                 || self.cpp.member_at(k).deleted
                 || self.cpp.member_at(k).template != NONE)
         {
-            let mut tk = NONE;
+            let mut cands = [NONE; 16];
+            let mut cand_count = 0usize;
             let mut mi = 0usize;
-            while mi < self.cpp.member_count {
+            while mi < self.cpp.member_count && cand_count < cands.len() {
                 let m = self.cpp.member_at(mi);
                 if m.class == var.class
                     && m.role == super::state::Role::Constructor
                     && m.template != NONE
                     && !m.deleted
                 {
-                    tk = mi;
-                    break;
+                    cands[cand_count] = mi;
+                    cand_count += 1;
                 }
                 mi += 1;
             }
-            if tk != NONE {
-                let member = self.cpp.member_at(tk);
-                let mut sig = Line::new();
-                self.cpp_get(system, member.signature, &mut sig)?;
-                let mut ps = self.params(system, member.template)?;
-                let mut types = Line::new();
-                let none = Line::new();
+            if cand_count > 0 {
                 let mut args = super::deduce::Arguments {
                     count: self.cpp.argument_count,
                     starts: [0; super::state::PARAMS],
@@ -1880,20 +2035,103 @@ impl Parser {
                     rvalues: 0,
                 };
                 args.types.put(self.cpp.argument_types.get());
-                let _ = self.cpp_deduce(
-                    system,
-                    &mut ps,
-                    sig.get(),
-                    &args,
-                    (&none, 0),
-                    member.template,
-                    &name.token,
-                    &mut types,
-                )?;
-                let k2 = self.cpp_member_instance_of(system, tk, &types, &name.token)?;
-                self.cpp.mark_member_used(k2);
-                k = k2;
-                instantiated_ctor = true;
+                let mut chosen_k2 = NONE;
+                let mut last_err: Option<Error> = None;
+                let mut ci = 0usize;
+                while ci < cand_count {
+                    let ck = cands[ci];
+                    let saved_members = self.cpp.member_count;
+                    let saved_hoisted = self.hoisted.length();
+                    let saved_scope = self.scope.depth;
+                    let resume = self.cpp_resume_point(system)?;
+                    let member = self.cpp.member_at(ck);
+                    let mut sig = Line::new();
+                    self.cpp_get(system, member.signature, &mut sig)?;
+                    let mut ps = self.params(system, member.template)?;
+                    let mut types = Line::new();
+                    let none = Line::new();
+                    let mut ok = true;
+                    let mut count = 0usize;
+                    let saved_class = self.cpp.class;
+                    self.cpp.class = var.class;
+                    match self.cpp_deduce(
+                        system,
+                        &mut ps,
+                        sig.get(),
+                        &args,
+                        (&none, 0),
+                        member.template,
+                        &name.token,
+                        &mut types,
+                    ) {
+                        Ok(c) => count = c,
+                        Err(e) => {
+                            last_err = Some(e);
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        let tp = self.cpp.template_at(member.template);
+                        if count < tp.count && tp.pack == NONE {
+                            match self.cpp_defaults(
+                                system,
+                                member.template,
+                                count,
+                                &mut types,
+                                &name.token,
+                            ) {
+                                Ok(row) => {
+                                    if self.cpp.instance_count == row + 1 {
+                                        self.cpp.instance_count = row;
+                                    }
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    self.cpp.class = saved_class;
+                    if ok {
+                        match self.cpp_member_instance_of(system, ck, &types, &name.token) {
+                            Ok(k2) => {
+                                let m2 = self.cpp.member_at(k2);
+                                let mut k2_sig = Line::new();
+                                self.cpp_get(system, m2.signature, &mut k2_sig)?;
+                                if m2.deleted
+                                    || (cand_count > 1
+                                        && find(k2_sig.get(), b"(member-type ").is_some())
+                                {
+                                    ok = false;
+                                } else {
+                                    chosen_k2 = k2;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                ok = false;
+                            }
+                        }
+                    }
+                    if !ok && ci + 1 < cand_count {
+                        self.cpp.member_count = saved_members;
+                        self.hoisted.truncate(saved_hoisted);
+                        while self.scope.depth > saved_scope {
+                            let _ = self.scope.leave(system);
+                        }
+                        self.cpp_back_to(system, &resume)?;
+                    }
+                    ci += 1;
+                }
+                if chosen_k2 != NONE {
+                    self.cpp.mark_member_used(chosen_k2);
+                    k = chosen_k2;
+                    instantiated_ctor = true;
+                } else if let Some(e) = last_err {
+                    return Err(e);
+                }
             }
         }
         if direct
@@ -2605,7 +2843,11 @@ impl Parser {
         if self.cpp.instance != NONE && self.scope.depth == 0 {
             let i = self.cpp.instance;
             mangled.put(self.cpp.instance_at(i).mangled());
-        } else if self.cpp.c_linkage || spelled == b"main" {
+        } else if self.cpp.c_linkage
+            || spelled == b"main"
+            || (self.cpp.namespace == super::state::GLOBAL
+                && self.cpp.qualified_c_fn(super::state::GLOBAL, spelled))
+        {
             if self.cpp.c_count < FUNCTIONS && spelled.len() <= NAME {
                 let result = self.declared_result(system, c)?;
                 let mut sig_line = Line::new();
@@ -2720,6 +2962,7 @@ impl Parser {
             let mut fun = self.cpp.function_at(kept);
             fun.result = result;
             self.cpp.set_function(kept, &fun);
+            self.cpp.current_function = kept;
             if self.scope.depth > 0 && self.cpp.variable_count < VARIABLES {
                 let id = self.pp.intern(system, spelled)?;
                 self.cpp.variables[self.cpp.variable_count] = Variable {

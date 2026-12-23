@@ -103,9 +103,7 @@ fn has_builtin_answers_for_the_trait_rows() {
 
 #[test]
 fn a_static_assert_the_parse_pass_cannot_answer_goes_to_the_type_pass() {
-    let out = parse(
-        "extern \"C\" { struct S { int a; char b; }; }\nstatic_assert(sizeof(struct S) == 8);\n",
-    );
+    let out = parse("extern int f();\nstatic_assert(sizeof(f()) == 4);\n");
     has(&out, "(static-assert ");
 }
 

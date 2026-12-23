@@ -570,6 +570,11 @@ impl Parser {
         }
         let m = self.cpp.method;
         if m == NONE {
+            if self.cpp.instance == NONE && self.cpp.current_function != NONE {
+                let mut fun = self.cpp.function_at(self.cpp.current_function);
+                fun.result = self.cpp.result;
+                self.cpp.set_function(self.cpp.current_function, &fun);
+            }
             return Ok(());
         }
         let mut sig = Line::new();
