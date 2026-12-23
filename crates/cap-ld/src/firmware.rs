@@ -46,8 +46,9 @@ pub const RECORDS: usize = 32;
 pub const LABEL: usize = 64;
 pub const BYTES: usize = 16384;
 const PAGE: u64 = 8;
+const GUARD_PAGE_SIZE: u64 = 0x1000;
 const HEAP_MAXIMUM: u64 = 512 * 1024;
-const ORDERED: usize = 3 * PARTS + 2 * THREADS + SHARED + 32;
+const ORDERED: usize = 3 * PARTS + 3 * THREADS + SHARED + 32;
 
 #[derive(Clone, Copy)]
 pub struct Label {
@@ -154,11 +155,15 @@ impl Component {
 
 #[derive(Clone, Copy)]
 pub struct Thread {
+    pub name: Label,
     pub compartment: Label,
     pub entry: Label,
     pub priority: u64,
     pub stack_size: u64,
     pub frames: u64,
+    pub guard_page: bool,
+    pub guard: u32,
+    pub guard_label: Label,
     pub stack: u32,
     pub trusted: u32,
     pub entry_symbol: u32,
@@ -223,6 +228,7 @@ pub struct Firmware {
     pub compartment_count: u64,
     pub threads: [Thread; THREADS],
     pub thread_count: usize,
+    pub guard_pages: bool,
     pub devices: [Device; DEVICES],
     pub device_count: usize,
     pub shared: [Shared; SHARED],
@@ -263,11 +269,15 @@ impl Firmware {
             given: false,
         };
         let thread = Thread {
+            name: Label::new(),
             compartment: Label::new(),
             entry: Label::new(),
             priority: 0,
             stack_size: 0,
             frames: 0,
+            guard_page: false,
+            guard: NONE,
+            guard_label: Label::new(),
             stack: NONE,
             trusted: NONE,
             entry_symbol: NONE,
@@ -294,6 +304,7 @@ impl Firmware {
             compartment_count: 0,
             threads: [thread; THREADS],
             thread_count: 0,
+            guard_pages: false,
             devices: [Device {
                 name: Label::new(),
                 address: 0,
@@ -445,6 +456,23 @@ fn key_label(
 ) -> Result<Label, LispError> {
     let v = access::lookup(system, nodes, map, key)?;
     label_of(system, nodes, v)
+}
+
+fn key_boolean(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+    key: &[u8],
+) -> Result<Option<bool>, LispError> {
+    let v = access::lookup(system, nodes, map, key)?;
+    if v == NO_NODE {
+        return Ok(None);
+    }
+    let n = nodes.get(system, v)?;
+    if n.kind == Kind::Boolean {
+        return Ok(Some(n.value != 0));
+    }
+    Ok(None)
 }
 
 struct Choice {
@@ -729,6 +757,7 @@ impl Linker {
     ) -> Result<bool, LispError> {
         let system = &mut self.system;
         fw.thread_count = 0;
+        fw.guard_pages = key_boolean(system, nodes, body, b":guard-pages")?.unwrap_or(false);
         fw.heap = match key_integer(system, nodes, body, b":heap")? {
             Some(x) => x,
             None => 0,
@@ -741,6 +770,7 @@ impl Linker {
                 return Ok(false);
             }
             let mut thread = fw.threads[fw.thread_count];
+            thread.name = key_label(system, nodes, t, b":name")?;
             thread.compartment = key_label(system, nodes, t, b":compartment")?;
             thread.entry = key_label(system, nodes, t, b":entry")?;
             thread.priority = match key_integer(system, nodes, t, b":priority")? {
@@ -755,6 +785,12 @@ impl Linker {
                 Some(x) => x,
                 None => 0,
             };
+            thread.guard_page = match key_boolean(system, nodes, t, b":guard-page")? {
+                Some(v) => v,
+                None => fw.guard_pages,
+            };
+            thread.guard = NONE;
+            thread.guard_label = Label::new();
             fw.threads[fw.thread_count] = thread;
             fw.thread_count += 1;
             t = access::next(system, nodes, t)?;
@@ -1273,6 +1309,34 @@ impl Linker {
                         b"`: a stack size that is not a multiple of 16",
                     ],
                 ));
+            }
+            if fw.threads[t].guard_page {
+                let mut label = Label::new();
+                if fw.threads[t].name.length > 0 {
+                    label = fw.threads[t].name;
+                } else {
+                    label.length = decimal(t as u64, &mut label.bytes);
+                }
+                let mut gname = [0u8; NAME];
+                let mut gn = append(&mut gname, 0, b".guard_stack_");
+                gn = append(&mut gname, gn, label.get());
+                if let Ok(Some(_)) = self.section_names.find(&mut self.system, &gname[..gn]) {
+                    let mut suffix = [0u8; LABEL];
+                    let sn = append(&mut suffix, 0, label.get());
+                    let sn = append(&mut suffix, sn, b"_");
+                    let mut digits = [0u8; 24];
+                    let dn = decimal(t as u64, &mut digits);
+                    let sn = append(&mut suffix, sn, &digits[..dn]);
+                    label.bytes[..sn].copy_from_slice(&suffix[..sn]);
+                    label.length = sn;
+                    gn = append(&mut gname, 0, b".guard_stack_");
+                    gn = append(&mut gname, gn, label.get());
+                }
+                let gid =
+                    self.ordered(fw, &gname[..gn], SectionType::Nobits, data, GUARD_PAGE_SIZE)?;
+                self.synthetic_part(gid, RESERVED, GUARD_PAGE_SIZE, GUARD_PAGE_SIZE, true)?;
+                fw.threads[t].guard = gid;
+                fw.threads[t].guard_label = label;
             }
             let mut name = [0u8; NAME];
             let n = numbered(&mut name, b".thread_stack_", t as u64, b"");
@@ -1904,6 +1968,16 @@ impl Linker {
                 self.symbol(&name[..n2], s.address, fill, false)?;
                 let n2 = append(&mut name, n, b"_end");
                 self.symbol(&name[..n2], s.address + s.size, fill, false)?;
+            }
+            if th.guard != NONE {
+                let s = self.section(th.guard)?;
+                let mut full = [0u8; NAME];
+                let n = append(&mut full, 0, b"__guard_stack_");
+                let n = append(&mut full, n, th.guard_label.get());
+                let n2 = append(&mut full, n, b"_start");
+                self.symbol(&full[..n2], s.address, fill, true)?;
+                let n2 = append(&mut full, n, b"_end");
+                self.symbol(&full[..n2], s.address + s.size, fill, true)?;
             }
             t += 1;
         }

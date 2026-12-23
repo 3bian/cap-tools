@@ -245,3 +245,95 @@ fn firmware_grants_no_ambient_authority_and_rejects_undeclared_parts() {
         "{err}"
     );
 }
+
+#[test]
+fn guard_page_inserts_4kib_gap_below_thread_stack_and_preserves_unguarded_layout() {
+    let dir_plain = scratch("firmware-guard-plain");
+    let objects_plain = inputs(&dir_plain, 0x40000);
+    let (s, err) = firmware(&dir_plain, &objects_plain, "plain.elf");
+    assert_eq!(s, 0, "{err}");
+    let plain_bytes = std::fs::read(dir_plain.join("plain.elf")).unwrap();
+    let plain_elf = Elf::read(&dir_plain.join("plain.elf"));
+    assert!(
+        !plain_elf
+            .symbols(".symtab")
+            .iter()
+            .any(|sym| sym.name.starts_with("__guard_stack_")),
+        "unguarded firmware must not emit guard symbols"
+    );
+
+    let dir_false = scratch("firmware-guard-false");
+    let objects_false = inputs(&dir_false, 0x40000);
+    let resolved_false = std::fs::read_to_string(dir_false.join("resolved.lisp"))
+        .unwrap()
+        .replace(
+            ":trusted-stack-frames 2}",
+            ":trusted-stack-frames 2, :guard-page false}",
+        );
+    std::fs::write(dir_false.join("resolved.lisp"), resolved_false).unwrap();
+    let (s, err) = firmware(&dir_false, &objects_false, "false.elf");
+    assert_eq!(s, 0, "{err}");
+    assert_eq!(
+        plain_bytes,
+        std::fs::read(dir_false.join("false.elf")).unwrap(),
+        ":guard-page false must leave layout identical"
+    );
+
+    let dir_guard = scratch("firmware-guard-thread");
+    let objects_guard = inputs(&dir_guard, 0x40000);
+    let resolved_guard = std::fs::read_to_string(dir_guard.join("resolved.lisp"))
+        .unwrap()
+        .replace(
+            ":trusted-stack-frames 2}",
+            ":trusted-stack-frames 2, :guard-page true}",
+        );
+    std::fs::write(dir_guard.join("resolved.lisp"), resolved_guard).unwrap();
+    let (s, err) = firmware(&dir_guard, &objects_guard, "guarded.elf");
+    assert_eq!(s, 0, "{err}");
+    let elf = Elf::read(&dir_guard.join("guarded.elf"));
+    let guard = elf.section(".guard_stack_hello");
+    let stack = elf.section(".thread_stack_0");
+    assert_eq!(guard.size, 0x1000);
+    assert_eq!(guard.address % 0x1000, 0);
+    assert_eq!(guard.address + 0x1000, stack.address);
+    assert_eq!(stack.size, 512);
+    let syms = elf.symbols(".symtab");
+    let g_start = syms
+        .iter()
+        .find(|sym| sym.name == "__guard_stack_hello_start")
+        .expect("missing __guard_stack_hello_start");
+    let g_end = syms
+        .iter()
+        .find(|sym| sym.name == "__guard_stack_hello_end")
+        .expect("missing __guard_stack_hello_end");
+    assert_eq!(g_start.value, guard.address);
+    assert_eq!(g_end.value, guard.address + 0x1000);
+    let t = elf.contents(".thread_config");
+    assert_eq!((u32_at(t, 8), u16_at(t, 12)), (stack.address, 512));
+
+    let dir_fw = scratch("firmware-guard-all");
+    let objects_fw = inputs(&dir_fw, 0x40000);
+    let resolved_fw = std::fs::read_to_string(dir_fw.join("resolved.lisp"))
+        .unwrap()
+        .replace(
+            "(firmware fw {:compartments [hello],",
+            "(firmware fw {:guard-pages true, :compartments [hello],",
+        )
+        .replace(
+            ":trusted-stack-frames 2}]",
+            ":trusted-stack-frames 2}\n                         {:name worker, :compartment hello, :entry say_hello, :priority 2, :stack-size 512, :trusted-stack-frames 2}]",
+        );
+    std::fs::write(dir_fw.join("resolved.lisp"), resolved_fw).unwrap();
+    let (s, err) = firmware(&dir_fw, &objects_fw, "fw_guarded.elf");
+    assert_eq!(s, 0, "{err}");
+    let fw_elf = Elf::read(&dir_fw.join("fw_guarded.elf"));
+    let g0 = fw_elf.section(".guard_stack_hello");
+    let s0 = fw_elf.section(".thread_stack_0");
+    let g1 = fw_elf.section(".guard_stack_worker");
+    let s1 = fw_elf.section(".thread_stack_1");
+    assert_eq!(g0.size, 0x1000);
+    assert_eq!(g0.address + 0x1000, s0.address);
+    assert_eq!(g1.size, 0x1000);
+    assert!(g1.address >= s0.address + s0.size);
+    assert_eq!(g1.address + 0x1000, s1.address);
+}
