@@ -40,6 +40,15 @@ pub fn run(
     if id == b"generate.isr_tables" {
         return crate::zephyr::generate_isr_tables(system, store, problems, resolved, op, target);
     }
+    if id == b"generate.headers" {
+        return crate::freebsd::generate_headers(system, store, problems, resolved, op);
+    }
+    if id == b"generate.links" {
+        return crate::freebsd::generate_links(system, store, problems, resolved, op);
+    }
+    if id == b"generate.kobj" {
+        return crate::freebsd::generate_kobj(system, store, problems, resolved, op);
+    }
     let path = op.outputs.get(0);
     let file = match system.open(path, Access::Write) {
         Ok(f) => f,

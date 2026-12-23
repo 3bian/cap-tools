@@ -48,7 +48,16 @@
     {:kind :path, :doc "errno.h path from which to generate libc/minimal/strerror_table.h"}
     :syscall-headers
     {:kind :vector, :of :path,
-      :doc "headers scanned for __syscall prototypes to generate syscalls/*.h"}})
+      :doc "headers scanned for __syscall prototypes to generate syscalls/*.h"}
+    :kobj-interfaces
+    {:kind :vector, :of :path,
+      :doc "FreeBSD kobj .m interface files used to generate *_if.h"}
+    :generated-headers
+    {:kind :map, :of :text,
+      :doc "generated header files (filename -> contents) written to include/generated"}
+    :include-links
+    {:kind :map, :of :path,
+      :doc "symlinks (name -> target path) created in include/generated"}})
 
 (form project
   {:board    {:kind :reference, :required true, :doc "the board, by name or file"}
@@ -72,7 +81,16 @@
       :doc "safety waivers for all sources in the project"}
     :kconfig  {:kind :map, :of :any, :doc "CONFIG_* macro overrides merged over SDK and board"}
     :version  {:kind :map, :shape version, :doc "kernel version overrides"}
-    :link     {:kind :map, :shape link, :doc "native cap-ld layout overrides"}})
+    :link     {:kind :map, :shape link, :doc "native cap-ld layout overrides"}
+    :kobj-interfaces
+    {:kind :vector, :of :path,
+      :doc "FreeBSD kobj .m interface files used to generate *_if.h"}
+    :generated-headers
+    {:kind :map, :of :text,
+      :doc "generated header files (filename -> contents) written to include/generated"}
+    :include-links
+    {:kind :map, :of :path,
+      :doc "symlinks (name -> target path) created in include/generated"}})
 
 (form board
   {:inherit
@@ -188,7 +206,16 @@
     :isr-tables     {:kind :boolean, :doc "generate isr_tables.s.lisp from .intList sections"}
     :strerror-from  {:kind :path, :doc "errno.h path for generated strerror_table.h"}
     :syscall-headers
-    {:kind :vector, :of :path, :doc "headers scanned for __syscall prototypes"}})
+    {:kind :vector, :of :path, :doc "headers scanned for __syscall prototypes"}
+    :kobj-interfaces
+    {:kind :vector, :of :path,
+      :doc "FreeBSD kobj .m interface files used to generate *_if.h"}
+    :generated-headers
+    {:kind :map, :of :text,
+      :doc "generated header files (filename -> contents) written to include/generated"}
+    :include-links
+    {:kind :map, :of :path,
+      :doc "symlinks (name -> target path) created in include/generated"}})
 
 (shape version
   {:major {:kind :integer, :required true}
