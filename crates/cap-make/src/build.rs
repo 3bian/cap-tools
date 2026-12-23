@@ -179,7 +179,7 @@ pub fn build(
                 }
             } else {
                 let slot = loop {
-                    match free_slot(&running) {
+                    match free_slot(&running, settings.jobs) {
                         Some(k) => break k,
                         None => {
                             if !finish_one(system, store, problems, plan, record, &mut running) {
@@ -408,9 +408,10 @@ fn report_failure(
     problems.at(system, store, op.origin, b"B011", &detail[..dn]);
 }
 
-fn free_slot(running: &[Option<(File, usize, [u8; 20])>; JOBS]) -> Option<usize> {
+fn free_slot(running: &[Option<(File, usize, [u8; 20])>; JOBS], jobs: usize) -> Option<usize> {
+    let limit = if jobs < JOBS { jobs } else { JOBS };
     let mut k = 0;
-    while k < JOBS {
+    while k < limit {
         if running[k].is_none() {
             return Some(k);
         }

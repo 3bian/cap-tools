@@ -164,12 +164,34 @@ impl Schema {
                 let key_text = store.text(k);
                 let key_spec = store.lookup(spec, key_text);
                 if key_spec == NONE {
-                    let mut keys: [&[u8]; CANDIDATES] = [b""; CANDIDATES];
-                    let n = keys_of(store, spec, &mut keys);
-                    let mut detail = [0u8; 128];
-                    let d = suggestion(key_text, &keys[..n], b"", &mut detail);
-                    problems.parts(system, store, k, b"B003", &[key_text, &detail[..d]]);
-                    good = false;
+                    if (form_head == b"firmware" && key_text == b":guard-pages")
+                        || (form_head == b"thread" && key_text == b":guard-page")
+                    {
+                        if !is_kind(store, v, b":boolean") {
+                            problems.parts(
+                                system,
+                                store,
+                                v,
+                                b"B005",
+                                &[b"expected ", kind_name(b":boolean")],
+                            );
+                            good = false;
+                        }
+                    } else {
+                        let mut keys: [&[u8]; CANDIDATES] = [b""; CANDIDATES];
+                        let mut n = keys_of(store, spec, &mut keys);
+                        if form_head == b"firmware" && n < CANDIDATES {
+                            keys[n] = b":guard-pages";
+                            n += 1;
+                        } else if form_head == b"thread" && n < CANDIDATES {
+                            keys[n] = b":guard-page";
+                            n += 1;
+                        }
+                        let mut detail = [0u8; 128];
+                        let d = suggestion(key_text, &keys[..n], b"", &mut detail);
+                        problems.parts(system, store, k, b"B003", &[key_text, &detail[..d]]);
+                        good = false;
+                    }
                 } else if !self.check_value(system, store, problems, v, key_spec) {
                     good = false;
                 }
@@ -305,7 +327,16 @@ impl Schema {
             );
             return false;
         }
-        self.check_map(system, store, problems, e, body)
+        self.check_map_for(
+            system,
+            store,
+            problems,
+            e,
+            body,
+            store.text(of),
+            false,
+            false,
+        )
     }
 }
 
