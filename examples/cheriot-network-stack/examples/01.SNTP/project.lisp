@@ -4,15 +4,15 @@
 (project sntp-example
   {:board "../../sail-net.lisp"
     :include-dirs ["../../include"
-      "../../../../../git/network-stack/lib/sntp/include"]
+      "{sdk}/../../network-stack/lib/sntp/include"]
     :include ["../../../cheriot-rtos/cheriot-rtos.lisp"
       "../../network-stack.lisp"]})
 
 (compartment sntp_example
   {:needs [freestanding]
-    :include ["../../../../../git/network-stack/include"]
+    :include ["{sdk}/../../network-stack/include"]
     :defines ["CHERIOT_RTOS_OPTION_IPv6=false"]
-    :sources ["../../../../../git/network-stack/examples/01.SNTP/sntp.cc"]})
+    :sources ["{sdk}/../../network-stack/examples/01.SNTP/sntp.cc"]})
 
 (firmware sntp_example
   {:libraries [freestanding debug atomic8 time_helpers stdio]
