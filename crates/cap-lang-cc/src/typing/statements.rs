@@ -632,6 +632,11 @@ impl Typing {
                     if seen_default {
                         return Ok(false);
                     }
+                    if is_head(system, nodes, s, b"case-range")?
+                        && self.large_case_range(system, nodes, s)?
+                    {
+                        return Ok(false);
+                    }
                     labelled = true;
                     s = self.labelled(system, nodes, s)?;
                 } else if is_head(system, nodes, s, b"default")? {
@@ -656,6 +661,25 @@ impl Typing {
             c = next(system, nodes, c)?;
         }
         Ok(true)
+    }
+
+    fn large_case_range(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        s: u32,
+    ) -> Result<bool, Fault> {
+        let lo = child(system, nodes, s, 1)?;
+        let hi = child(system, nodes, s, 2)?;
+        let lv = match self.constant_value(system, nodes, lo)? {
+            Some(v) => v,
+            None => return Ok(true),
+        };
+        let hv = match self.constant_value(system, nodes, hi)? {
+            Some(v) => v,
+            None => return Ok(true),
+        };
+        Ok(hv < lv || hv - lv >= RANGE)
     }
 
     fn labelled(&mut self, system: &mut System, nodes: &mut Nodes, s: u32) -> Result<u32, Fault> {
@@ -2190,6 +2214,9 @@ impl Typing {
         self.w(system, b"\n(tagbody\n")?;
         let c = child(system, nodes, body, 1)?;
         self.flat_items(system, nodes, c)?;
+        if !self.body_ends_with_jump(system, nodes, c)? {
+            self.emit_cleanups(system, saved)?;
+        }
         self.w(system, b")")?;
         self.tail(system, nodes, body)?;
         if self.hoisted_count > 0 {
@@ -2375,7 +2402,17 @@ impl Typing {
         let b = next(system, nodes, a)?;
         match h.get() {
             w if self.cpp && crate::typing::cpp::is_using(w) => self.raw(system, nodes, index),
-            b"begin" => self.flat_items(system, nodes, a),
+            b"begin" => {
+                let saved = self.local_count;
+                let saved_labels = self.local_label_count;
+                self.flat_items(system, nodes, a)?;
+                if !self.body_ends_with_jump(system, nodes, a)? {
+                    self.emit_cleanups(system, saved)?;
+                }
+                self.local_count = saved;
+                self.local_label_count = saved_labels;
+                Ok(())
+            }
             b"try" if self.cpp => self.cpp_try_typed(system, nodes, a),
             b"co-return" if self.cpp => {
                 self.w(system, b"(co-return")?;
@@ -2449,9 +2486,10 @@ impl Typing {
                 let step = next(system, nodes, b)?;
                 let body = next(system, nodes, step)?;
                 let saved = self.local_count;
-                let r = self.flat_loop(system, nodes, a, b, body, step, false);
+                self.flat_loop(system, nodes, a, b, body, step, false)?;
+                self.emit_cleanups(system, saved)?;
                 self.local_count = saved;
-                r
+                Ok(())
             }
             b"switch" => self.flat_switch(system, nodes, a, b),
             b"case" | b"case-range" | b"default" => {
@@ -2675,19 +2713,37 @@ impl Typing {
         self.counter += 1;
         let number = self.counter;
         let end = self.switch_tag(number, b"end", 0);
-        self.w(system, b"(switch ")?;
-        self.value(system, nodes, e, st)?;
         let mut k = 0;
         let mut default = false;
-        self.dispatch(system, nodes, body, st, number, &mut k, &mut default)?;
-        self.w(system, b"\n(default (go ")?;
-        let target = if default {
-            self.switch_tag(number, b"default", 0)
+        if self.has_large_range(system, nodes, body, st)? {
+            let sw = self.switch_tag(number, b"v", 0);
+            self.w(system, b"(let [")?;
+            self.w(system, sw.get())?;
+            self.w(system, b" ")?;
+            self.value(system, nodes, e, st)?;
+            self.w(system, b"] (begin")?;
+            self.dispatch_ifs(system, nodes, body, st, number, &sw, &mut k, &mut default)?;
+            self.w(system, b"\n(go ")?;
+            let target = if default {
+                self.switch_tag(number, b"default", 0)
+            } else {
+                end
+            };
+            self.w(system, target.get())?;
+            self.w(system, b")))\n")?;
         } else {
-            end
-        };
-        self.w(system, target.get())?;
-        self.w(system, b")))\n")?;
+            self.w(system, b"(switch ")?;
+            self.value(system, nodes, e, st)?;
+            self.dispatch(system, nodes, body, st, number, &mut k, &mut default)?;
+            self.w(system, b"\n(default (go ")?;
+            let target = if default {
+                self.switch_tag(number, b"default", 0)
+            } else {
+                end
+            };
+            self.w(system, target.get())?;
+            self.w(system, b")))\n")?;
+        }
         self.push(Jump {
             switch: true,
             exit: self.short(&end)?,
@@ -2752,6 +2808,114 @@ impl Typing {
         let mut c = child(system, nodes, index, 1)?;
         while c != NO_NODE {
             self.dispatch(system, nodes, c, st, number, k, default)?;
+            c = next(system, nodes, c)?;
+        }
+        Ok(())
+    }
+
+    fn has_large_range(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        st: u32,
+    ) -> Result<bool, Fault> {
+        if index == NO_NODE {
+            return Ok(false);
+        }
+        let h = match head(system, nodes, index)? {
+            Some(h) => h,
+            None => return Ok(false),
+        };
+        if h.is(b"switch") {
+            return Ok(false);
+        }
+        if h.is(b"case-range") {
+            let lo = child(system, nodes, index, 1)?;
+            let hi = child(system, nodes, index, 2)?;
+            let lv = self.case_value(system, nodes, lo, st)?;
+            let hv = self.case_value(system, nodes, hi, st)?;
+            if hv < lv || hv - lv >= RANGE {
+                return Ok(true);
+            }
+        }
+        let mut c = child(system, nodes, index, 1)?;
+        while c != NO_NODE {
+            if self.has_large_range(system, nodes, c, st)? {
+                return Ok(true);
+            }
+            c = next(system, nodes, c)?;
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_ifs(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        st: u32,
+        number: u32,
+        sw: &Name,
+        k: &mut u32,
+        default: &mut bool,
+    ) -> Result<(), Fault> {
+        if index == NO_NODE {
+            return Ok(());
+        }
+        let h = match head(system, nodes, index)? {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+        match h.get() {
+            b"switch" => return Ok(()),
+            b"default" => *default = true,
+            b"case" => {
+                *k += 1;
+                let tag = self.switch_tag(number, b"c", *k);
+                let lo = child(system, nodes, index, 1)?;
+                let lv = self.case_value(system, nodes, lo, st)?;
+                self.w(system, b"\n(if (eq ")?;
+                self.w(system, sw.get())?;
+                self.w(system, b" (the ")?;
+                self.spell_written(system, nodes, st, NO_NODE)?;
+                self.w(system, b" ")?;
+                self.number(system, lv)?;
+                self.w(system, b")) (go ")?;
+                self.w(system, tag.get())?;
+                self.w(system, b"))")?;
+            }
+            b"case-range" => {
+                *k += 1;
+                let tag = self.switch_tag(number, b"c", *k);
+                let lo = child(system, nodes, index, 1)?;
+                let hi = child(system, nodes, index, 2)?;
+                let lv = self.case_value(system, nodes, lo, st)?;
+                let hv = self.case_value(system, nodes, hi, st)?;
+                if hv >= lv {
+                    self.w(system, b"\n(if (ge ")?;
+                    self.w(system, sw.get())?;
+                    self.w(system, b" (the ")?;
+                    self.spell_written(system, nodes, st, NO_NODE)?;
+                    self.w(system, b" ")?;
+                    self.number(system, lv)?;
+                    self.w(system, b")) (if (le ")?;
+                    self.w(system, sw.get())?;
+                    self.w(system, b" (the ")?;
+                    self.spell_written(system, nodes, st, NO_NODE)?;
+                    self.w(system, b" ")?;
+                    self.number(system, hv)?;
+                    self.w(system, b")) (go ")?;
+                    self.w(system, tag.get())?;
+                    self.w(system, b")))")?;
+                }
+            }
+            _ => {}
+        }
+        let mut c = child(system, nodes, index, 1)?;
+        while c != NO_NODE {
+            self.dispatch_ifs(system, nodes, c, st, number, sw, k, default)?;
             c = next(system, nodes, c)?;
         }
         Ok(())

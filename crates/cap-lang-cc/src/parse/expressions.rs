@@ -620,7 +620,9 @@ impl Parser {
             let saved_direct = self.cpp.direct;
             let saved_copying = self.cpp.copying;
             self.hold += 1;
+            self.in_stmt_expr += 1;
             self.compound_statement(system)?;
+            self.in_stmt_expr -= 1;
             self.hold -= 1;
             self.cpp.initialized = saved_init;
             self.cpp.direct = saved_direct;
@@ -708,7 +710,9 @@ impl Parser {
             let saved_direct = self.cpp.direct;
             let saved_copying = self.cpp.copying;
             self.hold += 1;
+            self.in_stmt_expr += 1;
             self.compound_statement(system)?;
+            self.in_stmt_expr -= 1;
             self.hold -= 1;
             self.cpp.initialized = saved_init;
             self.cpp.direct = saved_direct;

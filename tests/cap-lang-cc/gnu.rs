@@ -237,3 +237,73 @@ fn linux_m1_m2_c_extensions() {
     assert!(out.contains("(the usize 5)"), "{out}");
     assert!(!out.contains("(dead_target)"), "{out}");
 }
+
+#[test]
+fn large_gnu_case_range_lowers_with_bounds_checks() {
+    let out = typed(
+        &[],
+        "int classify(unsigned int x) {\n\
+             switch (x) {\n\
+             case 1: return 10;\n\
+             case 0x70000000U ... 0x7fffffffU: return 20;\n\
+             default: return 30;\n\
+             }\n\
+         }",
+    );
+    assert!(out.contains("(ge "), "{out}");
+    assert!(out.contains("(le "), "{out}");
+}
+
+#[test]
+fn statement_expression_hoisted_struct_sees_local_typeof() {
+    let out = typed(
+        &[],
+        "struct __kfifo { int x; };\n\
+         union fifo { struct __kfifo kfifo; unsigned char *type; };\n\
+         int f(union fifo *f0) {\n\
+             int n = 0;\n\
+             ({\n\
+                 typeof((f0) + 1) __tmp = (f0);\n\
+                 n = (int)sizeof(struct { typeof(*__tmp->type) *t; });\n\
+             });\n\
+             return n;\n\
+         }",
+    );
+    assert!(out.contains("(defn f "), "{out}");
+}
+
+#[test]
+fn leading_digit_filename_produces_valid_ns_symbol() {
+    let dir = std::env::temp_dir().join("cap-test-digit-ns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("8250_core.c");
+    std::fs::write(&path, "int serial_ok(void) { return 1; }\n").unwrap();
+    let r = cc(&["import", path.to_str().unwrap()], "");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.starts_with("(ns _8250_core "), "{}", r.stdout);
+}
+
+#[test]
+fn flat_scoped_guard_runs_cleanup_attribute() {
+    let out = typed(
+        &[],
+        "extern void release(int *p);\n\
+         extern int acquire(void);\n\
+         int work(int x) {\n\
+             int r = 0;\n\
+             for (int scope __attribute__((cleanup(release))) = acquire(); 1; ({ goto done; }))\n\
+                 if (0) {\n\
+                 done:\n\
+                     break;\n\
+                 } else {\n\
+                     r = x + scope;\n\
+                 }\n\
+             return r;\n\
+         }",
+    );
+    assert!(
+        out.contains("(c/release (addr-of scope))"),
+        "expected cleanup attribute to run on exit from flat scoped_guard for-loop:\n{out}"
+    );
+}
