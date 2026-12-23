@@ -3,4 +3,4 @@
 
 (board
   {:remove [:memory]
-   :memory {:code {:origin #x101000, :size #x1f000}}})
+    :memory {:code {:origin 0x101000, :size 0x1f000}}})

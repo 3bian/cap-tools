@@ -10,6 +10,6 @@
 
 (firmware top_compartment
   {:libraries [freestanding debug]
-   :compartments [top helper]
-   :threads [{:name top, :compartment top, :entry entry, :priority 1, :stack-size 512,
-              :trusted-stack-frames 1}]})
+    :compartments [top helper]
+    :threads [{:name top, :compartment top, :entry entry, :priority 1, :stack-size 512,
+        :trusted-stack-frames 1}]})

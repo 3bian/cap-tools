@@ -11,6 +11,6 @@
 
 (firmware sealing
   {:libraries [freestanding debug]
-   :compartments [caller identifier]
-   :threads [{:name caller, :compartment caller, :entry entry, :priority 1, :stack-size 1024,
-              :trusted-stack-frames 3}]})
+    :compartments [caller identifier]
+    :threads [{:name caller, :compartment caller, :entry entry, :priority 1, :stack-size 1024,
+        :trusted-stack-frames 3}]})

@@ -12,6 +12,6 @@
 
 (firmware memory_safety
   {:libraries [freestanding debug]
-   :compartments [memory_safety_runner memory_safety_inner]
-   :threads [{:name runner, :compartment memory_safety_runner, :entry entry, :priority 1,
-              :stack-size 1024, :trusted-stack-frames 5}]})
+    :compartments [memory_safety_runner memory_safety_inner]
+    :threads [{:name runner, :compartment memory_safety_runner, :entry entry, :priority 1,
+        :stack-size 1024, :trusted-stack-frames 5}]})

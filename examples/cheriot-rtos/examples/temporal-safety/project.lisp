@@ -12,5 +12,6 @@
 
 (firmware temporal_safety
   {:compartments [allocate claimant]
-   :threads [{:name allocate, :compartment allocate, :entry entry, :priority 1, :stack-size 1024,
-              :trusted-stack-frames 4}]})
+    :threads
+    [{:name allocate, :compartment allocate, :entry entry, :priority 1, :stack-size 1024,
+        :trusted-stack-frames 4}]})

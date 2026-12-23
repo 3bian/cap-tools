@@ -11,6 +11,6 @@
 
 (firmware stack-usage-benchmark
   {:libraries [crt freestanding atomic stdio debug]
-   :compartments [caller callee]
-   :threads [{:name caller, :compartment caller, :entry run, :priority 1, :stack-size 4096,
-              :trusted-stack-frames 3}]})
+    :compartments [caller callee]
+    :threads [{:name caller, :compartment caller, :entry run, :priority 1, :stack-size 4096,
+        :trusted-stack-frames 3}]})

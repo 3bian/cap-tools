@@ -9,4 +9,4 @@
 
 (firmware zephyr_hello_world
   {:compartments [app]
-   :libraries [zephyr_core]})
+    :libraries [zephyr_core]})

@@ -9,6 +9,6 @@
 
 (firmware hello_world
   {:libraries [freestanding debug]
-   :compartments [hello]
-   :threads [{:name hello, :compartment hello, :entry say_hello,
-              :priority 1, :stack-size 512, :trusted-stack-frames 1}]})
+    :compartments [hello]
+    :threads [{:name hello, :compartment hello, :entry say_hello,
+        :priority 1, :stack-size 512, :trusted-stack-frames 1}]})
