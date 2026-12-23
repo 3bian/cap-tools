@@ -3,6 +3,7 @@
 (declare puts {:extern true} [s (ptr (const char))] int)
 (loc "<stdin>" 3 1)
 (declare cxx/_Znwm [size unsigned-long] (ptr void))
+(declare cxx/_Znam [size unsigned-long] (ptr void))
 (declare cxx/_ZdlPv [p (ptr void)] void)
 (declare-record Shape)
 (rtti-info cxx/_ZTI5Shape {:type Shape, :name "Shape"})

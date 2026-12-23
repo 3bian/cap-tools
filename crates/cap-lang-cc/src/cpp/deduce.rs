@@ -1515,92 +1515,98 @@ impl Parser {
                 }
             }
             if !matched {
-                let non_deduced_ok = !mentions_unbound_param(&l, x, ps) && {
-                    let scalar = l.shape(x) == Shape::Atom
-                        && a.shape(arg) == Shape::Atom
-                        && self.cpp.class(l.bytes(x)) == NONE
-                        && self.cpp.class(a.bytes(arg)) == NONE;
-                    let derived = if l.shape(x) == Shape::Atom && a.shape(arg) == Shape::Atom {
-                        let pc = self.cpp.class(l.bytes(x));
-                        let ac = self.cpp.class(a.bytes(arg));
-                        pc != NONE && ac != NONE && self.base_steps(ac, pc) > 0
-                    } else if l.is(x, b"ptr") && a.is(arg, b"ptr") {
-                        let mut pe = l.nth(x, 1);
-                        if pe != NIL && l.is(pe, b"const") && l.nth(pe, 1) != NIL {
-                            pe = l.nth(pe, 1);
-                        }
-                        let mut ae = a.nth(arg, 1);
-                        if ae != NIL && a.is(ae, b"const") && a.nth(ae, 1) != NIL {
-                            ae = a.nth(ae, 1);
-                        }
-                        let pc = if pe != NIL && l.shape(pe) == Shape::Atom {
-                            self.cpp.class(l.bytes(pe))
-                        } else {
-                            NONE
-                        };
-                        let ac = if ae != NIL && a.shape(ae) == Shape::Atom {
-                            self.cpp.class(a.bytes(ae))
-                        } else {
-                            NONE
-                        };
-                        pc != NONE && ac != NONE && self.base_steps(ac, pc) > 0
-                    } else {
-                        false
-                    };
-                    let conv_ok = if !scalar && !derived && l.is(ty, b"ptr") {
-                        let ac = if a.shape(y) == Shape::Atom {
-                            self.cpp.class(a.bytes(y))
-                        } else {
-                            NONE
-                        };
-                        if ac != NONE {
-                            let mut has_ptr_conv = false;
-                            let mut cur = ac;
-                            let mut steps = 0usize;
-                            while cur != NONE && steps < 8 && !has_ptr_conv {
-                                let mut mi = 0usize;
-                                while mi < self.cpp.member_count {
-                                    let mem = self.cpp.member_at(mi);
-                                    if mem.class == cur
-                                        && mem.role == super::state::Role::Method
-                                        && !mem.explicit_
-                                        && mem.template == NONE
-                                        && mem.name().starts_with(b"operator ")
-                                    {
-                                        let mut msig = Line::new();
-                                        self.cpp_get(system, mem.signature, &mut msig)?;
-                                        let mut ml = Lisp::new();
-                                        if let Some(mf) = ml.read(msig.get()) {
-                                            let mps = super::classes::fn_parameters(&ml, mf);
-                                            let mres = if mps != NIL { ml.next(mps) } else { NIL };
-                                            if mres != NIL && ml.is(mres, b"ptr") {
-                                                has_ptr_conv = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    mi += 1;
-                                }
-                                cur = self.cpp.class_at(cur).base;
-                                steps += 1;
+                let defaulted_non_deduced = t != NONE
+                    && (l.is(x, b"member-type") || l.is(x, b"instance"))
+                    && mentions_unbound_param(&l, x, ps)
+                    && !mentions_undefaulted_param(&l, x, ps, &self.cpp.template_at(t));
+                let non_deduced_ok = defaulted_non_deduced
+                    || (!mentions_unbound_param(&l, x, ps) && {
+                        let scalar = l.shape(x) == Shape::Atom
+                            && a.shape(arg) == Shape::Atom
+                            && self.cpp.class(l.bytes(x)) == NONE
+                            && self.cpp.class(a.bytes(arg)) == NONE;
+                        let derived = if l.shape(x) == Shape::Atom && a.shape(arg) == Shape::Atom {
+                            let pc = self.cpp.class(l.bytes(x));
+                            let ac = self.cpp.class(a.bytes(arg));
+                            pc != NONE && ac != NONE && self.base_steps(ac, pc) > 0
+                        } else if l.is(x, b"ptr") && a.is(arg, b"ptr") {
+                            let mut pe = l.nth(x, 1);
+                            if pe != NIL && l.is(pe, b"const") && l.nth(pe, 1) != NIL {
+                                pe = l.nth(pe, 1);
                             }
-                            has_ptr_conv
+                            let mut ae = a.nth(arg, 1);
+                            if ae != NIL && a.is(ae, b"const") && a.nth(ae, 1) != NIL {
+                                ae = a.nth(ae, 1);
+                            }
+                            let pc = if pe != NIL && l.shape(pe) == Shape::Atom {
+                                self.cpp.class(l.bytes(pe))
+                            } else {
+                                NONE
+                            };
+                            let ac = if ae != NIL && a.shape(ae) == Shape::Atom {
+                                self.cpp.class(a.bytes(ae))
+                            } else {
+                                NONE
+                            };
+                            pc != NONE && ac != NONE && self.base_steps(ac, pc) > 0
                         } else {
                             false
-                        }
-                    } else if !scalar && !derived {
-                        let mut from_c = Line::new();
-                        self.canonical_types(a.bytes(arg), &mut from_c, 0);
-                        let mut to_c = Line::new();
-                        self.canonical_types(l.bytes(x), &mut to_c, 0);
-                        !from_c.overflow
-                            && !to_c.overflow
-                            && self.converts(system, from_c.get(), to_c.get())? == Some(true)
-                    } else {
-                        false
-                    };
-                    scalar || derived || conv_ok
-                };
+                        };
+                        let conv_ok = if !scalar && !derived && l.is(ty, b"ptr") {
+                            let ac = if a.shape(y) == Shape::Atom {
+                                self.cpp.class(a.bytes(y))
+                            } else {
+                                NONE
+                            };
+                            if ac != NONE {
+                                let mut has_ptr_conv = false;
+                                let mut cur = ac;
+                                let mut steps = 0usize;
+                                while cur != NONE && steps < 8 && !has_ptr_conv {
+                                    let mut mi = 0usize;
+                                    while mi < self.cpp.member_count {
+                                        let mem = self.cpp.member_at(mi);
+                                        if mem.class == cur
+                                            && mem.role == super::state::Role::Method
+                                            && !mem.explicit_
+                                            && mem.template == NONE
+                                            && mem.name().starts_with(b"operator ")
+                                        {
+                                            let mut msig = Line::new();
+                                            self.cpp_get(system, mem.signature, &mut msig)?;
+                                            let mut ml = Lisp::new();
+                                            if let Some(mf) = ml.read(msig.get()) {
+                                                let mps = super::classes::fn_parameters(&ml, mf);
+                                                let mres =
+                                                    if mps != NIL { ml.next(mps) } else { NIL };
+                                                if mres != NIL && ml.is(mres, b"ptr") {
+                                                    has_ptr_conv = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        mi += 1;
+                                    }
+                                    cur = self.cpp.class_at(cur).base;
+                                    steps += 1;
+                                }
+                                has_ptr_conv
+                            } else {
+                                false
+                            }
+                        } else if !scalar && !derived {
+                            let mut from_c = Line::new();
+                            self.canonical_types(a.bytes(arg), &mut from_c, 0);
+                            let mut to_c = Line::new();
+                            self.canonical_types(l.bytes(x), &mut to_c, 0);
+                            !from_c.overflow
+                                && !to_c.overflow
+                                && self.converts(system, from_c.get(), to_c.get())? == Some(true)
+                        } else {
+                            false
+                        };
+                        scalar || derived || conv_ok
+                    });
                 if !non_deduced_ok {
                     return Err(Error::at(
                         b"X006",
@@ -1973,24 +1979,50 @@ impl Parser {
         let mut idx = args.count;
         while idx > 0 {
             idx -= 1;
-            if idx < super::state::PARAMS
-                && ptypes[idx] != NIL
-                && sl.is(ptypes[idx], b"ptr")
-                && atypes[idx] != NIL
-                && al.shape(atypes[idx]) == Shape::Atom
-            {
-                let ac = self.cpp.class(al.bytes(atypes[idx]));
-                if ac != NONE {
-                    let _ = self.cpp_implicit_pointer_conversion(
-                        system,
-                        ac,
-                        args.starts[idx],
-                        args.ends[idx],
-                    )?;
+            let mut end_at = args.ends[idx];
+            if idx < super::state::PARAMS && ptypes[idx] != NIL && atypes[idx] != NIL {
+                let mark_before = self.mark();
+                if sl.is(ptypes[idx], b"ptr") && al.shape(atypes[idx]) == Shape::Atom {
+                    let ac = self.cpp.class(al.bytes(atypes[idx]));
+                    if ac != NONE {
+                        let _ = self.cpp_implicit_pointer_conversion(
+                            system,
+                            ac,
+                            args.starts[idx],
+                            args.ends[idx],
+                        )?;
+                    }
+                } else {
+                    let mut p_inner = ptypes[idx];
+                    if sl.is(p_inner, b"lease") && sl.nth(p_inner, 2) != NIL {
+                        p_inner = sl.nth(p_inner, 2);
+                    } else if sl.is(p_inner, b"rref") && sl.nth(p_inner, 1) != NIL {
+                        p_inner = sl.nth(p_inner, 1);
+                    }
+                    while (sl.is(p_inner, b"const") || sl.is(p_inner, b"volatile"))
+                        && sl.nth(p_inner, 1) != NIL
+                    {
+                        p_inner = sl.nth(p_inner, 1);
+                    }
+                    let pc = if sl.shape(p_inner) == Shape::Atom {
+                        self.cpp.class(sl.bytes(p_inner))
+                    } else {
+                        NONE
+                    };
+                    if pc != NONE {
+                        let _ = self.cpp_construct_from_span(
+                            system,
+                            pc,
+                            args.starts[idx],
+                            args.ends[idx],
+                            false,
+                        )?;
+                    }
                 }
+                end_at += self.mark() - mark_before;
             }
             if idx < 32 && tp.references & (1 << idx) != 0 {
-                self.out.insert(system, args.ends[idx], b")")?;
+                self.out.insert(system, end_at, b")")?;
                 let head: &[u8] = if tp.reads & (1 << idx) != 0 {
                     b"(borrow "
                 } else {
@@ -2432,6 +2464,29 @@ fn mentions_unbound_param(l: &Lisp, n: usize, ps: &Params) -> bool {
     let mut c = l.first(n);
     while c != NIL {
         if mentions_unbound_param(l, c, ps) {
+            return true;
+        }
+        c = l.next(c);
+    }
+    false
+}
+
+fn mentions_undefaulted_param(
+    l: &Lisp,
+    n: usize,
+    ps: &Params,
+    tp: &super::state::Template,
+) -> bool {
+    if n == NIL {
+        return false;
+    }
+    if l.shape(n) == Shape::Atom {
+        let k = ps.index(l.bytes(n));
+        return k != NONE && ps.bound[k] == NONE && (k >= tp.count || tp.defaults[k].is_empty());
+    }
+    let mut c = l.first(n);
+    while c != NIL {
+        if mentions_undefaulted_param(l, c, ps, tp) {
             return true;
         }
         c = l.next(c);

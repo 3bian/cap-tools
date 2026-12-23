@@ -754,32 +754,125 @@ impl Parser {
         let class = self.cpp.class_at(c);
         let scoped = self.cpp.full_count == 0 || (self.temporary_is_scoped() && class.destructor);
         let args = self.cpp_read_arguments(system)?;
-        let tp = self.cpp.template_at(self.cpp.member_at(ctor0).template);
-        let mut types = Line::new();
-        let mut l = Lisp::new();
-        if let Some(mut node) = l.read(args.types.get()) {
-            let mut ti = 0usize;
-            while ti < tp.count && node != NIL {
-                if ti > 0 {
-                    types.put(b" ");
+        let mut cands = [NONE; 16];
+        let mut cand_count = 0usize;
+        let mut mi = 0usize;
+        while mi < self.cpp.member_count && cand_count < cands.len() {
+            let mem = self.cpp.member_at(mi);
+            if mem.class == c
+                && mem.role == Role::Constructor
+                && mem.template != NONE
+                && !mem.deleted
+            {
+                cands[cand_count] = mi;
+                cand_count += 1;
+            }
+            mi += 1;
+        }
+        let mut k = NONE;
+        if cand_count > 1 || args.count == 0 {
+            let mut ci = 0usize;
+            while ci < cand_count {
+                let ck = cands[ci];
+                let saved_members = self.cpp.member_count;
+                let saved_hoisted = self.hoisted.length();
+                let saved_scope = self.scope.depth;
+                let resume = self.cpp_resume_point(system)?;
+                let member = self.cpp.member_at(ck);
+                let mut sig = Line::new();
+                self.cpp_get(system, member.signature, &mut sig)?;
+                let mut ps = self.params(system, member.template)?;
+                let mut dtypes = Line::new();
+                let none = Line::new();
+                let mut ok = true;
+                let mut count = 0usize;
+                let saved_class = self.cpp.class;
+                self.cpp.class = c;
+                match self.cpp_deduce(
+                    system,
+                    &mut ps,
+                    sig.get(),
+                    &args,
+                    (&none, 0),
+                    member.template,
+                    &at,
+                    &mut dtypes,
+                ) {
+                    Ok(cnt) => count = cnt,
+                    Err(_) => ok = false,
                 }
-                let ab = l.bytes(node);
-                if ab.starts_with(b"(lease write ") && ab.ends_with(b")") {
-                    types.put(&ab[13..ab.len() - 1]);
-                } else if ab.starts_with(b"(lease read ") && ab.ends_with(b")") {
-                    types.put(b"(const ");
-                    types.put(&ab[12..ab.len() - 1]);
-                    types.put(b")");
-                } else if ab.starts_with(b"(rref ") && ab.ends_with(b")") {
-                    types.put(&ab[6..ab.len() - 1]);
-                } else {
-                    types.put(ab);
+                if ok {
+                    let tp = self.cpp.template_at(member.template);
+                    if count < tp.count && tp.pack == NONE {
+                        match self.cpp_defaults(system, member.template, count, &mut dtypes, &at) {
+                            Ok(row) => {
+                                if self.cpp.instance_count == row + 1 {
+                                    self.cpp.instance_count = row;
+                                }
+                            }
+                            Err(_) => ok = false,
+                        }
+                    }
                 }
-                node = l.next(node);
-                ti += 1;
+                self.cpp.class = saved_class;
+                if ok {
+                    if let Ok(k2) = self.cpp_member_instance_of(system, ck, &dtypes, &at) {
+                        let m2 = self.cpp.member_at(k2);
+                        let mut k2_sig = Line::new();
+                        self.cpp_get(system, m2.signature, &mut k2_sig)?;
+                        if m2.deleted
+                            || (cand_count > 1
+                                && super::declarations::find(k2_sig.get(), b"(member-type ")
+                                    .is_some())
+                        {
+                            ok = false;
+                        } else {
+                            k = k2;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    self.cpp.member_count = saved_members;
+                    self.hoisted.truncate(saved_hoisted);
+                    while self.scope.depth > saved_scope {
+                        let _ = self.scope.leave(system);
+                    }
+                    self.cpp_back_to(system, &resume)?;
+                }
+                ci += 1;
             }
         }
-        let k = self.cpp_member_instance_of(system, ctor0, &types, &at)?;
+        if k == NONE {
+            let tp = self.cpp.template_at(self.cpp.member_at(ctor0).template);
+            let mut types = Line::new();
+            let mut l = Lisp::new();
+            if let Some(mut node) = l.read(args.types.get()) {
+                let mut ti = 0usize;
+                while ti < tp.count && node != NIL {
+                    if ti > 0 {
+                        types.put(b" ");
+                    }
+                    let ab = l.bytes(node);
+                    if ab.starts_with(b"(lease write ") && ab.ends_with(b")") {
+                        types.put(&ab[13..ab.len() - 1]);
+                    } else if ab.starts_with(b"(lease read ") && ab.ends_with(b")") {
+                        types.put(b"(const ");
+                        types.put(&ab[12..ab.len() - 1]);
+                        types.put(b")");
+                    } else if ab.starts_with(b"(rref ") && ab.ends_with(b")") {
+                        types.put(&ab[6..ab.len() - 1]);
+                    } else {
+                        types.put(ab);
+                    }
+                    node = l.next(node);
+                    ti += 1;
+                }
+            }
+            k = self.cpp_member_instance_of(system, ctor0, &types, &at)?;
+        }
         self.cpp.mark_member_used(k);
         let member = self.cpp.member_at(k);
         self.cpp_lease_arguments(system, &args, member.references, member.reads)?;
@@ -1053,6 +1146,17 @@ impl Parser {
         allow_explicit: bool,
     ) -> Result<bool, Error> {
         let end = self.mark();
+        self.cpp_construct_from_span(system, target, start, end, allow_explicit)
+    }
+
+    pub(crate) fn cpp_construct_from_span(
+        &mut self,
+        system: &mut System,
+        target: usize,
+        start: u64,
+        end: u64,
+        allow_explicit: bool,
+    ) -> Result<bool, Error> {
         let mut expr = Line::new();
         self.cpp_copy(system, start, end, &mut expr)?;
         if expr.overflow {
@@ -1194,7 +1298,16 @@ impl Parser {
                     && m.template != NONE
                 {
                     let tp = self.cpp.template_at(m.template);
-                    if tp.count == 1 && tp.values == 0 && tp.pack == NONE {
+                    let mut rest_defaulted =
+                        tp.count >= 1 && tp.pack == NONE && (tp.values & 1) == 0;
+                    let mut pi = 1usize;
+                    while rest_defaulted && pi < tp.count {
+                        if tp.defaults[pi].is_empty() {
+                            rest_defaulted = false;
+                        }
+                        pi += 1;
+                    }
+                    if rest_defaulted {
                         let mut sig = Line::new();
                         self.cpp_get(system, m.signature, &mut sig)?;
                         let mut l = Lisp::new();
@@ -1213,7 +1326,29 @@ impl Parser {
                                     || super::choose::default_of(&l, l.next(parameter(&l, rest).0))
                                         != NIL;
                                 if ty_n != NIL && rest_ok {
-                                    one_arg = true;
+                                    let mut pn = ty_n;
+                                    loop {
+                                        if l.is(pn, b"lease") && l.nth(pn, 2) != NIL {
+                                            pn = l.nth(pn, 2);
+                                        } else if (l.is(pn, b"rref")
+                                            || l.is(pn, b"const")
+                                            || l.is(pn, b"volatile"))
+                                            && l.nth(pn, 1) != NIL
+                                        {
+                                            pn = l.nth(pn, 1);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    let mut p0_name = [0u8; super::state::NAME];
+                                    let p0_len =
+                                        self.pp.spelling(system, tp.parameters[0], &mut p0_name)?;
+                                    if tp.count == 1
+                                        || (l.shape(pn) == super::lisp::Shape::Atom
+                                            && l.bytes(pn) == &p0_name[..p0_len])
+                                    {
+                                        one_arg = true;
+                                    }
                                 }
                             }
                         }
@@ -1221,7 +1356,22 @@ impl Parser {
                             let mut targs = Line::new();
                             targs.put(have);
                             let at = self.t;
-                            if self.cpp_holds_if_constrained(system, m.template, &targs, &at)?
+                            let mut ok_targs = true;
+                            if tp.count > 1 {
+                                let saved_class = self.cpp.class;
+                                self.cpp.class = target;
+                                match self.cpp_defaults(system, m.template, 1, &mut targs, &at) {
+                                    Ok(row) => {
+                                        if self.cpp.instance_count == row + 1 {
+                                            self.cpp.instance_count = row;
+                                        }
+                                    }
+                                    Err(_) => ok_targs = false,
+                                }
+                                self.cpp.class = saved_class;
+                            }
+                            if ok_targs
+                                && self.cpp_holds_if_constrained(system, m.template, &targs, &at)?
                                 && let Ok(inst_m) =
                                     self.cpp_member_instance_of(system, ti, &targs, &at)
                             {

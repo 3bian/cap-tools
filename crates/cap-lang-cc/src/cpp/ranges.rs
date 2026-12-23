@@ -93,12 +93,68 @@ impl Parser {
             self.range_item(system, made_init)?;
         }
         let made = self.cpp.tokens()?.length();
-        self.cpp_save_word(system, &at, b"auto", b"")?;
-        self.cpp_save_punctuator(system, &at, b"&")?;
-        self.cpp_save_word(system, &at, RANGE, n)?;
-        self.cpp_save_punctuator(system, &at, b"=")?;
-        self.range_copy(system, range)?;
-        self.cpp_save_punctuator(system, &at, b";")?;
+        let braced_range = {
+            let kept = self.cpp_keep_spelling();
+            let is_brace = match self.cpp_load(system, range.start) {
+                Ok((t, _)) => t.kind == Kind::Punctuator && &self.pp.text[..t.length] == b"{",
+                Err(_) => false,
+            };
+            self.cpp_restore_spelling(&kept);
+            is_brace
+        };
+        if braced_range {
+            let kept = self.cpp_keep_spelling();
+            let mut last_ident = u64::MAX;
+            let mut scan = declaration.start;
+            while scan < declaration.end {
+                match self.cpp_load(system, scan) {
+                    Ok((t, next)) => {
+                        if t.kind == Kind::Identifier {
+                            last_ident = scan;
+                        }
+                        scan = next;
+                    }
+                    Err(_) => break,
+                }
+            }
+            self.cpp_restore_spelling(&kept);
+            let mut wrote_type = false;
+            if last_ident != u64::MAX {
+                let kept2 = self.cpp_keep_spelling();
+                let mut cur = declaration.start;
+                while cur < last_ident {
+                    if let Ok((t, next)) = self.cpp_load(system, cur) {
+                        let skip = t.kind == Kind::Punctuator
+                            && (&self.pp.text[..t.length] == b"&"
+                                || &self.pp.text[..t.length] == b"&&");
+                        if !skip {
+                            self.cpp_save(system, &t)?;
+                            wrote_type = true;
+                        }
+                        cur = next;
+                    } else {
+                        break;
+                    }
+                }
+                self.cpp_restore_spelling(&kept2);
+            }
+            if !wrote_type {
+                self.cpp_save_word(system, &at, b"int", b"")?;
+            }
+            self.cpp_save_word(system, &at, RANGE, n)?;
+            self.cpp_save_punctuator(system, &at, b"[")?;
+            self.cpp_save_punctuator(system, &at, b"]")?;
+            self.cpp_save_punctuator(system, &at, b"=")?;
+            self.range_copy(system, range)?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+        } else {
+            self.cpp_save_word(system, &at, b"auto", b"")?;
+            self.cpp_save_punctuator(system, &at, b"&")?;
+            self.cpp_save_word(system, &at, RANGE, n)?;
+            self.cpp_save_punctuator(system, &at, b"=")?;
+            self.range_copy(system, range)?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+        }
         self.cpp.local_mark = b", :cpp/range-for true";
         self.range_item(system, made)?;
         let v = self.cpp.variable_count;

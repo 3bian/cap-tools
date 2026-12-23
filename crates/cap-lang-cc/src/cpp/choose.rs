@@ -382,7 +382,10 @@ impl Parser {
             if rank == UNKNOWN {
                 let wc = self.class_through(want_raw);
                 let hc = self.class_through(have_raw);
-                if (arithmetic(want) != NOT_ARITHMETIC || want.starts_with(b"(ptr ")) && hc != NONE
+                if (arithmetic(want) != NOT_ARITHMETIC
+                    || want.starts_with(b"(ptr ")
+                    || want.starts_with(b"(sealed-cap "))
+                    && hc != NONE
                 {
                     let mut conv_fits = false;
                     let mut cur = hc;
@@ -423,10 +426,17 @@ impl Parser {
                     }
                     rank = if conv_fits { CONVERSION } else { NO_FIT };
                 } else if (arithmetic(have) != NOT_ARITHMETIC && wc != NONE)
-                    || (have.starts_with(b"(ptr ") && wc != NONE)
+                    || ((have.starts_with(b"(ptr ") || have.starts_with(b"(sealed-cap "))
+                        && wc != NONE)
                     || (wc != NONE && hc != NONE && wc != hc && self.base_steps(hc, wc) == 0)
+                    || (arithmetic(want) != NOT_ARITHMETIC
+                        && (have.starts_with(b"enum.") || self.cpp_is_enum_lisp(have)))
                 {
-                    rank = NO_FIT;
+                    rank = if self.converts(system, have, want)? == Some(true) {
+                        CONVERSION
+                    } else {
+                        NO_FIT
+                    };
                 }
             }
             if rank == UNKNOWN || rank == NO_FIT {

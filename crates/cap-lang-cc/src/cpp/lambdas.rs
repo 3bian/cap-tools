@@ -242,6 +242,7 @@ impl Parser {
         let mut depth = 0u32;
         let mut returns_value = false;
         let mut accessed = false;
+        let mut prev_colon = false;
         let mut locals = [0u32; 64];
         let mut local_count = 0usize;
         let mut after_type = false;
@@ -308,7 +309,10 @@ impl Parser {
                 && self.cpp.method != NONE
                 && self.cpp.variable(self.t.name, self.scope.depth) == NONE
                 && !is_parameter(&signature, self.text())
-                && self.member_through(self.text()) != NONE
+                && {
+                    let m = self.member_through(self.text());
+                    m != NONE && !self.cpp.member_at(m).static_
+                }
             {
                 self.need_this(&mut caps, false)?;
                 after_type = false;
@@ -339,7 +343,9 @@ impl Parser {
             } else {
                 after_type = false;
             }
-            accessed = self.is(b".") || self.is(b"->");
+            let is_colon = self.is(b":");
+            accessed = self.is(b".") || self.is(b"->") || (prev_colon && is_colon);
+            prev_colon = is_colon;
             self.advance(system)?;
         }
         let end = self.cpp_stop();

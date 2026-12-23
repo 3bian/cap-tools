@@ -1020,6 +1020,7 @@ impl Parser {
                     || w == b"instance"
                     || w == b"member-value"
                     || w == b"typeof"
+                    || is_generic_class(w)
                     || self.dependent_parameter(system, w)? != NONE
                 {
                     return Ok(true);

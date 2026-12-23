@@ -1,10 +1,9 @@
 (* The C++ that cpp/ adds to the C grammar of parse/grammar.ebnf (draft
    section 11.4; specification cpp-conversion: the C++23 syntax of the
-   covered subset, with intentional exclusions diagnosing X005 — see
-   openspec/changes/harden-cap-assurance/design.md). Each production below
-   is one `pub fn` of the same name in classes.rs, declarations.rs,
-   expressions.rs, namespaces.rs, outside.rs, overloads.rs, statements.rs,
-   templates.rs, unit.rs or evaluate.rs (constant evaluation, task 4);
+   covered subset, with intentional exclusions diagnosing X005). Each
+   production below is one `pub fn` of the same name in classes.rs,
+   declarations.rs, expressions.rs, namespaces.rs, outside.rs, overloads.rs,
+   statements.rs, templates.rs, unit.rs or evaluate.rs (constant evaluation);
    supporting C++23 modules cover lambdas (lambdas.rs), range-for
    (ranges.rs), structured bindings (bindings.rs), concepts/requires
    (concepts.rs), parameter packs & folds (packs.rs), deduction & overload

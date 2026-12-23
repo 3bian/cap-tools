@@ -1748,7 +1748,13 @@ impl Parser {
         let mut form = Line::new();
         form.put(MEMBER_VALUE_HEAD);
         form.put(INSTANCE_HEAD);
-        self.cpp_put_item(tp.namespace, tp.name(), &mut form);
+        if tp.owner != NONE {
+            form.put(self.cpp.class_at(tp.owner).lisp());
+            form.put(b".");
+            form.put(tp.name());
+        } else {
+            self.cpp_put_item(tp.namespace, tp.name(), &mut form);
+        }
         form.put(b" ");
         form.put(args.get());
         form.put(b") ");
@@ -2333,7 +2339,13 @@ impl Parser {
             if self.cpp.generic || self.dependent_arguments(system, types.get())? {
                 let mut line = Line::new();
                 line.put(INSTANCE_HEAD);
-                self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+                if tp.owner != NONE {
+                    line.put(self.cpp.class_at(tp.owner).lisp());
+                    line.put(b".");
+                    line.put(tp.name());
+                } else {
+                    self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+                }
                 line.put(b" ");
                 line.put(types.get());
                 line.put(b")");
@@ -3469,9 +3481,13 @@ impl Parser {
                     i += 1;
                     continue;
                 }
+                if m.instance == NONE && unbound_parameter(&m.mangled[..m.mangled_length]) {
+                    self.cpp.mark_member_written(i);
+                    i += 1;
+                    continue;
+                }
                 if m.deferred && m.body.1 > m.body.0 {
-                    let mut generic_member =
-                        m.instance == NONE && unbound_parameter(&m.mangled[..m.mangled_length]);
+                    let mut generic_member = false;
                     if !generic_member {
                         let cls16 = super::state::idx_u16(m.class);
                         let mut ti = 0;
@@ -4444,7 +4460,13 @@ impl Parser {
             if self.dependent_arguments(system, types.get())? {
                 let mut line = Line::new();
                 line.put(INSTANCE_HEAD);
-                self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+                if tp.owner != NONE {
+                    line.put(self.cpp.class_at(tp.owner).lisp());
+                    line.put(b".");
+                    line.put(tp.name());
+                } else {
+                    self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+                }
                 line.put(b" ");
                 line.put(types.get());
                 line.put(b")");
@@ -4545,7 +4567,13 @@ impl Parser {
         }
         let mut line = Line::new();
         line.put(INSTANCE_HEAD);
-        self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+        if tp.owner != NONE {
+            line.put(self.cpp.class_at(tp.owner).lisp());
+            line.put(b".");
+            line.put(tp.name());
+        } else {
+            self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+        }
         line.put(b" ");
         line.put(types.get());
         line.put(b")");
@@ -5180,13 +5208,7 @@ impl Parser {
                 ));
             }
             if g.out.overflow || name.length + g.out.length + 1 > 200 {
-                let mut h: u64 = 0xcbf29ce484222325;
-                let mut k = 0usize;
-                while k < types.len() {
-                    h ^= types[k] as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                    k += 1;
-                }
+                let h: u64 = g.out.hash;
                 let mut hex = [0u8; 17];
                 hex[0] = b'H';
                 let digits = b"0123456789abcdef";
@@ -5736,6 +5758,101 @@ pub(crate) fn unify(p: &Lisp, x: usize, a: &Lisp, y: usize, ps: &mut Params) -> 
             a.bytes(ps.bound[k]) == a.bytes(y)
         }
         Shape::List | Shape::Vector => {
+            if p.is(x, b"fn") && a.is(y, b"fn") {
+                let pv = p.nth(x, 1);
+                let pr = p.nth(x, 2);
+                let av = a.nth(y, 1);
+                let ar = a.nth(y, 2);
+                if pv == NIL
+                    || pr == NIL
+                    || av == NIL
+                    || ar == NIL
+                    || p.shape(pv) != Shape::Vector
+                    || a.shape(av) != Shape::Vector
+                {
+                    return false;
+                }
+                if !unify(p, pr, a, ar, ps) {
+                    return false;
+                }
+                let mut px = p.first(pv);
+                let mut ay = a.first(av);
+                while px != NIL {
+                    if p.shape(px) == Shape::Atom && p.next(px) != NIL {
+                        let pn = p.next(px);
+                        if p.is(pn, b"pack") && p.next(pn) == NIL {
+                            px = pn;
+                        }
+                    }
+                    if p.is(px, b"pack") && p.next(px) == NIL {
+                        let inner = p.nth(px, 1);
+                        if inner == NIL || p.shape(inner) != Shape::Atom {
+                            return false;
+                        }
+                        let k = ps.index(p.bytes(inner));
+                        if k == NONE {
+                            return false;
+                        }
+                        let use_first = ps.pack_param == NONE || ps.pack_param == k;
+                        let use_second =
+                            !use_first && (ps.pack2_param == NONE || ps.pack2_param == k);
+                        if !use_first && !use_second {
+                            return false;
+                        }
+                        if use_first {
+                            ps.pack_param = k;
+                            ps.pack_count = 0;
+                        } else {
+                            ps.pack2_param = k;
+                            ps.pack2_count = 0;
+                        }
+                        while ay != NIL {
+                            let (aty, anext) = if a.shape(ay) == Shape::Atom && a.next(ay) != NIL {
+                                super::lisp::parameter(a, ay)
+                            } else {
+                                (ay, a.next(ay))
+                            };
+                            if aty == NIL {
+                                return false;
+                            }
+                            if use_first {
+                                if ps.pack_count >= PARAMETERS {
+                                    return false;
+                                }
+                                ps.pack_nodes[ps.pack_count] = aty;
+                                ps.pack_count += 1;
+                            } else {
+                                if ps.pack2_count >= PARAMETERS {
+                                    return false;
+                                }
+                                ps.pack2_nodes[ps.pack2_count] = aty;
+                                ps.pack2_count += 1;
+                            }
+                            ay = anext;
+                        }
+                        return true;
+                    }
+                    if ay == NIL {
+                        return false;
+                    }
+                    let (pty, pnext) = if p.shape(px) == Shape::Atom && p.next(px) != NIL {
+                        super::lisp::parameter(p, px)
+                    } else {
+                        (px, p.next(px))
+                    };
+                    let (aty, anext) = if a.shape(ay) == Shape::Atom && a.next(ay) != NIL {
+                        super::lisp::parameter(a, ay)
+                    } else {
+                        (ay, a.next(ay))
+                    };
+                    if pty == NIL || aty == NIL || !unify(p, pty, a, aty, ps) {
+                        return false;
+                    }
+                    px = pnext;
+                    ay = anext;
+                }
+                return px == NIL && ay == NIL;
+            }
             if p.is(x, b"the") && a.is(y, b"the") {
                 let pt = p.nth(x, 1);
                 let pv = p.nth(x, 2);
@@ -6366,10 +6483,43 @@ impl Parser {
         t: usize,
         at: &Token,
     ) -> Result<bool, Error> {
-        let c = match self.cpp_ctad_deduce(system, t, true, at)? {
-            Some(c) => c,
+        let mut deduced = Line::new();
+        let direct = match self.cpp_ctad_deduce_args(system, t, true, at, &mut deduced)? {
+            Some(d) => d,
             None => return Ok(false),
         };
+        if direct != NONE {
+            let cl = self.cpp.class_at(direct);
+            self.write(system, cl.lisp())?;
+            s.written = true;
+            return Ok(true);
+        }
+        if (self.cpp.dependent || self.cpp.generic)
+            && self.dependent_arguments(system, deduced.get())?
+        {
+            let tp = self.cpp.template_at(t);
+            let mut line = Line::new();
+            line.put(INSTANCE_HEAD);
+            if tp.owner != NONE {
+                line.put(self.cpp.class_at(tp.owner).lisp());
+                line.put(b".");
+                line.put(tp.name());
+            } else {
+                self.cpp_put_item(tp.namespace, tp.name(), &mut line);
+            }
+            if deduced.length > 0 {
+                line.put(b" ");
+                line.put(deduced.get());
+            }
+            line.put(b")");
+            if line.overflow || deduced.overflow {
+                return Err(self.cpp_long());
+            }
+            self.cpp_write_line(system, &line)?;
+            s.written = true;
+            return Ok(true);
+        }
+        let c = self.instance_for(system, t, deduced.get(), at)?;
         let cl = self.cpp.class_at(c);
         self.write(system, cl.lisp())?;
         s.written = true;
@@ -6382,14 +6532,21 @@ impl Parser {
         t: usize,
         at: &Token,
     ) -> Result<usize, Error> {
-        match self.cpp_ctad_deduce(system, t, false, at)? {
-            Some(c) => Ok(c),
-            None => Err(Error::at(
-                b"X006",
-                at,
-                &[b"could not deduce template arguments for class template"],
-            )),
+        let mut deduced = Line::new();
+        let direct = match self.cpp_ctad_deduce_args(system, t, false, at, &mut deduced)? {
+            Some(d) => d,
+            None => {
+                return Err(Error::at(
+                    b"X006",
+                    at,
+                    &[b"could not deduce template arguments for class template"],
+                ));
+            }
+        };
+        if direct != NONE {
+            return Ok(direct);
         }
+        self.instance_for(system, t, deduced.get(), at)
     }
 
     pub(crate) fn cpp_ctad_deduce(
@@ -6399,8 +6556,26 @@ impl Parser {
         skip_name: bool,
         at: &Token,
     ) -> Result<Option<usize>, Error> {
-        let start = self.cpp_record(system)?;
         let mut deduced = Line::new();
+        let direct = match self.cpp_ctad_deduce_args(system, t, skip_name, at, &mut deduced)? {
+            Some(d) => d,
+            None => return Ok(None),
+        };
+        if direct != NONE {
+            return Ok(Some(direct));
+        }
+        Ok(Some(self.instance_for(system, t, deduced.get(), at)?))
+    }
+
+    fn cpp_ctad_deduce_args(
+        &mut self,
+        system: &mut System,
+        t: usize,
+        skip_name: bool,
+        at: &Token,
+        deduced: &mut Line,
+    ) -> Result<Option<usize>, Error> {
+        let start = self.cpp_record(system)?;
         let tp = self.cpp.template_at(t);
         if skip_name && self.is_name() {
             self.advance(system)?;
@@ -6476,7 +6651,10 @@ impl Parser {
                     if let Some(inf) = il.read(raw) {
                         let cname = il.nth(inf, 1);
                         if cname != NIL {
-                            let ct = self.cpp.class_template(il.bytes(cname));
+                            let mut ct = self.template_dotted(il.bytes(cname));
+                            if ct == NONE {
+                                ct = self.cpp.class_template(il.bytes(cname));
+                            }
                             let mut sub_args = Line::new();
                             let mut an = il.next(cname);
                             while an != NIL {
@@ -6490,6 +6668,9 @@ impl Parser {
                                 deduced.put(sub_args.get());
                                 unwrapped = true;
                             } else if ct != NONE
+                                && !self.cpp.generic
+                                && !(self.cpp.dependent
+                                    && self.dependent_arguments(system, sub_args.get())?)
                                 && let Ok(ic) = self.instance_for(system, ct, sub_args.get(), at)
                             {
                                 deduced.put(self.cpp.class_at(ic).lisp());
@@ -6667,8 +6848,7 @@ impl Parser {
                 deduced.put(raw);
             }
         }
-        let c = self.instance_for(system, t, deduced.get(), at)?;
-        Ok(Some(c))
+        Ok(Some(NONE))
     }
 
     fn cpp_ctad_arg_type(&mut self, system: &mut System) -> Result<Line, Error> {

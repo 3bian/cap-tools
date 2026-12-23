@@ -104,7 +104,7 @@ impl Parser {
         let mut pack2 = NONE;
         if tp.pack_mask != 0 && tp.pack != NONE {
             let mut j = tp.pack + 1;
-            while j < tp.count && j < 16 {
+            while j < tp.count && j < PARAMETERS {
                 if tp.pack_mask & (1 << j) != 0 {
                     pack2 = j;
                     break;
@@ -468,7 +468,7 @@ impl Parser {
         }
         if tp.pack_mask != 0 && tp.pack != NONE {
             let mut j = tp.pack + 1;
-            while j < tp.count && j < 16 {
+            while j < tp.count && j < PARAMETERS {
                 if tp.pack_mask & (1 << j) != 0 {
                     p.second_length =
                         self.pp
