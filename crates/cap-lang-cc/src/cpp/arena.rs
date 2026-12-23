@@ -688,7 +688,7 @@ pub fn decode_class(pool: &Option<BytePool>, rec: &[u8; CLASS_BYTES]) -> Class {
     c.local = flags & (1 << 14) != 0;
     c.packed = flags & (1 << 15) != 0;
     c.base_count = Field::get32(rec, 52) as usize;
-    c.virtual_bases = Field::get32(rec, 56) as u8;
+    c.virtual_bases = Field::get32(rec, 56) as u16;
     c.align = Field::get32(rec, 60);
     c.friends = (Field::get64(rec, 64), Field::get64(rec, 72));
     let mut i = 0;

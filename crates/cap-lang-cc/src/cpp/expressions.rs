@@ -2500,6 +2500,9 @@ impl Parser {
 
     pub(crate) fn cpp_postfix(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
         if self.is(b"(") {
+            if self.cpp_consteval_call(system, m)? {
+                return Ok(true);
+            }
             return self.cpp_call_operator(system, m);
         }
         if self.is(b"[") {

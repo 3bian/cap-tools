@@ -553,7 +553,7 @@ impl Parser {
 }
 
 pub(crate) fn put_base_field_name(cl: &super::state::Class, bidx: usize, out: &mut Line) {
-    if bidx < 8 && cl.virtual_bases & (1u8 << bidx) != 0 {
+    if bidx < super::state::BASES && cl.virtual_bases & (1u16 << bidx) != 0 {
         out.put(b"__vbase_");
         out.number(bidx as u64);
     } else if bidx == 0 {

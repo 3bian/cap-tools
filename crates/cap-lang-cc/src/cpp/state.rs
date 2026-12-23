@@ -279,7 +279,7 @@ pub struct Class {
     pub args_length: usize,
     pub bases: [usize; BASES],
     pub base_count: usize,
-    pub virtual_bases: u8,
+    pub virtual_bases: u16,
     pub friends: (u64, u64),
     pub rtti: bool,
     pub unnamed: bool,

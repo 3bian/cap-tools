@@ -521,12 +521,7 @@ impl Parser {
             && name.given
             && !self.cpp.dependent
             && self.cpp.variable_count > 0
-            && {
-                let v = self.cpp.variables[self.cpp.variable_count - 1];
-                let no_dtor =
-                    v.class == crate::cpp::state::NONE || !self.cpp.class_at(v.class).destructor;
-                no_dtor && (self.is(b";") || self.is(b",") || self.is(b"="))
-            };
+            && (self.is(b";") || self.is(b",") || self.is(b"=") || self.cpp.direct);
         let h0 = self.mark();
         let word: &[u8] = if s.typedef {
             b"(deftype "

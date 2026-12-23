@@ -838,7 +838,7 @@ impl Parser {
                 let idx = cl.base_count;
                 cl.bases[idx] = base;
                 if is_virtual && idx < 8 {
-                    cl.virtual_bases |= 1u8 << idx;
+                    cl.virtual_bases |= 1u16 << idx;
                 }
                 cl.base_count += 1;
                 if cl.base == NONE {
@@ -3107,6 +3107,7 @@ impl Parser {
             special,
             m.constant,
             m.volatile_,
+            m.ref_qual,
             &l,
             params,
             &t,
@@ -3405,7 +3406,7 @@ impl Parser {
                     line.put(sbl.lisp());
                     line.put(b", :offset-to-top ");
                     line.number(sbi as u64);
-                    if k.virtual_bases & (1u8 << sbi) != 0 {
+                    if k.virtual_bases & (1u16 << sbi) != 0 {
                         line.put(b", :vbase-offsets [");
                         line.number(sbi as u64);
                         line.put(b"]");
@@ -3478,7 +3479,7 @@ impl Parser {
             let mut first_vb = true;
             let mut bbi = 0usize;
             while bbi < k.base_count {
-                if k.virtual_bases & (1u8 << bbi) != 0 {
+                if k.virtual_bases & (1u16 << bbi) != 0 {
                     if !first_vb {
                         map.put(b" ");
                     }
@@ -3522,7 +3523,7 @@ impl Parser {
                 if !first {
                     line.put(b", ");
                 }
-                if k.virtual_bases & (1u8 << bbi) != 0 {
+                if k.virtual_bases & (1u16 << bbi) != 0 {
                     line.put(b"__vbase_");
                     line.number(bbi as u64);
                 } else if bbi == 0 {
@@ -4489,15 +4490,57 @@ impl Parser {
         path_len: usize,
         base_given: bool,
         base_args: (u64, u64),
+        base_ctor: usize,
+        base_arg_count: usize,
         line: &mut Line,
     ) -> Result<(), Error> {
-        line.put(b"\n(call ");
         let base_has_args = base_given && base_args.1 > base_args.0;
+        if !self.cpp.class_at(base).construct {
+            line.put(b"\n(set! ");
+            let mut pi = 0usize;
+            while pi < path_len {
+                line.put(b"(field ");
+                pi += 1;
+            }
+            line.put(b"(deref this)");
+            let mut cur_cls = c;
+            let mut pj = 0usize;
+            while pj < path_len {
+                let cl = self.cpp.class_at(cur_cls);
+                line.put(b" ");
+                super::support::put_base_field_name(&cl, path[pj], line);
+                line.put(b")");
+                cur_cls = if cl.base_count > 0 {
+                    cl.bases[path[pj]]
+                } else {
+                    cl.base
+                };
+                pj += 1;
+            }
+            line.put(b" ");
+            if base_has_args {
+                self.cpp_get(system, base_args, line)?;
+            } else {
+                line.put(b"(zero-init ");
+                line.put(self.cpp.class_at(base).lisp());
+                line.put(b")");
+            }
+            line.put(b")");
+            return Ok(());
+        }
+        line.put(b"\n(call ");
         let mut emitted_base = false;
         let mut base_refs = 0u32;
         let mut base_reads = 0u32;
+        let mut default_sig = (0u64, 0u64);
         let bk = self.cpp_constructor(base);
-        if !base_has_args {
+        if base_has_args && base_ctor != NONE {
+            self.cpp.mark_member_used(base_ctor);
+            let cm = self.cpp.member_at(base_ctor);
+            line.put(cm.mangled());
+            default_sig = cm.signature;
+            emitted_base = true;
+        } else if !base_has_args {
             if let Some(ch) = self.cpp_chosen_constructor(system, bk, false)? {
                 self.cpp.mark_member_used(ch);
                 line.put(self.cpp.member_at(ch).mangled());
@@ -4642,7 +4685,7 @@ impl Parser {
         line.put(b")");
         if base_has_args {
             line.put(b" ");
-            if base_refs & 1 != 0 {
+            if base_ctor == NONE && base_refs & 1 != 0 {
                 line.put(if base_reads & 1 != 0 {
                     b"(borrow "
                 } else {
@@ -4652,6 +4695,9 @@ impl Parser {
                 line.put(b")");
             } else {
                 self.cpp_get(system, base_args, line)?;
+            }
+            if default_sig.1 > default_sig.0 {
+                let _ = self.cpp_defaults_into(system, default_sig, base_arg_count, line)?;
             }
         }
         line.put(b")");
@@ -4665,9 +4711,13 @@ impl Parser {
         parse_list: bool,
     ) -> Result<(), Error> {
         let mut base_args: [(u64, u64); 8] = [(0, 0); 8];
+        let mut base_ctors: [usize; 8] = [NONE; 8];
+        let mut base_counts: [usize; 8] = [0; 8];
         let mut base_given = [false; 8];
         let mut vbase_cls: [usize; 8] = [NONE; 8];
         let mut vbase_args: [(u64, u64); 8] = [(0, 0); 8];
+        let mut vbase_ctors: [usize; 8] = [NONE; 8];
+        let mut vbase_counts: [usize; 8] = [0; 8];
         let mut vbase_paths: [[usize; 8]; 8] = [[0; 8]; 8];
         let mut vbase_path_lens: [usize; 8] = [0; 8];
         let mut vbase_count = 0usize;
@@ -4763,12 +4813,46 @@ impl Parser {
                 }
                 if matched_bi != NONE {
                     let b = direct_bases[matched_bi];
-                    if !self.cpp.class_at(b).construct {
-                        return Err(
-                            self.cpp_not_covered(b"initialising a class that has no constructor")
-                        );
+                    let mut final_args = args;
+                    let mut picked_ctor = NONE;
+                    let arg_n = self.cpp.argument_count;
+                    if self.cpp.class_at(b).construct && args.1 > args.0 {
+                        let bk = self.cpp_constructor(b);
+                        if bk != NONE {
+                            let ch = self.cpp_chosen_overload(system, bk)?;
+                            if ch != NONE {
+                                picked_ctor = ch;
+                            }
+                        }
+                        if picked_ctor == NONE
+                            && let Some(ch) =
+                                self.cpp_instantiate_constructor(system, b, &token, false)?
+                        {
+                            picked_ctor = ch;
+                        }
+                        if picked_ctor != NONE {
+                            let pm = self.cpp.member_at(picked_ctor);
+                            if pm.references != 0 {
+                                let mut raw_text = Line::new();
+                                self.cpp_get(system, args, &mut raw_text)?;
+                                let mut wrapped = Line::new();
+                                super::choose::borrowed(
+                                    raw_text.get(),
+                                    &self.cpp.argument_bounds,
+                                    arg_n,
+                                    pm.references,
+                                    pm.reads,
+                                    &mut wrapped,
+                                );
+                                if !wrapped.overflow {
+                                    final_args = self.cpp_put(system, wrapped.get())?;
+                                }
+                            }
+                        }
                     }
-                    base_args[matched_bi] = args;
+                    base_args[matched_bi] = final_args;
+                    base_ctors[matched_bi] = picked_ctor;
+                    base_counts[matched_bi] = arg_n;
                     base_given[matched_bi] = true;
                 } else {
                     let target_cls = if mt_cls != NONE {
@@ -4781,13 +4865,49 @@ impl Parser {
                     if target_cls != NONE
                         && self.find_base_path(c, target_cls, &mut path, &mut plen)
                     {
-                        if !self.cpp.class_at(target_cls).construct {
-                            return Err(self
-                                .cpp_not_covered(b"initialising a class that has no constructor"));
+                        let mut final_args = args;
+                        let mut picked_ctor = NONE;
+                        let arg_n = self.cpp.argument_count;
+                        if self.cpp.class_at(target_cls).construct && args.1 > args.0 {
+                            let bk = self.cpp_constructor(target_cls);
+                            if bk != NONE {
+                                let ch = self.cpp_chosen_overload(system, bk)?;
+                                if ch != NONE {
+                                    picked_ctor = ch;
+                                }
+                            }
+                            if picked_ctor == NONE
+                                && let Some(ch) = self.cpp_instantiate_constructor(
+                                    system, target_cls, &token, false,
+                                )?
+                            {
+                                picked_ctor = ch;
+                            }
+                            if picked_ctor != NONE {
+                                let pm = self.cpp.member_at(picked_ctor);
+                                if pm.references != 0 {
+                                    let mut raw_text = Line::new();
+                                    self.cpp_get(system, args, &mut raw_text)?;
+                                    let mut wrapped = Line::new();
+                                    super::choose::borrowed(
+                                        raw_text.get(),
+                                        &self.cpp.argument_bounds,
+                                        arg_n,
+                                        pm.references,
+                                        pm.reads,
+                                        &mut wrapped,
+                                    );
+                                    if !wrapped.overflow {
+                                        final_args = self.cpp_put(system, wrapped.get())?;
+                                    }
+                                }
+                            }
                         }
                         if vbase_count < 8 {
                             vbase_cls[vbase_count] = target_cls;
-                            vbase_args[vbase_count] = args;
+                            vbase_args[vbase_count] = final_args;
+                            vbase_ctors[vbase_count] = picked_ctor;
+                            vbase_counts[vbase_count] = arg_n;
                             vbase_paths[vbase_count] = path;
                             vbase_path_lens[vbase_count] = plen;
                             vbase_count += 1;
@@ -4900,9 +5020,16 @@ impl Parser {
                                             }
                                         }
                                     }
+                                    if picked_ctor == NONE {
+                                        let ch = self.cpp_chosen_overload(system, fk)?;
+                                        if ch != NONE {
+                                            picked_ctor = ch;
+                                        }
+                                    }
                                     if picked_ctor == NONE
-                                        && let Some(ch) =
-                                            self.cpp_chosen_constructor(system, fk, true)?
+                                        && let Some(ch) = self.cpp_instantiate_constructor(
+                                            system, fm_cls, &token, false,
+                                        )?
                                     {
                                         picked_ctor = ch;
                                     }
@@ -4949,6 +5076,8 @@ impl Parser {
                 vbase_path_lens[vi],
                 true,
                 vbase_args[vi],
+                vbase_ctors[vi],
+                vbase_counts[vi],
                 &mut line,
             )?;
             vi += 1;
@@ -4966,6 +5095,8 @@ impl Parser {
                     1,
                     base_given[bi],
                     base_args[bi],
+                    base_ctors[bi],
+                    base_counts[bi],
                     &mut line,
                 )?;
             }
@@ -5066,7 +5197,8 @@ impl Parser {
                     } else {
                         None
                     };
-                    if !has_concrete_ctor
+                    let has_picked = field_has_args && f < 64 && field_ctors[f] != NONE;
+                    if (!has_concrete_ctor && !has_picked)
                         || (!field_has_args && fk != NONE && chosen_default.is_none())
                     {
                         line.put(b"\n(set! (field (deref this) ");
