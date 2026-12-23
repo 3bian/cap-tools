@@ -43,9 +43,12 @@ impl Lower {
         }
         self.depth += 1;
         let saved_unbounded = self.place_unbounded;
+        let saved_addressed = self.place_addressed;
         self.place_unbounded = false;
+        self.place_addressed = false;
         let r = self.expression_node(system, nodes, out, index, want, report);
         self.place_unbounded = saved_unbounded;
+        self.place_addressed = saved_addressed;
         self.depth -= 1;
         r
     }

@@ -102,7 +102,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$'
 }
 
-fn is_root_function(name: &[u8], line: &[u8]) -> bool {
+fn is_root_function(name: &[u8], line: &[u8], keep_c_always_inline: bool) -> bool {
     if has_bytes(line, b":entry true")
         || has_bytes(line, b":libcall")
         || has_bytes(line, b":export true")
@@ -116,7 +116,7 @@ fn is_root_function(name: &[u8], line: &[u8]) -> bool {
         return true;
     }
     if has_bytes(line, b":private true")
-        || has_bytes(line, b":inline :always")
+        || (!keep_c_always_inline && has_bytes(line, b":inline :always"))
         || has_bytes(line, b":cpp/in-class true")
         || has_bytes(line, b":cpp/template true")
         || name.starts_with(b"_ZN12_GLOBAL__N_")
@@ -470,6 +470,7 @@ impl Allocate {
         let mut length = 0usize;
         let mut cur_fn: Option<usize> = None;
         let mut cur_global: Option<usize> = None;
+        let mut is_c_module = false;
         let mut root_refs = [0u64; 2048];
         let mut root_ref_count = 0usize;
         let mut t = Tokens {
@@ -504,10 +505,14 @@ impl Allocate {
                     continue;
                 }
                 let head = &text[t.start[0] as usize..t.end[0] as usize];
-                if head == b"function" && t.count >= 2 {
+                if head == b"ns" {
+                    is_c_module =
+                        has_bytes(text, b":language :c") || has_bytes(text, b":language :c++");
+                } else if head == b"function" && t.count >= 2 {
                     let name = &text[t.start[1] as usize..t.end[1] as usize];
                     cur_global = None;
-                    cur_fn = self.gc_add_item(fnv1a(name), is_root_function(name, text));
+                    cur_fn =
+                        self.gc_add_item(fnv1a(name), is_root_function(name, text, is_c_module));
                 } else if head == b"end-function" {
                     cur_fn = None;
                 } else if head == b"global" && t.count >= 2 {

@@ -170,7 +170,11 @@ impl Lower {
         report: &mut Report,
     ) -> Result<Option<Place>, Error> {
         self.check.atom_place = index;
-        self.place(system, nodes, out, index, report)
+        let saved = self.place_addressed;
+        self.place_addressed = true;
+        let res = self.place(system, nodes, out, index, report);
+        self.place_addressed = saved;
+        res
     }
 
     fn tag_label(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u32>, Error> {

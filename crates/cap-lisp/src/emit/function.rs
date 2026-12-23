@@ -237,6 +237,9 @@ impl Lower {
         }
         self.scope.mark_params_end();
         let body = nodes.get(system, result_index)?.next;
+        self.const_bool_count = 0;
+        self.scan_const_bools_params(system, nodes, params)?;
+        self.scan_const_bools_seq(system, nodes, body, 0)?;
         let value = self.body(system, nodes, out, body, result, report)?;
         if value != Value::Never {
             let mut value = value;

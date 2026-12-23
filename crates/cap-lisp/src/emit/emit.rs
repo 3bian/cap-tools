@@ -190,6 +190,7 @@ pub struct Lower {
     tag_count: usize,
     pub(crate) xlen: u64,
     pub(crate) place_unbounded: bool,
+    pub(crate) place_addressed: bool,
     slots_full: bool,
     result_slot: [u8; NAME_BYTES],
     result_slot_length: usize,
@@ -228,6 +229,10 @@ pub struct Lower {
     pub(super) literal_count: usize,
     pub(super) module_name: [u8; NAME_BYTES],
     pub(super) module_name_length: usize,
+    pub(super) unit_compartment: [u8; NAME_BYTES],
+    pub(super) unit_compartment_length: usize,
+    pub(super) const_bools: [([u8; 32], usize, i8); 32],
+    pub(super) const_bool_count: usize,
     pub(crate) written: written::Written,
 }
 
@@ -343,6 +348,10 @@ impl Lower {
             literal_count: 0,
             module_name: [0; NAME_BYTES],
             module_name_length: 0,
+            unit_compartment: [0; NAME_BYTES],
+            unit_compartment_length: 0,
+            const_bools: [([0; 32], 0, -1); 32],
+            const_bool_count: 0,
             written: written::Written::new(),
             check,
             rules,
@@ -366,6 +375,7 @@ impl Lower {
             tag_count: 0,
             xlen,
             place_unbounded: false,
+            place_addressed: false,
             slots_full: false,
             result_slot: [0; NAME_BYTES],
             result_slot_length: 0,
@@ -402,6 +412,31 @@ impl Lower {
     }
 
     pub fn scan_writes(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
+        if self.unit_compartment_length == 0 {
+            let root = nodes.get(system, 0)?;
+            if root.kind == Kind::List && root.first != NO_NODE {
+                let h = nodes.get(system, root.first)?;
+                if h.kind == Kind::Symbol && nodes.is(system, &h, b"defn")? {
+                    let name_at = h.next;
+                    if name_at != NO_NODE {
+                        let attrs = nodes.get(system, name_at)?.next;
+                        if attrs != NO_NODE {
+                            let mut comp = [0u8; NAME_BYTES];
+                            if let Some(n) = crate::shape::shape::attr_text(
+                                system,
+                                nodes,
+                                attrs,
+                                b":compartment",
+                                &mut comp,
+                            )? {
+                                self.unit_compartment[..n].copy_from_slice(&comp[..n]);
+                                self.unit_compartment_length = n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.written.form(system, nodes)?;
         self.scan_pre_inline(system, nodes)
     }
@@ -602,6 +637,7 @@ impl Lower {
         self.module_name_length = text(system, nodes, &name_node, &mut self.module_name)?;
         self.check.note_own_module(system, nodes, name)?;
         let attrs = nodes.get(system, name)?.next;
+        let mut has_ns_comp = false;
         if attrs != NO_NODE {
             let mut lang = [0u8; NAME_BYTES];
             if let Some(n) =
@@ -610,12 +646,26 @@ impl Lower {
                 let v = &lang[..n];
                 self.c_or_cpp = v == b"c" || v == b"c++" || v == b":c" || v == b":c++";
             }
+            let mut comp = [0u8; NAME_BYTES];
+            if crate::shape::shape::attr_text(system, nodes, attrs, b":compartment", &mut comp)?
+                .is_some()
+            {
+                has_ns_comp = true;
+            }
         }
         self.emitter.open(system, out)?;
         self.emitter.atom(system, out, b"ns")?;
         self.datum(system, nodes, out, name)?;
         self.emitter.open_map(system, out)?;
         self.attrs_inner(system, nodes, out, attrs, true)?;
+        if !has_ns_comp && self.unit_compartment_length > 0 {
+            self.emitter.atom(system, out, b":compartment")?;
+            let mut quoted = Key::new();
+            quoted.put(b"\"");
+            quoted.put(&self.unit_compartment[..self.unit_compartment_length]);
+            quoted.put(b"\"");
+            self.emitter.atom(system, out, quoted.get())?;
+        }
         self.emitter.atom(system, out, b":stage")?;
         self.emitter.atom(system, out, b":lowered")?;
         self.emitter.close(system, out)?;
