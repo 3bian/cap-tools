@@ -4,6 +4,7 @@
 mod bridge;
 mod capabilities;
 mod cli;
+mod guard;
 mod help;
 mod isa;
 mod machine;
