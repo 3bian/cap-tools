@@ -1105,8 +1105,15 @@ impl<'a> Parser<'a> {
         }
 
         let atom = self.read_atom()?;
-        let node = if atom.len() >= 2 && atom[0] == b'#' && (atom[1] == b'x' || atom[1] == b'X') {
-            SemNode::Int(parse_hex_u64(&atom[2..])?)
+        let node = if atom.len() >= 2
+            && (atom[0] == b'#' || atom[0] == b'0')
+            && (atom[1] == b'x' || atom[1] == b'X')
+        {
+            let mut hex = &atom[2..];
+            if !hex.is_empty() && hex[hex.len() - 1] == b'N' {
+                hex = &hex[..hex.len() - 1];
+            }
+            SemNode::Int(parse_hex_u64(hex)?)
         } else if (atom[0] >= b'0' && atom[0] <= b'9')
             || (atom.len() >= 2 && atom[0] == b'-' && atom[1] >= b'0' && atom[1] <= b'9')
         {

@@ -52,7 +52,26 @@ fn every_mnemonic_in_the_table_is_an_instruction() {
         "checked",
     ];
     let mut seen = 0;
-    for line in ops.lines().filter(|l| l.starts_with("(operation ")) {
+    let mut forms = Vec::new();
+    let mut current = String::new();
+    for line in ops.lines() {
+        if line.starts_with("(operation ") {
+            if !current.is_empty() {
+                forms.push(current);
+            }
+            current = line.to_string();
+        } else if !current.is_empty() && (line.starts_with(' ') || line.starts_with('\t')) {
+            current.push(' ');
+            current.push_str(line.trim());
+        } else if !current.is_empty() {
+            forms.push(current);
+            current = String::new();
+        }
+    }
+    if !current.is_empty() {
+        forms.push(current);
+    }
+    for line in forms {
         for (key, table) in [(":rvy ", &rvy), (":cheriot ", &cheriot)] {
             let entry = &line[line.find(key).unwrap() + key.len()..];
             let entry = &entry[..entry.find([',', '}']).unwrap()];

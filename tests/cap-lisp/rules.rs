@@ -101,12 +101,47 @@ fn deleting_a_base_rule_fails_naming_the_operation() {
     let files: Vec<(&'static [u8], Vec<u8>)> = FILES
         .iter()
         .map(|(n, t)| {
-            let kept: String = std::str::from_utf8(t)
-                .unwrap()
-                .lines()
-                .filter(|l| !(l.contains(":match (mul.wrap ") && !l.contains(":requires")))
-                .map(|l| format!("{l}\n"))
-                .collect();
+            let text = std::str::from_utf8(t).unwrap();
+            let mut kept = String::new();
+            let mut form = String::new();
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut escape = false;
+            for line in text.lines() {
+                if depth == 0 && !line.trim_start().starts_with('(') {
+                    kept.push_str(line);
+                    kept.push('\n');
+                    continue;
+                }
+                form.push_str(line);
+                form.push('\n');
+                for ch in line.chars() {
+                    if in_string {
+                        if escape {
+                            escape = false;
+                        } else if ch == '\\' {
+                            escape = true;
+                        } else if ch == '"' {
+                            in_string = false;
+                        }
+                    } else if ch == ';' {
+                        break;
+                    } else if ch == '"' {
+                        in_string = true;
+                    } else if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                    }
+                }
+                if depth == 0 {
+                    if !(form.contains(":match (mul.wrap ") && !form.contains(":requires")) {
+                        kept.push_str(&form);
+                    }
+                    form.clear();
+                }
+            }
+            kept.push_str(&form);
             (*n, kept.into_bytes())
         })
         .collect();

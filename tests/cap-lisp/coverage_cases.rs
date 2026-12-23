@@ -169,13 +169,28 @@ fn entry<'a>(row: &'a str, key: &str) -> Vec<&'a str> {
 #[test]
 fn every_operation_on_every_flavour() {
     let table = std::fs::read_to_string(root().join("tables/capability/operations.lisp")).unwrap();
-    let rows: Vec<&str> = table
-        .lines()
-        .filter(|l| l.starts_with("(operation "))
-        .collect();
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in table.lines() {
+        if line.starts_with("(operation ") {
+            if !current.is_empty() {
+                rows.push(current);
+            }
+            current = line.to_string();
+        } else if !current.is_empty() && (line.starts_with(' ') || line.starts_with('\t')) {
+            current.push(' ');
+            current.push_str(line.trim());
+        } else if !current.is_empty() {
+            rows.push(current);
+            current = String::new();
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
     assert_eq!(rows.len(), CALLS.len());
     let mut failures = Vec::new();
-    for row in rows {
+    for row in &rows {
         let name = row.split(' ').nth(1).unwrap();
         let call = CALLS.iter().find(|c| c.0 == name).unwrap().1;
         let source = format!(
