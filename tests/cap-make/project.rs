@@ -605,3 +605,92 @@ fn zephyr_generators_and_declarative_link_layout() {
     );
     assert!(ver.contains("#define BUILD_VERSION test"), "{ver}");
 }
+
+#[test]
+fn guard_page_options_check_and_preserve_in_resolved_configuration() {
+    let d = scratch("guard-thread");
+    let text = HELLO.replace(
+        ":trusted-stack-frames 2}]",
+        ":trusted-stack-frames 2, :guard-page true}]",
+    );
+    write(&d, &[("project.lisp", &text)]);
+    let (status, _, err) = run(&d, &["check", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    let (status, out, err) = run(&d, &["configuration", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains(":guard-page true"), "{out}");
+
+    let d2 = scratch("guard-firmware");
+    let text2 = HELLO.replace(
+        ":compartments [hello uart]",
+        ":guard-pages true\n   :compartments [hello uart]",
+    );
+    write(&d2, &[("project.lisp", &text2)]);
+    let (status, _, err) = run(&d2, &["check", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    let (status, out, err) = run(&d2, &["configuration", "project.lisp"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains(":guard-pages true"), "{out}");
+
+    let d3 = scratch("guard-bad-type");
+    let bad = HELLO.replace(
+        ":trusted-stack-frames 2}]",
+        ":trusted-stack-frames 2, :guard-page 1}]",
+    );
+    write(&d3, &[("project.lisp", &bad)]);
+    let (status, _, err) = run(&d3, &["check", "project.lisp"]);
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("B005"), "{err}");
+}
+
+#[test]
+fn guard_spec_formatting_matches_cap_riscv_syntax() {
+    let mut buf = [0u8; 128];
+    let n = cap_make::commands::format_guard_spec(0x8004_1000, 0x1000, &mut buf);
+    assert_eq!(&buf[..n], b"0x80041000,0x1000,perm=none");
+
+    let d = scratch("guard-elf-scan");
+    let elf_path = d.join("guarded.elf");
+    let shstrtab: &[u8] = b"\0.shstrtab\0.guard_stack_main\0";
+    let mut elf = Vec::new();
+    elf.extend_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    elf.extend_from_slice(&2u16.to_le_bytes());
+    elf.extend_from_slice(&243u16.to_le_bytes());
+    elf.extend_from_slice(&1u32.to_le_bytes());
+    elf.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    elf.extend_from_slice(&0u32.to_le_bytes());
+    let shoff = 52u32 + shstrtab.len() as u32;
+    elf.extend_from_slice(&shoff.to_le_bytes());
+    elf.extend_from_slice(&0u32.to_le_bytes());
+    elf.extend_from_slice(&52u16.to_le_bytes());
+    elf.extend_from_slice(&0u16.to_le_bytes());
+    elf.extend_from_slice(&0u16.to_le_bytes());
+    elf.extend_from_slice(&40u16.to_le_bytes());
+    elf.extend_from_slice(&3u16.to_le_bytes());
+    elf.extend_from_slice(&1u16.to_le_bytes());
+    elf.extend_from_slice(shstrtab);
+    let mut sh = |name: u32, kind: u32, flags: u32, addr: u32, off: u32, size: u32| {
+        elf.extend_from_slice(&name.to_le_bytes());
+        elf.extend_from_slice(&kind.to_le_bytes());
+        elf.extend_from_slice(&flags.to_le_bytes());
+        elf.extend_from_slice(&addr.to_le_bytes());
+        elf.extend_from_slice(&off.to_le_bytes());
+        elf.extend_from_slice(&size.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+    };
+    sh(0, 0, 0, 0, 0, 0);
+    sh(1, 3, 0, 0, 52, shstrtab.len() as u32);
+    sh(11, 8, 3, 0x8004_2000, 0, 0x1000);
+    std::fs::write(&elf_path, &elf).unwrap();
+
+    let mut system = cap_common::system::system::System::new();
+    let mut guards = [(0u64, 0u64); cap_make::commands::MAX_GUARDS];
+    let path_str = elf_path.to_string_lossy();
+    let count =
+        cap_make::commands::elf_guard_regions(&mut system, path_str.as_bytes(), &mut guards);
+    assert_eq!(count, 1);
+    assert_eq!(guards[0], (0x8004_2000, 0x1000));
+}

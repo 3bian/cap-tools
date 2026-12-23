@@ -5,12 +5,19 @@ use crate::plan::{Operation, Plan, TARGET, Tool};
 use crate::print::Out;
 use crate::problem::Problems;
 use crate::resolve::Resolved;
-use crate::value::{NONE, PATH, Store};
+use crate::value::{NONE, PATH, Shape, Store};
+use cap_common::system::access::Access;
 use cap_common::system::system::System;
+use cap_common::text::number::hex;
 use cap_common::text::path::{dirname, join};
-use cap_common::text::words::copy;
+use cap_common::text::words::{append, copy};
 use cap_common::window::input::Input;
+use cap_common_elf::binding::Binding;
 use cap_common_elf::reader::Reader;
+use cap_common_elf::section_type::SectionType;
+use cap_common_elf::symbol::Symbol;
+
+pub const MAX_GUARDS: usize = 32;
 
 fn operation(system: &mut System, store: &Store, op: &Operation, out: &mut Out) {
     out.put(system, b"(operation ");
@@ -234,6 +241,188 @@ fn sections(system: &mut System, input: &mut Input, path: &[u8], out: &mut Out) 
     0
 }
 
+fn is_true(store: &Store, node: u32) -> bool {
+    node != NONE && store.shape(node) == Shape::Boolean && store.get(node).value != 0
+}
+
+pub fn firmware_uses_guard_pages(store: &Store, resolved: &Resolved) -> bool {
+    let fw = Resolved::body(store, resolved.firmware);
+    if is_true(store, store.lookup(fw, b":guard-pages")) {
+        return true;
+    }
+    let threads = store.lookup(fw, b":threads");
+    if threads == NONE {
+        return false;
+    }
+    let mut t = store.first(threads);
+    while t != NONE {
+        if is_true(store, store.lookup(t, b":guard-page")) {
+            return true;
+        }
+        t = store.next(t);
+    }
+    false
+}
+
+pub fn format_guard_spec(address: u64, size: u64, out: &mut [u8]) -> usize {
+    let mut a = [0u8; 24];
+    let an = hex(address, b"0x", &mut a);
+    let mut s = [0u8; 24];
+    let sn = hex(size, b"0x", &mut s);
+    let n = append(out, 0, &a[..an]);
+    let n = append(out, n, b",");
+    let n = append(out, n, &s[..sn]);
+    append(out, n, b",perm=none")
+}
+
+pub fn elf_guard_regions(
+    system: &mut System,
+    path: &[u8],
+    out: &mut [(u64, u64); MAX_GUARDS],
+) -> usize {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return 0,
+    };
+    let mut input = match Input::new(system, file, None, 2) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(file);
+            return 0;
+        }
+    };
+    let count = read_elf_guards(system, &mut input, out);
+    input.finish();
+    system.close(file);
+    count
+}
+
+fn read_elf_guards(
+    system: &mut System,
+    input: &mut Input,
+    out: &mut [(u64, u64); MAX_GUARDS],
+) -> usize {
+    let reader = match Reader::new(system, input, 0) {
+        Ok(r) => r,
+        Err(_) => return 0,
+    };
+    let header = reader.header();
+    let names = match reader.section(system, input, header.names) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let mut count = 0;
+    let mut symtab_index = None;
+    let mut i = 1;
+    while i < header.section_count {
+        let section = match reader.section(system, input, i) {
+            Ok(s) => s,
+            Err(_) => return count,
+        };
+        if section.kind == SectionType::Symtab {
+            symtab_index = Some(i);
+        }
+        if section.size > 0 && count < MAX_GUARDS {
+            let mut name = [0u8; 256];
+            let n = reader
+                .name(system, input, &names, section.name, &mut name)
+                .unwrap_or(0);
+            if name[..n].starts_with(b".guard_stack_") {
+                out[count] = (section.address, section.size);
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    if count > 0 {
+        return count;
+    }
+    let sym_idx = match symtab_index {
+        Some(idx) => idx,
+        None => return 0,
+    };
+    let symtab = match reader.section(system, input, sym_idx) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let strtab = match reader.section(system, input, symtab.link) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let mut labels = [[0u8; 64]; MAX_GUARDS];
+    let mut label_lens = [0usize; MAX_GUARDS];
+    let mut starts = [0u64; MAX_GUARDS];
+    let mut has_start = [false; MAX_GUARDS];
+    let mut ends = [0u64; MAX_GUARDS];
+    let mut has_end = [false; MAX_GUARDS];
+    let mut tracked = 0usize;
+    let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 32];
+    let mut first = 0u64;
+    while let Ok(got) = reader.symbols(system, input, &symtab, first, &mut batch) {
+        if got == 0 {
+            break;
+        }
+        let mut k = 0;
+        while k < got {
+            let sym = batch[k];
+            k += 1;
+            let mut name = [0u8; 256];
+            let n = reader
+                .name(system, input, &strtab, sym.name, &mut name)
+                .unwrap_or(0);
+            let slice = &name[..n];
+            if !slice.starts_with(b"__guard_stack_") {
+                continue;
+            }
+            let rest = &slice[14..];
+            let (label, is_start) = if rest.ends_with(b"_start") && rest.len() > 6 {
+                (&rest[..rest.len() - 6], true)
+            } else if rest.ends_with(b"_end") && rest.len() > 4 {
+                (&rest[..rest.len() - 4], false)
+            } else {
+                continue;
+            };
+            if label.len() > 64 {
+                continue;
+            }
+            let mut slot = tracked;
+            let mut j = 0;
+            while j < tracked {
+                if &labels[j][..label_lens[j]] == label {
+                    slot = j;
+                    break;
+                }
+                j += 1;
+            }
+            if slot == tracked {
+                if tracked >= MAX_GUARDS {
+                    continue;
+                }
+                labels[tracked][..label.len()].copy_from_slice(label);
+                label_lens[tracked] = label.len();
+                tracked += 1;
+            }
+            if is_start {
+                starts[slot] = sym.value;
+                has_start[slot] = true;
+            } else {
+                ends[slot] = sym.value;
+                has_end[slot] = true;
+            }
+        }
+        first += got as u64;
+    }
+    let mut j = 0;
+    while j < tracked && count < MAX_GUARDS {
+        if has_start[j] && has_end[j] && ends[j] > starts[j] {
+            out[count] = (starts[j], ends[j] - starts[j]);
+            count += 1;
+        }
+        j += 1;
+    }
+    count
+}
+
 pub fn run(
     system: &mut System,
     store: &Store,
@@ -273,8 +462,8 @@ pub fn run(
         &mut program,
     )
     .unwrap_or(0);
-    let mut words = [[0u8; PATH]; 34];
-    let mut lengths = [0usize; 34];
+    let mut words = [[0u8; PATH]; 128];
+    let mut lengths = [0usize; 128];
     let mut n = 0;
     lengths[n] = copy(&mut words[n], b"--target");
     n += 1;
@@ -290,14 +479,26 @@ pub fn run(
     } else {
         store.first(options)
     };
-    while e != NONE && n < 33 {
+    while e != NONE && n < 127 {
         lengths[n] = copy(&mut words[n], store.text(e));
         n += 1;
         e = store.next(e);
     }
+    if firmware_uses_guard_pages(store, resolved) {
+        let mut guards = [(0u64, 0u64); MAX_GUARDS];
+        let guard_count = elf_guard_regions(system, image, &mut guards);
+        let mut g = 0;
+        while g < guard_count && n + 2 < 128 {
+            lengths[n] = copy(&mut words[n], b"--guard");
+            n += 1;
+            lengths[n] = format_guard_spec(guards[g].0, guards[g].1, &mut words[n]);
+            n += 1;
+            g += 1;
+        }
+    }
     lengths[n] = copy(&mut words[n], image);
     n += 1;
-    let mut slices: [&[u8]; 34] = [b""; 34];
+    let mut slices: [&[u8]; 128] = [b""; 128];
     let mut i = 0;
     while i < n {
         slices[i] = &words[i][..lengths[i]];
