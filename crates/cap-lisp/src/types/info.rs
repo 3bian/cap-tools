@@ -175,7 +175,7 @@ impl Info {
     }
 
     pub fn fits(&self, value: u128, negative: bool) -> bool {
-        if !self.integral() || self.bits == 0 {
+        if (!self.integral() && self.shape != Shape::Bool) || self.bits == 0 {
             return false;
         }
         if self.shape == Shape::Signed {

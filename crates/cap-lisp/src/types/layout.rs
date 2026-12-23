@@ -606,7 +606,7 @@ impl Types {
             Parsed::Bad(f) => return Ok(Some(f)),
         };
         let r = self.info(system, repr)?;
-        if !r.integral() || r.caps {
+        if (!r.integral() && r.shape != Shape::Bool) || r.caps {
             return Ok(fault(bad(
                 b"E006",
                 repr_index,

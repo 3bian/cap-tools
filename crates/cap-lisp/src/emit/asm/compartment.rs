@@ -832,4 +832,60 @@ impl Emit {
         self.instruction(system, out, &[b".size", symbol.get(), b"4"])?;
         self.instruction(system, out, &[b".popsection"])
     }
+
+    pub(crate) fn export_alias(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        alias: &[u8],
+        target: &[u8],
+    ) -> Result<(), Error> {
+        if !self.cheriot {
+            return Ok(());
+        }
+        let mut found = None;
+        let mut i = 0;
+        while i < self.compartments.callee_count {
+            let k = &self.compartments.callees[i];
+            let kname = &k.name[..k.name_length];
+            let matches_alias = kname == alias
+                || (kname.len() > 2 && &kname[..2] == b"c/" && &kname[2..] == alias)
+                || k.symbol() == alias;
+            let matches_target = kname == target
+                || (kname.len() > 2 && &kname[..2] == b"c/" && &kname[2..] == target)
+                || k.symbol() == target;
+            if (matches_alias || matches_target) && k.libcall {
+                found = Some((k.compartment, k.compartment_length));
+                if matches_alias {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let (comp, cl) = match found {
+            Some(v) => v,
+            None => return Ok(()),
+        };
+        let mut symbol = Key::new();
+        symbol
+            .put(b"__library_export_")
+            .put(&comp[..cl])
+            .put(b"_")
+            .put(alias);
+        let mut start = Key::new();
+        start
+            .put(b"(- ")
+            .put(alias)
+            .put(b" __compartment_pcc_start)");
+        self.push_section(system, out, b".compartment_exports")?;
+        self.instruction(system, out, &[b".align", b"2"])?;
+        self.instruction(system, out, &[b".globl", symbol.get()])?;
+        self.instruction(system, out, &[b".type", symbol.get(), b"object"])?;
+        self.label(system, out, symbol.get())?;
+        self.instruction(system, out, &[b".half", start.get()])?;
+        self.instruction(system, out, &[b".byte", b"0"])?;
+        self.instruction(system, out, &[b".byte", b"3"])?;
+        self.instruction(system, out, &[b".size", symbol.get(), b"4"])?;
+        self.instruction(system, out, &[b".popsection"])
+    }
 }

@@ -788,6 +788,34 @@ impl Check {
         index: u32,
     ) -> Result<u32, Error> {
         let (place, ty) = self.flow_place(system, nodes, target)?;
+        if !write && place.root == NONE {
+            let mut cur = target;
+            while cur != NO_NODE {
+                let cn = nodes.get(system, cur)?;
+                if cn.kind != Kind::List || cn.first == NO_NODE {
+                    break;
+                }
+                let ch = nodes.get(system, cn.first)?;
+                if nodes.is(system, &ch, b"deref")? && ch.next != NO_NODE {
+                    let src_ty = self.leases.type_at(system, ch.next)?;
+                    if src_ty != UNKNOWN
+                        && src_ty != INTEGER
+                        && src_ty != DECIMAL
+                        && self.all_static_leases(system, src_ty)?
+                    {
+                        return Ok(NONE);
+                    }
+                    break;
+                }
+                if (nodes.is(system, &ch, b"field")? || nodes.is(system, &ch, b"index")?)
+                    && ch.next != NO_NODE
+                {
+                    cur = ch.next;
+                } else {
+                    break;
+                }
+            }
+        }
         self.lend_place(system, &place, ty, write, index)
     }
 
