@@ -261,6 +261,7 @@ impl Emitting {
                 linkage.linkage(e, system, out, &a[..al])?;
                 e.instruction(system, out, &[b".type", &a[..al], b"function"])?;
                 e.instruction(system, out, &[b".set", &a[..al], &g[..gl]])?;
+                e.export_alias(system, out, &a[..al], &g[..gl])?;
             }
             b"asm-global" => {
                 let mut at = nodes.get(system, root.first)?.next;

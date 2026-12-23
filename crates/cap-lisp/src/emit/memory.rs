@@ -722,6 +722,9 @@ impl Lower {
                 };
                 return Ok(Some(Place::new(base, 0, ty)));
             }
+            if self.named_constant(system, &t[..l])?.is_some() {
+                return Ok(None);
+            }
             if let Ok(Some(v)) = self.check.declarations.value(system, &t[..l])
                 && !v.function
             {

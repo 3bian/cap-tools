@@ -84,7 +84,9 @@ fn word(system: &mut System, nodes: &mut Nodes, node: &Node) -> Result<Word, Err
 }
 
 fn number(text: &[u8]) -> Option<u64> {
-    let (digits, radix) = if text.len() > 2 && text[0] == b'#' && text[1] == b'x' {
+    let (digits, radix) = if text.len() > 2
+        && ((text[0] == b'#' || text[0] == b'0') && (text[1] == b'x' || text[1] == b'X'))
+    {
         (&text[2..], 16u64)
     } else {
         (text, 10u64)
@@ -98,6 +100,7 @@ fn number(text: &[u8]) -> Option<u64> {
         let d = match digits[i] {
             b'0'..=b'9' => (digits[i] - b'0') as u64,
             b'a'..=b'f' if radix == 16 => (digits[i] - b'a' + 10) as u64,
+            b'A'..=b'F' if radix == 16 => (digits[i] - b'A' + 10) as u64,
             _ => return None,
         };
         v = v.checked_mul(radix)?.checked_add(d)?;
@@ -859,7 +862,17 @@ impl Lower {
             }
         } else {
             self.check.atom_place = place;
-            self.whole_place(system, nodes, out, place, report)?
+            match self.whole_place(system, nodes, out, place, report)? {
+                Some(p) => Some(p),
+                None if pn.kind == Kind::Symbol && report.errors == errors => {
+                    temporary = true;
+                    match self.value_in_temporary(system, nodes, out, place, elem_want, report)? {
+                        Some((a, ty)) => Some((a, 0, NO_DESCRIPTOR, ty)),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
         };
         let p = match found {
             Some(p) => p,
