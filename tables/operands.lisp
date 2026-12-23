@@ -99,7 +99,8 @@
 (operand simm5 {:bits [19 15], :signed true})
 (operand p_imm10 {:bits [24 15], :signed true})
 (operand p_imm8 {:bits [23 16], :signed true})
-(operand jimm20 {:bits [[31 31 20 20] [30 21 10 1] [20 20 11 11] [19 12 19 12]], :signed true, :scale 2})
+(operand jimm20
+  {:bits [[31 31 20 20] [30 21 10 1] [20 20 11 11] [19 12 19 12]], :signed true, :scale 2})
 (operand imm12s {:width 12, :signed true})
 (operand imm12hi {:bits [31 25 11 5], :part-of imm12s})
 (operand imm12lo {:bits [11 7 4 0], :part-of imm12s})
@@ -129,7 +130,10 @@
 (operand c_nzimm18 {:width 6, :signed true, :not 0})
 (operand c_nzimm18hi {:bits [12 12 5 5], :part-of c_nzimm18})
 (operand c_nzimm18lo {:bits [6 2 4 0], :part-of c_nzimm18})
-(operand c_imm12 {:bits [[12 12 11 11] [11 11 4 4] [10 9 9 8] [8 8 10 10] [7 7 6 6] [6 6 7 7] [5 3 3 1] [2 2 5 5]], :signed true, :scale 2})
+(operand c_imm12
+  {:bits
+    [[12 12 11 11] [11 11 4 4] [10 9 9 8] [8 8 10 10] [7 7 6 6] [6 6 7 7] [5 3 3 1] [2 2 5 5]],
+    :signed true, :scale 2})
 (operand c_bimm9 {:width 8, :signed true, :scale 2})
 (operand c_bimm9hi {:bits [[12 12 8 8] [11 10 4 3]], :part-of c_bimm9})
 (operand c_bimm9lo {:bits [[6 5 7 6] [4 3 2 1] [2 2 5 5]], :part-of c_bimm9})

@@ -2,8 +2,10 @@
 ;; SPDX-License-Identifier: MIT
 
 (lint loop-without-recur {:code W011, :level :warning, :keep 1})
-(view lx [unit parent lpre lpost] (select [unit id pre post] {:from node :where (eq head loop)}))
-(view br [unit parent] (select [unit parent] {:from node :where (or (eq head break) (eq head return))}))
+(view lx [unit parent lpre lpost]
+  (select [unit id pre post] {:from node :where (eq head loop)}))
+(view br [unit parent]
+  (select [unit parent] {:from node :where (or (eq head break) (eq head return))}))
 (view ex [unit lid lpre lpost] (select [unit parent lpre lpost] {:from br :join lx}))
 (view ct [unit cpre] (select [unit pre] {:from node :where (eq head continue)}))
 (view v [unit n c]

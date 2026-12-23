@@ -21,19 +21,19 @@
 
 (sem add   [rd rs1 rs2]   (set rd (add64 (reg rs1) (reg rs2))))
 (sem sub   [rd rs1 rs2]   (set rd (sub64 (reg rs1) (reg rs2))))
-(sem sll   [rd rs1 rs2]   (set rd (sll64 (reg rs1) (and64 (reg rs2) #x3f))))
+(sem sll   [rd rs1 rs2]   (set rd (sll64 (reg rs1) (and64 (reg rs2) 0x3f))))
 (sem slt   [rd rs1 rs2]   (set rd (slt (reg rs1) (reg rs2))))
 (sem sltu  [rd rs1 rs2]   (set rd (sltu (reg rs1) (reg rs2))))
 (sem xor   [rd rs1 rs2]   (set rd (xor64 (reg rs1) (reg rs2))))
-(sem srl   [rd rs1 rs2]   (set rd (srl64 (reg rs1) (and64 (reg rs2) #x3f))))
-(sem sra   [rd rs1 rs2]   (set rd (sra64 (reg rs1) (and64 (reg rs2) #x3f))))
+(sem srl   [rd rs1 rs2]   (set rd (srl64 (reg rs1) (and64 (reg rs2) 0x3f))))
+(sem sra   [rd rs1 rs2]   (set rd (sra64 (reg rs1) (and64 (reg rs2) 0x3f))))
 (sem or    [rd rs1 rs2]   (set rd (or64 (reg rs1) (reg rs2))))
 (sem and   [rd rs1 rs2]   (set rd (and64 (reg rs1) (reg rs2))))
 (sem addw  [rd rs1 rs2]   (set rd (sext32 (add32 (reg rs1) (reg rs2)))))
 (sem subw  [rd rs1 rs2]   (set rd (sext32 (sub32 (reg rs1) (reg rs2)))))
-(sem sllw  [rd rs1 rs2]   (set rd (sext32 (sll32 (reg rs1) (and64 (reg rs2) #x1f)))))
-(sem srlw  [rd rs1 rs2]   (set rd (sext32 (srl32 (reg rs1) (and64 (reg rs2) #x1f)))))
-(sem sraw  [rd rs1 rs2]   (set rd (sext32 (sra32 (reg rs1) (and64 (reg rs2) #x1f)))))
+(sem sllw  [rd rs1 rs2]   (set rd (sext32 (sll32 (reg rs1) (and64 (reg rs2) 0x1f)))))
+(sem srlw  [rd rs1 rs2]   (set rd (sext32 (srl32 (reg rs1) (and64 (reg rs2) 0x1f)))))
+(sem sraw  [rd rs1 rs2]   (set rd (sext32 (sra32 (reg rs1) (and64 (reg rs2) 0x1f)))))
 
 (sem mul    [rd rs1 rs2]  (set rd (mul64 (reg rs1) (reg rs2))))
 (sem mulh   [rd rs1 rs2]  (set rd (mulh64 (reg rs1) (reg rs2))))
@@ -58,7 +58,7 @@
 
 (sem jal  [rd imm]        (seq (set rd (add64 pc 4)) (set-pc (add64 pc imm))))
 (sem jalr [rd rs1 imm]
-  (let [target (and64 (add64 (reg rs1) imm) #xfffffffffffffffe)]
+  (let [target (and64 (add64 (reg rs1) imm) 0xfffffffffffffffeN)]
     (seq (set rd (add64 pc 4)) (set-pc target))))
 
 (sem lb  [rd rs1 imm]     (set rd (sext8 (load8 (add64 (reg rs1) imm)))))
@@ -94,11 +94,11 @@
 (sem c.beqz     [rs1 imm]     (when (eq64 (reg rs1) 0) (set-pc (add64 pc imm))))
 (sem c.bnez     [rs1 imm]     (when (ne64 (reg rs1) 0) (set-pc (add64 pc imm))))
 (sem c.lwsp     [rd imm]      (set rd (sext32 (load32 (add64 (reg x2) imm)))))
-(sem c.jr       [rs1]         (set-pc (and64 (reg rs1) #xfffffffffffffffe)))
+(sem c.jr       [rs1]         (set-pc (and64 (reg rs1) 0xfffffffffffffffeN)))
 (sem c.mv       [rd rs2]      (set rd (reg rs2)))
 (sem c.ebreak   []            (trap :ebreak))
 (sem c.jalr     [rs1]
-  (let [target (and64 (reg rs1) #xfffffffffffffffe)]
+  (let [target (and64 (reg rs1) 0xfffffffffffffffeN)]
     (seq (set x1 (add64 pc 2)) (set-pc target))))
 (sem c.add      [rd rs2]      (set rd (add64 (reg rd) (reg rs2))))
 (sem c.swsp     [rs2 imm]     (store32 (add64 (reg x2) imm) (reg rs2)))
@@ -125,7 +125,8 @@
 (sem ysh4add [cd rs1 cs2]     (cset cd (cap-inc-addr (creg cs2) (sll64 (reg rs1) 4))))
 
 (sem ybndsw   [cd cs1 rs2]    (cset cd (cap-set-bounds-exact (creg cs1) (reg rs2))))
-(sem ybndswi  [cd cs1 uimm9]  (cset cd (cap-set-bounds-exact (creg cs1) (cap-decode-bnds-uimm9 uimm9))))
+(sem ybndswi  [cd cs1 uimm9]
+  (cset cd (cap-set-bounds-exact (creg cs1) (cap-decode-bnds-uimm9 uimm9))))
 (sem ybndsrw  [cd cs1 rs2]    (cset cd (cap-set-bounds-round (creg cs1) (reg rs2))))
 (sem ybndsrdw [cd cs1 rs2]    (cset cd (cap-set-bounds-round-down (creg cs1) (reg rs2))))
 (sem yamask   [rd rs1]        (set rd (cap-repr-mask (reg rs1))))
@@ -167,18 +168,19 @@
     (seq (set-pcc (cap-jump-rel pcc imm)) (cset cd link))))
 (sem jalr       [cd cs1 imm]
   (let [target (creg cs1)
-        link   (cap-seal-entry (cap-set-addr pcc (add64 (cap-addr pcc) 4)))]
+      link   (cap-seal-entry (cap-set-addr pcc (add64 (cap-addr pcc) 4)))]
     (seq (set-pcc (cap-jump-ind target imm)) (cset cd link))))
 (sem c.jr       [cs1]         (set-pcc (cap-jump-ind (creg cs1) 0)))
 (sem c.jalr     [cs1]
   (let [target (creg cs1)
-        link   (cap-seal-entry (cap-set-addr pcc (add64 (cap-addr pcc) 2)))]
+      link   (cap-seal-entry (cap-set-addr pcc (add64 (cap-addr pcc) 2)))]
     (seq (set-pcc (cap-jump-ind target 0)) (cset c1 link))))
 (sem c.mv       [cd cs2]      (cset cd (creg cs2)))
 (sem c.addi16sp [imm]         (cset c2 (cap-inc-addr (creg c2) imm)))
 (sem c.addi4spn [cd imm]      (cset cd (cap-inc-addr (creg c2) imm)))
 
-(semantics cheriot {:source [cheriot-sail "f63521837007c11a587eae60851a407ed8371c4b"], :cap :cheriot64})
+(semantics cheriot
+  {:source [cheriot-sail "f63521837007c11a587eae60851a407ed8371c4b"], :cap :cheriot64})
 
 (sem cgetperm    [rd cs1]     (set rd (cheriot-perms (creg cs1))))
 (sem cgettype    [rd cs1]     (set rd (cheriot-otype (creg cs1))))
@@ -188,7 +190,8 @@
 (sem cgetaddr    [rd cs1]     (set rd (cheriot-addr (creg cs1))))
 (sem cgethigh    [rd cs1]     (set rd (cheriot-high (creg cs1))))
 (sem cgettop     [rd cs1]     (set rd (cheriot-top (creg cs1))))
-(sem csub        [rd cs1 cs2] (set rd (sub32 (cheriot-addr (creg cs1)) (cheriot-addr (creg cs2)))))
+(sem csub        [rd cs1 cs2]
+  (set rd (sub32 (cheriot-addr (creg cs1)) (cheriot-addr (creg cs2)))))
 (sem ctestsubset [rd cs1 cs2] (set rd (cheriot-subset (creg cs1) (creg cs2))))
 (sem cseqx       [rd cs1 cs2] (set rd (cheriot-eq-exact (creg cs1) (creg cs2))))
 
@@ -203,12 +206,13 @@
 
 (sem csetbounds          [cd cs1 rs2] (cset cd (cheriot-set-bounds (creg cs1) (reg rs2))))
 (sem csetboundsexact     [cd cs1 rs2] (cset cd (cheriot-set-bounds-exact (creg cs1) (reg rs2))))
-(sem csetboundsrounddown [cd cs1 rs2] (cset cd (cheriot-set-bounds-round-down (creg cs1) (reg rs2))))
+(sem csetboundsrounddown [cd cs1 rs2]
+  (cset cd (cheriot-set-bounds-round-down (creg cs1) (reg rs2))))
 (sem csetboundsimm       [cd cs1 imm] (cset cd (cheriot-set-bounds (creg cs1) imm)))
 (sem crrl                [rd rs1]     (set rd (cheriot-repr-len (reg rs1))))
 (sem cram                [rd rs1]     (set rd (cheriot-repr-mask (reg rs1))))
 
-(sem candperm   [cd cs1 rs2]  (cset cd (cheriot-and-perms (creg cs1) (and32 (reg rs2) #xfff))))
+(sem candperm   [cd cs1 rs2]  (cset cd (cheriot-and-perms (creg cs1) (and32 (reg rs2) 0xfff))))
 (sem cseal      [cd cs1 cs2]  (cset cd (cheriot-seal (creg cs1) (creg cs2))))
 (sem cunseal    [cd cs1 cs2]  (cset cd (cheriot-unseal (creg cs1) (creg cs2))))
 (sem cspecialrw [cd scr cs1]  (cset cd (cheriot-scr-rw scr cs1 (creg cs1))))
@@ -218,7 +222,7 @@
     (seq (set-pcc (cheriot-jump-rel pcc imm)) (cset cd link))))
 (sem cjalr [cd cs1 imm]
   (let [target (creg cs1)
-        link   (cheriot-link pcc cd 4)]
+      link   (cheriot-link pcc cd 4)]
     (seq (set-pcc (cheriot-jump-ind target cd cs1 imm)) (cset cd link))))
 
 (sem lc         [cd cs1 imm]       (cset cd (load-cap-cheriot (creg cs1) imm)))
@@ -239,5 +243,5 @@
 (sem c.cjr           [cs1]         (set-pcc (cheriot-jump-ind (creg cs1) c0 cs1 0)))
 (sem c.cjalr         [cs1]
   (let [target (creg cs1)
-        link   (cheriot-link pcc c1 2)]
+      link   (cheriot-link pcc c1 2)]
     (seq (set-pcc (cheriot-jump-ind target c1 cs1 0)) (cset c1 link))))

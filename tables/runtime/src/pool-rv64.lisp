@@ -6,9 +6,9 @@
 (def ^:const POOL_SIZE usize 4096)
 (def ^:const POOL_SLOTS usize 4096)
 (def ^:const POOL_BYTES usize 16777216)
-(def ^:const POOL_NONE u64 18446744073709551615u64)
+(def ^:const POOL_NONE u64 #u64 18446744073709551615N)
 
-(def ^:const REGION_TAG u32 2147483648u32)
+(def ^:const REGION_TAG u32 #u32 2147483648)
 (def ^:const REGION_SLOTS usize 256)
 (def ^:const REGION_LARGEST usize 17179869184)
 
@@ -61,7 +61,7 @@
   (if (gt n POOL_SLOTS)
     (return (make (option u32))))
   (let [limit (the usize (sub.trap POOL_SLOTS n)),
-        ^:mut start (the usize 0)]
+      ^:mut start (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (le start limit)
         (let [^:mut free (the usize 0)]
@@ -86,7 +86,7 @@
 
 (defn release [slot u32, n usize] unit
   (let [base (the usize (cast usize slot)),
-        ^:mut i (the usize 0)]
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (lt i n)
         (let [idx (the usize (add.trap base i))]
@@ -117,8 +117,8 @@
 
 (defn find [first u32, n u32, num u64] (option u32)
   (let [from (the usize (cast usize first)),
-        cnt (the usize (cast usize n)),
-        ^:mut i (the usize 0)]
+      cnt (the usize (cast usize n)),
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (lt i cnt)
         (let [idx (the usize (add.trap from i))]
@@ -169,9 +169,9 @@
           (if (ge at rlen)
             (return 0))
           (let [avail (the usize (sub.trap rlen at)),
-                n (the usize (if (lt (count into) avail) (count into) avail)),
-                p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
-                ^:mut i (the usize 0)]
+              n (the usize (if (lt (count into) avail) (count into) avail)),
+              p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
+              ^:mut i (the usize 0)]
             (while (lt i n)
               (set! (index into i) (index p (add.trap at i)))
               (set! i (add.trap i 1)))
@@ -179,9 +179,9 @@
   (if (ge at POOL_SIZE)
     (return 0))
   (let [avail (the usize (sub.trap POOL_SIZE at)),
-        n (the usize (if (lt (count into) avail) (count into) avail)),
-        base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
-        ^:mut i (the usize 0)]
+      n (the usize (if (lt (count into) avail) (count into) avail)),
+      base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (lt i n)
         (set! (index into i) (index pool_data (add.trap base i)))
@@ -200,9 +200,9 @@
           (if (ge at rlen)
             (return 0))
           (let [avail (the usize (sub.trap rlen at)),
-                n (the usize (if (lt (count from) avail) (count from) avail)),
-                p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
-                ^:mut i (the usize 0)]
+              n (the usize (if (lt (count from) avail) (count from) avail)),
+              p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
+              ^:mut i (the usize 0)]
             (while (lt i n)
               (set! (index p (add.trap at i)) (index from i))
               (set! i (add.trap i 1)))
@@ -210,9 +210,9 @@
   (if (ge at POOL_SIZE)
     (return 0))
   (let [avail (the usize (sub.trap POOL_SIZE at)),
-        n (the usize (if (lt (count from) avail) (count from) avail)),
-        base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
-        ^:mut i (the usize 0)]
+      n (the usize (if (lt (count from) avail) (count from) avail)),
+      base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (lt i n)
         (set! (index pool_data (add.trap base i)) (index from i))
@@ -228,9 +228,9 @@
             (let [rlen (the usize (index reg_len id))]
               (if (lt at rlen)
                 (let [avail (the usize (sub.trap rlen at)),
-                      total (the usize (if (lt n avail) n avail)),
-                      p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
-                      ^:mut i (the usize 0)]
+                    total (the usize (if (lt n avail) n avail)),
+                    p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id))),
+                    ^:mut i (the usize 0)]
                   (while (lt i total)
                     (set! (index p (add.trap at i)) value)
                     (set! i (add.trap i 1)))))))))
@@ -238,9 +238,9 @@
   (if (ge at POOL_SIZE)
     (return unit))
   (let [avail (the usize (sub.trap POOL_SIZE at)),
-        total (the usize (if (lt n avail) n avail)),
-        base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
-        ^:mut i (the usize 0)]
+      total (the usize (if (lt n avail) n avail)),
+      base (the usize (add.trap (mul.trap (cast usize slot) POOL_SIZE) at)),
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user page pool"}
       (while (lt i total)
         (set! (index pool_data (add.trap base i)) value)
@@ -282,7 +282,7 @@
       (while (lt id REGION_SLOTS)
         (if (not (index reg_used id))
           (let [map_sz (the usize (reg_round_pages sz)),
-                mapped (the i64 (reg_mmap map_sz))]
+              mapped (the i64 (reg_mmap map_sz))]
             (if (le mapped 0)
               (return (make (option u32))))
             (set! (index reg_used id) true)
@@ -303,7 +303,7 @@
     (unsafe {:safety "single-threaded Linux-user mmap byte region"}
       (if (index reg_used id)
         (let [addr (the usize (index reg_ptr id)),
-              map_sz (the usize (index reg_map id))]
+            map_sz (the usize (index reg_map id))]
           (if (gt map_sz 0)
             (let [_ (the i64 (reg_munmap addr map_sz))]
               unit))
@@ -336,26 +336,26 @@
       (if (not (index reg_used id))
         (return false))
       (let [old_len (the usize (index reg_len id)),
-            old_addr (the usize (index reg_ptr id)),
-            old_map (the usize (index reg_map id))]
+          old_addr (the usize (index reg_ptr id)),
+          old_map (the usize (index reg_map id))]
         (if (le new_size old_len)
           (return true))
         (if (le new_size old_map)
           (begin
             (let [p (the (ptr u8) (cast.ptr (ptr u8) old_addr)),
-                  ^:mut i (the usize old_len)]
+                ^:mut i (the usize old_len)]
               (while (lt i new_size)
                 (set! (index p i) 0)
                 (set! i (add.trap i 1))))
             (set! (index reg_len id) new_size)
             (return true)))
         (let [new_map (the usize (reg_round_pages new_size)),
-              remapped (the i64 (reg_mremap old_addr old_map new_map))]
+            remapped (the i64 (reg_mremap old_addr old_map new_map))]
           (if (le remapped 0)
             (return false))
           (let [new_addr (the usize (cast usize remapped)),
-                p (the (ptr u8) (cast.ptr (ptr u8) new_addr)),
-                ^:mut i (the usize old_len)]
+              p (the (ptr u8) (cast.ptr (ptr u8) new_addr)),
+              ^:mut i (the usize old_len)]
             (while (if (lt i old_map) (lt i new_size) false)
               (set! (index p i) 0)
               (set! i (add.trap i 1)))
@@ -378,7 +378,7 @@
       (if (not (index reg_used id))
         (return unit))
       (let [rlen (the usize (index reg_len id)),
-            p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
+          p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
         (if (or (gt from rlen) (gt to rlen))
           (return unit))
         (if (or (gt n (sub.trap rlen from)) (gt n (sub.trap rlen to)))
@@ -396,19 +396,19 @@
 
 (defn load [region u32, at usize, width usize] u64
   (if (or (lt region REGION_TAG) (gt width 8))
-    (return 0u64))
+    (return #u64 0))
   (let [id (the usize (cast usize (sub.trap region REGION_TAG)))]
     (if (ge id REGION_SLOTS)
-      (return 0u64))
+      (return #u64 0))
     (unsafe {:safety "single-threaded Linux-user mmap byte region"}
       (if (not (index reg_used id))
-        (return 0u64))
+        (return #u64 0))
       (let [rlen (the usize (index reg_len id)),
-            p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
+          p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
         (if (or (gt at rlen) (gt width (sub.trap rlen at)))
-          (return 0u64))
-        (let [^:mut v (the u64 0u64),
-              ^:mut i (the usize 0)]
+          (return #u64 0))
+        (let [^:mut v (the u64 #u64 0),
+            ^:mut i (the usize 0)]
           (while (lt i width)
             (let [b (the u64 (cast u64 (index p (add.trap at i))))]
               (set! v (or v (shl.mask b (cast u32 (mul.trap i 8))))))
@@ -425,7 +425,7 @@
       (if (not (index reg_used id))
         (return unit))
       (let [rlen (the usize (index reg_len id)),
-            p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
+          p (the (ptr u8) (cast.ptr (ptr u8) (index reg_ptr id)))]
         (if (or (gt at rlen) (gt width (sub.trap rlen at)))
           (return unit))
         (let [^:mut i (the usize 0)]

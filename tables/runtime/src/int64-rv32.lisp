@@ -28,15 +28,16 @@
     (if (eq (and n 31) 0)
       x
       (pair_of (shl.mask (field x low) n)
-               (or (shl.mask (field x high) n) (shr.mask (field x low) (sub.wrap (the u32 32) n)))))))
+        (or (shl.mask (field x high) n) (shr.mask (field x low) (sub.wrap (the u32 32) n)))))))
 
 (defn p_shr {:private true} [x Dw, n u32] Dw
   (if (ne (and n 32) 0)
     (pair_of (shr.mask (field x high) (and n 31)) 0)
     (if (eq (and n 31) 0)
       x
-      (pair_of (or (shr.mask (field x low) n) (shl.mask (field x high) (sub.wrap (the u32 32) n)))
-               (shr.mask (field x high) n)))))
+      (pair_of
+        (or (shr.mask (field x low) n) (shl.mask (field x high) (sub.wrap (the u32 32) n)))
+        (shr.mask (field x high) n)))))
 
 (defn p_sar {:private true} [x Dw, n u32] Dw
   (let [h (the i32 (cast i32 (field x high)))]
@@ -44,8 +45,9 @@
       (pair_of (cast u32 (sar.mask h (and n 31))) (cast u32 (sar.mask h 31)))
       (if (eq (and n 31) 0)
         x
-        (pair_of (or (shr.mask (field x low) n) (shl.mask (field x high) (sub.wrap (the u32 32) n)))
-                 (cast u32 (sar.mask h n)))))))
+        (pair_of
+          (or (shr.mask (field x low) n) (shl.mask (field x high) (sub.wrap (the u32 32) n)))
+          (cast u32 (sar.mask h n)))))))
 
 (defn p_eq {:private true} [a Dw, b Dw] bool
   (if (eq (field a low) (field b low)) (eq (field a high) (field b high)) false))
@@ -57,11 +59,13 @@
 
 (defn p_add {:private true} [a Dw, b Dw] Dw
   (let [low (the u32 (add.wrap (field a low) (field b low)))]
-    (pair_of low (add.wrap (add.wrap (field a high) (field b high)) (if (lt low (field a low)) 1 0)))))
+    (pair_of low
+      (add.wrap (add.wrap (field a high) (field b high)) (if (lt low (field a low)) 1 0)))))
 
 (defn p_sub {:private true} [a Dw, b Dw] Dw
   (pair_of (sub.wrap (field a low) (field b low))
-           (sub.wrap (sub.wrap (field a high) (field b high)) (if (lt (field a low) (field b low)) 1 0))))
+    (sub.wrap (sub.wrap (field a high) (field b high))
+      (if (lt (field a low) (field b low)) 1 0))))
 
 (defn p_negate {:private true} [a Dw] Dw
   (p_sub (pair_of 0 0) a))
@@ -70,38 +74,38 @@
   (if (negative a) (p_negate a) a))
 
 (defn mul_wide {:private true} [a u32, b u32] Dw
-  (let [m (the u32 #xffff),
-        al (the u32 (and a m)), ah (the u32 (shr.mask a 16)),
-        bl (the u32 (and b m)), bh (the u32 (shr.mask b 16)),
-        ll (the u32 (mul.wrap al bl)), lh (the u32 (mul.wrap al bh)),
-        hl (the u32 (mul.wrap ah bl)), hh (the u32 (mul.wrap ah bh)),
-        mid (the u32 (add.wrap (add.wrap (shr.mask ll 16) (and lh m)) (and hl m)))]
+  (let [m (the u32 0xffff),
+      al (the u32 (and a m)), ah (the u32 (shr.mask a 16)),
+      bl (the u32 (and b m)), bh (the u32 (shr.mask b 16)),
+      ll (the u32 (mul.wrap al bl)), lh (the u32 (mul.wrap al bh)),
+      hl (the u32 (mul.wrap ah bl)), hh (the u32 (mul.wrap ah bh)),
+      mid (the u32 (add.wrap (add.wrap (shr.mask ll 16) (and lh m)) (and hl m)))]
     (pair_of (or (and ll m) (shl.mask mid 16))
-             (add.wrap (add.wrap (add.wrap hh (shr.mask lh 16)) (shr.mask hl 16)) (shr.mask mid 16)))))
+      (add.wrap (add.wrap (add.wrap hh (shr.mask lh 16)) (shr.mask hl 16)) (shr.mask mid 16)))))
 
 (record Product {:private true} [value Dw, fits bool])
 
 (defn product {:private true} [a Dw, b Dw] Product
   (let [low (the Dw (mul_wide (field a low) (field b low))),
-        cross1 (the Dw (mul_wide (field a high) (field b low))),
-        cross2 (the Dw (mul_wide (field a low) (field b high))),
-        sum (the u32 (add.wrap (field low high) (field cross1 low))),
-        sum2 (the u32 (add.wrap sum (field cross2 low))),
-        fits (the bool (if (if (ne (field a high) 0) (ne (field b high) 0) false)
-                         false
-                         (if (ne (field cross1 high) 0) false
-                           (if (ne (field cross2 high) 0) false
-                             (if (lt sum (field low high)) false (ge sum2 sum))))))]
+      cross1 (the Dw (mul_wide (field a high) (field b low))),
+      cross2 (the Dw (mul_wide (field a low) (field b high))),
+      sum (the u32 (add.wrap (field low high) (field cross1 low))),
+      sum2 (the u32 (add.wrap sum (field cross2 low))),
+      fits (the bool (if (if (ne (field a high) 0) (ne (field b high) 0) false)
+          false
+          (if (ne (field cross1 high) 0) false
+            (if (ne (field cross2 high) 0) false
+              (if (lt sum (field low high)) false (ge sum2 sum))))))]
     (make Product {:value (pair_of (field low low) sum2), :fits fits})))
 
 (defn signed_product {:private true} [a Dw, b Dw] Product
   (let [minus (the bool (ne (negative a) (negative b))),
-        p (the Product (product (p_magnitude a) (p_magnitude b))),
-        m (the Dw (field p value)),
-        top (the Dw (pair_of 0 (shl.mask (the u32 1) 31))),
-        fits (the bool (if (field p fits)
-                         (if minus (not (p_lt top m)) (p_lt m top))
-                         false))]
+      p (the Product (product (p_magnitude a) (p_magnitude b))),
+      m (the Dw (field p value)),
+      top (the Dw (pair_of 0 (shl.mask (the u32 1) 31))),
+      fits (the bool (if (field p fits)
+          (if minus (not (p_lt top m)) (p_lt m top))
+          false))]
     (make Product {:value (if minus (p_negate m) m), :fits fits})))
 
 (record DivMod {:private true} [quotient Dw, remainder Dw])
@@ -109,8 +113,10 @@
 (defn udivmod {:private true} [a Dw, b Dw] DivMod
   (if (if (eq (field a high) 0) (eq (field b high) 0) false)
     (make DivMod {:quotient (pair_of (div (field a low) (field b low)) 0),
-                  :remainder (pair_of (rem (field a low) (field b low)) 0)})
-    (let [^:mut x (the Dw a), ^:mut q (the Dw (pair_of 0 0)), ^:mut r (the Dw (pair_of 0 0)), ^:mut i (the u32 0)]
+        :remainder (pair_of (rem (field a low) (field b low)) 0)})
+    (let
+      [^:mut x (the Dw a), ^:mut q (the Dw (pair_of 0 0)), ^:mut r (the Dw (pair_of 0 0)),
+        ^:mut i (the u32 0)]
       (while (lt i 64)
         (set! r (p_shl r 1))
         (set! r (pair_of (or (field r low) (shr.mask (field x high) 31)) (field r high)))

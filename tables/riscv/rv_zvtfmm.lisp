@@ -1,1 +1,3 @@
-(table rv_zvtfmm {:bases [rv32 rv64], :modules zvtfmm, :status unratified, :spec-version "a97ddb2", :source [riscv-opcodes "a97ddb2"], :imports rv_zvtofp8fmm::vtfmm.tvv})
+(table rv_zvtfmm
+  {:bases [rv32 rv64], :modules zvtfmm, :status unratified, :spec-version "a97ddb2",
+    :source [riscv-opcodes "a97ddb2"], :imports rv_zvtofp8fmm::vtfmm.tvv})

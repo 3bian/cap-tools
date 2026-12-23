@@ -20,16 +20,16 @@
 
 (record UnwindException {:repr :c}
   [exception_class u64,
-   payload usize,
-   lsda usize,
-   landing_pad usize,
-   selector i32])
+    payload usize,
+    lsda usize,
+    landing_pad usize,
+    selector i32])
 
 (record CallSite {:repr :c}
   [start_offset u32,
-   length u32,
-   landing_pad u32,
-   action u32])
+    length u32,
+    landing_pad u32,
+    action u32])
 
 (def ^:mut active_exception UnwindException
   (make UnwindException {:exception_class 0, :payload 0, :lsda 0, :landing_pad 0, :selector 0}))
@@ -65,7 +65,7 @@
     (unwind_abort)))
 
 (defn __cap_throw {:abi :c} [payload usize] never
-  (set! (field active_exception exception_class) #x4341504c49535000)
+  (set! (field active_exception exception_class) 0x4341504c49535000)
   (set! (field active_exception payload) payload)
   (set! (field active_exception selector) 1)
   (set! active_in_flight true)
