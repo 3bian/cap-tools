@@ -53,7 +53,17 @@
   const grid = document.getElementById("grid");
   const summary = document.getElementById("summary");
   const log = document.getElementById("log");
-  const CAUSES = { 1: "instruction access fault", 5: "load access fault", 7: "store access fault" };
+  const CAUSES = {
+    1: "instruction access fault",
+    5: "load access fault",
+    7: "store access fault",
+    28: "CHERIoT capability fault",
+    32: "CHERI instruction access fault",
+    33: "CHERI load access fault",
+    34: "CHERI store access fault",
+    35: "CHERI load page fault",
+    36: "CHERI store page fault",
+  };
   const FRESH_MS = 3000;
   let state;
   let pending = new Uint8Array(0);
