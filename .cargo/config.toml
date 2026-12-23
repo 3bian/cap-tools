@@ -1,6 +1,0 @@
-# Window pages come from one static pool (design D21). Claims are locked,
-# so tests on several threads are safe, but the pool's in-use and peak
-# counts are per process: memory tests that read them would see other
-# tests' pages, so tests run one at a time.
-[env]
-RUST_TEST_THREADS = "1"
