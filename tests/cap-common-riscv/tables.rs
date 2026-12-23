@@ -166,12 +166,7 @@ fn families() -> [(u64, u64); 4] {
             let header =
                 std::fs::read_to_string(root().join(format!("tables/riscv/{}.lisp", w[1])))
                     .unwrap();
-            if header
-                .lines()
-                .next()
-                .unwrap()
-                .contains(":status unratified")
-            {
+            if header.contains(":status unratified") {
                 1
             } else {
                 0
