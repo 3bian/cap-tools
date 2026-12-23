@@ -1016,6 +1016,8 @@ impl Typing {
                 && e.kind == Kind::Pointer
                 && self.types.get(e.inner).kind != Kind::Function
                 && self.types.get(e.inner).kind != Kind::Void
+                && !(self.types.get(e.inner).kind == Kind::Array
+                    && self.types.get(e.inner).length == crate::typing::types::NO_LENGTH)
                 && is_head(system, nodes, w, b"ptr")?
             {
                 let inner = child(system, nodes, w, 1)?;
@@ -1280,7 +1282,7 @@ impl Typing {
         let const_value = if init != NO_NODE
             && reg.length == 0
             && self.types.is_integer(ty)
-            && ((self.cpp && (consts & 1) != 0)
+            && ((self.cpp || is_static) && (consts & 1) != 0
                 || is_constexpr
                 || (self.cpp
                     && self.body != NO_NODE

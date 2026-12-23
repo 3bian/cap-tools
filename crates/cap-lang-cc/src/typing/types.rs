@@ -276,6 +276,12 @@ impl Types {
         Types::integer(self.target.long, signed)
     }
 
+    pub fn member_ptr(&mut self, field_ty: u32) -> Result<u32, Fault> {
+        let mut e = self.get(self.long(true));
+        e.inner = field_ty;
+        self.intern(&e)
+    }
+
     pub fn size_t(&self) -> u32 {
         self.long(false)
     }
@@ -944,6 +950,10 @@ impl Types {
                     self.spell(e.inner, out);
                 } else if to.kind == Kind::Void {
                     out.put(b"(ptr u8)");
+                } else if to.kind == Kind::Array && to.length == NO_LENGTH {
+                    out.put(b"(ptr ");
+                    self.spell(to.inner, out);
+                    out.put(b")");
                 } else {
                     out.put(b"(ptr ");
                     self.spell(e.inner, out);

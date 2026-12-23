@@ -10,7 +10,7 @@ use crate::typing::fault::Fault;
 use crate::typing::source::{
     bytes, child, first, get, head, is_head, is_map, is_vector, next, symbol,
 };
-use crate::typing::types::{BOOL, F64, I32, Kind, LABEL, U32, U64, USIZE, VOID};
+use crate::typing::types::{BOOL, F64, I32, Kind, LABEL, U16, U32, U64, USIZE, VOID};
 use crate::typing::typing::Typing;
 use cap_common::lisp::kind::Kind as Atom;
 
@@ -92,7 +92,10 @@ fn special(name: &[u8]) -> bool {
         return true;
     }
     match name {
-        b"__builtin_expect"
+        b"__builtin_bswap16"
+        | b"__builtin_bswap32"
+        | b"__builtin_bswap64"
+        | b"__builtin_expect"
         | b"__builtin_constant_p"
         | b"__builtin_object_size"
         | b"__builtin_dynamic_object_size"
@@ -253,6 +256,9 @@ impl Typing {
         let f = child(system, nodes, index, 1)?;
         let a = next(system, nodes, f)?;
         match name.get() {
+            b"__builtin_bswap16" => Ok(U16),
+            b"__builtin_bswap32" => Ok(U32),
+            b"__builtin_bswap64" => Ok(U64),
             b"__builtin_expect" => Ok(self.types.long(true)),
             b"__builtin_no_change_bounds"
             | b"__builtin_align_down"
@@ -847,6 +853,79 @@ impl Typing {
                 self.w(system, b"(alloca (ptr u8) ")?;
                 self.value(system, nodes, a, USIZE)?;
                 self.w(system, b")")
+            }
+            b"__builtin_bswap16" => {
+                let v = self.tag(b"__cap_bs", b"");
+                self.w(system, b"(let [")?;
+                self.w(system, v.get())?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, a, U16)?;
+                self.w(system, b"] (or (shl.mask ")?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u16 8)) (shr.trap ")?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u16 8))))")
+            }
+            b"__builtin_bswap32" => {
+                let v = self.tag(b"__cap_bs", b"");
+                self.w(system, b"(let [")?;
+                self.w(system, v.get())?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, a, U32)?;
+                self.w(system, b"] (or (or (shl.mask ")?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u32 24)) (and (shl.mask ")?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u32 8)) (the u32 0x00ff0000))) (or (and (shr.trap ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u32 8)) (the u32 0x0000ff00)) (shr.trap ")?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u32 24)))))")
+            }
+            b"__builtin_bswap64" => {
+                let v = self.tag(b"__cap_bs", b"");
+                self.w(system, b"(let [")?;
+                self.w(system, v.get())?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, a, U64)?;
+                self.w(system, b"] (or (or (or (shl.mask ")?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u64 56)) (and (shl.mask ")?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 40)) (the u64 0x00ff000000000000))) (or (and (shl.mask ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 24)) (the u64 0x0000ff0000000000)) (and (shl.mask ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 8)) (the u64 0x000000ff00000000)))) (or (or (and (shr.trap ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 8)) (the u64 0x00000000ff000000)) (and (shr.trap ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 24)) (the u64 0x0000000000ff0000))) (or (and (shr.trap ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(
+                    system,
+                    b" (the u64 40)) (the u64 0x000000000000ff00)) (shr.trap ",
+                )?;
+                self.w(system, v.get())?;
+                self.w(system, b" (the u64 56))))))")
             }
             b"__builtin_assume" => self.w(system, b"(begin)"),
             b"__builtin_no_change_bounds" => self.emit(system, nodes, a),

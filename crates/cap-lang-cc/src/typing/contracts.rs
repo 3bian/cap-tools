@@ -11,51 +11,106 @@ pub const CPP_TABLE: &[u8] = include_bytes!("../../../../tables/contracts/cpp.li
 
 pub const DEFINED: &[u8] = include_bytes!("../../../../tables/contracts/defined.lisp");
 
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
+}
+
+fn next_form(table: &[u8], at: &mut usize) -> Option<(usize, usize)> {
+    let mut i = *at;
+    while i < table.len() {
+        if is_ws(table[i]) {
+            i += 1;
+        } else if table[i] == b';' {
+            while i < table.len() && table[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if i >= table.len() || table[i] != b'(' {
+        *at = table.len();
+        return None;
+    }
+    let start = i;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < table.len() {
+        let b = table[i];
+        if in_str {
+            if b == b'\\' && i + 1 < table.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b';' {
+            while i < table.len() && table[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                *at = i + 1;
+                return Some((start, i + 1));
+            }
+        }
+        i += 1;
+    }
+    *at = table.len();
+    None
+}
+
 pub fn defined_bound<'a>(name: &[u8], param: &[u8]) -> Option<&'a [u8]> {
     let table: &'a [u8] = DEFINED;
     let mut at = 0;
-    while at < table.len() {
-        let mut end = at;
-        while end < table.len() && table[end] != b'\n' {
-            end += 1;
-        }
-        let line = &table[at..end];
-        at = end + 1;
+    while let Some((start, end)) = next_form(table, &mut at) {
+        let line = &table[start..end];
         let prefix: &[u8] = b"(defined ";
         if line.len() <= prefix.len() || &line[..prefix.len()] != prefix {
             continue;
         }
         let rest = &line[prefix.len()..];
-        if rest.len() <= name.len() || &rest[..name.len()] != name || rest[name.len()] != b' ' {
+        if rest.len() <= name.len() || &rest[..name.len()] != name || !is_ws(rest[name.len()]) {
             continue;
         }
+        let mut r = name.len() + 1;
+        while r < rest.len() && is_ws(rest[r]) {
+            r += 1;
+        }
         let key: &[u8] = b"{:counted-by [";
-        let rest = &rest[name.len() + 1..];
+        let rest = &rest[r..];
         if rest.len() < key.len() || &rest[..key.len()] != key {
             return None;
         }
         let text = &rest[key.len()..];
         let mut pos = 0;
         while pos < text.len() {
-            while pos < text.len() && text[pos] == b' ' {
+            while pos < text.len() && is_ws(text[pos]) {
                 pos += 1;
             }
             if pos >= text.len() || text[pos] == b']' {
                 break;
             }
             let p0 = pos;
-            while pos < text.len() && text[pos] != b' ' && text[pos] != b']' {
+            while pos < text.len() && !is_ws(text[pos]) && text[pos] != b']' {
                 pos += 1;
             }
             let p = &text[p0..pos];
-            while pos < text.len() && text[pos] == b' ' {
+            while pos < text.len() && is_ws(text[pos]) {
                 pos += 1;
             }
             if pos >= text.len() || text[pos] == b']' {
                 break;
             }
             let n0 = pos;
-            while pos < text.len() && text[pos] != b' ' && text[pos] != b']' {
+            while pos < text.len() && !is_ws(text[pos]) && text[pos] != b']' {
                 pos += 1;
             }
             let n = &text[n0..pos];
@@ -202,22 +257,21 @@ pub fn find(name: &[u8]) -> Option<Contract> {
 
 fn find_in(table: &[u8], name: &[u8]) -> Option<Contract> {
     let mut at = 0;
-    while at < table.len() {
-        let mut end = at;
-        while end < table.len() && table[end] != b'\n' {
-            end += 1;
-        }
-        let line = &table[at..end];
-        at = end + 1;
+    while let Some((start, end)) = next_form(table, &mut at) {
+        let form = &table[start..end];
         let prefix: &[u8] = b"(extern ";
-        if line.len() <= prefix.len() || &line[..prefix.len()] != prefix {
+        if form.len() <= prefix.len() || &form[..prefix.len()] != prefix {
             continue;
         }
-        let rest = &line[prefix.len()..];
-        if rest.len() <= name.len() || &rest[..name.len()] != name || rest[name.len()] != b' ' {
+        let rest = &form[prefix.len()..];
+        if rest.len() <= name.len() || &rest[..name.len()] != name || !is_ws(rest[name.len()]) {
             continue;
         }
-        return row(&rest[name.len() + 1..]);
+        let mut r = name.len() + 1;
+        while r < rest.len() && is_ws(rest[r]) {
+            r += 1;
+        }
+        return row(&rest[r..]);
     }
     None
 }
@@ -246,7 +300,21 @@ fn row(text: &[u8]) -> Option<Contract> {
         params: [Name::new(); 8],
         count: 0,
     };
-    c.map.put(&text[..i + 1]);
+    let mut m = 0;
+    let mut prev_ws = false;
+    while m <= i {
+        let b = text[m];
+        if is_ws(b) {
+            if !prev_ws {
+                c.map.put(b" ");
+                prev_ws = true;
+            }
+        } else {
+            c.map.put(&[b]);
+            prev_ws = false;
+        }
+        m += 1;
+    }
     let mut k = i + 1;
     while k < text.len() && text[k] != b'[' {
         k += 1;
@@ -265,9 +333,9 @@ fn row(text: &[u8]) -> Option<Contract> {
             depth -= 1;
         } else if depth == 0 && b == b',' {
             start = true;
-        } else if start && b != b' ' {
+        } else if start && !is_ws(b) {
             let mut e = k;
-            while e < text.len() && text[e] != b' ' && text[e] != b']' {
+            while e < text.len() && !is_ws(text[e]) && text[e] != b']' {
                 e += 1;
             }
             if c.count == 8 {

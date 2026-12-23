@@ -12,20 +12,59 @@ pub struct Row {
 pub fn find(word: &[u8]) -> Option<Row> {
     let mut at = 0;
     while at < TABLE.len() {
-        let mut end = at;
-        while end < TABLE.len() && TABLE[end] != b'\n' {
-            end += 1;
+        while at < TABLE.len()
+            && (TABLE[at] == b' ' || TABLE[at] == b'\t' || TABLE[at] == b'\n' || TABLE[at] == b'\r')
+        {
+            at += 1;
         }
-        let line: &'static [u8] = &TABLE[at..end];
-        at = end + 1;
-        if !line.starts_with(b"(attribute ") {
+        if at >= TABLE.len() {
+            break;
+        }
+        if TABLE[at] == b';' {
+            while at < TABLE.len() && TABLE[at] != b'\n' {
+                at += 1;
+            }
             continue;
         }
-        if spelled(between(line, b":spellings [", b']'), word) {
+        if TABLE[at] != b'(' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut depth = 0u32;
+        let mut in_str = false;
+        while at < TABLE.len() {
+            let b = TABLE[at];
+            if in_str {
+                if b == b'\\' && at + 1 < TABLE.len() {
+                    at += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    at += 1;
+                    break;
+                }
+            }
+            at += 1;
+        }
+        let form: &'static [u8] = &TABLE[start..at];
+        if !form.starts_with(b"(attribute ") {
+            continue;
+        }
+        if spelled(between(form, b":spellings", b'[', b']'), word) {
             return Some(Row {
-                arguments: between(line, b":arguments [", b']'),
-                lisp: braces(line, b":lisp {"),
-                on: word_after(line, b":on :"),
+                arguments: between(form, b":arguments", b'[', b']'),
+                lisp: braces(form, b":lisp"),
+                on: word_after(form, b":on"),
             });
         }
     }
@@ -108,11 +147,24 @@ fn same_name(spelling: &[u8], word: &[u8]) -> bool {
     s == spelling.len() && w == word.len()
 }
 
-fn between(line: &'static [u8], open: &[u8], close: u8) -> &'static [u8] {
-    let start = match find_text(line, open) {
-        Some(s) => s + open.len(),
+fn skip_ws(line: &[u8], mut i: usize) -> usize {
+    while i < line.len()
+        && (line[i] == b' ' || line[i] == b'\t' || line[i] == b'\n' || line[i] == b'\r')
+    {
+        i += 1;
+    }
+    i
+}
+
+fn between(line: &'static [u8], key: &[u8], open: u8, close: u8) -> &'static [u8] {
+    let pos = match find_text(line, key) {
+        Some(s) => skip_ws(line, s + key.len()),
         None => return b"",
     };
+    if pos >= line.len() || line[pos] != open {
+        return b"";
+    }
+    let start = pos + 1;
     let mut end = start;
     while end < line.len() && line[end] != close {
         end += 1;
@@ -120,11 +172,15 @@ fn between(line: &'static [u8], open: &[u8], close: u8) -> &'static [u8] {
     &line[start..end]
 }
 
-fn braces(line: &'static [u8], open: &[u8]) -> &'static [u8] {
-    let start = match find_text(line, open) {
-        Some(s) => s + open.len(),
+fn braces(line: &'static [u8], key: &[u8]) -> &'static [u8] {
+    let pos = match find_text(line, key) {
+        Some(s) => skip_ws(line, s + key.len()),
         None => return b"",
     };
+    if pos >= line.len() || line[pos] != b'{' {
+        return b"";
+    }
+    let start = pos + 1;
     let mut depth = 1;
     let mut end = start;
     while end < line.len() {
@@ -156,17 +212,24 @@ fn find_text(line: &[u8], text: &[u8]) -> Option<usize> {
 }
 
 fn word_after(line: &'static [u8], key: &[u8]) -> &'static [u8] {
-    let mut i = 0;
-    while i + key.len() <= line.len() {
-        if &line[i..i + key.len()] == key {
-            let start = i + key.len();
-            let mut end = start;
-            while end < line.len() && line[end] != b' ' && line[end] != b'}' && line[end] != b',' {
-                end += 1;
-            }
-            return &line[start..end];
-        }
-        i += 1;
+    let mut pos = match find_text(line, key) {
+        Some(s) => skip_ws(line, s + key.len()),
+        None => return b"",
+    };
+    if pos < line.len() && line[pos] == b':' {
+        pos += 1;
     }
-    b""
+    let start = pos;
+    let mut end = start;
+    while end < line.len()
+        && line[end] != b' '
+        && line[end] != b'\t'
+        && line[end] != b'\n'
+        && line[end] != b'\r'
+        && line[end] != b'}'
+        && line[end] != b','
+    {
+        end += 1;
+    }
+    &line[start..end]
 }

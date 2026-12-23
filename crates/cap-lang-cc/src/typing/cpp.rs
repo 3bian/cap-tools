@@ -97,6 +97,11 @@ impl Typing {
             return Ok(Some(self.types.owner(t, mode)?));
         }
         if h.is(b"member-ptr") {
+            let fnode = next(system, nodes, inner)?;
+            if fnode != NO_NODE {
+                let fty = self.ctype(system, nodes, fnode)?;
+                return Ok(Some(self.types.member_ptr(fty)?));
+            }
             return Ok(Some(self.types.long(true)));
         }
         if h.is(b"member-fn-ptr") || h.is(b"coro-handle") {
@@ -1548,33 +1553,41 @@ impl Typing {
                         r
                     }
                     None => {
-                        let mut union_ok = false;
-                        if self.types.get(p).kind == Kind::Union {
-                            let mut fi = 0u32;
-                            while let Some(fld) = self.decls.nth_field(system, p, fi)? {
-                                if self.rank(t, fld.ty).is_some() {
-                                    union_ok = true;
-                                    break;
-                                }
-                                fi += 1;
-                            }
-                        } else if self.types.get(t).kind == Kind::Record
-                            && let Some(fld) = self.decls.nth_field(system, t, 0)?
-                            && self.decls.nth_field(system, t, 1)?.is_none()
-                            && self.rank(fld.ty, p).is_some()
+                        let pe = self.types.get(p);
+                        if pe.kind == Kind::Pointer
+                            && pe.owner != 0
+                            && self.types.unqualified(t)? == self.types.unqualified(pe.inner)?
                         {
-                            union_ok = true;
-                        } else if self.types.get(p).kind == Kind::Record
-                            && let Some(fld) = self.decls.nth_field(system, p, 0)?
-                            && self.decls.nth_field(system, p, 1)?.is_none()
-                            && self.rank(t, fld.ty).is_some()
-                        {
-                            union_ok = true;
-                        }
-                        if union_ok {
                             CONVERSION
                         } else {
-                            return Ok(false);
+                            let mut union_ok = false;
+                            if pe.kind == Kind::Union {
+                                let mut fi = 0u32;
+                                while let Some(fld) = self.decls.nth_field(system, p, fi)? {
+                                    if self.rank(t, fld.ty).is_some() {
+                                        union_ok = true;
+                                        break;
+                                    }
+                                    fi += 1;
+                                }
+                            } else if self.types.get(t).kind == Kind::Record
+                                && let Some(fld) = self.decls.nth_field(system, t, 0)?
+                                && self.decls.nth_field(system, t, 1)?.is_none()
+                                && self.rank(fld.ty, p).is_some()
+                            {
+                                union_ok = true;
+                            } else if pe.kind == Kind::Record
+                                && let Some(fld) = self.decls.nth_field(system, p, 0)?
+                                && self.decls.nth_field(system, p, 1)?.is_none()
+                                && self.rank(t, fld.ty).is_some()
+                            {
+                                union_ok = true;
+                            }
+                            if union_ok {
+                                CONVERSION
+                            } else {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
