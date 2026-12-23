@@ -150,6 +150,76 @@ make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
   /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image
 ```
 
+### 6. CheriBSD Demo
+
+Builds both a standalone RV64Y purecap CheriBSD CheriABI userspace binary (`cheriabi_hello`) and a bootable CheriBSD RV64Y S-mode kernel ELF linked against upstream `CTSRD-CHERI/cheribsd` (`sbi.c`, `libfdt`, `libkern`), then boots it in `cap-riscv --sbi`.
+
+```sh
+git clone --depth 1 --branch cheri-rv64y-0910 \
+  https://github.com/CTSRD-CHERI/cheribsd.git ~/git/cheribsd
+
+OUT=/tmp/cap-os-build/cheribsd
+BUILD=$OUT/kern-build
+SYS=~/git/cheribsd/sys
+mkdir -p "$BUILD/inc" "$BUILD/obj"
+
+# Build the standalone RV64Y purecap CheriABI userspace self-test
+~/cap-tools/cap-compat-clang --target=riscv64c-unknown-freebsd15.0 -O2 \
+  -ffreestanding -nostdinc -nostdlib -mcmodel=medium \
+  -cheri-bounds=subobject-safe -mcheri-cap-table-abi=pcrel \
+  -Werror=cheri-capability-misuse -Wl,-e,_start \
+  --ignore-temporal --ignore-spatial \
+  examples/cheribsd/cheriabi_hello.c -o "$OUT/cheriabi_hello"
+
+# Generate FreeBSD kernel interface headers out-of-tree
+ln -sfn "$SYS/riscv/include" "$BUILD/inc/machine"
+for h in opt_ddb.h opt_kstack_pages.h opt_platform.h opt_pmap.h opt_sched.h \
+         opt_watchdog.h opt_global.h opt_vm.h opt_capsicum.h opt_compat.h \
+         opt_cheri.h opt_ktrace.h opt_stack.h opt_printf.h opt_config.h \
+         opt_hwpmc_hooks.h opt_inet.h opt_inet6.h; do
+  : > "$BUILD/inc/$h"
+done
+printf 'struct thread_lite { int td_pinned; };\n' > "$BUILD/inc/offset.inc"
+(cd "$BUILD/inc" \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/kern/bus_if.m" -h \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/kern/device_if.m" -h \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/kern/linker_if.m" -h \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/dev/ofw/ofw_bus_if.m" -h \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/kern/pic_if.m" -h \
+  && awk -f "$SYS/tools/makeobjops.awk" "$SYS/libkern/iconv_converter_if.m" -h)
+
+# Assemble S-mode boot entry and compile kernel_main + upstream CheriBSD sources
+~/cap-tools/cap-as --gnu --target rv64imacy_zicsr_zifencei --abi lp64 \
+  --allow-draft y=0.9.10 -o "$BUILD/obj/kernel_boot.o" examples/cheribsd/kernel_boot.S
+
+CFLAGS="--target=riscv64c-unknown-freebsd15.0 -march=rv64imacy_zicsr_zifencei \
+  -mabi=l64pc128 -mcmodel=medium -O2 -ffreestanding -nostdinc \
+  -ffunction-sections -fdata-sections -U__riscv_zcheripurecap \
+  -D_KERNEL -DHAVE_KERNEL_OPTION_HEADERS \
+  -I$BUILD/inc -I$SYS -I$SYS/contrib/libfdt -I$SYS/contrib/ck/include \
+  --ignore-temporal --ignore-spatial"
+
+~/cap-tools/cap-compat-clang $CFLAGS -c examples/cheribsd/kernel_main.c \
+  -o "$BUILD/obj/kernel_main.o"
+for src in \
+  "$SYS/riscv/riscv/sbi.c" "$SYS/riscv/riscv/cache.c" "$SYS/riscv/riscv/clock.c" \
+  "$SYS/contrib/libfdt/fdt.c" "$SYS/contrib/libfdt/fdt_strerror.c" \
+  "$SYS/libkern/strcmp.c" "$SYS/libkern/strncmp.c" "$SYS/libkern/strlcpy.c" \
+  "$SYS/libkern/memset.c" "$SYS/libkern/memcmp.c" "$SYS/libkern/memchr.c" \
+  "$SYS/libkern/strchr.c" "$SYS/libkern/strnlen.c" "$SYS/libkern/bcopy.c" \
+  "$SYS/libkern/crc16.c"; do
+  ~/cap-tools/cap-compat-clang $CFLAGS -c "$src" \
+    -o "$BUILD/obj/$(basename "$src" .c).o"
+done
+
+~/cap-tools/cap-compat-ld -T examples/cheribsd/kernel.ld --gc-sections \
+  -o "$OUT/kernel.elf" "$BUILD/obj/"*.o
+
+# Boot the RV64Y purecap kernel in cap-riscv with built-in SBI v2.0
+~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB \
+  "$OUT/kernel.elf"
+```
+
 ## Binaries & Common Examples
 
 ### `cap`
