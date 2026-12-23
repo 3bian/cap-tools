@@ -14,6 +14,6 @@
 
 (firmware audit
   {:libraries [freestanding debug string]
-   :compartments [entry caesar producer consumer]
-   :threads [{:name entry, :compartment entry, :entry entry, :priority 1, :stack-size 1024,
-              :trusted-stack-frames 3}]})
+    :compartments [entry caesar producer consumer]
+    :threads [{:name entry, :compartment entry, :entry entry, :priority 1, :stack-size 1024,
+        :trusted-stack-frames 3}]})

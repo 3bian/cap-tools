@@ -6,11 +6,11 @@
 
 (compartment top
   {:shared-objects [{:name foo, :size 4}]
-   :sources ["{sdk}/../tests.extra/regress-double_ref_shared/top1.cc"
-             "{sdk}/../tests.extra/regress-double_ref_shared/top2.cc"]})
+    :sources ["{sdk}/../tests.extra/regress-double_ref_shared/top1.cc"
+      "{sdk}/../tests.extra/regress-double_ref_shared/top2.cc"]})
 
 (firmware top_compartment
   {:libraries [freestanding debug]
-   :compartments [top]
-   :threads [{:name top, :compartment top, :entry entry, :priority 1, :stack-size 512,
-              :trusted-stack-frames 1}]})
+    :compartments [top]
+    :threads [{:name top, :compartment top, :entry entry, :priority 1, :stack-size 512,
+        :trusted-stack-frames 1}]})

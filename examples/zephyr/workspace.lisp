@@ -3,5 +3,5 @@
 
 (workspace zephyr
   {:projects ["samples/hello-world/project.lisp"
-              "samples/synchronization/project.lisp"
-              "apps/cheri-selftest/project.lisp"]})
+      "samples/synchronization/project.lisp"
+      "apps/cheri-selftest/project.lisp"]})

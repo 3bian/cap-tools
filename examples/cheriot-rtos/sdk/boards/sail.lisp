@@ -3,16 +3,16 @@
 
 (board sail
   {:cpu "cheriot"
-   :defines ["SAIL" "RISCV_HTIF"]
-   :driver-include ["{sdk}/include/platform/sail" "{sdk}/include/platform/generic-riscv"]
-   :revoker :software
-   :revocable-start #x80000000
-   :clock 20000
-   :tick-rate 10
-   :simulation true
-   :interrupts [{:name FakeInterrupt, :number 4, :priority 2}]
-   :devices {:clint  {:address #x2000000, :size #x10000}
-             :shadow {:address #x83000000, :size #x4000}
-             :uart   {:address #x10000000, :size #x100}}
-   :memory {:ram {:origin #x80000000, :size #x100000}}
-   :run {:options ["--core" "plain"]}})
+    :defines ["SAIL" "RISCV_HTIF"]
+    :driver-include ["{sdk}/include/platform/sail" "{sdk}/include/platform/generic-riscv"]
+    :revoker :software
+    :revocable-start 0x80000000
+    :clock 20000
+    :tick-rate 10
+    :simulation true
+    :interrupts [{:name FakeInterrupt, :number 4, :priority 2}]
+    :devices {:clint  {:address 0x2000000, :size 0x10000}
+      :shadow {:address 0x83000000, :size 0x4000}
+      :uart   {:address 0x10000000, :size 0x100}}
+    :memory {:ram {:origin 0x80000000, :size 0x80000}}
+    :run {:options ["--core" "plain"]}})

@@ -10,6 +10,6 @@
 
 (firmware error_handling
   {:libraries [freestanding debug]
-   :compartments [hello uart]
-   :threads [{:name hello, :compartment hello, :entry entry, :priority 1, :stack-size 1024,
-              :trusted-stack-frames 2}]})
+    :compartments [hello uart]
+    :threads [{:name hello, :compartment hello, :entry entry, :priority 1, :stack-size 1024,
+        :trusted-stack-frames 2}]})

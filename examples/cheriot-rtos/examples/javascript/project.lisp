@@ -8,6 +8,6 @@
 
 (firmware javascript
   {:libraries [microvium debug]
-   :compartments [hello]
-   :threads [{:name hello, :compartment hello, :entry say_hello, :priority 1, :stack-size 2048,
-              :trusted-stack-frames 4}]})
+    :compartments [hello]
+    :threads [{:name hello, :compartment hello, :entry say_hello, :priority 1, :stack-size 2048,
+        :trusted-stack-frames 4}]})
