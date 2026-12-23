@@ -5,13 +5,13 @@
 (relation compilation [id u64, tool sym, version str, target str, command str]
   {:key [id]})
 (relation node [unit u64, id u64, parent u64, ordinal u32, kind sym
-               head sym, atom str, pre u64, post u64] {:key [unit id]})
+    head sym, atom str, pre u64, post u64] {:key [unit id]})
 (relation span [unit u64, node u64, file u64, start u64, end u64]
   {:key [unit node]})
 (relation trivia [unit u64, file u64, kind sym, start u64, end u64]
   {:key [unit file start]})
 (relation origin [unit u64, id u64, kind sym, parent u64, file u64
-                 start u64, end u64, name str] {:key [unit id]})
+    start u64, end u64, name str] {:key [unit id]})
 (relation node_origin [unit u64, node u64, origin u64, role sym]
   {:key [unit node origin]})
 

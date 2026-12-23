@@ -13,9 +13,16 @@
   (unreachable))
 
 (defn take {:private true} [size usize, align usize] usize
-  (let [align (the usize (if (if (eq align 0) true (ne (and align (sub.wrap align 1)) 0)) 1 align)),
-        base (the usize (cast usize (addr-of (index heap 0)))),
-        at (the usize (sub.wrap (and (add.wrap (add.wrap base used) (sub.wrap align 1)) (xor (sub.wrap align 1) (sub.wrap (the usize 0) 1))) base))]
+  (let
+    [align
+      (the usize (if (if (eq align 0) true (ne (and align (sub.wrap align 1)) 0)) 1 align)),
+      base (the usize (cast usize (addr-of (index heap 0)))),
+      at
+      (the usize
+        (sub.wrap
+          (and (add.wrap (add.wrap base used) (sub.wrap align 1))
+            (xor (sub.wrap align 1) (sub.wrap (the usize 0) 1)))
+          base))]
     (if (if (gt at HEAP) true (gt size (sub.wrap HEAP at))) (trap_9))
     (set! used (add.wrap at size))
     (add.wrap base at)))

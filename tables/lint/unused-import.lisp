@@ -7,8 +7,8 @@
 (view imp [unit atom n]
   (select [unit atom id]
     {:from node
-     :join iv
-     :where (and (eq kind symbol) (ne atom "*") (not (and (ge atom ":") (lt atom ";"))))}))
+      :join iv
+      :where (and (eq kind symbol) (ne atom "*") (not (and (ge atom ":") (lt atom ";"))))}))
 (view v [unit n name x]
   (select [unit n atom n] {:from imp})
   (select [unit n atom id] {:from node :join imp :where (and (eq kind symbol) (ne id n))}))

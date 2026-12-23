@@ -4,15 +4,19 @@
 (ns rust)
 
 (record File [index_ u32])
+
 (enum Access isize [Both 0, Read 1, Temporary 2, Write 3, Executable 4])
+
 (enum Socket isize [Tcp 0, Unix 1])
+
 (record System
   [start_ns u64,
-   opened u64,
-   given_active u64,
-   pad (array u64 25)])
+    opened u64,
+    given_active u64,
+    pad (array u64 25)])
 
 (record ArgPair [argc usize, argv (ptr (ptr u8))])
+
 (record ClockPair [sec u64, nsec u64])
 
 (extern __cap_open {:abi :c, :retains :none} [path (ptr u8), flags i32, mode i32] i64)
@@ -24,7 +28,8 @@
 (extern __cap_arguments {:abi :c, :retains :none} [] ArgPair)
 (extern __cap_exit {:abi :c, :retains :none} [status i32] never)
 (extern __cap_clock {:abi :c, :retains :none} [] ClockPair)
-(extern __cap_spawn {:abi :c, :retains :none} [path (ptr u8), argv (ptr (ptr u8)), envp (ptr (ptr u8))] i64)
+(extern __cap_spawn {:abi :c, :retains :none}
+  [path (ptr u8), argv (ptr (ptr u8)), envp (ptr (ptr u8))] i64)
 (extern __cap_is_terminal {:abi :c, :retains :none} [fd i32] i32)
 
 (def ^:const O_RDONLY i32 0)
@@ -66,7 +71,7 @@
 
 (defn sys_now_ns {:private true} [] u64
   (let [p (the ClockPair (__cap_clock))]
-    (add.wrap (mul.wrap (field p sec) 1000000000u64) (field p nsec))))
+    (add.wrap (mul.wrap (field p sec) #u64 1000000000) (field p nsec))))
 
 (defn sys_copy_cpath {:private true} [src (slice u8)] bool
   (let [n (the usize (count src))]
@@ -82,10 +87,10 @@
 
 (defn sys_format_tmp {:private true} [seq u64] unit
   (let [prefix (the (slice u8) (bytes "/tmp/cap-rv64-tmp-")),
-        plen (the usize (count prefix)),
-        ^:mut digits (the (array u8 24) (make (array u8 24))),
-        ^:mut dlen (the usize 0),
-        ^:mut v (the u64 seq)]
+      plen (the usize (count prefix)),
+      ^:mut digits (the (array u8 24) (make (array u8 24))),
+      ^:mut dlen (the usize 0),
+      ^:mut v (the u64 seq)]
     (if (eq v 0)
       (begin
         (set! (index digits 0) 48)
@@ -102,15 +107,16 @@
         (let [^:mut j (the usize 0)]
           (while (lt j dlen)
             (set! (index sys_path_buf (add.trap plen j))
-                  (index digits (sub.trap (sub.trap dlen 1) j)))
+              (index digits (sub.trap (sub.trap dlen 1) j)))
             (set! j (add.trap j 1))))
         (set! (index sys_path_buf (add.trap plen dlen)) 0))))
   unit)
 
 (defn sys_copy_cstr {:private true} [s (ptr u8), dst (lease write (slice u8))] usize
   (let [^:mut len (the usize 0),
-        cap (the usize (count (deref dst)))]
-    (unsafe {:safety "valid NUL-terminated argv string from kernel; caller lent writable buffer"}
+      cap (the usize (count (deref dst)))]
+    (unsafe
+      {:safety "valid NUL-terminated argv string from kernel; caller lent writable buffer"}
       (if (gt cap 0)
         (let [p (the (ptr u8) (addr-of (index (deref dst) 0)))]
           (while (ne (index s len) 0)
@@ -127,9 +133,9 @@
 (defn System.new [] System
   (make System
     {:start_ns (sys_now_ns),
-     :opened 0,
-     :given_active 0,
-     :pad (make (array u64 25))}))
+      :opened 0,
+      :given_active 0,
+      :pad (make (array u64 25))}))
 
 (defn System.take [self (lease write System)] System
   (let [old (the System (deref self))]
@@ -182,17 +188,18 @@
     (ecall)
     (jalr zero ra 0)))
 
-(defn System.run_with_stack [self (lease write System), nbytes usize, entry (fn [(lease write System)] i32)] i32
+(defn System.run_with_stack
+  [self (lease write System), nbytes usize, entry (fn [(lease write System)] i32)] i32
   (let [min_sz (the usize 8388608),
-        req (the usize (if (lt nbytes min_sz) min_sz nbytes)),
-        len (the usize (and (add.wrap req 4095) (not (the usize 4095)))),
-        mapped (the i64 (sys_mmap len))]
+      req (the usize (if (lt nbytes min_sz) min_sz nbytes)),
+      len (the usize (and (add.wrap req 4095) (not (the usize 4095)))),
+      mapped (the i64 (sys_mmap len))]
     (if (le mapped 0)
       (return (entry self)))
     (let [base (the usize (cast usize mapped)),
-          top (the usize (add.wrap base len)),
-          status (the i32 (sys_call_on_stack top self entry)),
-          _ (the i64 (sys_munmap base len))]
+        top (the usize (add.wrap base len)),
+        status (the i32 (sys_call_on_stack top self entry)),
+        _ (the i64 (sys_munmap base len))]
       status)))
 
 (defn System.run_tool [self (lease write System), entry (fn [(lease write System)] i32)] i32
@@ -204,17 +211,18 @@
       (make (result unit i32) [:err (sys_errno r)])
       (make (result unit i32) [:ok unit]))))
 
-(defn System.arguments [self (lease read System), idx usize, buffer (lease write (slice u8))] (option usize)
+(defn System.arguments [self (lease read System), idx usize, buffer (lease write (slice u8))]
+  (option usize)
   (if (ne (field (deref self) given_active) 0)
     (unsafe {:safety "single-threaded Linux-user given arguments table"}
       (if (ge idx sys_given_count)
         (return (make (option usize))))
       (let [start (the usize (index sys_given_starts idx)),
-            end (the usize (index sys_given_starts (add.trap idx 1))),
-            len (the usize (sub.trap end start)),
-            cap (the usize (count (deref buffer))),
-            n (the usize (if (lt len cap) len cap)),
-            ^:mut i (the usize 0)]
+          end (the usize (index sys_given_starts (add.trap idx 1))),
+          len (the usize (sub.trap end start)),
+          cap (the usize (count (deref buffer))),
+          n (the usize (if (lt len cap) len cap)),
+          ^:mut i (the usize 0)]
         (if (gt n 0)
           (let [p (the (ptr u8) (addr-of (index (deref buffer) 0)))]
             (while (lt i n)
@@ -225,20 +233,21 @@
     (if (ge idx (field p argc))
       (return (make (option usize))))
     (let [s (the (ptr u8) (unsafe {:safety "idx < argc from kernel"}
-                            (index (field p argv) idx)))]
+            (index (field p argv) idx)))]
       (make (option usize) (sys_copy_cstr s buffer)))))
 
-(defn System.set_arguments [self (lease write System), list (lease read (slice (slice u8)))] unit
+(defn System.set_arguments [self (lease write System), list (lease read (slice (slice u8)))]
+  unit
   (let [total (the usize (count (deref list))),
-        n (the usize (if (lt total SYS_ARGS_MAX) total SYS_ARGS_MAX)),
-        ^:mut pos (the usize 0),
-        ^:mut i (the usize 0)]
+      n (the usize (if (lt total SYS_ARGS_MAX) total SYS_ARGS_MAX)),
+      ^:mut pos (the usize 0),
+      ^:mut i (the usize 0)]
     (unsafe {:safety "single-threaded Linux-user given arguments table"}
       (set! (index sys_given_starts 0) 0)
       (while (lt i n)
         (let [arg (the (slice u8) (index (deref list) i)),
-              alen (the usize (count arg)),
-              ^:mut j (the usize 0)]
+            alen (the usize (count arg)),
+            ^:mut j (the usize 0)]
           (while (if (lt j alen) (lt pos SYS_ARGS_BYTES) false)
             (set! (index sys_given_buf pos) (index arg j))
             (set! pos (add.trap pos 1))
@@ -271,10 +280,10 @@
   (let [^:mut fd (the usize 3)]
     (while (lt fd SYS_MAX_FDS)
       (let [close_it (the bool
-                       (unsafe {:safety "single-threaded Linux-user fd table"}
-                         (if (index sys_fd_open fd)
-                           (ge (index sys_fd_since fd) mark)
-                           false)))]
+            (unsafe {:safety "single-threaded Linux-user fd table"}
+              (if (index sys_fd_open fd)
+                (ge (index sys_fd_since fd) mark)
+                false)))]
         (if close_it
           (System.close self (make File {:index_ (cast u32 fd)}))))
       (set! fd (add.trap fd 1))))
@@ -289,28 +298,29 @@
 (defn System.mark [self (lease read System)] u64
   (field (deref self) opened))
 
-(defn System.open [self (lease write System), path (lease read (slice u8)), access Access] (result File i32)
+(defn System.open [self (lease write System), path (lease read (slice u8)), access Access]
+  (result File i32)
   (if (eq access Access.Temporary)
     (let [^:mut attempt (the u32 0)]
       (while (lt attempt 100)
         (let [seq (the u64
-                    (unsafe {:safety "single-threaded Linux-user temp sequence"}
-                      (set! sys_tmp_seq (add.wrap sys_tmp_seq 1))
-                      sys_tmp_seq))]
+              (unsafe {:safety "single-threaded Linux-user temp sequence"}
+                (set! sys_tmp_seq (add.wrap sys_tmp_seq 1))
+                sys_tmp_seq))]
           (sys_format_tmp seq)
           (let [fd (the i64
-                     (unsafe {:safety "sys_path_buf holds NUL-terminated temp path"}
-                       (__cap_open (addr-of (index sys_path_buf 0))
-                                   (or (or O_RDWR O_CREAT) O_EXCL)
-                                   MODE_TMP)))]
+                (unsafe {:safety "sys_path_buf holds NUL-terminated temp path"}
+                  (__cap_open (addr-of (index sys_path_buf 0))
+                    (or (or O_RDWR O_CREAT) O_EXCL)
+                    MODE_TMP)))]
             (if (ge fd 0)
               (begin
                 (let [_ (the i64
-                          (unsafe {:safety "unlink open temp file immediately"}
-                            (__cap_remove (addr-of (index sys_path_buf 0)))))]
+                      (unsafe {:safety "unlink open temp file immediately"}
+                        (__cap_remove (addr-of (index sys_path_buf 0)))))]
                   unit)
                 (let [u (the usize (cast usize fd)),
-                      m (the u64 (field (deref self) opened))]
+                    m (the u64 (field (deref self) opened))]
                   (if (lt u SYS_MAX_FDS)
                     (unsafe {:safety "single-threaded Linux-user fd table"}
                       (set! (index sys_fd_open u) true)
@@ -324,20 +334,20 @@
   (if (not (sys_copy_cpath (deref path)))
     (return (make (result File i32) [:err SYS_ENAMETOOLONG])))
   (let [flags (the i32
-                (if (eq access Access.Read) O_RDONLY
-                  (if (eq access Access.Write) (or (or O_WRONLY O_CREAT) O_TRUNC)
-                    (if (eq access Access.Executable) (or (or O_WRONLY O_CREAT) O_TRUNC)
-                      (or O_RDWR O_CREAT))))),
-        mode (the i32
-               (if (eq access Access.Read) 0
-                 (if (eq access Access.Executable) MODE_EXEC MODE_FILE))),
-        fd (the i64
-             (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
-               (__cap_open (addr-of (index sys_path_buf 0)) flags mode)))]
+        (if (eq access Access.Read) O_RDONLY
+          (if (eq access Access.Write) (or (or O_WRONLY O_CREAT) O_TRUNC)
+            (if (eq access Access.Executable) (or (or O_WRONLY O_CREAT) O_TRUNC)
+              (or O_RDWR O_CREAT))))),
+      mode (the i32
+        (if (eq access Access.Read) 0
+          (if (eq access Access.Executable) MODE_EXEC MODE_FILE))),
+      fd (the i64
+        (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
+          (__cap_open (addr-of (index sys_path_buf 0)) flags mode)))]
     (if (lt fd 0)
       (return (make (result File i32) [:err (sys_errno fd)])))
     (let [u (the usize (cast usize fd)),
-          m (the u64 (field (deref self) opened))]
+        m (the u64 (field (deref self) opened))]
       (if (lt u SYS_MAX_FDS)
         (unsafe {:safety "single-threaded Linux-user fd table"}
           (set! (index sys_fd_open u) true)
@@ -347,7 +357,7 @@
 
 (defn System.open_files [self (lease read System)] usize
   (let [^:mut n (the usize 0),
-        ^:mut fd (the usize 3)]
+      ^:mut fd (the usize 3)]
     (unsafe {:safety "single-threaded Linux-user fd table"}
       (while (lt fd SYS_MAX_FDS)
         (if (index sys_fd_open fd)
@@ -363,32 +373,34 @@
     (if (eq (field p argc) 0)
       (return (make (option usize))))
     (let [s (the (ptr u8) (unsafe {:safety "argc > 0 from kernel"}
-                            (index (field p argv) 0)))]
+            (index (field p argv) 0)))]
       (make (option usize) (sys_copy_cstr s buffer)))))
 
-(defn System.read [self (lease write System), file File, buffer (lease write (slice u8))] (result usize i32)
+(defn System.read [self (lease write System), file File, buffer (lease write (slice u8))]
+  (result usize i32)
   (let [len (the usize (count (deref buffer)))]
     (if (eq len 0)
       (return (make (result usize i32) [:ok 0])))
     (let [fd (the i32 (cast i32 (field file index_)))]
       (while true
         (let [r (the i64
-                  (unsafe {:safety "non-empty slice buffer"}
-                    (__cap_read fd (addr-of (index (deref buffer) 0)) len)))]
+              (unsafe {:safety "non-empty slice buffer"}
+                (__cap_read fd (addr-of (index (deref buffer) 0)) len)))]
           (if (ne r SYS_EINTR)
             (if (lt r 0)
               (return (make (result usize i32) [:err (sys_errno r)]))
               (return (make (result usize i32) [:ok (cast usize r)])))))))
     (make (result usize i32) [:err -1])))
 
-(defn System.write [self (lease write System), file File, data (lease read (slice u8))] (result unit i32)
+(defn System.write [self (lease write System), file File, data (lease read (slice u8))]
+  (result unit i32)
   (let [total (the usize (count (deref data))),
-        fd (the i32 (cast i32 (field file index_))),
-        ^:mut done (the usize 0)]
+      fd (the i32 (cast i32 (field file index_))),
+      ^:mut done (the usize 0)]
     (while (lt done total)
       (let [r (the i64
-                (unsafe {:safety "done < total so slice element exists"}
-                  (__cap_write fd (addr-of (index (deref data) done)) (sub.trap total done))))]
+            (unsafe {:safety "done < total so slice element exists"}
+              (__cap_write fd (addr-of (index (deref data) done)) (sub.trap total done))))]
         (if (eq r SYS_EINTR)
           unit
           (if (lt r 0)
@@ -408,8 +420,8 @@
   (if (not (sys_copy_cpath (deref path)))
     (return (make (result unit i32) [:err SYS_ENAMETOOLONG])))
   (let [r (the i64
-            (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
-              (__cap_remove (addr-of (index sys_path_buf 0)))))]
+        (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
+          (__cap_remove (addr-of (index sys_path_buf 0)))))]
     (if (lt r 0)
       (make (result unit i32) [:err (sys_errno r)])
       (make (result unit i32) [:ok unit]))))
@@ -418,19 +430,22 @@
   (if (not (sys_copy_cpath (deref path)))
     (return (make (result u64 i32) [:err SYS_ENAMETOOLONG])))
   (let [fd (the i64
-             (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
-               (__cap_open (addr-of (index sys_path_buf 0)) O_RDONLY 0)))]
+        (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
+          (__cap_open (addr-of (index sys_path_buf 0)) O_RDONLY 0)))]
     (if (lt fd 0)
       (return (make (result u64 i32) [:err (sys_errno fd)])))
     (let [sz (the i64 (__cap_seek (cast i32 fd) 0 SEEK_END)),
-          _ (the i64 (__cap_close (cast i32 fd)))]
+        _ (the i64 (__cap_close (cast i32 fd)))]
       (if (lt sz 0)
         (make (result u64 i32) [:err (sys_errno sz)])
         (make (result u64 i32) [:ok (cast u64 sz)])))))
 
-(defn System.spawn [self (lease write System), program (lease read (slice u8)), arguments (lease read (slice (slice u8)))] (result i32 i32)
+(defn System.spawn
+  [self (lease write System), program (lease read (slice u8)),
+    arguments (lease read (slice (slice u8)))]
+  (result i32 i32)
   (let [plen (the usize (count (deref program))),
-        argc (the usize (count (deref arguments)))]
+      argc (the usize (count (deref arguments)))]
     (if (if (ge plen SYS_ARGS_BYTES) true (gt argc SYS_ARGS_MAX))
       (return (make (result i32 i32) [:err SYS_ENAMETOOLONG])))
     (let [^:mut pos (the usize 0)]
@@ -446,11 +461,11 @@
         (let [^:mut i (the usize 0)]
           (while (lt i argc)
             (let [arg (the (slice u8) (index (deref arguments) i)),
-                  alen (the usize (count arg))]
+                alen (the usize (count arg))]
               (if (ge (add.trap pos alen) SYS_ARGS_BYTES)
                 (return (make (result i32 i32) [:err SYS_ENAMETOOLONG])))
               (set! (index sys_spawn_argv (add.trap i 1))
-                    (cast usize (addr-of (index sys_spawn_buf pos))))
+                (cast usize (addr-of (index sys_spawn_buf pos))))
               (let [^:mut k (the usize 0)]
                 (while (lt k alen)
                   (set! (index sys_spawn_buf pos) (index arg k))
@@ -462,10 +477,10 @@
         (set! (index sys_spawn_argv (add.trap argc 1)) 0)
         (set! (index sys_spawn_envp 0) 0)
         (let [r (the i64
-                  (__cap_spawn
-                    (addr-of (index sys_spawn_buf 0))
-                    (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_argv 0))))
-                    (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_envp 0))))))]
+              (__cap_spawn
+                (addr-of (index sys_spawn_buf 0))
+                (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_argv 0))))
+                (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_envp 0))))))]
           (if (lt r 0)
             (make (result i32 i32) [:err (sys_errno r)])
             (make (result i32 i32) [:ok (cast i32 r)])))))))
@@ -544,7 +559,8 @@
     (ecall)
     (jalr zero ra 0)))
 
-(defn sys_setsockopt {:private true :naked true} [fd i32, level i32, opt i32, val (ptr u8), len u32] i64
+(defn sys_setsockopt {:private true :naked true}
+  [fd i32, level i32, opt i32, val (ptr u8), len u32] i64
   (asm []
     (addi a7 zero 208)
     (ecall)
@@ -611,7 +627,7 @@
 
 (defn sys_track_fd {:private true} [self (lease write System), fd i64] File
   (let [u (the usize (cast usize fd)),
-        m (the u64 (field (deref self) opened))]
+      m (the u64 (field (deref self) opened))]
     (if (lt u SYS_MAX_FDS)
       (unsafe {:safety "single-threaded Linux-user fd table"}
         (set! (index sys_fd_open u) true)
@@ -621,28 +637,28 @@
 
 (defn sys_fill_sockaddr_in {:private true} [addr (slice u8)] u32
   (let [n (the usize (count addr)),
-        ^:mut colon (the usize n),
-        ^:mut i (the usize 0)]
+      ^:mut colon (the usize n),
+      ^:mut i (the usize 0)]
     (while (lt i n)
       (if (eq (index addr i) 58)
         (set! colon i))
       (set! i (add.trap i 1)))
     (if (ge (add.trap colon 1) n)
-      (return 0u32))
-    (let [^:mut port (the u32 0u32),
-          ^:mut p (the usize (add.trap colon 1))]
+      (return #u32 0))
+    (let [^:mut port (the u32 #u32 0),
+        ^:mut p (the usize (add.trap colon 1))]
       (while (lt p n)
         (let [c (the u8 (index addr p))]
           (if (or (lt c 48) (gt c 57))
-            (return 0u32))
-          (set! port (add.trap (mul.trap port 10u32) (cast u32 (sub.trap c 48))))
-          (if (gt port 65535u32)
-            (return 0u32)))
+            (return #u32 0))
+          (set! port (add.trap (mul.trap port #u32 10) (cast u32 (sub.trap c 48))))
+          (if (gt port #u32 65535)
+            (return #u32 0)))
         (set! p (add.trap p 1)))
       (let [^:mut ip0 (the u8 127),
-            ^:mut ip1 (the u8 0),
-            ^:mut ip2 (the u8 0),
-            ^:mut ip3 (the u8 1)]
+          ^:mut ip1 (the u8 0),
+          ^:mut ip2 (the u8 0),
+          ^:mut ip3 (the u8 1)]
         (if (eq colon 0)
           (begin
             (set! ip0 0)
@@ -650,38 +666,38 @@
             (set! ip2 0)
             (set! ip3 0))
           (let [is_lh (the bool
-                        (if (eq colon 9)
-                          (if (eq (index addr 0) 108)
-                            (if (eq (index addr 1) 111)
-                              (eq (index addr 8) 116)
-                              false)
-                            false)
-                          false))]
+                (if (eq colon 9)
+                  (if (eq (index addr 0) 108)
+                    (if (eq (index addr 1) 111)
+                      (eq (index addr 8) 116)
+                      false)
+                    false)
+                  false))]
             (if (not is_lh)
               (let [^:mut oct (the usize 0),
-                    ^:mut cur (the u32 0u32),
-                    ^:mut any (the bool false),
-                    ^:mut k (the usize 0)]
+                  ^:mut cur (the u32 #u32 0),
+                  ^:mut any (the bool false),
+                  ^:mut k (the usize 0)]
                 (while (lt k colon)
                   (let [c (the u8 (index addr k))]
                     (if (eq c 46)
                       (begin
-                        (if (or (not any) (or (gt cur 255u32) (ge oct 3)))
-                          (return 0u32))
+                        (if (or (not any) (or (gt cur #u32 255) (ge oct 3)))
+                          (return #u32 0))
                         (if (eq oct 0) (set! ip0 (cast u8 cur))
                           (if (eq oct 1) (set! ip1 (cast u8 cur))
                             (set! ip2 (cast u8 cur))))
                         (set! oct (add.trap oct 1))
-                        (set! cur 0u32)
+                        (set! cur #u32 0)
                         (set! any false))
                       (begin
                         (if (or (lt c 48) (gt c 57))
-                          (return 0u32))
-                        (set! cur (add.trap (mul.trap cur 10u32) (cast u32 (sub.trap c 48))))
+                          (return #u32 0))
+                        (set! cur (add.trap (mul.trap cur #u32 10) (cast u32 (sub.trap c 48))))
                         (set! any true))))
                   (set! k (add.trap k 1)))
-                (if (or (not any) (or (gt cur 255u32) (ne oct 3)))
-                  (return 0u32))
+                (if (or (not any) (or (gt cur #u32 255) (ne oct 3)))
+                  (return #u32 0))
                 (set! ip3 (cast u8 cur))))))
         (unsafe {:safety "single-threaded Linux-user sockaddr_in buffer"}
           (let [^:mut z (the usize 0)]
@@ -690,18 +706,18 @@
               (set! z (add.trap z 1))))
           (set! (index sys_sock_addr 0) 2)
           (set! (index sys_sock_addr 1) 0)
-          (set! (index sys_sock_addr 2) (cast u8 (shr.mask port 8u32)))
-          (set! (index sys_sock_addr 3) (cast u8 (and port 255u32)))
+          (set! (index sys_sock_addr 2) (cast u8 (shr.mask port #u32 8)))
+          (set! (index sys_sock_addr 3) (cast u8 (and port #u32 255)))
           (set! (index sys_sock_addr 4) ip0)
           (set! (index sys_sock_addr 5) ip1)
           (set! (index sys_sock_addr 6) ip2)
           (set! (index sys_sock_addr 7) ip3))
-        16u32))))
+        #u32 16))))
 
 (defn sys_fill_sockaddr_un {:private true} [addr (slice u8)] u32
   (let [n (the usize (count addr))]
     (if (or (eq n 0) (ge n 108))
-      (return 0u32))
+      (return #u32 0))
     (unsafe {:safety "single-threaded Linux-user sockaddr_un buffer"}
       (let [^:mut z (the usize 0)]
         (while (lt z 110)
@@ -717,58 +733,59 @@
 
 (defn System.accept [self (lease write System), file File] (result File i32)
   (let [fd (the i32 (cast i32 (field file index_))),
-        r (the i64 (sys_accept fd (cast.ptr (ptr u8) 0) (cast.ptr (ptr u32) 0)))]
+      r (the i64 (sys_accept fd (cast.ptr (ptr u8) 0) (cast.ptr (ptr u32) 0)))]
     (if (lt r 0)
       (make (result File i32) [:err (sys_errno r)])
       (make (result File i32) [:ok (sys_track_fd self r)]))))
 
-(defn System.connect [self (lease write System), address (lease read (slice u8)), socket Socket] (result File i32)
+(defn System.connect [self (lease write System), address (lease read (slice u8)), socket Socket]
+  (result File i32)
   (let [is_unix (the bool (eq socket Socket.Unix)),
-        domain (the i32 (if is_unix 1 2)),
-        alen (the u32 (if is_unix
-                        (sys_fill_sockaddr_un (deref address))
-                        (sys_fill_sockaddr_in (deref address))))]
-    (if (eq alen 0u32)
+      domain (the i32 (if is_unix 1 2)),
+      alen (the u32 (if is_unix
+          (sys_fill_sockaddr_un (deref address))
+          (sys_fill_sockaddr_in (deref address))))]
+    (if (eq alen #u32 0)
       (return (make (result File i32) [:err 22])))
     (let [fd (the i64 (sys_socket domain 1 0))]
       (if (lt fd 0)
         (return (make (result File i32) [:err (sys_errno fd)])))
       (let [r (the i64
-                (unsafe {:safety "sys_sock_addr holds sockaddr"}
-                  (sys_connect (cast i32 fd) (addr-of (index sys_sock_addr 0)) alen)))]
+            (unsafe {:safety "sys_sock_addr holds sockaddr"}
+              (sys_connect (cast i32 fd) (addr-of (index sys_sock_addr 0)) alen)))]
         (if (lt r 0)
           (begin
             (let [_ (the i64 (__cap_close (cast i32 fd)))] unit)
             (return (make (result File i32) [:err (sys_errno r)]))))
         (make (result File i32) [:ok (sys_track_fd self fd)])))))
 
-(defn System.listen [self (lease write System), address (lease read (slice u8)), socket Socket] (result File i32)
+(defn System.listen [self (lease write System), address (lease read (slice u8)), socket Socket]
+  (result File i32)
   (let [is_unix (the bool (eq socket Socket.Unix)),
-        domain (the i32 (if is_unix 1 2)),
-        alen (the u32 (if is_unix
-                        (sys_fill_sockaddr_un (deref address))
-                        (sys_fill_sockaddr_in (deref address))))]
-    (if (eq alen 0u32)
+      domain (the i32 (if is_unix 1 2)),
+      alen (the u32 (if is_unix
+          (sys_fill_sockaddr_un (deref address))
+          (sys_fill_sockaddr_in (deref address))))]
+    (if (eq alen #u32 0)
       (return (make (result File i32) [:err 22])))
     (if is_unix
-      (begin
-        (if (sys_copy_cpath (deref address))
-          (let [_ (the i64
-                    (unsafe {:safety "remove stale unix socket path if present"}
-                      (__cap_remove (addr-of (index sys_path_buf 0)))))]
-            unit))))
+      (if (sys_copy_cpath (deref address))
+        (let [_ (the i64
+              (unsafe {:safety "remove stale unix socket path if present"}
+                (__cap_remove (addr-of (index sys_path_buf 0)))))]
+          unit)))
     (let [fd (the i64 (sys_socket domain 1 0))]
       (if (lt fd 0)
         (return (make (result File i32) [:err (sys_errno fd)])))
       (if (not is_unix)
-        (let [^:mut one (the (array u8 4) (make (array u8 4) 1 0 0 0))]
-          (let [_ (the i64
-                    (unsafe {:safety "SOL_SOCKET=1 SO_REUSEADDR=2"}
-                      (sys_setsockopt (cast i32 fd) 1 2 (addr-of (index one 0)) 4u32)))]
-            unit)))
+        (let [^:mut one (the (array u8 4) (make (array u8 4) 1 0 0 0)),
+            _ (the i64
+              (unsafe {:safety "SOL_SOCKET=1 SO_REUSEADDR=2"}
+                (sys_setsockopt (cast i32 fd) 1 2 (addr-of (index one 0)) #u32 4)))]
+          unit))
       (let [rb (the i64
-                 (unsafe {:safety "sys_sock_addr holds sockaddr"}
-                   (sys_bind (cast i32 fd) (addr-of (index sys_sock_addr 0)) alen)))]
+            (unsafe {:safety "sys_sock_addr holds sockaddr"}
+              (sys_bind (cast i32 fd) (addr-of (index sys_sock_addr 0)) alen)))]
         (if (lt rb 0)
           (begin
             (let [_ (the i64 (__cap_close (cast i32 fd)))] unit)
@@ -781,55 +798,61 @@
           (make (result File i32) [:ok (sys_track_fd self fd)]))))))
 
 (defn System.local_port [self (lease read System), file File] (result u16 i32)
-  (let [^:mut alen (the u32 16u32),
-        r (the i64
-            (unsafe {:safety "getsockname into sys_sock_addr"}
-              (sys_getsockname (cast i32 (field file index_))
-                               (addr-of (index sys_sock_addr 0))
-                               (addr-of alen))))]
+  (let [^:mut alen (the u32 #u32 16),
+      r (the i64
+        (unsafe {:safety "getsockname into sys_sock_addr"}
+          (sys_getsockname (cast i32 (field file index_))
+            (addr-of (index sys_sock_addr 0))
+            (addr-of alen))))]
     (if (lt r 0)
       (return (make (result u16 i32) [:err (sys_errno r)])))
     (unsafe {:safety "sin_port at bytes 2..4 big-endian"}
       (let [hi (the u16 (cast u16 (index sys_sock_addr 2))),
-            lo (the u16 (cast u16 (index sys_sock_addr 3)))]
-        (make (result u16 i32) [:ok (or (shl.mask hi 8u32) lo)])))))
+          lo (the u16 (cast u16 (index sys_sock_addr 3)))]
+        (make (result u16 i32) [:ok (or (shl.mask hi #u32 8) lo)])))))
 
-(defn System.poll [self (lease write System), files (lease read (slice File)), ready (lease write (slice bool)), timeout u64] (result usize i32)
+(defn System.poll
+  [self (lease write System), files (lease read (slice File)), ready (lease write (slice bool)),
+    timeout u64]
+  (result usize i32)
   (let [fc (the usize (count (deref files))),
-        rc (the usize (count (deref ready))),
-        n (the usize (if (lt fc rc) fc rc)),
-        cnt (the usize (if (lt n 256) n 256))]
+      rc (the usize (count (deref ready))),
+      n (the usize (if (lt fc rc) fc rc)),
+      cnt (the usize (if (lt n 256) n 256))]
     (if (gt cnt 0)
       (unsafe {:safety "cnt <= count(ready), single-threaded pollfd buffer"}
         (let [rp (the (ptr bool) (addr-of (index (deref ready) 0))),
-              ^:mut i (the usize 0)]
+            ^:mut i (the usize 0)]
           (while (lt i cnt)
             (set! (index rp i) false)
             (let [fd (the u32 (field (index (deref files) i) index_)),
-                  off (the usize (mul.trap i 8))]
-              (set! (index sys_poll_fds off) (cast u8 (and fd 255u32)))
-              (set! (index sys_poll_fds (add.trap off 1)) (cast u8 (and (shr.mask fd 8u32) 255u32)))
-              (set! (index sys_poll_fds (add.trap off 2)) (cast u8 (and (shr.mask fd 16u32) 255u32)))
-              (set! (index sys_poll_fds (add.trap off 3)) (cast u8 (and (shr.mask fd 24u32) 255u32)))
+                off (the usize (mul.trap i 8))]
+              (set! (index sys_poll_fds off) (cast u8 (and fd #u32 255)))
+              (set! (index sys_poll_fds (add.trap off 1))
+                (cast u8 (and (shr.mask fd #u32 8) #u32 255)))
+              (set! (index sys_poll_fds (add.trap off 2))
+                (cast u8 (and (shr.mask fd #u32 16) #u32 255)))
+              (set! (index sys_poll_fds (add.trap off 3))
+                (cast u8 (and (shr.mask fd #u32 24) #u32 255)))
               (set! (index sys_poll_fds (add.trap off 4)) 1)
               (set! (index sys_poll_fds (add.trap off 5)) 0)
               (set! (index sys_poll_fds (add.trap off 6)) 0)
               (set! (index sys_poll_fds (add.trap off 7)) 0))
             (set! i (add.trap i 1))))))
-    (let [^:mut ts (the (array u64 2) (make (array u64 2) 0u64 0u64)),
-          has_tmo (the bool (ne timeout 18446744073709551615u64))]
+    (let [^:mut ts (the (array u64 2) (make (array u64 2) #u64 0 #u64 0)),
+        has_tmo (the bool (ne timeout #u64 18446744073709551615N))]
       (if has_tmo
         (begin
-          (set! (index ts 0) (div.trap timeout 1000000000u64))
-          (set! (index ts 1) (rem.trap timeout 1000000000u64))))
+          (set! (index ts 0) (div.trap timeout #u64 1000000000))
+          (set! (index ts 1) (rem.trap timeout #u64 1000000000))))
       (let [tptr (the (ptr u8)
-                   (if has_tmo
-                     (unsafe {:safety "timespec on stack"}
-                       (cast.ptr (ptr u8) (cast usize (addr-of (index ts 0)))))
-                     (cast.ptr (ptr u8) 0))),
-            r (the i64
-                (unsafe {:safety "ppoll on sys_poll_fds"}
-                  (sys_ppoll (addr-of (index sys_poll_fds 0)) cnt tptr)))]
+            (if has_tmo
+              (unsafe {:safety "timespec on stack"}
+                (cast.ptr (ptr u8) (cast usize (addr-of (index ts 0)))))
+              (cast.ptr (ptr u8) 0))),
+          r (the i64
+            (unsafe {:safety "ppoll on sys_poll_fds"}
+              (sys_ppoll (addr-of (index sys_poll_fds 0)) cnt tptr)))]
         (if (lt r 0)
           (if (eq r SYS_EINTR)
             (return (make (result usize i32) [:ok 0]))
@@ -838,10 +861,10 @@
           (if (gt cnt 0)
             (unsafe {:safety "cnt <= count(ready), read pollfd.revents"}
               (let [rp (the (ptr bool) (addr-of (index (deref ready) 0))),
-                    ^:mut j (the usize 0)]
+                  ^:mut j (the usize 0)]
                 (while (lt j cnt)
                   (let [off (the usize (mul.trap j 8)),
-                        rev (the u8 (index sys_poll_fds (add.trap off 6)))]
+                      rev (the u8 (index sys_poll_fds (add.trap off 6)))]
                     (if (ne rev 0)
                       (begin
                         (set! (index rp j) true)
@@ -850,31 +873,34 @@
           (make (result usize i32) [:ok ready_n]))))))
 
 (defn System.sleep [self (lease read System), nanoseconds u64] unit
-  (if (eq nanoseconds 0u64)
+  (if (eq nanoseconds #u64 0)
     (return unit))
-  (let [^:mut ts (the (array u64 2) (make (array u64 2) 0u64 0u64))]
-    (set! (index ts 0) (div.trap nanoseconds 1000000000u64))
-    (set! (index ts 1) (rem.trap nanoseconds 1000000000u64))
+  (let [^:mut ts (the (array u64 2) (make (array u64 2) #u64 0 #u64 0))]
+    (set! (index ts 0) (div.trap nanoseconds #u64 1000000000))
+    (set! (index ts 1) (rem.trap nanoseconds #u64 1000000000))
     (let [_ (the i64
-              (unsafe {:safety "nanosleep timespec on stack"}
-                (sys_nanosleep (cast.ptr (ptr u8) (cast usize (addr-of (index ts 0)))))))]
+          (unsafe {:safety "nanosleep timespec on stack"}
+            (sys_nanosleep (cast.ptr (ptr u8) (cast usize (addr-of (index ts 0)))))))]
       unit))
   unit)
 
-(defn System.spawn_piped [self (lease write System), program (lease read (slice u8)), arguments (lease read (slice (slice u8))), environment (lease read (slice (slice u8)))] (result File i32)
+(defn System.spawn_piped
+  [self (lease write System), program (lease read (slice u8)),
+    arguments (lease read (slice (slice u8))), environment (lease read (slice (slice u8)))]
+  (result File i32)
   (let [plen (the usize (count (deref program))),
-        argc (the usize (count (deref arguments))),
-        envc (the usize (count (deref environment)))]
+      argc (the usize (count (deref arguments))),
+      envc (the usize (count (deref environment)))]
     (if (or (ge plen SYS_ARGS_BYTES) (or (gt argc SYS_ARGS_MAX) (gt envc 256)))
       (return (make (result File i32) [:err SYS_ENAMETOOLONG])))
     (let [^:mut fds (the (array i32 2) (make (array i32 2) 0 0)),
-          pr (the i64 (unsafe {:safety "pipe2 into 2-element i32 array"}
-                        (sys_pipe2 (addr-of (index fds 0)) 0)))]
+        pr (the i64 (unsafe {:safety "pipe2 into 2-element i32 array"}
+            (sys_pipe2 (addr-of (index fds 0)) 0)))]
       (if (lt pr 0)
         (return (make (result File i32) [:err (sys_errno pr)])))
       (let [rd_fd (the i32 (index fds 0)),
-            wr_fd (the i32 (index fds 1)),
-            ^:mut pos (the usize 0)]
+          wr_fd (the i32 (index fds 1)),
+          ^:mut pos (the usize 0)]
         (unsafe {:safety "single-threaded Linux-user spawn_piped scratch buffers"}
           (set! (index sys_spawn_argv 0) (cast usize (addr-of (index sys_spawn_buf 0))))
           (let [^:mut j (the usize 0)]
@@ -887,14 +913,14 @@
           (let [^:mut i (the usize 0)]
             (while (lt i argc)
               (let [arg (the (slice u8) (index (deref arguments) i)),
-                    alen (the usize (count arg))]
+                  alen (the usize (count arg))]
                 (if (ge (add.trap pos alen) SYS_ARGS_BYTES)
                   (begin
                     (let [_ (the i64 (__cap_close rd_fd))] unit)
                     (let [_ (the i64 (__cap_close wr_fd))] unit)
                     (return (make (result File i32) [:err SYS_ENAMETOOLONG]))))
                 (set! (index sys_spawn_argv (add.trap i 1))
-                      (cast usize (addr-of (index sys_spawn_buf pos))))
+                  (cast usize (addr-of (index sys_spawn_buf pos))))
                 (let [^:mut k (the usize 0)]
                   (while (lt k alen)
                     (set! (index sys_spawn_buf pos) (index arg k))
@@ -907,14 +933,14 @@
           (let [^:mut e (the usize 0)]
             (while (lt e envc)
               (let [ev (the (slice u8) (index (deref environment) e)),
-                    elen (the usize (count ev))]
+                  elen (the usize (count ev))]
                 (if (ge (add.trap pos elen) SYS_ARGS_BYTES)
                   (begin
                     (let [_ (the i64 (__cap_close rd_fd))] unit)
                     (let [_ (the i64 (__cap_close wr_fd))] unit)
                     (return (make (result File i32) [:err SYS_ENAMETOOLONG]))))
                 (set! (index sys_spawn_envp e)
-                      (cast usize (addr-of (index sys_spawn_buf pos))))
+                  (cast usize (addr-of (index sys_spawn_buf pos))))
                 (let [^:mut k (the usize 0)]
                   (while (lt k elen)
                     (set! (index sys_spawn_buf pos) (index ev k))
@@ -925,12 +951,12 @@
               (set! e (add.trap e 1))))
           (set! (index sys_spawn_envp envc) 0)
           (let [pid (the i64
-                      (sys_fork_exec_pipe
-                        (addr-of (index sys_spawn_buf 0))
-                        (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_argv 0))))
-                        (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_envp 0))))
-                        rd_fd
-                        wr_fd))]
+                (sys_fork_exec_pipe
+                  (addr-of (index sys_spawn_buf 0))
+                  (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_argv 0))))
+                  (cast.ptr (ptr (ptr u8)) (cast usize (addr-of (index sys_spawn_envp 0))))
+                  rd_fd
+                  wr_fd))]
             (let [_ (the i64 (__cap_close wr_fd))] unit)
             (if (lt pid 0)
               (begin
@@ -943,20 +969,20 @@
 
 (defn System.terminal_mode [self (lease write System), file File, raw bool] (result unit i32)
   (let [fd (the i32 (cast i32 (field file index_))),
-        u (the usize (cast usize fd)),
-        ^:mut buf (the (array u8 64) (make (array u8 64)))]
+      u (the usize (cast usize fd)),
+      ^:mut buf (the (array u8 64) (make (array u8 64)))]
     (if (ge u SYS_MAX_FDS)
       (return (make (result unit i32) [:err 9])))
     (if raw
       (begin
         (let [rg (the i64 (unsafe {:safety "ioctl TCGETS into 64-byte buffer"}
-                            (sys_ioctl fd 21505u64 (addr-of (index buf 0)))))]
+                (sys_ioctl fd #u64 21505 (addr-of (index buf 0)))))]
           (if (lt rg 0)
             (return (make (result unit i32) [:err (sys_errno rg)]))))
         (unsafe {:safety "save original termios in sys_termios_orig[u*64..]"}
           (if (not (index sys_termios_saved u))
             (let [base (the usize (mul.trap u 64)),
-                  ^:mut i (the usize 0)]
+                ^:mut i (the usize 0)]
               (while (lt i 64)
                 (set! (index sys_termios_orig (add.trap base i)) (index buf i))
                 (set! i (add.trap i 1)))
@@ -965,29 +991,29 @@
         (set! (index buf 22) 0)
         (set! (index buf 23) 1)
         (let [rs (the i64 (unsafe {:safety "ioctl TCSETS raw mode"}
-                            (sys_ioctl fd 21506u64 (addr-of (index buf 0)))))]
+                (sys_ioctl fd #u64 21506 (addr-of (index buf 0)))))]
           (if (lt rs 0)
             (make (result unit i32) [:err (sys_errno rs)])
             (make (result unit i32) [:ok unit]))))
-      (begin
-        (let [has_saved (the bool (unsafe {:safety "check saved termios"}
-                                    (index sys_termios_saved u)))]
-          (if (not has_saved)
-            (return (make (result unit i32) [:ok unit])))
-          (unsafe {:safety "restore original termios"}
-            (let [base (the usize (mul.trap u 64)),
-                  ^:mut i (the usize 0)]
-              (while (lt i 64)
-                (set! (index buf i) (index sys_termios_orig (add.trap base i)))
-                (set! i (add.trap i 1))))
-            (set! (index sys_termios_saved u) false))
-          (let [rs (the i64 (unsafe {:safety "ioctl TCSETS restore"}
-                              (sys_ioctl fd 21506u64 (addr-of (index buf 0)))))]
-            (if (lt rs 0)
-              (make (result unit i32) [:err (sys_errno rs)])
-              (make (result unit i32) [:ok unit]))))))))
+      (let [has_saved (the bool (unsafe {:safety "check saved termios"}
+              (index sys_termios_saved u)))]
+        (if (not has_saved)
+          (return (make (result unit i32) [:ok unit])))
+        (unsafe {:safety "restore original termios"}
+          (let [base (the usize (mul.trap u 64)),
+              ^:mut i (the usize 0)]
+            (while (lt i 64)
+              (set! (index buf i) (index sys_termios_orig (add.trap base i)))
+              (set! i (add.trap i 1))))
+          (set! (index sys_termios_saved u) false))
+        (let [rs (the i64 (unsafe {:safety "ioctl TCSETS restore"}
+                (sys_ioctl fd #u64 21506 (addr-of (index buf 0)))))]
+          (if (lt rs 0)
+            (make (result unit i32) [:err (sys_errno rs)])
+            (make (result unit i32) [:ok unit])))))))
 
-(defn System.make_directory [self (lease write System), path (lease read (slice u8))] (result unit i32)
+(defn System.make_directory [self (lease write System), path (lease read (slice u8))]
+  (result unit i32)
   (let [n (the usize (count (deref path)))]
     (if (eq n 0)
       (return (make (result unit i32) [:ok unit])))
@@ -996,7 +1022,7 @@
     (let [^:mut i (the usize 1)]
       (while (lt i n)
         (let [c (the u8 (unsafe {:safety "sys_path_buf holds path"}
-                          (index sys_path_buf i)))]
+                (index sys_path_buf i)))]
           (if (eq c 47)
             (unsafe {:safety "temporarily NUL-terminate parent prefix"}
               (set! (index sys_path_buf i) 0)
@@ -1004,37 +1030,39 @@
               (set! (index sys_path_buf i) 47))))
         (set! i (add.trap i 1))))
     (let [r (the i64
-              (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
-                (sys_mkdirat (addr-of (index sys_path_buf 0)))))]
+          (unsafe {:safety "sys_path_buf holds NUL-terminated path"}
+            (sys_mkdirat (addr-of (index sys_path_buf 0)))))]
       (if (or (ge r 0) (eq r SYS_EEXIST))
         (make (result unit i32) [:ok unit])
         (make (result unit i32) [:err (sys_errno r)])))))
 
 (defn System.finish_child [self (lease write System), file File] (result i32 i32)
   (let [fd (the u32 (field file index_)),
-        u (the usize (cast usize fd)),
-        pid (the i32 (if (lt u SYS_MAX_FDS)
-                       (unsafe {:safety "read tracked child pid"}
-                         (let [p (the i32 (index sys_fd_pid u))]
-                           (set! (index sys_fd_pid u) 0)
-                           p))
-                       0))]
+      u (the usize (cast usize fd)),
+      pid (the i32 (if (lt u SYS_MAX_FDS)
+          (unsafe {:safety "read tracked child pid"}
+            (let [p (the i32 (index sys_fd_pid u))]
+              (set! (index sys_fd_pid u) 0)
+              p))
+          0))]
     (System.close self file)
     (if (le pid 0)
       (return (make (result i32 i32) [:err 10])))
     (let [^:mut st (the i32 0),
-          r (the i64 (unsafe {:safety "wait4 status on stack"}
-                       (sys_wait4 pid (addr-of st))))]
+        r (the i64 (unsafe {:safety "wait4 status on stack"}
+            (sys_wait4 pid (addr-of st))))]
       (if (lt r 0)
         (return (make (result i32 i32) [:err (sys_errno r)])))
       (let [sig (the i32 (and st 127))]
         (if (ne sig 0)
           (make (result i32 i32) [:ok (add.trap sig 128)])
-          (make (result i32 i32) [:ok (and (shr.mask st 8u32) 255)]))))))
+          (make (result i32 i32) [:ok (and (shr.mask st #u32 8) 255)]))))))
 
-(defn System.symlink [self (lease write System), target (lease read (slice u8)), link (lease read (slice u8))] (result unit i32)
+(defn System.symlink
+  [self (lease write System), target (lease read (slice u8)), link (lease read (slice u8))]
+  (result unit i32)
   (let [tn (the usize (count (deref target))),
-        ln (the usize (count (deref link)))]
+      ln (the usize (count (deref link)))]
     (if (or (ge tn SYS_PATH_MAX) (ge ln SYS_PATH_MAX))
       (return (make (result unit i32) [:err SYS_ENAMETOOLONG])))
     (if (not (sys_copy_cpath (deref target)))
@@ -1046,8 +1074,9 @@
           (set! i (add.trap i 1)))
         (set! (index sys_path_buf2 ln) 0)))
     (let [r (the i64
-              (unsafe {:safety "sys_path_buf and sys_path_buf2 hold NUL-terminated paths"}
-                (sys_symlinkat (addr-of (index sys_path_buf 0)) (addr-of (index sys_path_buf2 0)))))]
+          (unsafe {:safety "sys_path_buf and sys_path_buf2 hold NUL-terminated paths"}
+            (sys_symlinkat (addr-of (index sys_path_buf 0))
+              (addr-of (index sys_path_buf2 0)))))]
       (if (ge r 0)
         (make (result unit i32) [:ok unit])
         (make (result unit i32) [:err (sys_errno r)])))))

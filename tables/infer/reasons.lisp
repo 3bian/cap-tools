@@ -27,7 +27,8 @@
   "an acquired resource or owning record has no known deterministic destructor")
 
 (violation X001 {:kind :temporal, :reasons [:used-after-free :freed-twice :freed-local],
-                 :fix [:remove-free]}
+    :fix [:remove-free]}
   "an object is used or freed after it was freed, on every path or on some")
-(violation X002 {:kind :spatial, :reasons [:out-of-bounds :past-end], :fix [:enlarge :add-check]}
+(violation X002
+  {:kind :spatial, :reasons [:out-of-bounds :past-end], :fix [:enlarge :add-check]}
   "an access is outside its object on every path")

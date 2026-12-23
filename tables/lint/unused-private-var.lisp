@@ -5,7 +5,8 @@
 (view st [unit id even] (select [unit parent ordinal] {:from node :where (eq atom ":private")}))
 (view sd [unit parent even] (select [unit parent even] {:from node :join st}))
 (view nm [unit node atom even]
-  (select [unit id atom even] {:from node :join sd :where (and (eq ordinal 1) (eq kind symbol))}))
+  (select [unit id atom even]
+    {:from node :join sd :where (and (eq ordinal 1) (eq kind symbol))}))
 (view fnn [unit node] (select [unit node] {:from def :where (eq kind function)}))
 (view pf [unit n atom even]
   (select [unit node atom even]

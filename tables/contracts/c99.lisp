@@ -69,9 +69,11 @@
 (extern catanhf {:abi :c, :retains :none} [z (complex f32)] (complex f32))
 (extern catanhl {:abi :c, :retains :none} [z (complex f128)] (complex f128))
 (extern feclearexcept {:abi :c, :retains :none} [excepts i32] i32)
-(extern fegetexceptflag {:abi :c, :writes [flagp (count 1)], :retains :none} [flagp (ptr u8), excepts i32] i32)
+(extern fegetexceptflag {:abi :c, :writes [flagp (count 1)], :retains :none}
+  [flagp (ptr u8), excepts i32] i32)
 (extern feraiseexcept {:abi :c, :retains :none} [excepts i32] i32)
-(extern fesetexceptflag {:abi :c, :reads [flagp (count 1)], :retains :none} [flagp (ptr u8), excepts i32] i32)
+(extern fesetexceptflag {:abi :c, :reads [flagp (count 1)], :retains :none}
+  [flagp (ptr u8), excepts i32] i32)
 (extern fetestexcept {:abi :c, :retains :none} [excepts i32] i32)
 (extern fegetround {:abi :c, :retains :none} [] i32)
 (extern fesetround {:abi :c, :retains :none} [round i32] i32)
@@ -82,7 +84,8 @@
 (extern setjmp {:abi :c, :writes [env (count 1)], :retains :none} [env (ptr u8)] i32)
 (extern longjmp {:abi :c, :reads [env (count 1)], :retains :none} [env (ptr u8), val i32] never)
 (extern _setjmp {:abi :c, :writes [env (count 1)], :retains :none} [env (ptr u8)] i32)
-(extern _longjmp {:abi :c, :reads [env (count 1)], :retains :none} [env (ptr u8), val i32] never)
+(extern _longjmp {:abi :c, :reads [env (count 1)], :retains :none} [env (ptr u8), val i32]
+  never)
 (extern fabs {:abi :c, :retains :none} [x f64] f64)
 (extern fabsf {:abi :c, :retains :none} [x f32] f32)
 (extern fabsl {:abi :c, :retains :none} [x f128] f128)
@@ -92,9 +95,12 @@
 (extern remainder {:abi :c, :retains :none} [x f64, y f64] f64)
 (extern remainderf {:abi :c, :retains :none} [x f32, y f32] f32)
 (extern remainderl {:abi :c, :retains :none} [x f128, y f128] f128)
-(extern remquo {:abi :c, :writes [quo (count 1)], :retains :none} [x f64, y f64, quo (ptr i32)] f64)
-(extern remquof {:abi :c, :writes [quo (count 1)], :retains :none} [x f32, y f32, quo (ptr i32)] f32)
-(extern remquol {:abi :c, :writes [quo (count 1)], :retains :none} [x f128, y f128, quo (ptr i32)] f128)
+(extern remquo {:abi :c, :writes [quo (count 1)], :retains :none} [x f64, y f64, quo (ptr i32)]
+  f64)
+(extern remquof {:abi :c, :writes [quo (count 1)], :retains :none} [x f32, y f32, quo (ptr i32)]
+  f32)
+(extern remquol {:abi :c, :writes [quo (count 1)], :retains :none}
+  [x f128, y f128, quo (ptr i32)] f128)
 (extern fma {:abi :c, :retains :none} [x f64, y f64, z f64] f64)
 (extern fmaf {:abi :c, :retains :none} [x f32, y f32, z f32] f32)
 (extern fmal {:abi :c, :retains :none} [x f128, y f128, z f128] f128)
@@ -229,7 +235,8 @@
 (extern ldexpl {:abi :c, :retains :none} [x f128, exp i32] f128)
 (extern modf {:abi :c, :writes [iptr (count 1)], :retains :none} [x f64, iptr (ptr f64)] f64)
 (extern modff {:abi :c, :writes [iptr (count 1)], :retains :none} [x f32, iptr (ptr f32)] f32)
-(extern modfl {:abi :c, :writes [iptr (count 1)], :retains :none} [x f128, iptr (ptr f128)] f128)
+(extern modfl {:abi :c, :writes [iptr (count 1)], :retains :none} [x f128, iptr (ptr f128)]
+  f128)
 (extern scalbn {:abi :c, :retains :none} [x f64, n i32] f64)
 (extern scalbnf {:abi :c, :retains :none} [x f32, n i32] f32)
 (extern scalbnl {:abi :c, :retains :none} [x f128, n i32] f128)

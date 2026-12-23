@@ -6,7 +6,9 @@
 (builtin __is_array {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_assignable {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_base_of {:kind :trait, :lisp :evaluate, :uses 1})
-(builtin __is_convertible {:kind :trait, :lisp :evaluate, :uses 0, :doc "libc++'s is_convertible (round 16; not in the RTOS closure count)"})
+(builtin __is_convertible
+  {:kind :trait, :lisp :evaluate, :uses 0,
+    :doc "libc++'s is_convertible (round 16; not in the RTOS closure count)"})
 (builtin __is_class {:kind :trait, :lisp :evaluate, :uses 1})
 (builtin __is_compound {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_const {:kind :trait, :lisp :evaluate, :uses 2})
@@ -16,7 +18,8 @@
 (builtin __is_empty {:kind :trait, :lisp :evaluate, :uses 1})
 (builtin __is_enum {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_final {:kind :trait, :lisp :evaluate, :uses 2})
-(builtin __is_floating_point {:kind :trait, :lisp :evaluate, :uses 0, :doc "C++23 std::is_floating_point_v"})
+(builtin __is_floating_point
+  {:kind :trait, :lisp :evaluate, :uses 0, :doc "C++23 std::is_floating_point_v"})
 (builtin __is_fundamental {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_integral {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_literal_type {:kind :trait, :lisp :evaluate, :uses 1})
@@ -33,7 +36,9 @@
 (builtin __is_polymorphic {:kind :trait, :lisp :evaluate, :uses 1})
 (builtin __is_reference {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_rvalue_reference {:kind :trait, :lisp :evaluate, :uses 2})
-(builtin __is_same {:kind :trait, :lisp :evaluate, :uses 0, :doc "libc++'s is_same (round 16; not in the RTOS closure count)"})
+(builtin __is_same
+  {:kind :trait, :lisp :evaluate, :uses 0,
+    :doc "libc++'s is_same (round 16; not in the RTOS closure count)"})
 (builtin __is_scalar {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_signed {:kind :trait, :lisp :evaluate, :uses 2})
 (builtin __is_standard_layout {:kind :trait, :lisp :evaluate, :uses 1})
@@ -50,40 +55,66 @@
 (builtin __has_virtual_destructor {:kind :trait, :lisp :evaluate, :uses 1})
 (builtin __reference_binds_to_temporary {:kind :trait, :lisp :evaluate, :uses 1})
 (builtin __array_extent {:kind :trait, :lisp :evaluate, :uses 2})
-(builtin __make_integer_seq {:kind :trait, :lisp :evaluate, :uses 2, :doc "a template: integer_sequence<T, 0..N-1>"})
-(builtin __builtin_is_constant_evaluated {:kind :trait, :lisp :evaluate, :uses 2, :doc "true inside the constant evaluator, false in the LISP"})
-(builtin __builtin_constant_p {:kind :trait, :lisp :evaluate, :uses 2, :doc "1 when the evaluator can fold the argument, else 0"})
+(builtin __make_integer_seq
+  {:kind :trait, :lisp :evaluate, :uses 2, :doc "a template: integer_sequence<T, 0..N-1>"})
+(builtin __builtin_is_constant_evaluated
+  {:kind :trait, :lisp :evaluate, :uses 2,
+    :doc "true inside the constant evaluator, false in the LISP"})
+(builtin __builtin_constant_p
+  {:kind :trait, :lisp :evaluate, :uses 2,
+    :doc "1 when the evaluator can fold the argument, else 0"})
 (builtin __builtin_offsetof {:kind :trait, :lisp (offsetof %1 %2), :uses 1})
 
 (builtin __builtin_cheri_address_get {:kind :capability, :lisp (cap-address %1), :uses 8})
-(builtin __builtin_cheri_address_set {:kind :capability, :lisp (cap-with-address %1 %2), :uses 6})
+(builtin __builtin_cheri_address_set
+  {:kind :capability, :lisp (cap-with-address %1 %2), :uses 6})
 (builtin __builtin_cheri_address_increment {:kind :capability, :lisp (cap-add %1 %2), :uses 1})
 (builtin __builtin_cheri_offset_increment {:kind :capability, :lisp (cap-add %1 %2), :uses 4})
 (builtin __builtin_cheri_base_get {:kind :capability, :lisp (cap-base %1), :uses 6})
 (builtin __builtin_cheri_top_get {:kind :capability, :lisp (cap-top %1), :uses 5})
 (builtin __builtin_cheri_length_get {:kind :capability, :lisp (cap-length %1), :uses 7})
-(builtin __builtin_cheri_bounds_set {:kind :capability, :lisp (cap-narrow-round %1 %2), :uses 4})
-(builtin __builtin_cheri_bounds_set_exact {:kind :capability, :lisp (cap-narrow %1 %2), :uses 5})
+(builtin __builtin_cheri_bounds_set
+  {:kind :capability, :lisp (cap-narrow-round %1 %2), :uses 4})
+(builtin __builtin_cheri_bounds_set_exact
+  {:kind :capability, :lisp (cap-narrow %1 %2), :uses 5})
 (builtin __builtin_cheri_perms_get {:kind :capability, :lisp (cap-perms %1), :uses 4})
 (builtin __builtin_cheri_perms_and {:kind :capability, :lisp (cap-and-perms %1 %2), :uses 7})
 (builtin __builtin_cheri_tag_get {:kind :capability, :lisp (cap-valid? %1), :uses 27})
-(builtin __builtin_cheri_tag_get_temporal {:kind :capability, :lisp (cap-valid? %1), :uses 4, :doc "CHERIoT: the tag after the load filter (revocation)"})
+(builtin __builtin_cheri_tag_get_temporal
+  {:kind :capability, :lisp (cap-valid? %1), :uses 4,
+    :doc "CHERIoT: the tag after the load filter (revocation)"})
 (builtin __builtin_cheri_tag_clear {:kind :capability, :lisp (cap-clear-tag %1), :uses 2})
 (builtin __builtin_cheri_type_get {:kind :capability, :lisp (cap-type %1), :uses 6})
 (builtin __builtin_cheri_seal {:kind :capability, :lisp (cap-seal %1 %2), :uses 4})
 (builtin __builtin_cheri_unseal {:kind :capability, :lisp (cap-unseal %1 %2), :uses 5})
-(builtin __builtin_cheri_seal_entry {:kind :capability, :lisp (cap-seal-entry %1), :uses 0, :doc "not in the closure; clang's builtin (CHERIoT LLVM fd016fee Builtins.td CheriPermsSealEntry), so C writes the shared form (10.2)"})
-(builtin __builtin_cheri_cap_build {:kind :capability, :lisp (cap-build %1 %2), :uses 0, :doc "not in the closure; clang's builtin (Builtins.td, __builtin_cheri_cap_build), so C writes the shared form (10.2)"})
+(builtin __builtin_cheri_seal_entry
+  {:kind :capability, :lisp (cap-seal-entry %1), :uses 0,
+    :doc
+    "not in the closure; clang's builtin (CHERIoT LLVM fd016fee Builtins.td CheriPermsSealEntry), so C writes the shared form (10.2)"})
+(builtin __builtin_cheri_cap_build
+  {:kind :capability, :lisp (cap-build %1 %2), :uses 0,
+    :doc
+    "not in the closure; clang's builtin (Builtins.td, __builtin_cheri_cap_build), so C writes the shared form (10.2)"})
 (builtin __builtin_cheri_subset_test {:kind :capability, :lisp (cap-subset? %1 %2), :uses 6})
-(builtin __builtin_cheri_equal_exact {:kind :capability, :lisp (cap-equal-exact %1 %2), :uses 11})
+(builtin __builtin_cheri_equal_exact
+  {:kind :capability, :lisp (cap-equal-exact %1 %2), :uses 11})
 (builtin __builtin_cheri_program_counter_get {:kind :capability, :lisp (cap-pcc), :uses 3})
 (builtin __builtin_cheri_stack_get {:kind :capability, :lisp (cap-csp), :uses 5})
-(builtin __builtin_cheri_representable_alignment_mask {:kind :capability, :lisp (representable-mask %1), :uses 5})
-(builtin __builtin_cheri_round_representable_length {:kind :capability, :lisp (representable-length %1), :uses 5})
-(builtin __builtin_cheriot_sealing_type {:kind :capability, :lisp (sealing-type %1), :uses 1, :doc "compartment-macros.h:201-204: the import of __export.sealing_type.C.%1"})
-(builtin __builtin_no_change_bounds {:kind :capability, :lisp %1, :uses 1, :doc "a marker: no sub-object bounds on the result"})
-(builtin __builtin_address_get {:kind :capability, :lisp (cap-address %1), :uses 1, :doc "checked in phase 3: the spelling CHERIoT LLVM accepts"})
-(builtin __builtin_address_set {:kind :capability, :lisp (cap-with-address %1 %2), :uses 1, :doc "checked in phase 3, as above"})
+(builtin __builtin_cheri_representable_alignment_mask
+  {:kind :capability, :lisp (representable-mask %1), :uses 5})
+(builtin __builtin_cheri_round_representable_length
+  {:kind :capability, :lisp (representable-length %1), :uses 5})
+(builtin __builtin_cheriot_sealing_type
+  {:kind :capability, :lisp (sealing-type %1), :uses 1,
+    :doc "compartment-macros.h:201-204: the import of __export.sealing_type.C.%1"})
+(builtin __builtin_no_change_bounds
+  {:kind :capability, :lisp %1, :uses 1, :doc "a marker: no sub-object bounds on the result"})
+(builtin __builtin_address_get
+  {:kind :capability, :lisp (cap-address %1), :uses 1,
+    :doc "checked in phase 3: the spelling CHERIoT LLVM accepts"})
+(builtin __builtin_address_set
+  {:kind :capability, :lisp (cap-with-address %1 %2), :uses 1,
+    :doc "checked in phase 3, as above"})
 
 (builtin __builtin_clzg {:kind :bits, :lisp (clz %1), :uses 4})
 (builtin __builtin_clzl {:kind :bits, :lisp (clz %1), :uses 2})
@@ -116,7 +147,8 @@
 
 (builtin __builtin_huge_val {:kind :float, :lisp (the f64 :infinity), :uses 1})
 (builtin __builtin_huge_valf {:kind :float, :lisp (the f32 :infinity), :uses 1})
-(builtin __builtin_huge_vall {:kind :float, :lisp (the f64 :infinity), :uses 1, :doc "long double is double on CHERIoT"})
+(builtin __builtin_huge_vall
+  {:kind :float, :lisp (the f64 :infinity), :uses 1, :doc "long double is double on CHERIoT"})
 (builtin __builtin_nan {:kind :float, :lisp (the f64 :nan), :uses 1})
 (builtin __builtin_nanf {:kind :float, :lisp (the f32 :nan), :uses 1})
 (builtin __builtin_nanl {:kind :float, :lisp (the f64 :nan), :uses 1})

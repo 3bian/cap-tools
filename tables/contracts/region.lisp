@@ -14,6 +14,7 @@
 (extern write {:abi :rust, :reads [from], :retains :none}
   [region u32, at usize, from (slice u8)] usize)
 (extern fill {:abi :rust, :retains :none} [region u32, at usize, count usize, value u8] unit)
-(extern copy_within {:abi :rust, :retains :none} [region u32, from usize, to usize, count usize] unit)
+(extern copy_within {:abi :rust, :retains :none} [region u32, from usize, to usize, count usize]
+  unit)
 (extern load {:abi :rust, :retains :none} [region u32, at usize, width usize] u64)
 (extern store {:abi :rust, :retains :none} [region u32, at usize, width usize, value u64] unit)
