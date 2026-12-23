@@ -285,7 +285,7 @@ impl Function {
             && let Some(v) = self.find_var(&s)
             && self.vars[v].ty.is_pointer()
         {
-            let (mask, origin) = state.aliases.get(v);
+            let (mask, _, origin) = state.aliases.get(v);
             if mask == 0
                 && origin == 0
                 && state.length[v].is_constant_of(0)
@@ -442,7 +442,7 @@ impl Function {
         let mut x = 0;
         while x < crate::aliases::VARS {
             if state.zt[x] {
-                let (mask, _) = state.aliases.get(x);
+                let (mask, _, _) = state.aliases.get(x);
                 if base.mask == 0 || mask == 0 || mask & base.mask != 0 {
                     state.zt[x] = false;
                     state.zt_nz &= !(1u64 << x);
@@ -1299,6 +1299,7 @@ impl Function {
                     let mut v = Value::none();
                     v.record = b.element;
                     v.mask = b.mask;
+                    v.must = b.must;
                     v.origin = b.origin;
                     v
                 }
@@ -1460,6 +1461,7 @@ impl Function {
                     state.site[s] = LIVE;
                 }
                 v.mask = 1 << s;
+                v.must = 1 << s;
             } else {
                 v.origin = Reason::HandBuiltContainer.code();
             }
@@ -1543,6 +1545,7 @@ impl Function {
             if let Some(s) = self.site_at(get(system, nodes, node)?.id, site) {
                 state.site[s] = LIVE;
                 out.mask = 1 << s;
+                out.must = 1 << s;
             }
             out.behind = Length::constant(0);
             if ty.shape == Shape::Array {
@@ -1607,21 +1610,33 @@ impl Function {
                 self.expr(system, nodes, module, state, p)
             }
             _ => {
-                let (base, field, field_size, is_fam) = match head(system, nodes, x)? {
+                let (base, field, field_size, field_elem, is_fam) = match head(system, nodes, x)? {
                     Some(h) if h.is(b"field") => {
                         let (b, mem) = self.reach(system, nodes, module, state, x, false)?;
-                        let (fsize, fam) = match mem {
-                            Some(m) => (m.ty.size, m.ty.shape == Shape::Array && m.ty.length == 0),
-                            None => (0, false),
+                        let (fsize, felem, fam) = match mem {
+                            Some(m) => (
+                                m.ty.size,
+                                m.ty.element,
+                                m.ty.shape == Shape::Array && m.ty.length == 0,
+                            ),
+                            None => (0, ShortName::new(), false),
                         };
-                        (b, true, fsize, fam)
+                        (b, true, fsize, felem, fam)
                     }
-                    _ => (self.expr(system, nodes, module, state, x)?, false, 0, false),
+                    _ => (
+                        self.expr(system, nodes, module, state, x)?,
+                        false,
+                        0,
+                        ShortName::new(),
+                        false,
+                    ),
                 };
                 let mut out = Value::none();
                 out.pointer = true;
                 out.mask = base.mask;
+                out.must = base.must;
                 out.origin = base.origin;
+                out.element = field_elem;
                 out.element_size = field_size;
                 out.length = if field && !is_fam {
                     Length::constant(1)

@@ -6,6 +6,7 @@ pub const VARS: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Aliases {
     pub mask: [u32; VARS],
+    pub must: [u32; VARS],
     pub origin: [u8; VARS],
 }
 
@@ -13,17 +14,19 @@ impl Aliases {
     pub fn new() -> Aliases {
         Aliases {
             mask: [0; VARS],
+            must: [0; VARS],
             origin: [0; VARS],
         }
     }
 
-    pub fn add(&mut self, v: usize, mask: u32, origin: u8) {
+    pub fn add(&mut self, v: usize, mask: u32, must: u32, origin: u8) {
         self.mask[v] = mask;
+        self.must[v] = must;
         self.origin[v] = origin;
     }
 
-    pub fn get(&self, v: usize) -> (u32, u8) {
-        (self.mask[v], self.origin[v])
+    pub fn get(&self, v: usize) -> (u32, u32, u8) {
+        (self.mask[v], self.must[v], self.origin[v])
     }
 
     pub fn join(&self, other: &Aliases) -> Aliases {
@@ -31,6 +34,7 @@ impl Aliases {
         let mut v = 0;
         while v < VARS {
             a.mask[v] = self.mask[v] | other.mask[v];
+            a.must[v] = self.must[v] & other.must[v];
             a.origin[v] = if self.origin[v] != 0 {
                 self.origin[v]
             } else {

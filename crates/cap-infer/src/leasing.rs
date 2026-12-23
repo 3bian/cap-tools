@@ -915,17 +915,17 @@ impl Leasing {
                 let mut i = 0;
                 let mut from = Name::new();
                 let mut lease_params = 0usize;
-                let mut lease_param_ends = [0u64; PARAMS];
+                let mut lease_param_ends = [0u64; 32];
                 let mut raw_ptrs = [Name::new(); PARAMS];
                 let mut raw_count = 0usize;
-                while p != NO_NODE && i < PARAMS {
+                while p != NO_NODE {
                     let t = next(system, nodes, p)?;
                     if t == NO_NODE {
                         break;
                     }
                     let (class, sclass) = match entry {
-                        Some(e) => (e.leased(i), e.sliced(i)),
-                        None => (RAW, RAW),
+                        Some(e) if i < PARAMS => (e.leased(i), e.sliced(i)),
+                        _ => (RAW, RAW),
                     };
                     if class != RAW {
                         let first = get(system, nodes, t)?.first;
@@ -938,8 +938,11 @@ impl Leasing {
                         let s = hn.start.offset - origin;
                         self.edits.push(s, s + hn.length, text);
                         let tn = get(system, nodes, t)?;
-                        lease_param_ends[lease_params] = tn.start.offset - origin + tn.length - 1;
-                        lease_params += 1;
+                        if lease_params < lease_param_ends.len() {
+                            lease_param_ends[lease_params] =
+                                tn.start.offset - origin + tn.length - 1;
+                            lease_params += 1;
+                        }
                     } else if sclass != RAW {
                         let first = get(system, nodes, t)?.first;
                         let hn = get(system, nodes, first)?;
@@ -951,19 +954,27 @@ impl Leasing {
                         let s = hn.start.offset - origin;
                         self.edits.push(s, s + hn.length, text);
                         let tn = get(system, nodes, t)?;
-                        lease_param_ends[lease_params] = tn.start.offset - origin + tn.length - 1;
-                        lease_params += 1;
+                        if lease_params < lease_param_ends.len() {
+                            lease_param_ends[lease_params] =
+                                tn.start.offset - origin + tn.length - 1;
+                            lease_params += 1;
+                        }
                     } else if is_lease(system, nodes, t)? {
                         let tn = get(system, nodes, t)?;
-                        lease_param_ends[lease_params] = tn.start.offset - origin + tn.length - 1;
-                        lease_params += 1;
-                    } else if is_plain_pointer(system, nodes, t)?
+                        if lease_params < lease_param_ends.len() {
+                            lease_param_ends[lease_params] =
+                                tn.start.offset - origin + tn.length - 1;
+                            lease_params += 1;
+                        }
+                    } else if raw_count < PARAMS
+                        && is_plain_pointer(system, nodes, t)?
                         && let Some(pn) = symbol(system, nodes, p)?
                     {
                         raw_ptrs[raw_count] = pn;
                         raw_count += 1;
                     }
                     if let Some(e) = entry
+                        && i < PARAMS
                         && i == e.from
                         && e.leased(i) != RAW
                         && let Some(pn) = symbol(system, nodes, p)?
@@ -972,7 +983,9 @@ impl Leasing {
                     }
                     let mut after = next(system, nodes, t)?;
                     let map = is_map(system, nodes, after)?;
-                    if let Some(e) = entry {
+                    if let Some(e) = entry
+                        && i < PARAMS
+                    {
                         if e.initializes & (1 << i) != 0
                             && !(map && lookup(system, nodes, after, b":initializes")? != NO_NODE)
                         {

@@ -336,7 +336,7 @@ impl Function {
         self.vars[v].nonneg = ty.shape == Shape::Integer && !ty.signed;
         self.forget_var(state, v);
         self.rel_forget_var(state, v);
-        state.aliases.add(v, 0, 0);
+        state.aliases.add(v, 0, 0, 0);
         state.length[v] = Length::unknown(Reason::MissingBound);
         state.behind[v] = Length::unknown(Reason::MissingBound);
         state.from[v] = NONE;
@@ -376,7 +376,7 @@ impl Function {
                 }
                 k += 1;
             }
-            state.aliases.add(v, 0, 0);
+            state.aliases.add(v, 0, 0, 0);
         }
     }
 
@@ -679,7 +679,7 @@ impl Function {
                     site.param = index;
                     if let Some(s) = self.site_at(get(system, nodes, p)?.id, site) {
                         state.site[s] = crate::state::LIVE;
-                        state.aliases.add(v, 1 << s, 0);
+                        state.aliases.add(v, 1 << s, 1 << s, 0);
                     }
                     state.length[v] = if ty.one {
                         Length::constant(1)
@@ -1543,8 +1543,9 @@ impl Function {
         if let Some(v) = self.find_var(&name) {
             let var = self.vars[v];
             let mut value = Value::none();
-            let (mask, origin) = state.aliases.get(v);
+            let (mask, must, origin) = state.aliases.get(v);
             value.mask = mask;
+            value.must = must;
             value.origin = origin;
             value.var = v as u8;
             value.provenance = var.provenance;
@@ -1809,7 +1810,7 @@ impl Function {
         }
         state
             .aliases
-            .add(x, v.mask, if v.reaches() { v.origin } else { 0 });
+            .add(x, v.mask, v.must, if v.reaches() { v.origin } else { 0 });
         state.length[x] = if ty.one {
             Length::constant(1)
         } else if ty.is_pointer() || ty.shape == Shape::Uintcap {
