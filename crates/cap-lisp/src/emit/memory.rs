@@ -782,6 +782,8 @@ impl Lower {
         if h != b"field" && h != b"index" {
             return Ok(None);
         }
+        let addressed = self.place_addressed;
+        self.place_addressed = false;
         let e = head.next;
         let base = match self.aggregate(system, nodes, out, e, report)? {
             Some(b) => b,
@@ -889,7 +891,12 @@ impl Lower {
             break;
         }
         if let Some(k) = const_idx
-            && (info.count == 0 || k < info.count)
+            && (info.count == 0
+                || if addressed {
+                    k <= info.count
+                } else {
+                    k < info.count
+                })
         {
             let mut p = base;
             p.ty = element;
@@ -935,7 +942,11 @@ impl Lower {
             let mut l = Key::new();
             self.trap_label(Trap::T01, &mut l);
             self.traps |= 1 << (Trap::T01.number() - 1);
-            self.line(system, out, &[b"bgeu", ik.get(), nk.get(), l.get()])?;
+            if addressed {
+                self.line(system, out, &[b"bltu", nk.get(), ik.get(), l.get()])?;
+            } else {
+                self.line(system, out, &[b"bgeu", ik.get(), nk.get(), l.get()])?;
+            }
         }
         let scaled = if esize == 0 {
             0

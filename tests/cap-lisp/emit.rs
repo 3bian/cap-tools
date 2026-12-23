@@ -1190,3 +1190,103 @@ fn purecap_va_list_uses_capability_and_preserves_cap_arg_tags() {
         "{y_call:#?}"
     );
 }
+
+#[test]
+fn public_always_inline_and_address_taken_private_inline_are_emitted() {
+    let source = "(ns m {:language :c})\n\
+        (defn keep_public {:inline :always} [x i32] i32 (add.wrap x (the i32 1)))\n\
+        (defn helper {:private true, :inline :always} [x i32] i32 (add.wrap x (the i32 2)))\n\
+        (defn take_helper [] (ptr (fn [i32] i32)) helper)\n";
+    let out = emitted(&["rv64imac"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    assert!(
+        !function(&out, "keep_public").is_empty(),
+        "expected non-private :inline :always function to be emitted:\n{out}"
+    );
+    assert!(
+        !function(&out, "helper").is_empty(),
+        "expected address-taken private :inline :always function inside attr-less defn to be emitted:\n{out}"
+    );
+}
+
+#[test]
+fn constant_let_and_flat_tagbody_bool_prune_dead_branches() {
+    let source = "(ns m)\n\
+        (extern dead_let [x i32] i32)\n\
+        (extern dead_flag [x i32] i32)\n\
+        (defn test_let [] i32\n\
+          (if (let [c (the i32 0)] (ne c (the i32 0)))\n\
+            (dead_let (the i32 1))\n\
+            (the i32 7)))\n\
+        (defn test_tagbody [] i32\n\
+          (let [^:mut flag (the bool (uninit bool))]\n\
+            (tagbody\n\
+              (set! flag false)\n\
+              (if flag (return (dead_flag (the i32 2))) (return (the i32 9))))))\n";
+    let out = emitted(&["rv64imac"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    assert!(
+        !out.contains("dead_let"),
+        "expected dead branch behind constant let to be pruned:\n{out}"
+    );
+    assert!(
+        !out.contains("dead_flag"),
+        "expected dead branch behind constant tagbody bool to be pruned:\n{out}"
+    );
+    let global_guard = "(ns m)\n\
+        (def ^{:private true} guard i32 (the i32 0))\n\
+        (extern init_once [] unit)\n\
+        (defn check_guard [] i32\n\
+          (if (eq guard (the i32 0)) (begin (set! guard (the i32 1)) (init_once)))\n\
+          guard)\n";
+    let g_out = emitted(&["rv64imac"], global_guard);
+    assert!(!g_out.contains("not emitted"), "{g_out}");
+    assert!(
+        g_out.contains("init_once"),
+        "mutable global guard must NOT be folded away as a constant local:\n{g_out}"
+    );
+}
+
+#[test]
+fn addr_of_one_past_end_array_element_does_not_trap() {
+    let source = "(ns m)\n\
+        (def arr (array i32 2) (make (array i32 2) (the i32 10) (the i32 20)))\n\
+        (defn end_const [] (ptr i32) (addr-of (index arr (the usize 2))))\n\
+        (defn end_dyn [i usize] (ptr i32) (addr-of (index arr i)))\n\
+        (defn load_dyn [i usize] i32 (index arr i))\n";
+    let out = emitted(&["rv64imac"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    let ec = function(&out, "end_const");
+    assert!(
+        !ec.iter().any(|l| l.contains("trap.1")),
+        "expected constant one-past-end addr-of not to trap:\n{ec:#?}"
+    );
+    let ed = function(&out, "end_dyn");
+    assert!(
+        ed.iter().any(|l| l.starts_with("(bltu ")),
+        "expected dynamic addr-of index to allow one-past-end via bltu:\n{ed:#?}"
+    );
+    let ld = function(&out, "load_dyn");
+    assert!(
+        ld.iter().any(|l| l.starts_with("(bgeu ")),
+        "expected dynamic array load to reject one-past-end via bgeu:\n{ld:#?}"
+    );
+}
+
+#[test]
+fn cheriot_private_helper_before_libcall_uses_libcall_import_for_udivdi3() {
+    let source = "(ns m)\n\
+        (defn helper {:private true, :inline :never} [a u64, b u64] u64 (div.trap a b))\n\
+        (defn entry {:compartment \"libcalls\", :libcall true} [a u64, b u64] u64 (helper a b))\n";
+    let out = emitted(&["rv32emc_xcheriot"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    let h = function(&out, "helper");
+    assert!(
+        h.iter().any(|l| l.contains("__library_import_libcalls___udivdi3")),
+        "expected private helper before libcall entry to call __udivdi3 via libcall import:\n{h:#?}"
+    );
+    assert!(
+        !h.iter().any(|l| l.contains("%call_plt __udivdi3")),
+        "private helper in CHERIoT library must not emit direct %call_plt __udivdi3:\n{h:#?}"
+    );
+}

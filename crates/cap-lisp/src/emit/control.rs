@@ -21,44 +21,505 @@ use crate::types::key::Key;
 use crate::types::types::{BOOL, NEVER, UNIT, text};
 
 impl Lower {
+    fn const_bool_declare(&mut self, name: &[u8], val: i8) {
+        if name.is_empty() || name.len() > 32 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.const_bool_count {
+            if self.const_bools[i].1 == name.len() && &self.const_bools[i].0[..name.len()] == name {
+                self.const_bools[i].2 = -1;
+                return;
+            }
+            i += 1;
+        }
+        if self.const_bool_count < self.const_bools.len() {
+            let idx = self.const_bool_count;
+            self.const_bools[idx].0[..name.len()].copy_from_slice(name);
+            self.const_bools[idx].1 = name.len();
+            self.const_bools[idx].2 = val;
+            self.const_bool_count += 1;
+        }
+    }
+
+    fn const_bool_update(&mut self, name: &[u8], val: i8) {
+        if name.is_empty() || name.len() > 32 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.const_bool_count {
+            if self.const_bools[i].1 == name.len() && &self.const_bools[i].0[..name.len()] == name {
+                if self.const_bools[i].2 == 2 && (val == 0 || val == 1) {
+                    self.const_bools[i].2 = val;
+                } else if self.const_bools[i].2 != val {
+                    self.const_bools[i].2 = -1;
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn const_bool_lookup(&self, name: &[u8]) -> Option<i128> {
+        if name.is_empty() || name.len() > 32 {
+            return None;
+        }
+        let mut i = 0;
+        while i < self.const_bool_count {
+            if self.const_bools[i].1 == name.len() && &self.const_bools[i].0[..name.len()] == name {
+                return match self.const_bools[i].2 {
+                    0 => Some(0),
+                    1 => Some(1),
+                    _ => None,
+                };
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(super) fn scan_const_bools_params(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        params: u32,
+    ) -> Result<(), Error> {
+        if params == NO_NODE {
+            return Ok(());
+        }
+        let p = nodes.get(system, params)?;
+        let mut c = p.first;
+        while c != NO_NODE {
+            let cn = nodes.get(system, c)?;
+            if cn.kind == Kind::Symbol {
+                let mut w = [0u8; NAME_BYTES];
+                let l = text(system, nodes, &cn, &mut w)?;
+                self.const_bool_declare(&w[..l], -1);
+            }
+            c = crate::shape::shape::next_pair(system, nodes, c)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn scan_const_bools_seq(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut at: u32,
+        depth: u32,
+    ) -> Result<(), Error> {
+        while at != NO_NODE {
+            self.scan_const_bools(system, nodes, at, depth)?;
+            at = nodes.get(system, at)?.next;
+        }
+        Ok(())
+    }
+
+    fn is_uninit(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<bool, Error> {
+        if index == NO_NODE {
+            return Ok(false);
+        }
+        let n = nodes.get(system, index)?;
+        if n.kind != Kind::List || n.first == NO_NODE {
+            return Ok(false);
+        }
+        let h = nodes.get(system, n.first)?;
+        if h.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        if nodes.is(system, &h, b"uninit")? {
+            return Ok(true);
+        }
+        if nodes.is(system, &h, b"the")? && h.next != NO_NODE {
+            let expr = nodes.get(system, h.next)?.next;
+            return Lower::is_uninit(system, nodes, expr);
+        }
+        Ok(false)
+    }
+
+    fn scan_const_bools(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u32,
+    ) -> Result<(), Error> {
+        if index == NO_NODE || depth > 96 {
+            return Ok(());
+        }
+        let node = nodes.get(system, index)?;
+        if node.kind != Kind::List || node.first == NO_NODE {
+            return Ok(());
+        }
+        let head = nodes.get(system, node.first)?;
+        if head.kind == Kind::Symbol {
+            let mut hb = [0u8; NAME_BYTES];
+            let hl = text(system, nodes, &head, &mut hb)?;
+            let h = &hb[..hl];
+            if h == b"let" {
+                let bindings = head.next;
+                if bindings != NO_NODE {
+                    let bn = nodes.get(system, bindings)?;
+                    let mut c = bn.first;
+                    while c != NO_NODE {
+                        let (name_at, _) = crate::shape::shape::binding_name(system, nodes, c)?;
+                        let vn = nodes.get(system, name_at)?;
+                        let init = nodes.get(system, c)?.next;
+                        let mut nb = [0u8; NAME_BYTES];
+                        let nl = if vn.kind == Kind::Symbol {
+                            text(system, nodes, &vn, &mut nb)?
+                        } else {
+                            0
+                        };
+                        if nl > 0 {
+                            if init != NO_NODE && Lower::is_uninit(system, nodes, init)? {
+                                self.const_bool_declare(&nb[..nl], 2);
+                            } else if init != NO_NODE {
+                                let val = match self.constant_int_inner(
+                                    system, nodes, init, b"", 0, false, 0,
+                                )? {
+                                    Some(0) => 0,
+                                    Some(1) => 1,
+                                    _ => -1,
+                                };
+                                self.const_bool_declare(&nb[..nl], val);
+                            } else {
+                                self.const_bool_declare(&nb[..nl], -1);
+                            }
+                        }
+                        if init != NO_NODE {
+                            self.scan_const_bools(system, nodes, init, depth + 1)?;
+                            c = nodes.get(system, init)?.next;
+                        } else {
+                            break;
+                        }
+                    }
+                    let body = bn.next;
+                    self.scan_const_bools_seq(system, nodes, body, depth + 1)?;
+                }
+                return Ok(());
+            }
+            if h == b"set!" {
+                let dst = head.next;
+                if dst != NO_NODE {
+                    let dn = nodes.get(system, dst)?;
+                    let expr = dn.next;
+                    if dn.kind == Kind::Symbol {
+                        let mut nb = [0u8; NAME_BYTES];
+                        let nl = text(system, nodes, &dn, &mut nb)?;
+                        let val = if expr != NO_NODE {
+                            match self.constant_int_inner(system, nodes, expr, b"", 0, false, 0)? {
+                                Some(0) => 0,
+                                Some(1) => 1,
+                                _ => -1,
+                            }
+                        } else {
+                            -1
+                        };
+                        self.const_bool_update(&nb[..nl], val);
+                    } else {
+                        self.scan_const_bools(system, nodes, dst, depth + 1)?;
+                    }
+                    if expr != NO_NODE {
+                        self.scan_const_bools(system, nodes, expr, depth + 1)?;
+                    }
+                }
+                return Ok(());
+            }
+            if h == b"addr-of" || h == b"borrow" || h == b"borrow-mut" {
+                let target = head.next;
+                if target != NO_NODE {
+                    let tn = nodes.get(system, target)?;
+                    if tn.kind == Kind::Symbol {
+                        let mut nb = [0u8; NAME_BYTES];
+                        let nl = text(system, nodes, &tn, &mut nb)?;
+                        self.const_bool_update(&nb[..nl], -1);
+                    } else {
+                        self.scan_const_bools(system, nodes, target, depth + 1)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let mut c = node.first;
+        while c != NO_NODE {
+            self.scan_const_bools(system, nodes, c, depth + 1)?;
+            c = nodes.get(system, c)?.next;
+        }
+        Ok(())
+    }
+
+    fn mentions_mutation(
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        name: &[u8],
+        depth: u32,
+    ) -> Result<bool, Error> {
+        if index == NO_NODE || depth > 64 {
+            return Ok(false);
+        }
+        let node = nodes.get(system, index)?;
+        if node.kind != Kind::List || node.first == NO_NODE {
+            return Ok(false);
+        }
+        let head = nodes.get(system, node.first)?;
+        if head.kind == Kind::Symbol {
+            let mut hb = [0u8; NAME_BYTES];
+            let hl = text(system, nodes, &head, &mut hb)?;
+            let h = &hb[..hl];
+            if h == b"set!" || h == b"addr-of" || h == b"borrow-mut" {
+                let dst = head.next;
+                if dst != NO_NODE {
+                    let dn = nodes.get(system, dst)?;
+                    if dn.kind == Kind::Symbol && nodes.is(system, &dn, name)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let mut c = node.first;
+        while c != NO_NODE {
+            if Lower::mentions_mutation(system, nodes, c, name, depth + 1)? {
+                return Ok(true);
+            }
+            c = nodes.get(system, c)?.next;
+        }
+        Ok(false)
+    }
+
+    fn single_expr_skipping_loc(
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut at: u32,
+    ) -> Result<u32, Error> {
+        let mut found = NO_NODE;
+        while at != NO_NODE {
+            let n = nodes.get(system, at)?;
+            let is_loc = if n.kind == Kind::List && n.first != NO_NODE {
+                let h = nodes.get(system, n.first)?;
+                h.kind == Kind::Symbol && nodes.is(system, &h, b"loc")?
+            } else {
+                false
+            };
+            if !is_loc {
+                if found != NO_NODE {
+                    return Ok(NO_NODE);
+                }
+                found = at;
+            }
+            at = n.next;
+        }
+        Ok(found)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn constant_int_inner(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        bound: &[u8],
+        bound_val: i128,
+        use_locals: bool,
+        depth: u32,
+    ) -> Result<Option<i128>, Error> {
+        if index == NO_NODE || depth > 32 {
+            return Ok(None);
+        }
+        let node = nodes.get(system, index)?;
+        match node.kind {
+            Kind::Boolean => return Ok(Some(if node.value != 0 { 1 } else { 0 })),
+            Kind::Integer => return Ok(Some(node.value as i128)),
+            Kind::Symbol => {
+                let mut wb = [0u8; NAME_BYTES];
+                let wl = text(system, nodes, &node, &mut wb)?;
+                let w = &wb[..wl];
+                if !bound.is_empty() && w == bound {
+                    return Ok(Some(bound_val));
+                }
+                if use_locals {
+                    return Ok(self.const_bool_lookup(w));
+                }
+                return Ok(None);
+            }
+            Kind::List if node.first != NO_NODE => {}
+            _ => return Ok(None),
+        }
+        let head = nodes.get(system, node.first)?;
+        if head.kind != Kind::Symbol {
+            return Ok(None);
+        }
+        let mut hb = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &head, &mut hb)?;
+        let h = &hb[..hl];
+        match h {
+            b"the" | b"cast" => {
+                let ty = head.next;
+                let expr = if ty != NO_NODE {
+                    nodes.get(system, ty)?.next
+                } else {
+                    NO_NODE
+                };
+                self.constant_int_inner(system, nodes, expr, bound, bound_val, use_locals, depth + 1)
+            }
+            b"begin" => {
+                let expr = Lower::single_expr_skipping_loc(system, nodes, head.next)?;
+                if expr == NO_NODE {
+                    return Ok(None);
+                }
+                self.constant_int_inner(
+                    system,
+                    nodes,
+                    expr,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )
+            }
+            b"unsafe" => {
+                let attrs = head.next;
+                let first = if attrs != NO_NODE {
+                    nodes.get(system, attrs)?.next
+                } else {
+                    NO_NODE
+                };
+                let expr = Lower::single_expr_skipping_loc(system, nodes, first)?;
+                if expr == NO_NODE {
+                    return Ok(None);
+                }
+                self.constant_int_inner(
+                    system,
+                    nodes,
+                    expr,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )
+            }
+            b"if" => {
+                let cond = head.next;
+                if let Some(cv) = self.constant_int_inner(
+                    system,
+                    nodes,
+                    cond,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )? {
+                    let then = nodes.get(system, cond)?.next;
+                    let arm = if cv != 0 || then == NO_NODE {
+                        then
+                    } else {
+                        nodes.get(system, then)?.next
+                    };
+                    return self.constant_int_inner(
+                        system,
+                        nodes,
+                        arm,
+                        bound,
+                        bound_val,
+                        use_locals,
+                        depth + 1,
+                    );
+                }
+                Ok(None)
+            }
+            b"ne" | b"eq" => {
+                let lhs = head.next;
+                let rhs = if lhs != NO_NODE {
+                    nodes.get(system, lhs)?.next
+                } else {
+                    NO_NODE
+                };
+                if let Some(lv) = self.constant_int_inner(
+                    system,
+                    nodes,
+                    lhs,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )? && let Some(rv) = self.constant_int_inner(
+                    system,
+                    nodes,
+                    rhs,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )? {
+                    let res = if h == b"ne" { lv != rv } else { lv == rv };
+                    return Ok(Some(if res { 1 } else { 0 }));
+                }
+                Ok(None)
+            }
+            b"let" => {
+                let bindings = head.next;
+                if bindings == NO_NODE {
+                    return Ok(None);
+                }
+                let bn = nodes.get(system, bindings)?;
+                let var = bn.first;
+                if var == NO_NODE {
+                    return Ok(None);
+                }
+                let (name_at, _) = crate::shape::shape::binding_name(system, nodes, var)?;
+                let vn = nodes.get(system, name_at)?;
+                let init = nodes.get(system, var)?.next;
+                if vn.kind != Kind::Symbol || init == NO_NODE {
+                    return Ok(None);
+                }
+                if nodes.get(system, init)?.next != NO_NODE {
+                    return Ok(None);
+                }
+                let body = Lower::single_expr_skipping_loc(system, nodes, bn.next)?;
+                if body == NO_NODE {
+                    return Ok(None);
+                }
+                let mut nb = [0u8; NAME_BYTES];
+                let nl = text(system, nodes, &vn, &mut nb)?;
+                if Lower::mentions_mutation(system, nodes, body, &nb[..nl], 0)? {
+                    return Ok(None);
+                }
+                if let Some(iv) = self.constant_int_inner(
+                    system,
+                    nodes,
+                    init,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )? {
+                    return self.constant_int_inner(
+                        system,
+                        nodes,
+                        body,
+                        &nb[..nl],
+                        iv,
+                        use_locals,
+                        depth + 1,
+                    );
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn constant_condition(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         index: u32,
     ) -> Result<Option<bool>, Error> {
-        if index == NO_NODE {
-            return Ok(None);
+        match self.constant_int_inner(system, nodes, index, b"", 0, true, 0)? {
+            Some(v) => Ok(Some(v != 0)),
+            None => Ok(None),
         }
-        let mut node = nodes.get(system, index)?;
-        if node.kind == Kind::List && node.first != NO_NODE {
-            let head = nodes.get(system, node.first)?;
-            if head.kind == Kind::Symbol && nodes.is(system, &head, b"if")? {
-                let cond = head.next;
-                if let Some(taken) = self.constant_condition(system, nodes, cond)? {
-                    let then = nodes.get(system, cond)?.next;
-                    let arm = if taken || then == NO_NODE {
-                        then
-                    } else {
-                        nodes.get(system, then)?.next
-                    };
-                    return self.constant_condition(system, nodes, arm);
-                }
-                return Ok(None);
-            }
-            if head.kind != Kind::Symbol || !nodes.is(system, &head, b"the")? {
-                return Ok(None);
-            }
-            let ty = nodes.get(system, head.next)?;
-            if ty.next == NO_NODE {
-                return Ok(None);
-            }
-            node = nodes.get(system, ty.next)?;
-        }
-        if node.kind == Kind::Boolean {
-            return Ok(Some(node.value != 0));
-        }
-        Ok(None)
     }
 
     pub(super) fn copy_to(

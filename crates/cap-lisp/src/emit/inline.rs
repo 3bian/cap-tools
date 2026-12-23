@@ -182,16 +182,18 @@ impl Lower {
         }
         {
             let name_at = h.next;
-            let attrs_at = if name_at != NO_NODE {
+            let mut next_at = if name_at != NO_NODE {
                 nodes.get(system, name_at)?.next
             } else {
                 NO_NODE
             };
-            let params_at = if attrs_at != NO_NODE {
-                nodes.get(system, attrs_at)?.next
-            } else {
-                NO_NODE
-            };
+            if next_at != NO_NODE {
+                let n = nodes.get(system, next_at)?;
+                if n.kind == Kind::List && n.bracket == Bracket::Curly {
+                    next_at = n.next;
+                }
+            }
+            let params_at = next_at;
             let res_at = if params_at != NO_NODE {
                 nodes.get(system, params_at)?.next
             } else {
