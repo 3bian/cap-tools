@@ -286,7 +286,13 @@ impl Linker {
         }
         let g = self.global(target.global)?;
         if g.def == UNDEFINED {
-            if self.options.image == Image::Shared || g.flags & crate::symbols::SHARED_DEF != 0 {
+            if g.flags & crate::symbols::SHARED_DEF != 0 {
+                return Ok(true);
+            }
+            if self.options.image == Image::Shared {
+                if self.options.symbolic && g.refs == crate::symbols::WEAK_REF {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             return Ok(false);
@@ -343,6 +349,7 @@ impl Linker {
             index += 1;
             if p.special()
                 || !p.live()
+                || p.output == NONE
                 || p.object == NONE
                 || p.rela == 0
                 || (self.options.image != Image::Relocatable
