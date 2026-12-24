@@ -1012,6 +1012,14 @@ impl Set {
                 b"i" => true,
                 b"y" => y,
                 b"zcy" => y && target.has(b"zcy"),
+                b"v" => {
+                    target.has(b"v")
+                        || target.has(b"zve32x")
+                        || target.has(b"zve32f")
+                        || target.has(b"zve64x")
+                        || target.has(b"zve64f")
+                        || target.has(b"zve64d")
+                }
                 b"system" | b"s" | b"aliases" => true,
                 b"xcheriot" => target.capabilities.cheriot_hardware(),
                 _ => target.has(m),
