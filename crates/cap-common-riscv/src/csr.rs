@@ -487,7 +487,16 @@ pub fn find(name: &[u8]) -> Option<u16> {
             hi = mid;
         }
     }
-    None
+    match name {
+        b"stvecc" => Some(0x105),
+        b"sscratchc" => Some(0x140),
+        b"sepcc" => Some(0x141),
+        b"mtvecc" => Some(0x305),
+        b"mscratchc" => Some(0x340),
+        b"mepcc" => Some(0x341),
+        b"ddc" => Some(0x416),
+        _ => None,
+    }
 }
 
 pub fn name(number: u16) -> Option<&'static [u8]> {

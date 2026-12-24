@@ -152,7 +152,7 @@ impl Archive {
                     return Err(Error::Archive);
                 }
                 Reader::copy(system, input, self.names + start + length as u64, &mut b)?;
-                if b[0] == b'/' || b[0] == b'\n' {
+                if b[0] == b'\n' || b[0] == 0 {
                     break;
                 }
                 if length == name.len() {
@@ -160,6 +160,9 @@ impl Archive {
                 }
                 name[length] = b[0];
                 length += 1;
+            }
+            if length > 0 && name[length - 1] == b'/' {
+                length -= 1;
             }
             member.set_name(&name[..length]);
         } else {
