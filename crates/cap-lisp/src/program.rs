@@ -31,7 +31,7 @@ use crate::facts::Facts;
 use crate::report::Report;
 use crate::types::key::Key;
 
-static FLAGS: [Flag; 14] = [
+static FLAGS: [Flag; 20] = [
     Flag::new(
         b"PASS",
         Takes::Position,
@@ -76,12 +76,87 @@ static FLAGS: [Flag; 14] = [
         b"",
         b"emit each global in its own section, .data.NAME or .bss.NAME",
     ),
+    Flag::new(
+        b"--min-function-alignment",
+        Takes::Value,
+        b"N",
+        b"minimum power-of-two byte alignment for functions",
+    ),
+    Flag::new(
+        b"--patchable-function-entry",
+        Takes::Value,
+        b"N[,M]",
+        b"emit N patchable NOPs (M before entry) and __patchable_function_entries",
+    ),
+    Flag::new(
+        b"--shadow-call-stack",
+        Takes::Nothing,
+        b"",
+        b"emit shadow call stack save/restore using gp",
+    ),
+    Flag::new(
+        b"--sanitize-kcfi",
+        Takes::Nothing,
+        b"",
+        b"emit 4-byte KCFI type hash word before function entry",
+    ),
+    Flag::new(
+        b"--sanitize-coverage-trace-pc",
+        Takes::Nothing,
+        b"",
+        b"emit call to __sanitizer_cov_trace_pc on function entry",
+    ),
+    Flag::new(
+        b"--no-cap-table-relocs",
+        Takes::Nothing,
+        b"",
+        b"emit PC-relative capability loads instead of GOT cap table relocations",
+    ),
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
     TARGET_FLAGS[2],
     TARGET_FLAGS[3],
     TARGET_FLAGS[4],
 ];
+
+fn parse_u32_bytes(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn parse_patchable(s: &[u8]) -> Option<(u32, u32)> {
+    let mut comma = s.len();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b',' {
+            comma = i;
+            break;
+        }
+        i += 1;
+    }
+    let n = parse_u32_bytes(&s[..comma])?;
+    let m = if comma < s.len() {
+        parse_u32_bytes(&s[comma + 1..])?
+    } else {
+        0
+    };
+    if m > n {
+        return None;
+    }
+    Some((n, m))
+}
 
 const PATH: usize = 1024;
 
@@ -502,6 +577,13 @@ fn run_emit(
         Ok(mut e) => {
             e.emit.function_sections = inputs.function_sections;
             e.emit.data_sections = inputs.data_sections;
+            e.emit.min_function_alignment = inputs.min_function_alignment;
+            e.emit.patchable_total = inputs.patchable_total;
+            e.emit.patchable_before = inputs.patchable_before;
+            e.emit.shadow_call_stack = inputs.shadow_call_stack;
+            e.emit.sanitize_kcfi = inputs.sanitize_kcfi;
+            e.emit.sanitize_cov_trace_pc = inputs.sanitize_cov_trace_pc;
+            e.emit.no_cap_table_relocs = inputs.no_cap_table_relocs;
             e
         }
         Err(_) => {
@@ -657,6 +739,35 @@ pub fn run(system: &mut System) -> i32 {
             true
         } else if arguments.is(b"--data-sections") {
             inputs.data_sections = true;
+            true
+        } else if arguments.is(b"--min-function-alignment") {
+            match parse_u32_bytes(v) {
+                Some(n) if n > 0 && (n & (n - 1)) == 0 => {
+                    inputs.min_function_alignment = n as u64;
+                    true
+                }
+                _ => false,
+            }
+        } else if arguments.is(b"--patchable-function-entry") {
+            match parse_patchable(v) {
+                Some((n, m)) => {
+                    inputs.patchable_total = n;
+                    inputs.patchable_before = m;
+                    true
+                }
+                None => false,
+            }
+        } else if arguments.is(b"--shadow-call-stack") {
+            inputs.shadow_call_stack = true;
+            true
+        } else if arguments.is(b"--sanitize-kcfi") {
+            inputs.sanitize_kcfi = true;
+            true
+        } else if arguments.is(b"--sanitize-coverage-trace-pc") {
+            inputs.sanitize_cov_trace_pc = true;
+            true
+        } else if arguments.is(b"--no-cap-table-relocs") {
+            inputs.no_cap_table_relocs = true;
             true
         } else if arguments.is(b"--unit") {
             match parse_unit(v) {

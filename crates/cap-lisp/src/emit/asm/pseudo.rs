@@ -89,6 +89,7 @@ impl Emit {
         out: &mut Output,
         symbol: &[u8],
     ) -> Result<(), Error> {
+        self.sp_cache_clear();
         if self.cheriot && self.current_compartment().1 > 0 {
             return self.instruction(system, out, &[b"cjal", b"ra", symbol]);
         }

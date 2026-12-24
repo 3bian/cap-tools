@@ -74,7 +74,7 @@ struct InlineReturn {
     mark: usize,
 }
 const NUMBERED: usize = 10;
-const TAGS: usize = 128;
+const TAGS: usize = 512;
 const LOOPS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -548,7 +548,13 @@ impl Lower {
                         .top(system, &mut filter.nodes, 0, report, &mut kept)?;
                 }
                 if h == b"asm-global" || h == b"asm-text" {
-                    self.asm_form(system, &mut filter.nodes, &mut filter.output, h)?;
+                    self.asm_form(
+                        system,
+                        &mut filter.nodes,
+                        &mut filter.output,
+                        &mut filter.printer,
+                        h,
+                    )?;
                 } else {
                     filter
                         .printer
@@ -689,6 +695,7 @@ impl Lower {
         system: &mut System,
         nodes: &mut Nodes,
         out: &mut Output,
+        printer: &mut cap_common::lisp::printer::Printer,
         head: &[u8],
     ) -> Result<(), Error> {
         let root = nodes.get(system, 0)?;
@@ -703,7 +710,8 @@ impl Lower {
         self.emitter.atom(system, out, head)?;
         self.attrs(system, nodes, out, attrs)?;
         while at != NO_NODE {
-            self.datum(system, nodes, out, at)?;
+            out.write(system, b" ").map_err(Error::Window)?;
+            printer.datum(system, nodes, at, out)?;
             at = nodes.get(system, at)?.next;
         }
         self.emitter.close(system, out)
