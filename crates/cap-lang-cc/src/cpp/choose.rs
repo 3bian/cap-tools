@@ -239,7 +239,12 @@ impl Parser {
             let mut kn = 0;
             let mut j = 0;
             while j < n {
-                if !self.cpp.member_at(found.found[pool[j]]).mangled().ends_with(b"Dn") {
+                if !self
+                    .cpp
+                    .member_at(found.found[pool[j]])
+                    .mangled()
+                    .ends_with(b"Dn")
+                {
                     keep[kn] = pool[j];
                     kn += 1;
                 }
@@ -598,7 +603,8 @@ impl Parser {
         let base = self.mark();
         self.cpp_argument_list(system, b")", true)?;
         self.expect(system, b")")?;
-        let receiver_const = self.cpp.member_at(k).constant || self.cpp_receiver_const(system, object);
+        let receiver_const =
+            self.cpp.member_at(k).constant || self.cpp_receiver_const(system, object);
         let chosen = self.cpp_choose_member_with_const(system, k, receiver_const)?;
         self.cpp.mark_member_used(chosen);
         let member = self.cpp.member_at(chosen);

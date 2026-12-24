@@ -2265,13 +2265,7 @@ impl Parser {
             self.out.truncate(g0);
             let mut static_init = Line::new();
             if !gname.overflow
-                && self.cpp_static_self_init(
-                    system,
-                    var.class,
-                    gname.get(),
-                    &mut static_init,
-                    0,
-                )?
+                && self.cpp_static_self_init(system, var.class, gname.get(), &mut static_init, 0)?
                 && !static_init.overflow
             {
                 let end = self.mark();

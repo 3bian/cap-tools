@@ -804,8 +804,10 @@ impl Typing {
                 let at = self.type_of(system, nodes, a)?;
                 let ae = self.types.get(at);
                 let ie = self.types.get(t.inner);
-                let a_scalar = ae.kind == Kind::Int || ae.kind == Kind::Float || ae.kind == Kind::Bool;
-                let i_scalar = ie.kind == Kind::Int || ie.kind == Kind::Float || ie.kind == Kind::Bool;
+                let a_scalar =
+                    ae.kind == Kind::Int || ae.kind == Kind::Float || ae.kind == Kind::Bool;
+                let i_scalar =
+                    ie.kind == Kind::Int || ie.kind == Kind::Float || ie.kind == Kind::Bool;
                 if a_scalar
                     && i_scalar
                     && (ae.kind != ie.kind

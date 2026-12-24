@@ -1282,7 +1282,8 @@ fn cheriot_private_helper_before_libcall_uses_libcall_import_for_udivdi3() {
     assert!(!out.contains("not emitted"), "{out}");
     let h = function(&out, "helper");
     assert!(
-        h.iter().any(|l| l.contains("__library_import_libcalls___udivdi3")),
+        h.iter()
+            .any(|l| l.contains("__library_import_libcalls___udivdi3")),
         "expected private helper before libcall entry to call __udivdi3 via libcall import:\n{h:#?}"
     );
     assert!(

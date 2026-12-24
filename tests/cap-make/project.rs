@@ -701,10 +701,7 @@ fn freebsd_kobj_headers_and_links_generate_cleanly() {
     write(
         &d,
         &[
-            (
-                "inc/arch/tag.h",
-                "#define ARCH_TAG 42\n",
-            ),
+            ("inc/arch/tag.h", "#define ARCH_TAG 42\n"),
             (
                 "demo_if.m",
                 "INTERFACE demo;\n\
@@ -767,9 +764,24 @@ fn freebsd_kobj_headers_and_links_generate_cleanly() {
     assert!(kobj.contains("#ifndef _demo_if_h_"), "{kobj}");
     assert!(kobj.contains("#define DEMO_HDR 1"), "{kobj}");
     assert!(!kobj.contains("skipped"), "{kobj}");
-    assert!(kobj.contains("typedef int demo_ping_t(device_t dev, int val);"), "{kobj}");
-    assert!(kobj.contains("static __inline int DEMO_PING(device_t dev, int val)"), "{kobj}");
-    assert!(kobj.contains("KOBJOPLOOKUP(((kobj_t)dev)->ops, demo_ping);"), "{kobj}");
-    assert!(kobj.contains("static __inline void DEMO_RESET(driver_t *drv)"), "{kobj}");
-    assert!(kobj.contains("KOBJOPLOOKUP(drv->ops, demo_reset);"), "{kobj}");
+    assert!(
+        kobj.contains("typedef int demo_ping_t(device_t dev, int val);"),
+        "{kobj}"
+    );
+    assert!(
+        kobj.contains("static __inline int DEMO_PING(device_t dev, int val)"),
+        "{kobj}"
+    );
+    assert!(
+        kobj.contains("KOBJOPLOOKUP(((kobj_t)dev)->ops, demo_ping);"),
+        "{kobj}"
+    );
+    assert!(
+        kobj.contains("static __inline void DEMO_RESET(driver_t *drv)"),
+        "{kobj}"
+    );
+    assert!(
+        kobj.contains("KOBJOPLOOKUP(drv->ops, demo_reset);"),
+        "{kobj}"
+    );
 }
