@@ -246,7 +246,12 @@ impl Linker {
         while index < count {
             let p: Part = self.part(index)?;
             index += 1;
-            if p.special() || p.output == NONE || p.object == NONE || p.rela == 0 {
+            if p.special()
+                || p.output == NONE
+                || p.object == NONE
+                || p.rela == 0
+                || p.flags & cap_common_elf::flags::Flags::ALLOC == 0
+            {
                 continue;
             }
             let o = self.object(p.object)?;
@@ -553,6 +558,10 @@ impl Linker {
             if g.section < o.section_count {
                 s.size = self.relaxed_size(o.parts as u32 + g.section, g.value, g.size)?;
             }
+        }
+        if self.bits == 32 {
+            s.value &= 0xffff_ffff;
+            s.size &= 0xffff_ffff;
         }
         s.visibility = g.visibility;
         Ok(s)

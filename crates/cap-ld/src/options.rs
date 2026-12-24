@@ -11,7 +11,7 @@ use cap_common_elf::field::Field;
 
 use crate::image::Image;
 
-pub static FLAGS: [Flag; 31] = [
+pub static FLAGS: [Flag; 34] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
@@ -186,7 +186,25 @@ pub static FLAGS: [Flag; 31] = [
         b"--group",
         Takes::Value,
         b"OUT=PATTERN",
-        b"place input sections matching PATTERN (* and ? wildcards) into output section OUT, in rule order",
+        b"place input sections matching PATTERN (*, ? and [...] wildcards) into output section OUT, in rule order",
+    ),
+    Flag::new(
+        b"--load-offset",
+        Takes::Value,
+        b"OFFSET",
+        b"subtract OFFSET from every PT_LOAD segment virtual address to compute its physical load address",
+    ),
+    Flag::new(
+        b"--min-size",
+        Takes::Value,
+        b"SEC=SIZE",
+        b"ensure output section SEC exists and is at least SIZE bytes long (zero-padded)",
+    ),
+    Flag::new(
+        b"--single-load",
+        Takes::Nothing,
+        b"",
+        b"place all allocated sections into a single RX PT_LOAD segment starting with ELF headers",
     ),
 ];
 
@@ -206,6 +224,7 @@ pub const DISCARD: u8 = 8;
 pub const SORT: u8 = 9;
 pub const LOAD: u8 = 10;
 pub const GROUP: u8 = 11;
+pub const MIN_SIZE: u8 = 12;
 
 pub const ENTRY: usize = 40;
 
@@ -291,6 +310,8 @@ pub struct Options {
     pub build_id: bool,
     pub relax: bool,
     pub relax_gp: bool,
+    pub single_load: bool,
+    pub load_offset: u64,
     pub compartment: bool,
     pub firmware: [u8; PATH],
     pub firmware_length: usize,
@@ -364,6 +385,8 @@ impl Options {
             build_id: false,
             relax: true,
             relax_gp: true,
+            single_load: false,
+            load_offset: 0,
             compartment: false,
             firmware: [0; PATH],
             firmware_length: 0,
@@ -422,10 +445,11 @@ impl Options {
                 Some(n) => n,
                 None => return Err(Usage::new(b"C002", v)),
             };
-            if kind == ALIGN && (n == 0 || n & (n - 1) != 0) {
+            if kind == ALIGN && n != 0 && n & (n - 1) != 0 {
                 return Err(Usage::new(b"C002", v));
             }
-            self.entry(system, kind, name, n, b"", true)?;
+            let val = if kind == ALIGN && n == 0 { 1 } else { n };
+            self.entry(system, kind, name, val, b"", true)?;
         } else if arguments.is(b"--define") {
             let (name, value) = match split(v) {
                 Some(p) => p,
@@ -478,6 +502,22 @@ impl Options {
                 return Err(Usage::new(b"C002", v));
             }
             self.entry(system, GROUP, pat, 0, out, false)?;
+        } else if arguments.is(b"--load-offset") {
+            match number(v) {
+                Some(n) => self.load_offset = n,
+                None => return Err(Usage::new(b"C002", v)),
+            }
+        } else if arguments.is(b"--min-size") {
+            let (name, value) = match split(v) {
+                Some(p) => p,
+                None => return Err(Usage::new(b"C002", v)),
+            };
+            match number(value) {
+                Some(n) => self.entry(system, MIN_SIZE, name, n, b"", true)?,
+                None => return Err(Usage::new(b"C002", v)),
+            }
+        } else if arguments.is(b"--single-load") {
+            self.single_load = true;
         } else if arguments.is(b"--order") {
             let mut start = 0;
             let mut i = 0;
@@ -706,13 +746,57 @@ impl Options {
     }
 }
 
+fn match_class(pattern: &[u8], start: usize, ch: u8) -> Option<usize> {
+    let mut i = start + 1;
+    if i >= pattern.len() {
+        return None;
+    }
+    let negate = pattern[i] == b'!' || pattern[i] == b'^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pattern.len() {
+        if !first && pattern[i] == b']' {
+            return if matched != negate { Some(i + 1) } else { None };
+        }
+        first = false;
+        let lo = pattern[i];
+        if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
+            let hi = pattern[i + 2];
+            if ch >= lo && ch <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == lo {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
 pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
     let mut pi = 0usize;
     let mut ni = 0usize;
     let mut star_p = usize::MAX;
     let mut star_n = 0usize;
     while ni < name.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == name[ni]) {
+        if pi < pattern.len() && pattern[pi] == b'[' {
+            if let Some(next_p) = match_class(pattern, pi, name[ni]) {
+                pi = next_p;
+                ni += 1;
+            } else if star_p != usize::MAX {
+                pi = star_p + 1;
+                star_n += 1;
+                ni = star_n;
+            } else {
+                return false;
+            }
+        } else if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == name[ni]) {
             pi += 1;
             ni += 1;
         } else if pi < pattern.len() && pattern[pi] == b'*' {

@@ -91,8 +91,8 @@ impl Linker {
 
     fn check_representable(&mut self, base: u64, length: u64) -> Result<(), Stop> {
         let format = match self.capability_format() {
-            Some(f) => f,
-            None => return Ok(()),
+            Some(Format::Cheriot) => Format::Cheriot,
+            _ => return Ok(()),
         };
         let mask = format.representable_mask(length);
         if format.representable_length(length) == length && base & !mask == 0 {
@@ -287,10 +287,27 @@ impl Linker {
         } else {
             (0, s)
         };
-        let length = if size != 0 {
-            size
-        } else {
-            end.saturating_sub(s)
+        let mut size_override: Option<u64> = None;
+        if target.global != NONE {
+            let mut nbuf = [0u8; 264];
+            nbuf[..5].copy_from_slice(b"size$");
+            let nl = self
+                .symbols
+                .name(&mut self.system, target.global, &mut nbuf[5..]);
+            if nl > 0
+                && nl + 5 <= nbuf.len()
+                && let Some(sid) = self.symbols.find(&mut self.system, &nbuf[..5 + nl])
+            {
+                let sg = self.global(sid)?;
+                if sg.def != crate::symbols::UNDEFINED {
+                    size_override = Some(sg.address);
+                }
+            }
+        }
+        let length = match size_override {
+            Some(sz) => sz,
+            None if size != 0 => size,
+            None => end.saturating_sub(s),
         };
         let top = self.bits - 1;
         let mut permissions = 0u64;
