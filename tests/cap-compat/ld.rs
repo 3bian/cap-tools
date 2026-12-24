@@ -364,8 +364,8 @@ fn a_script_feature_cap_ld_lacks_is_named_with_its_line() {
             "2: unsupported linker script feature: setting . inside an output section",
         ),
         (
-            "PHDRS {\n text PT_LOAD;\n}\n",
-            "1: unsupported linker script feature: PHDRS",
+            "INSERT AFTER .text;\n",
+            "1: unsupported linker script feature: INSERT",
         ),
         (
             "SECTIONS {\n OVERLAY : { .a { *(.a) } }\n}\n",
@@ -381,4 +381,111 @@ fn a_script_feature_cap_ld_lacks_is_named_with_its_line() {
             r.stderr
         );
     }
+}
+
+#[test]
+fn linux_vmlinux_and_vdso_linker_scripts_link_end_to_end() {
+    let dir = scratch("ld-linux-scripts");
+    std::fs::write(
+        dir.join("k.s"),
+        concat!(
+            ".section .head.text, \"ax\"\n",
+            ".globl _start\n",
+            "_start:\n",
+            "    addi a0, zero, 0\n",
+            "    ret\n",
+            ".section .text.alpha, \"ax\"\n",
+            ".globl alpha\n",
+            "alpha:\n",
+            "    ret\n",
+            ".section runtime_ptr_foo, \"a\"\n",
+            ".word 0x12345678\n",
+            ".section .data..init_thread_info, \"aw\"\n",
+            ".word 1\n",
+        ),
+    )
+    .unwrap();
+    let r = compat(&dir, "as", &["-march=rv64imac", "-o", "k.o", "k.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    std::fs::write(
+        dir.join("vmlinux.lds"),
+        concat!(
+            "__alias_end = __late_end;\n",
+            "OUTPUT_ARCH(riscv)\n",
+            "ENTRY(_start)\n",
+            "SECTIONS {\n",
+            "  . = ((((-1))) - 0x80000000 + 1);\n",
+            "  .head.text : AT(ADDR(.head.text) - ((((-1))) - 0x80000000 + 1)) { KEEP(*(.head.text)) }\n",
+            "  . = ALIGN((1 << 12));\n",
+            "  .text : { *(.text .text.[a-z]*) }\n",
+            "  runtime_ptr_foo : { __start_runtime_ptr_foo = .; KEEP(*(runtime_ptr_foo)) __stop_runtime_ptr_foo = .; }\n",
+            "  .data : { . = ALIGN(4096); __start_stack = .; KEEP(*(.data..init_thread_info)) . = __start_stack + ((1 << 12) << 2); __end_stack = .; }\n",
+            "  .pad : { BYTE(0); . = ALIGN(0x200); }\n",
+            "  __late_end = .;\n",
+            "  size$_stack = ABSOLUTE(__end_stack - __start_stack);\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "vmlinux", "k.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let syms = symbols(&dir.join("vmlinux"));
+    let sym = |name: &str| -> u64 {
+        syms.iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("missing {name} in {syms:?}"))
+            .1
+    };
+    assert_eq!(sym("_start"), 0xffff_ffff_8000_0000);
+    assert!(sym("__start_runtime_ptr_foo") >= 0xffff_ffff_8000_1000);
+    assert_eq!(
+        sym("__stop_runtime_ptr_foo") - sym("__start_runtime_ptr_foo"),
+        4
+    );
+    assert_eq!(sym("size$_stack"), 16384);
+    assert_eq!(sym("__alias_end"), sym("__late_end"));
+
+    std::fs::write(
+        dir.join("vdso.s"),
+        concat!(
+            ".text\n",
+            ".globl __vdso_rt_sigreturn\n",
+            "__vdso_rt_sigreturn:\n",
+            "    call helper\n",
+            "    ret\n",
+            ".globl helper\n",
+            "helper:\n",
+            "    ret\n",
+        ),
+    )
+    .unwrap();
+    let r = compat(&dir, "as", &["-march=rv64imac", "-o", "vdso.o", "vdso.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    std::fs::write(
+        dir.join("vdso.lds"),
+        concat!(
+            "OUTPUT_ARCH(riscv)\n",
+            "SECTIONS {\n",
+            "  PROVIDE(vdso_u_data = . - 4 * (1 << 12));\n",
+            "  . = SIZEOF_HEADERS;\n",
+            "  .text : { *(.text) } :text\n",
+            "}\n",
+            "PHDRS { text PT_LOAD FLAGS(5) FILEHDR PHDRS; }\n",
+            "VERSION { LINUX_4.15 { global: __vdso_rt_sigreturn; local: *; }; }\n",
+        ),
+    )
+    .unwrap();
+    let r = compat(
+        &dir,
+        "ld",
+        &["-shared", "-T", "vdso.lds", "-o", "vdso.so", "vdso.o"],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "readelf", &["-rW", "vdso.so"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("R_RISCV_JUMP_SLOT"),
+        "VERSION local:* should bind internal calls locally:\n{}",
+        r.stdout
+    );
 }

@@ -51,7 +51,7 @@ const HELP: u8 = 31;
 const BUILD_ID_DEFAULT: u8 = 32;
 const SONAME_OR_HELP: u8 = 33;
 
-pub static FLAGS: [Flag; 83] = [
+pub static FLAGS: [Flag; 86] = [
     Flag::new(b"-o", Style::Separate, OUTPUT),
     Flag::new(b"--output=", Style::Joined, OUTPUT),
     Flag::new(b"-T", Style::Separate, SCRIPT),
@@ -135,12 +135,16 @@ pub static FLAGS: [Flag; 83] = [
     Flag::new(b"--print-memory-usage", Style::Single, NOTHING),
     Flag::new(b"--relax", Style::Single, NOTHING),
     Flag::new(b"--oformat", Style::Separate, BINARY),
+    Flag::new(b"--emit-relocs", Style::Single, NOTHING),
+    Flag::new(b"-q", Style::Single, NOTHING),
+    Flag::new(b"--discard-none", Style::Single, NOTHING),
 ];
 
-static Z_TRUE: [&[u8]; 6] = [
+static Z_TRUE: [&[u8]; 7] = [
     b"notext",
     b"norelro",
     b"noexecstack",
+    b"nodefaultlib",
     b"text",
     b"common-page-size=4096",
     b"common-page-size=0x1000",
@@ -524,6 +528,9 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         script.set_length(length);
         if let Err(u) = script.script(&mut c) {
             return unsupported(system, file, &script, &u);
+        }
+        if script.version_local && o.shared.is_some() && !o.symbolic {
+            c.arg(b"-Bsymbolic");
         }
     }
     k = 0;

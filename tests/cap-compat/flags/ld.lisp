@@ -85,3 +85,6 @@
 (flag "--print-memory-usage" nothing "report target memory usage")
 (flag "--relax" nothing "enable linker relaxation")
 (flag "--oformat" value "FORMAT" "binary for a raw image")
+(flag "--emit-relocs" nothing "retain relocations in final output")
+(flag "-q" nothing "the same")
+(flag "--discard-none" nothing "do not discard any local symbols")

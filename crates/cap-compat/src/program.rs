@@ -162,8 +162,11 @@ pub fn run(system: &mut System) -> i32 {
         Tool::Nm => crate::nm::options::run(system, &line),
         Tool::Ar => crate::ar::options::run(system, &line),
         Tool::Objcopy => crate::objcopy::options::run(system, &line),
+        Tool::Objdump => crate::readelf::run_objdump(system, &line),
         Tool::Ranlib => crate::ar::options::run_ranlib(system, &line),
+        Tool::Readelf => crate::readelf::run(system, &line),
         Tool::Rustc => crate::rustc::options::run(system, &line, &directory[..dn]),
+        Tool::Strip => crate::objcopy::options::run_strip(system, &line),
         Tool::Cargo => crate::cargo::options::run(system, &line, &directory[..dn]),
     }
 }
