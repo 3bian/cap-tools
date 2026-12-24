@@ -91,6 +91,9 @@ fn sample(name: &str, dir: &Path) -> String {
         "CODE" => "E0463".to_string(),
         "KEY=VALUE" => "net.offline=true".to_string(),
         "BOUNDS" => "subobject-safe".to_string(),
+        "PREFIX" => "__pi_".to_string(),
+        "PARAM" => "asan-stack=1".to_string(),
+        "LLVMOPT" => "--no-cap-table-relocs".to_string(),
         _ if name.contains('|') => name.split('|').next().unwrap().to_string(),
         _ => panic!("no sample for {name}"),
     }

@@ -19,6 +19,7 @@
 (flag "--target=" value "TRIPLE" "Clang target triple")
 (flag "-target" value "TRIPLE" "Clang target triple")
 (flag "-mcmodel=" value "medany|medlow" "medlow or medany")
+(flag "-mllvm" value "LLVMOPT" "LLVM codegen option (--no-cap-table-relocs)")
 (flag "-m" value "no-relax|strict-align" "an -m option true of Cap")
 (flag "-f" value "no-common|wrapv" "an -f option cap-lang-cc takes")
 (flag "-W" value "WARNING" "a warning option")
@@ -83,4 +84,5 @@
 (flag "-idirafter" value "DIR" "search DIR after standard include directories")
 (flag "--sysroot=" value "DIR" "accepted; system root directory")
 (flag "-cheri-bounds=" value "BOUNDS" "CHERI subobject bounds mode")
+(flag "--param" value "PARAM" "compiler parameter (asan-*)")
 (flag "--" nothing "end of options")

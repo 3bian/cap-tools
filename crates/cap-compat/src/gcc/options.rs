@@ -90,8 +90,10 @@ const LINK_UNDEF: u8 = 65;
 const XLINKER: u8 = 66;
 const END_OPTIONS: u8 = 67;
 const CHERI_BOUNDS: u8 = 68;
+const PARAM: u8 = 69;
+const MLLVM: u8 = 70;
 
-pub static FLAGS: [Flag; 82] = [
+pub static FLAGS: [Flag; 84] = [
     Flag::new(b"-c", Style::Single, COMPILE),
     Flag::new(b"-S", Style::Single, ASSEMBLY),
     Flag::new(b"-E", Style::Single, PREPROCESS),
@@ -109,6 +111,7 @@ pub static FLAGS: [Flag; 82] = [
     Flag::new(b"--target=", Style::Joined, CLANG_TARGET),
     Flag::new(b"-target", Style::Separate, CLANG_TARGET),
     Flag::new(b"-mcmodel=", Style::Joined, MCMODEL),
+    Flag::new(b"-mllvm", Style::Separate, MLLVM),
     Flag::new(b"-m", Style::Joined, M),
     Flag::new(b"-f", Style::Joined, F),
     Flag::new(b"-W", Style::Joined, W),
@@ -173,6 +176,7 @@ pub static FLAGS: [Flag; 82] = [
     Flag::new(b"-idirafter", Style::Separate, INCLUDE_DIR),
     Flag::new(b"--sysroot=", Style::Joined, NOTHING),
     Flag::new(b"-cheri-bounds=", Style::Joined, CHERI_BOUNDS),
+    Flag::new(b"--param", Style::Separate, PARAM),
     Flag::new(b"--", Style::Single, END_OPTIONS),
 ];
 
@@ -184,7 +188,7 @@ static F_PASSED: [&[u8]; 5] = [
     b"short-wchar",
 ];
 
-static F_TRUE: [&[u8]; 36] = [
+static F_TRUE: [&[u8]; 47] = [
     b"no-common",
     b"common",
     b"no-PIE",
@@ -195,6 +199,7 @@ static F_TRUE: [&[u8]; 36] = [
     b"no-pic",
     b"PIC",
     b"pic",
+    b"no-optimize-sibling-calls",
     b"no-zero-initialized-in-bss",
     b"zero-initialized-in-bss",
     b"no-stack-protector",
@@ -202,7 +207,17 @@ static F_TRUE: [&[u8]; 36] = [
     b"no-unwind-tables",
     b"no-delete-null-pointer-checks",
     b"no-builtin",
+    b"no-builtin-wcslen",
     b"no-reorder-functions",
+    b"no-reorder-blocks",
+    b"no-ipa-cp-clone",
+    b"no-partial-inlining",
+    b"no-inline-functions-called-once",
+    b"no-tree-loop-im",
+    b"no-allow-store-data-races",
+    b"no-stack-clash-protection",
+    b"no-var-tracking-assignments",
+    b"no-strict-overflow",
     b"no-defer-pop",
     b"no-printf-return-value",
     b"color-diagnostics",
@@ -287,6 +302,12 @@ pub struct Options {
     pub ignore_spatial: bool,
     pub function_sections: bool,
     pub data_sections: bool,
+    pub min_function_alignment: Option<Value>,
+    pub patchable_function_entry: Option<Value>,
+    pub shadow_call_stack: bool,
+    pub sanitize_kcfi: bool,
+    pub sanitize_cov_trace_pc: bool,
+    pub no_cap_table_relocs: bool,
     pub freestanding: bool,
     pub temp_dir: Option<Value>,
     pub print: bool,
@@ -368,6 +389,12 @@ impl Options {
             ignore_spatial: false,
             function_sections: false,
             data_sections: false,
+            min_function_alignment: None,
+            patchable_function_entry: None,
+            shadow_call_stack: false,
+            sanitize_kcfi: false,
+            sanitize_cov_trace_pc: false,
+            no_cap_table_relocs: false,
             freestanding: false,
             temp_dir: None,
             print: false,
@@ -648,6 +675,25 @@ impl Options {
                 }
                 true
             }
+            PARAM => {
+                if v.starts_with(b"asan-") {
+                    return Ok(true);
+                }
+                return Err(Refusal {
+                    argument: here,
+                    reason: b"unknown --param",
+                });
+            }
+            MLLVM => {
+                if v == b"--no-cap-table-relocs" || v == b"-no-cap-table-relocs" {
+                    self.no_cap_table_relocs = true;
+                    return Ok(true);
+                }
+                return Err(Refusal {
+                    argument: here,
+                    reason: b"unknown -mllvm option",
+                });
+            }
             F => {
                 if v == b"no-strict-overflow" {
                     return Ok(self.cc.add(b"-fwrapv"));
@@ -670,6 +716,74 @@ impl Options {
                 }
                 if v == b"freestanding" {
                     self.freestanding = true;
+                    return Ok(true);
+                }
+                if v.starts_with(b"min-function-alignment=") {
+                    let arg = &v[23..];
+                    if is_pow2_digits(arg) {
+                        self.min_function_alignment = Some((vi, va + 23));
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"bad -fmin-function-alignment value",
+                    });
+                }
+                if v.starts_with(b"patchable-function-entry=") {
+                    let arg = &v[25..];
+                    if is_patchable_spec(arg) {
+                        self.patchable_function_entry = Some((vi, va + 25));
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"bad -fpatchable-function-entry value",
+                    });
+                }
+                if v.starts_with(b"sanitize=") {
+                    let list = &v[9..];
+                    if self.apply_sanitize_list(list, true) {
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                if v.starts_with(b"no-sanitize=") {
+                    let list = &v[12..];
+                    if self.apply_sanitize_list(list, false) {
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                if v.starts_with(b"sanitize-coverage=") {
+                    let list = &v[18..];
+                    if list == b"trace-pc" || list == b"trace-cmp" {
+                        if list == b"trace-pc" {
+                            self.sanitize_cov_trace_pc = true;
+                        }
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"",
+                    });
+                }
+                if v.starts_with(b"no-sanitize-coverage=") {
+                    self.sanitize_cov_trace_pc = false;
+                    return Ok(true);
+                }
+                if v == b"sanitize-undefined-trap-on-error"
+                    || v.starts_with(b"sanitize-trap=")
+                    || v.starts_with(b"sanitize-recover=")
+                    || v.starts_with(b"asan-shadow-offset=")
+                    || v == b"sanitize-cfi-icall-experimental-normalize-integers"
+                    || v == b"sanitize-kcfi-arity"
+                {
                     return Ok(true);
                 }
                 if one_of(v, &F_PASSED) {
@@ -1195,6 +1309,7 @@ pub fn steps(
     stem: &[u8],
     temp: &[u8],
     version: &[u8],
+    facts: Option<&[u8]>,
 ) {
     let mut lisp = [0u8; PATH];
     let ln = concat(&[stem, b".cap.lisp"], &mut lisp).unwrap_or(0);
@@ -1210,6 +1325,10 @@ pub fn steps(
                 if o.dump_macros {
                     c.arg(b"-dM");
                 }
+                if let Some(f) = facts {
+                    c.arg(b"--facts");
+                    c.arg(f);
+                }
                 if !out.is_empty() {
                     c.arg(b"-o");
                     c.arg(out);
@@ -1220,6 +1339,10 @@ pub fn steps(
                 return;
             }
             converter(o, line, c, b"import", temp, language, version);
+            if let Some(f) = facts {
+                c.arg(b"--facts");
+                c.arg(f);
+            }
             c.arg(b"-o");
             c.arg(&lisp[..ln]);
             if input != b"-" {
@@ -1234,6 +1357,26 @@ pub fn steps(
             }
             if o.data_sections {
                 c.arg(b"--data-sections");
+            }
+            if let Some(v) = o.min_function_alignment {
+                c.arg(b"--min-function-alignment");
+                c.arg(value(line, v));
+            }
+            if let Some(v) = o.patchable_function_entry {
+                c.arg(b"--patchable-function-entry");
+                c.arg(value(line, v));
+            }
+            if o.shadow_call_stack {
+                c.arg(b"--shadow-call-stack");
+            }
+            if o.sanitize_kcfi {
+                c.arg(b"--sanitize-kcfi");
+            }
+            if o.sanitize_cov_trace_pc {
+                c.arg(b"--sanitize-coverage-trace-pc");
+            }
+            if o.no_cap_table_relocs {
+                c.arg(b"--no-cap-table-relocs");
             }
             c.arg(b"-o");
             c.arg(&low[..lw]);
@@ -1262,6 +1405,10 @@ pub fn steps(
                 converter(o, line, c, b"parse", temp, Language::C, version);
                 c.arg(b"-E");
                 c.arg(b"--assembler");
+                if let Some(f) = facts {
+                    c.arg(b"--facts");
+                    c.arg(f);
+                }
                 if o.mode == Mode::Preprocess {
                     if !out.is_empty() {
                         c.arg(b"-o");
@@ -1367,7 +1514,7 @@ pub fn all(
         let fnn = concat(&[stem, b".cap.facts"], &mut facts).unwrap_or(0);
         let mut parsed = [0u8; PATH];
         let pn = concat(&[stem, b".cap.parse"], &mut parsed).unwrap_or(0);
-        if deps {
+        if deps && o.deps_only {
             let lang = if language == Language::Cxx {
                 Language::Cxx
             } else {
@@ -1389,7 +1536,10 @@ pub fn all(
             }
         }
         if !o.deps_only {
-            steps(o, line, &mut c, input, language, out, stem, temp, version);
+            let step_facts = if deps { Some(&facts[..fnn]) } else { None };
+            steps(
+                o, line, &mut c, input, language, out, stem, temp, version, step_facts,
+            );
         }
         if c.full() {
             let _ = system.write(File::ERROR, b"cap-compat: a command line is too long\n");
@@ -1789,4 +1939,94 @@ fn make_word(word: &[u8], quoted: bool, out: &mut [u8]) -> usize {
 fn process_name(id: u32, out: &mut [u8; 32]) -> usize {
     out[..4].copy_from_slice(b"cap-");
     4 + decimal(id as u64, &mut out[4..])
+}
+
+fn parse_u32_decimal(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn is_pow2_digits(s: &[u8]) -> bool {
+    match parse_u32_decimal(s) {
+        Some(n) => n > 0 && (n & (n - 1)) == 0,
+        None => false,
+    }
+}
+
+fn is_patchable_spec(s: &[u8]) -> bool {
+    let mut comma = s.len();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b',' {
+            comma = i;
+            break;
+        }
+        i += 1;
+    }
+    let n = match parse_u32_decimal(&s[..comma]) {
+        Some(v) => v,
+        None => return false,
+    };
+    if comma == s.len() {
+        return true;
+    }
+    match parse_u32_decimal(&s[comma + 1..]) {
+        Some(m) => m <= n,
+        None => false,
+    }
+}
+
+impl Options {
+    fn apply_sanitize_list(&mut self, list: &[u8], enable: bool) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        let mut start = 0;
+        let mut i = 0;
+        while i <= list.len() {
+            if i == list.len() || list[i] == b',' {
+                let item = &list[start..i];
+                if item == b"shadow-call-stack" {
+                    self.shadow_call_stack = enable;
+                } else if item == b"kcfi" {
+                    self.sanitize_kcfi = enable;
+                } else if item == b"undefined"
+                    || item == b"shift"
+                    || item == b"shift-base"
+                    || item == b"shift-exponent"
+                    || item == b"integer-divide-by-zero"
+                    || item == b"unreachable"
+                    || item == b"bool"
+                    || item == b"enum"
+                    || item == b"bounds"
+                    || item == b"bounds-strict"
+                    || item == b"array-bounds"
+                    || item == b"local-bounds"
+                    || item == b"alignment"
+                    || item == b"signed-integer-overflow"
+                    || item == b"unsigned-integer-overflow"
+                    || item == b"kernel-address"
+                    || item == b"kernel-hwaddress"
+                {
+                } else {
+                    return false;
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        true
+    }
 }

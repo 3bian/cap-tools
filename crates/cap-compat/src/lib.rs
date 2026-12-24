@@ -14,6 +14,7 @@ pub mod ld;
 pub mod nm;
 pub mod objcopy;
 pub mod program;
+pub mod readelf;
 pub mod response;
 pub mod rustc;
 pub mod style;

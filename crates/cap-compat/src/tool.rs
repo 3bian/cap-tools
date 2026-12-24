@@ -15,11 +15,14 @@ pub enum Tool {
     Ld,
     Nm,
     Objcopy,
+    Objdump,
     Ranlib,
+    Readelf,
     Rustc,
+    Strip,
 }
 
-pub static NAMES: [(&[u8], Tool); 20] = [
+pub static NAMES: [(&[u8], Tool); 26] = [
     (b"ar", Tool::Ar),
     (b"as", Tool::As),
     (b"c++", Tool::Gxx),
@@ -35,11 +38,17 @@ pub static NAMES: [(&[u8], Tool); 20] = [
     (b"llvm-ar", Tool::Ar),
     (b"llvm-nm", Tool::Nm),
     (b"llvm-objcopy", Tool::Objcopy),
+    (b"llvm-objdump", Tool::Objdump),
     (b"llvm-ranlib", Tool::Ranlib),
+    (b"llvm-readelf", Tool::Readelf),
+    (b"llvm-strip", Tool::Strip),
     (b"nm", Tool::Nm),
     (b"objcopy", Tool::Objcopy),
+    (b"objdump", Tool::Objdump),
     (b"ranlib", Tool::Ranlib),
+    (b"readelf", Tool::Readelf),
     (b"rustc", Tool::Rustc),
+    (b"strip", Tool::Strip),
 ];
 
 fn has_cross_prefix(name: &[u8]) -> bool {
@@ -120,8 +129,11 @@ impl Tool {
             Tool::Ld => b"cap-compat-ld",
             Tool::Nm => b"cap-compat-nm",
             Tool::Objcopy => b"cap-compat-objcopy",
+            Tool::Objdump => b"cap-compat-objdump",
             Tool::Ranlib => b"cap-compat-ranlib",
+            Tool::Readelf => b"cap-compat-readelf",
             Tool::Rustc => b"cap-compat-rustc",
+            Tool::Strip => b"cap-compat-strip",
         }
     }
 }

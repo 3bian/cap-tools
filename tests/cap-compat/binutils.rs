@@ -290,8 +290,39 @@ fn objcopy_writes_the_raw_image_cap_ld_would() {
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert_eq!(std::fs::read(dir.join("text")).unwrap(), &image[..16]);
     let r = compat(&dir, "objcopy", &["-R", ".comment", "vmlinux", "copy"]);
-    assert_eq!(r.status, 1);
-    assert!(r.stderr.contains("writes -O binary only"), "{}", r.stderr);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "objcopy", &["-G", "_start", "vmlinux", "kept"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "nm", &["kept"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains(" T _start\n"), "{}", r.stdout);
+    let r = compat(&dir, "objcopy", &["-S", "kept", "stripped"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "readelf", &["-rW", "stripped"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("no relocations"), "{}", r.stdout);
+    let r = compat(&dir, "objdump", &["-r", "unit.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("R_RISCV_"), "{}", r.stdout);
+    let r = compat(
+        &dir,
+        "objcopy",
+        &[
+            "--prefix-symbols=__pi_",
+            "--prefix-alloc-sections=.init.pi",
+            "helper.o",
+            "helper.pi.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "nm", &["helper.pi.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains(" T __pi_helper\n"), "{}", r.stdout);
+    let r = compat(&dir, "readelf", &["-S", "helper.pi.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains(".init.pi.text"), "{}", r.stdout);
+    let r = compat(&dir, "strip", &["-o", "strip-out", "vmlinux"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
 }
 
 #[test]
