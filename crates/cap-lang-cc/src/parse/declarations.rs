@@ -1093,6 +1093,9 @@ impl Parser {
             }
             self.hoist(system, a0)?;
             s.anonymous = !named;
+            if named && !self.dialect.cpp {
+                s.ms_anonymous = true;
+            }
         } else {
             self.out.truncate(a0);
             if !self.dialect.cpp {

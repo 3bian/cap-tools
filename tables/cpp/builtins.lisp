@@ -104,6 +104,14 @@
   {:kind :capability, :lisp (representable-mask %1), :uses 5})
 (builtin __builtin_cheri_round_representable_length
   {:kind :capability, :lisp (representable-length %1), :uses 5})
+(builtin __builtin_cheri_high_get
+  {:kind :capability, :lisp (cap-high-bits %1), :uses 0})
+(builtin __builtin_cheri_high_set
+  {:kind :capability, :lisp (cap-set-high-bits %1 %2), :uses 0})
+(builtin __builtin_cheri_copy_from_high
+  {:kind :capability, :lisp (cap-high-bits %1), :uses 0})
+(builtin __builtin_cheri_copy_to_high
+  {:kind :capability, :lisp (cap-set-high-bits %1 %2), :uses 0})
 (builtin __builtin_cheriot_sealing_type
   {:kind :capability, :lisp (sealing-type %1), :uses 1,
     :doc "compartment-macros.h:201-204: the import of __export.sealing_type.C.%1"})

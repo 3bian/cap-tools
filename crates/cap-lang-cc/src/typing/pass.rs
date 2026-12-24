@@ -102,6 +102,9 @@ pub fn run(
         typing.quiet = false;
         typing.strings = 0;
         r = reading(system, &mut typing, directory, pages, source);
+        if r.is_ok() {
+            r = typing.flush_deferred_aliases(system);
+        }
     }
     let place = typing.location();
     let note_count = typing.note_count;

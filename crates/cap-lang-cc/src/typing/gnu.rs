@@ -125,6 +125,7 @@ fn special(name: &[u8]) -> bool {
         | b"__builtin_operator_new"
         | b"__builtin_operator_delete"
         | b"__builtin_return_address"
+        | b"__builtin_frame_address"
         | b"__builtin_extract_return_addr"
         | b"__builtin_cheri_offset_get"
         | b"__builtin_cheri_offset_set" => true,
@@ -298,6 +299,7 @@ impl Typing {
             b"alloca"
             | b"__builtin_alloca"
             | b"__builtin_return_address"
+            | b"__builtin_frame_address"
             | b"__builtin_memcpy"
             | b"__builtin_memset" => self.types.pointer(VOID),
             b"__builtin_complex" => {
@@ -658,6 +660,7 @@ impl Typing {
             b"__builtin_unreachable" => self.w(system, b"(unreachable)"),
             b"__builtin_trap" => self.w(system, b"(trap)"),
             b"__builtin_return_address" => self.w(system, b"(return-address)"),
+            b"__builtin_frame_address" => self.w(system, b"(cast (ptr u8) 0)"),
             b"__builtin_extract_return_addr" => {
                 if a == NO_NODE {
                     return Err(
@@ -1589,6 +1592,22 @@ impl Typing {
             count += 1;
             at = next(system, nodes, at)?;
         }
+        if (name == b"__builtin_cheri_address_get" || name == b"__builtin_address_get")
+            && count == 1
+        {
+            let at = self.type_of(system, nodes, arguments[0])?;
+            let at = self.decay(at)?;
+            let ae = self.types.get(at);
+            let is_cap = ae.kind == Kind::Pointer || (ae.kind == Kind::Int && ae.intcap);
+            if !is_cap {
+                let s = self.types.size_t();
+                self.w(system, b"(cast ")?;
+                self.spell(system, s)?;
+                self.w(system, b" ")?;
+                self.emit(system, nodes, arguments[0])?;
+                return self.w(system, b")");
+            }
+        }
         let wrap_size = c.result == b"ptraddr" || c.result == b"usize";
         let wrap_sealed = (c.result == b"sealed" || c.result == b"unsealed") && count > 0;
         if wrap_size {
@@ -1619,6 +1638,18 @@ impl Typing {
                     self.w(system, b"(cast (sealed u8) ")?;
                     self.emit(system, nodes, arguments[n])?;
                     self.w(system, b")")?;
+                } else if opk == b"cap" {
+                    let at = self.type_of(system, nodes, arguments[n])?;
+                    let at = self.decay(at)?;
+                    let ae = self.types.get(at);
+                    let is_cap = ae.kind == Kind::Pointer || (ae.kind == Kind::Int && ae.intcap);
+                    if !is_cap {
+                        self.w(system, b"(cast (ptr u8) ")?;
+                        self.emit(system, nodes, arguments[n])?;
+                        self.w(system, b")")?;
+                    } else {
+                        self.emit(system, nodes, arguments[n])?;
+                    }
                 } else {
                     self.emit(system, nodes, arguments[n])?;
                 }
@@ -2171,7 +2202,12 @@ impl Typing {
             return Ok(false);
         }
         while c != NO_NODE {
-            if !is_head(system, nodes, c, b"label-address")? {
+            let v = if is_head(system, nodes, c, b"designate")? {
+                child(system, nodes, c, 2)?
+            } else {
+                c
+            };
+            if v == NO_NODE || !is_head(system, nodes, v, b"label-address")? {
                 return Ok(false);
             }
             c = next(system, nodes, c)?;
@@ -2616,23 +2652,45 @@ impl Typing {
             self.w(system, b" ")?;
             let e = next(system, nodes, p)?;
             let mut c = [0u8; 16];
-            let immediate = match bytes(system, nodes, p, &mut c) {
-                Ok(Some(n)) => crate::typing::gnu::immediate_constraint(&c[..n]),
-                _ => false,
+            let (immediate, symbolic) = match bytes(system, nodes, p, &mut c) {
+                Ok(Some(n)) => (
+                    crate::typing::gnu::immediate_constraint(&c[..n]),
+                    n == 1 && c[0] == b'S',
+                ),
+                _ => (false, false),
             };
             if out {
                 self.place(system, nodes, e)?;
             } else if immediate {
-                match self.constant_value(system, nodes, e)? {
-                    Some(v) => {
-                        let mut t = cap_infer::text::Text::new();
-                        t.number(v as i64);
-                        self.w(system, t.get())?;
-                    }
-                    None => {
+                if let Some(v) = self.constant_value(system, nodes, e)? {
+                    let mut t = cap_infer::text::Text::new();
+                    t.number(v as i64);
+                    self.w(system, t.get())?;
+                } else {
+                    let ek = get(system, nodes, e)?.kind;
+                    if ek == Atom::Text || ek == Atom::Bytes {
+                        self.w(system, b"\"")?;
+                        self.string(system, nodes, e)?;
+                        self.w(system, b"\"")?;
+                    } else if let Some(sym) = self.symbolic_address(system, nodes, e)? {
+                        self.w(system, b"\"")?;
+                        self.w(system, sym.get())?;
+                        self.w(system, b"\"")?;
+                    } else {
                         return Err(
                             self.uncovered(&[b"an asm \"i\" operand that is not a constant"])
                         );
+                    }
+                }
+            } else if symbolic {
+                match self.symbolic_address(system, nodes, e)? {
+                    Some(sym) => {
+                        self.w(system, b"\"")?;
+                        self.w(system, sym.get())?;
+                        self.w(system, b"\"")?;
+                    }
+                    None => {
+                        return Err(self.uncovered(&[b"an asm \"S\" operand that is not a symbol"]));
                     }
                 }
             } else {

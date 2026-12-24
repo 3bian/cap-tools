@@ -60,7 +60,7 @@ fn has_kind(which: &[u8]) -> Option<&'static [u8]> {
 
 fn has_answer(pp: &Preprocessor, kind: &[u8], name: &[u8]) -> u64 {
     if (kind == b"feature" || kind == b"extension")
-        && name == b"capabilities"
+        && (name == b"capabilities" || name == b"cheri")
         && let Some(c) = &pp.has_conditions
     {
         return c.capabilities as u64;

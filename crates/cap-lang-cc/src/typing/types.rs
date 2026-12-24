@@ -5,8 +5,8 @@ use cap_infer::text::{Name, Text};
 
 use crate::typing::fault::Fault;
 
-pub const TYPES: usize = 16384;
-pub const PARAMS: usize = 16384;
+pub const TYPES: usize = 32768;
+pub const PARAMS: usize = 32768;
 pub const NO_LENGTH: u64 = u64::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,7 +139,7 @@ pub struct Types {
 const RENAMES: usize = 1024;
 
 fn full() -> Fault {
-    Fault::new(b"R010", b"more than 8192 distinct C types in one file")
+    Fault::new(b"R010", b"more than 32768 distinct C types in one file")
 }
 
 impl Types {

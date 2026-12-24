@@ -1796,6 +1796,13 @@ impl Typing {
             b"mul" | b"div" | b"rem" | b"and" | b"or" | b"xor" => {
                 self.arithmetic(system, nodes, w, a, b, t)
             }
+            b"shl" if self.flags.wrapv => {
+                self.w(system, b"(shl.mask ")?;
+                self.value(system, nodes, a, t)?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, b, t)?;
+                self.w(system, b")")
+            }
             b"shl" if !e.signed => {
                 let shift = self.unsigned_shl_start(system, nodes, b, t)?;
                 self.value(system, nodes, a, t)?;
@@ -2303,12 +2310,18 @@ impl Typing {
             return self.w(system, b"))");
         }
         let pt = self.types.get(t);
-        if self.types.get(pt.inner).kind == Kind::Function {
-            return Err(self.uncovered(&[b"arithmetic on `void *` or function pointers"]));
+        let is_fn_ptr = self.types.get(pt.inner).kind == Kind::Function;
+        if is_fn_ptr {
+            self.w(system, b"(cast ")?;
+            self.spell(system, t)?;
+            self.w(system, b" (addr-of (index (cast (ptr u8) ")?;
+            self.emit(system, nodes, p)?;
+            self.w(system, b") ")?;
+        } else {
+            self.w(system, b"(addr-of (index ")?;
+            self.emit(system, nodes, p)?;
+            self.w(system, b" ")?;
         }
-        self.w(system, b"(addr-of (index ")?;
-        self.emit(system, nodes, p)?;
-        self.w(system, b" ")?;
         if subtract {
             if let Some(v) = self.constant_value(system, nodes, i)? {
                 self.literal(system, ISIZE, -v)?;
@@ -2321,7 +2334,11 @@ impl Typing {
             let pi = self.promote(it);
             self.value(system, nodes, i, pi)?;
         }
-        self.w(system, b"))")
+        if is_fn_ptr {
+            self.w(system, b")))")
+        } else {
+            self.w(system, b"))")
+        }
     }
 
     fn member_ptr_target(
@@ -2588,12 +2605,45 @@ impl Typing {
         nodes: &mut Nodes,
         index: u32,
     ) -> Result<(), Fault> {
-        let mut b = [0u8; 4096];
-        let n = match bytes(system, nodes, index, &mut b)? {
-            Some(n) => n,
-            None => return Err(self.uncovered(&[b"this string literal"])),
+        let node = get(system, nodes, index)?;
+        if node.kind != Atom::Text && node.kind != Atom::Bytes {
+            return Err(self.uncovered(&[b"this string literal"]));
+        }
+        let n = node.text_length;
+        self.strings += 1;
+        let mut name = Text::new();
+        name.put(b"str.");
+        name.number(self.strings as i64);
+        self.w(system, name.get())?;
+        self.deferred += 1;
+        let (meta, element): (&[u8], &[u8]) = if self.cpp {
+            (b", :cpp/const [0]} ", b"char ")
+        } else {
+            (b"} ", b"u8 ")
         };
-        self.string_bytes(system, &b[..n])
+        self.w(system, b"(def ^{:static true, :private true")?;
+        self.w(system, meta)?;
+        self.w(system, name.get())?;
+        self.w(system, b" (array ")?;
+        self.w(system, element)?;
+        self.number(system, n as i128 + 1)?;
+        self.w(system, b") (make (array ")?;
+        self.w(system, element)?;
+        self.number(system, n as i128 + 1)?;
+        self.w(system, b")")?;
+        let mut i = 0u64;
+        while i < n {
+            let byte = match nodes.value(system, &node, i) {
+                Ok(b) => b,
+                Err(_) => return Err(Fault::new(b"C006", b"string byte read failed")),
+            };
+            self.w(system, b" ")?;
+            self.number(system, byte as i128)?;
+            i += 1;
+        }
+        self.w(system, b" 0))\n")?;
+        self.deferred -= 1;
+        Ok(())
     }
 
     fn string_bytes(&mut self, system: &mut System, b: &[u8]) -> Result<(), Fault> {
@@ -3376,7 +3426,7 @@ impl Typing {
         }
         self.open(system, c, pt)?;
         let vol = self.volatile_place(system, nodes, p)?;
-        if op == b"shl" && !self.types.get(c).signed && one == NO_NODE {
+        if op == b"shl" && !self.types.get(c).signed && !self.flags.wrapv && one == NO_NODE {
             let shift = self.unsigned_shl_start(system, nodes, v, c)?;
             self.open(system, pt, c)?;
             match vol {
@@ -3397,7 +3447,12 @@ impl Typing {
             return self.close(system, c, pt);
         }
         let name: Name = if op == b"shl" {
-            Name::from(b"shl.trap").unwrap_or(Name::new())
+            Name::from(if self.flags.wrapv {
+                b"shl.mask"
+            } else {
+                b"shl.trap"
+            })
+            .unwrap_or(Name::new())
         } else if op == b"shr" {
             if self.types.get(c).signed {
                 Name::from(b"sar.trap").unwrap_or(Name::new())
@@ -3752,6 +3807,9 @@ impl Typing {
                 if let Some(tmpl) = self.find_inline_template(&name) {
                     let mut has_const = [false; crate::typing::typing::MAX_SPEC_ARGS];
                     let mut const_vals = [0i128; crate::typing::typing::MAX_SPEC_ARGS];
+                    let mut has_sym = [false; crate::typing::typing::MAX_SPEC_ARGS];
+                    let mut const_syms = [ShortName::new(); crate::typing::typing::MAX_SPEC_ARGS];
+                    let mut const_sym_offs = [0i128; crate::typing::typing::MAX_SPEC_ARGS];
                     let mut ac = 0usize;
                     let mut any_const = false;
                     let mut a_scan = next(system, nodes, f)?;
@@ -3776,6 +3834,15 @@ impl Typing {
                                 any_const = true;
                             }
                         }
+                        if !has_const[ac]
+                            && let Some((sym, off)) =
+                                self.symbolic_address_offset(system, nodes, a_scan)?
+                        {
+                            has_sym[ac] = true;
+                            const_syms[ac] = sym;
+                            const_sym_offs[ac] = off;
+                            any_const = true;
+                        }
                         ac += 1;
                         a_scan = next(system, nodes, a_scan)?;
                     }
@@ -3787,6 +3854,9 @@ impl Typing {
                             ac as u8,
                             &has_const,
                             &const_vals,
+                            &has_sym,
+                            &const_syms,
+                            &const_sym_offs,
                             ne_param,
                             ne_field,
                             ne_val,
@@ -4104,23 +4174,28 @@ impl Typing {
         if e.kind != Kind::Int || e.size != 1 {
             return Err(self.uncovered(&[b"a string initializing a non-`char` array"]));
         }
-        let mut b = [0u8; 4096];
-        let k = match bytes(system, nodes, init, &mut b)? {
-            Some(k) => k,
-            None => 0,
+        let node = get(system, nodes, init)?;
+        let k = if node.kind == Atom::Text || node.kind == Atom::Bytes {
+            node.text_length
+        } else {
+            0
         };
-        if k as u64 > t.length {
+        if k > t.length {
             return Err(self.uncovered(&[b"a string longer than its array"]));
         }
         self.w(system, b"(make ")?;
         self.spell(system, ty)?;
-        let mut i = 0;
+        let mut i = 0u64;
         while i < k {
+            let byte = match nodes.value(system, &node, i) {
+                Ok(b) => b,
+                Err(_) => return Err(Fault::new(b"C006", b"string byte read failed")),
+            };
             self.w(system, b" ")?;
-            self.literal(system, t.inner, b[i] as i128)?;
+            self.literal(system, t.inner, byte as i128)?;
             i += 1;
         }
-        while (i as u64) < t.length {
+        while i < t.length {
             self.w(system, b" ")?;
             self.literal(system, t.inner, 0)?;
             i += 1;
@@ -4511,41 +4586,108 @@ impl Typing {
                     }
                 };
                 if !direct || next(system, nodes, d0)? != NO_NODE {
-                    let mut group = [(NO_NODE, NO_NODE); 32];
+                    let mut group = [NestedItem::empty(); 32];
                     let mut gcount = 0usize;
+                    let mut cstack = [(0u32, 0u32, 0u32); 8];
+                    let mut cdepth = 0usize;
+                    let mut last_in_group = false;
                     let mut scan = c;
-                    while scan != NO_NODE && is_head(system, nodes, scan, b"designate")? {
-                        let sd = child(system, nodes, scan, 1)?;
-                        let sd0 = first(system, nodes, sd)?;
-                        if let Some(sk) = symbol(system, nodes, sd0)?
-                            && let Some(sname) = Name::from(&sk.get()[1..])
-                            && let Some((spos, _, sdirect)) =
-                                self.find_field_step(system, ty, &sname)?
-                            && spos == pos
-                        {
-                            let next_d = if sdirect {
-                                next(system, nodes, sd0)?
-                            } else {
-                                sd0
-                            };
-                            if next_d != NO_NODE {
-                                if gcount >= group.len() {
-                                    return Err(self
-                                        .uncovered(&[b"more than 32 grouped nested designators"]));
-                                }
-                                let sv = child(system, nodes, scan, 2)?;
-                                group[gcount] = (next_d, sv);
-                                gcount += 1;
-                                if scan != c {
-                                    if consumed_count >= consumed.len() {
+                    while scan != NO_NODE {
+                        if is_head(system, nodes, scan, b"designate")? {
+                            let sd = child(system, nodes, scan, 1)?;
+                            let sd0 = first(system, nodes, sd)?;
+                            if let Some(sk) = symbol(system, nodes, sd0)?
+                                && let Some(sname) = Name::from(&sk.get()[1..])
+                                && let Some((spos, _, sdirect)) =
+                                    self.find_field_step(system, ty, &sname)?
+                                && spos == pos
+                            {
+                                let next_d = if sdirect {
+                                    next(system, nodes, sd0)?
+                                } else {
+                                    sd0
+                                };
+                                if next_d != NO_NODE {
+                                    if gcount >= group.len() {
                                         return Err(self.uncovered(&[
-                                            b"more than 64 non-consecutive grouped designators",
+                                            b"more than 32 grouped nested designators",
                                         ]));
                                     }
-                                    consumed[consumed_count] = scan;
-                                    consumed_count += 1;
+                                    let sv = child(system, nodes, scan, 2)?;
+                                    group[gcount] = NestedItem::desig(next_d, sv);
+                                    gcount += 1;
+                                    if scan != c {
+                                        if consumed_count >= consumed.len() {
+                                            return Err(self.uncovered(&[
+                                                b"more than 64 non-consecutive grouped designators",
+                                            ]));
+                                        }
+                                        consumed[consumed_count] = scan;
+                                        consumed_count += 1;
+                                    }
+                                    cdepth = self.nested_cursor_from(
+                                        system,
+                                        nodes,
+                                        outer_field.ty,
+                                        next_d,
+                                        &mut cstack,
+                                    )?;
+                                    last_in_group = true;
+                                } else {
+                                    last_in_group = false;
                                 }
+                            } else {
+                                last_in_group = false;
                             }
+                        } else if last_in_group {
+                            while cdepth > 0 {
+                                let (st_ty, _, next_idx) = cstack[cdepth - 1];
+                                let st_k = self.types.get(st_ty).kind;
+                                let has_next = if st_k == Kind::Union {
+                                    false
+                                } else if st_k == Kind::Record {
+                                    self.decls.nth_field(system, st_ty, next_idx)?.is_some()
+                                } else if st_k == Kind::Array {
+                                    (next_idx as u64) < self.types.get(st_ty).length
+                                } else {
+                                    false
+                                };
+                                if has_next {
+                                    break;
+                                }
+                                cdepth -= 1;
+                            }
+                            if cdepth == 0 {
+                                break;
+                            }
+                            if gcount >= group.len() {
+                                return Err(
+                                    self.uncovered(&[b"more than 32 grouped nested designators"])
+                                );
+                            }
+                            let mut path = [0u32; 8];
+                            let mut pi = 0usize;
+                            while pi + 1 < cdepth {
+                                path[pi] = cstack[pi].1;
+                                pi += 1;
+                            }
+                            let cur_idx = cstack[cdepth - 1].2;
+                            path[cdepth - 1] = cur_idx;
+                            cstack[cdepth - 1].1 = cur_idx;
+                            cstack[cdepth - 1].2 = cur_idx + 1;
+                            group[gcount] = NestedItem::positional(path, cdepth as u8, scan);
+                            gcount += 1;
+                            if scan != c {
+                                if consumed_count >= consumed.len() {
+                                    return Err(self.uncovered(&[
+                                        b"more than 64 non-consecutive grouped designators",
+                                    ]));
+                                }
+                                consumed[consumed_count] = scan;
+                                consumed_count += 1;
+                            }
+                        } else {
+                            break;
                         }
                         scan = next(system, nodes, scan)?;
                     }
@@ -4722,11 +4864,68 @@ impl Typing {
         Ok(None)
     }
 
+    fn nested_cursor_from(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut ty: u32,
+        mut dnode: u32,
+        stack: &mut [(u32, u32, u32); 8],
+    ) -> Result<usize, Fault> {
+        let mut depth = 0usize;
+        while dnode != NO_NODE && depth < stack.len() {
+            let k = self.types.get(ty).kind;
+            if k == Kind::Array && is_head(system, nodes, dnode, b"at")? {
+                let idx_node = child(system, nodes, dnode, 1)?;
+                let lo = match self.constant_value(system, nodes, idx_node)? {
+                    Some(x) if x >= 0 => x as u32,
+                    _ => break,
+                };
+                let hi_node = next(system, nodes, idx_node)?;
+                let hi = if hi_node != NO_NODE {
+                    match self.constant_value(system, nodes, hi_node)? {
+                        Some(x) if x >= lo as i128 => x as u32,
+                        _ => break,
+                    }
+                } else {
+                    lo
+                };
+                stack[depth] = (ty, hi, hi + 1);
+                depth += 1;
+                ty = self.types.get(ty).inner;
+                dnode = next(system, nodes, dnode)?;
+            } else if k == Kind::Record || k == Kind::Union {
+                let sym = match symbol(system, nodes, dnode)? {
+                    Some(s) => s,
+                    None => break,
+                };
+                let fname = match Name::from(&sym.get()[1..]) {
+                    Some(n) => n,
+                    None => break,
+                };
+                let (fpos, field, fdirect) = match self.find_field_step(system, ty, &fname)? {
+                    Some(step) => step,
+                    None => break,
+                };
+                let next_idx = if k == Kind::Union { u32::MAX } else { fpos + 1 };
+                stack[depth] = (ty, fpos, next_idx);
+                depth += 1;
+                ty = field.ty;
+                if fdirect {
+                    dnode = next(system, nodes, dnode)?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(depth)
+    }
+
     fn emit_nested_value(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        items: &[(u32, u32)],
+        items: &[NestedItem],
         ty: u32,
         constant: bool,
         depth: u32,
@@ -4742,13 +4941,26 @@ impl Typing {
             while ai < t.length {
                 self.w(system, b" ")?;
                 let mut leaf_val = NO_NODE;
-                let mut sub = [(NO_NODE, NO_NODE); 32];
+                let mut sub = [NestedItem::empty(); 32];
                 let mut scount = 0usize;
                 let mut k = 0usize;
                 while k < items.len() {
-                    let (dnode, val) = items[k];
-                    if is_head(system, nodes, dnode, b"at")? {
-                        let idx_node = child(system, nodes, dnode, 1)?;
+                    let it = items[k];
+                    if it.dnode == NO_NODE {
+                        if (it.path_pos as usize) < (it.path_len as usize)
+                            && (it.path[it.path_pos as usize] as u64) == ai
+                        {
+                            if it.path_pos + 1 == it.path_len {
+                                leaf_val = it.val;
+                                scount = 0;
+                            } else if scount < sub.len() {
+                                leaf_val = NO_NODE;
+                                sub[scount] = it.step();
+                                scount += 1;
+                            }
+                        }
+                    } else if is_head(system, nodes, it.dnode, b"at")? {
+                        let idx_node = child(system, nodes, it.dnode, 1)?;
                         let lo = match self.constant_value(system, nodes, idx_node)? {
                             Some(x) if x >= 0 => x as u64,
                             _ => {
@@ -4769,13 +4981,13 @@ impl Typing {
                             lo
                         };
                         if ai >= lo && ai <= hi {
-                            let nd = next(system, nodes, dnode)?;
+                            let nd = next(system, nodes, it.dnode)?;
                             if nd == NO_NODE {
-                                leaf_val = val;
+                                leaf_val = it.val;
                                 scount = 0;
                             } else if scount < sub.len() {
                                 leaf_val = NO_NODE;
-                                sub[scount] = (nd, val);
+                                sub[scount] = NestedItem::desig(nd, it.val);
                                 scount += 1;
                             }
                         }
@@ -4811,58 +5023,81 @@ impl Typing {
                 idx += 1;
                 continue;
             }
-            let (dnode, val) = items[idx];
-            let sym = match symbol(system, nodes, dnode)? {
-                Some(s) => s,
-                None => return Err(self.uncovered(&[b"nested designators"])),
-            };
-            let fname = match Name::from(&sym.get()[1..]) {
-                Some(n) => n,
-                None => return Err(self.uncovered(&[b"this designator"])),
-            };
-            let (pos, field, direct) = match self.find_field_step(system, ty, &fname)? {
-                Some(step) => step,
-                None => {
-                    return Err(self.uncovered(&[
-                        b"field `",
-                        fname.get(),
-                        b"` of a type without it",
-                    ]));
-                }
+            let it = items[idx];
+            let (pos, field, is_leaf) = if it.dnode == NO_NODE {
+                let p = it.path[it.path_pos as usize];
+                let f = match self.decls.nth_field(system, ty, p)? {
+                    Some(f) => f,
+                    None => return Err(self.uncovered(&[b"more initializers than fields"])),
+                };
+                (p, f, it.path_pos + 1 == it.path_len)
+            } else {
+                let sym = match symbol(system, nodes, it.dnode)? {
+                    Some(s) => s,
+                    None => return Err(self.uncovered(&[b"nested designators"])),
+                };
+                let fname = match Name::from(&sym.get()[1..]) {
+                    Some(n) => n,
+                    None => return Err(self.uncovered(&[b"this designator"])),
+                };
+                let (p, f, direct) = match self.find_field_step(system, ty, &fname)? {
+                    Some(step) => step,
+                    None => {
+                        return Err(self.uncovered(&[
+                            b"field `",
+                            fname.get(),
+                            b"` of a type without it",
+                        ]));
+                    }
+                };
+                (p, f, direct && next(system, nodes, it.dnode)? == NO_NODE)
             };
             if sub_written > 0 {
                 self.w(system, b", ")?;
             }
-            if direct && next(system, nodes, dnode)? == NO_NODE {
+            if is_leaf {
                 self.w(system, b":")?;
                 self.w(system, field.name.get())?;
                 self.w(system, b" ")?;
-                self.initializer(system, nodes, val, field.ty, constant)?;
+                self.initializer(system, nodes, it.val, field.ty, constant)?;
                 done[idx] = true;
             } else {
-                let mut sub = [(NO_NODE, NO_NODE); 32];
+                let mut sub = [NestedItem::empty(); 32];
                 let mut scount = 0usize;
                 let mut k = idx;
                 while k < items.len() {
                     if !done[k] {
-                        let (sdn, sv) = items[k];
-                        if let Some(ssym) = symbol(system, nodes, sdn)?
+                        let sit = items[k];
+                        if sit.dnode == NO_NODE {
+                            if (sit.path_pos as usize) < (sit.path_len as usize)
+                                && sit.path[sit.path_pos as usize] == pos
+                                && sit.path_pos + 1 < sit.path_len
+                            {
+                                if scount >= sub.len() {
+                                    return Err(self
+                                        .uncovered(&[b"more than 32 grouped nested designators"]));
+                                }
+                                sub[scount] = sit.step();
+                                scount += 1;
+                                done[k] = true;
+                            }
+                        } else if let Some(ssym) = symbol(system, nodes, sit.dnode)?
                             && let Some(sfname) = Name::from(&ssym.get()[1..])
                             && let Some((spos, _, sdirect)) =
                                 self.find_field_step(system, ty, &sfname)?
                             && spos == pos
                         {
                             let next_d = if sdirect {
-                                next(system, nodes, sdn)?
+                                next(system, nodes, sit.dnode)?
                             } else {
-                                sdn
+                                sit.dnode
                             };
                             if next_d != NO_NODE {
                                 if scount >= sub.len() {
                                     return Err(self
                                         .uncovered(&[b"more than 32 grouped nested designators"]));
                                 }
-                                sub[scount] = (next_d, sv);
+                                sub[scount] = NestedItem::desig(next_d, sit.val);
                                 scount += 1;
                                 done[k] = true;
                             }
@@ -4886,6 +5121,57 @@ impl Typing {
             idx += 1;
         }
         self.w(system, b"})")
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NestedItem {
+    dnode: u32,
+    val: u32,
+    path: [u32; 8],
+    path_len: u8,
+    path_pos: u8,
+}
+
+impl NestedItem {
+    fn empty() -> NestedItem {
+        NestedItem {
+            dnode: NO_NODE,
+            val: NO_NODE,
+            path: [0; 8],
+            path_len: 0,
+            path_pos: 0,
+        }
+    }
+
+    fn desig(dnode: u32, val: u32) -> NestedItem {
+        NestedItem {
+            dnode,
+            val,
+            path: [0; 8],
+            path_len: 0,
+            path_pos: 0,
+        }
+    }
+
+    fn positional(path: [u32; 8], path_len: u8, val: u32) -> NestedItem {
+        NestedItem {
+            dnode: NO_NODE,
+            val,
+            path,
+            path_len,
+            path_pos: 0,
+        }
+    }
+
+    fn step(self) -> NestedItem {
+        NestedItem {
+            dnode: NO_NODE,
+            val: self.val,
+            path: self.path,
+            path_len: self.path_len,
+            path_pos: self.path_pos + 1,
+        }
     }
 }
 
