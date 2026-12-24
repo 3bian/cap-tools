@@ -26,6 +26,7 @@ const ASM_IN: u8 = 2;
 const ASM_IN_OUT: u8 = 3;
 const ASM_MEMORY: u8 = 4;
 const ASM_IMMEDIATE: u8 = 5;
+const ASM_SYMBOL: u8 = 6;
 
 const ORDER_RELAXED: u8 = 0;
 const ORDER_ACQUIRE: u8 = 1;
@@ -1094,6 +1095,8 @@ impl Lower {
         let mut names = [[0u8; 32]; ASM_OPERANDS];
         let mut name_lengths = [0usize; ASM_OPERANDS];
         let mut immediates = [0i128; ASM_OPERANDS];
+        let mut sym_names = [[0u8; 64]; ASM_OPERANDS];
+        let mut sym_lengths = [0usize; ASM_OPERANDS];
         let mut clobbers = [[0u8; 16]; ASM_OPERANDS];
         let mut clobber_lengths = [0usize; ASM_OPERANDS];
         let mut clobber_count = 0;
@@ -1171,7 +1174,34 @@ impl Lower {
                 match letter {
                     b'i' | b'n' | b'I' | b'K' | b'J' if !is_out => {
                         let en = nodes.get(system, e)?;
-                        if en.kind != Kind::Integer {
+                        if en.kind == Kind::Integer {
+                            immediates[count] = if en.negative {
+                                -(en.value as i128)
+                            } else {
+                                en.value as i128
+                            };
+                            kinds[count] = ASM_IMMEDIATE;
+                        } else if en.kind == Kind::Text || en.kind == Kind::Symbol {
+                            let mut sb = [0u8; NAME_BYTES];
+                            let sl = if en.kind == Kind::Text {
+                                nodes.text(system, &en, &mut sb)?
+                            } else {
+                                text(system, nodes, &en, &mut sb)?
+                            };
+                            if sl == 0 || sl > 64 {
+                                self.unsupported(
+                                    system,
+                                    nodes,
+                                    report,
+                                    e,
+                                    b"an asm \"i\" operand that is not a constant",
+                                )?;
+                                return Ok(Value::Unit);
+                            }
+                            sym_names[count][..sl].copy_from_slice(&sb[..sl]);
+                            sym_lengths[count] = sl;
+                            kinds[count] = ASM_SYMBOL;
+                        } else {
                             self.unsupported(
                                 system,
                                 nodes,
@@ -1181,12 +1211,30 @@ impl Lower {
                             )?;
                             return Ok(Value::Unit);
                         }
-                        immediates[count] = if en.negative {
-                            -(en.value as i128)
+                    }
+                    b'S' if !is_out => {
+                        let en = nodes.get(system, e)?;
+                        let mut sb = [0u8; NAME_BYTES];
+                        let sl = if en.kind == Kind::Text {
+                            nodes.text(system, &en, &mut sb)?
+                        } else if en.kind == Kind::Symbol {
+                            text(system, nodes, &en, &mut sb)?
                         } else {
-                            en.value as i128
+                            0
                         };
-                        kinds[count] = ASM_IMMEDIATE;
+                        if sl == 0 || sl > 64 {
+                            self.unsupported(
+                                system,
+                                nodes,
+                                report,
+                                e,
+                                b"an asm \"S\" operand that is not a symbol",
+                            )?;
+                            return Ok(Value::Unit);
+                        }
+                        sym_names[count][..sl].copy_from_slice(&sb[..sl]);
+                        sym_lengths[count] = sl;
+                        kinds[count] = ASM_SYMBOL;
                     }
                     b'm' | b'o' | b'V' | b'Q' | b'A' => {
                         self.check.atom_place = e;
@@ -1376,6 +1424,9 @@ impl Lower {
             )?;
             if kinds[i] == ASM_IMMEDIATE {
                 self.emitter.number(system, out, immediates[i])?;
+            } else if kinds[i] == ASM_SYMBOL {
+                self.emitter
+                    .atom(system, out, &sym_names[i][..sym_lengths[i]])?;
             } else {
                 let mut rk = Key::new();
                 rd(registers[i], &mut rk);

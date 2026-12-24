@@ -175,9 +175,9 @@ impl Lower {
                             if init != NO_NODE && Lower::is_uninit(system, nodes, init)? {
                                 self.const_bool_declare(&nb[..nl], 2);
                             } else if init != NO_NODE {
-                                let val = match self.constant_int_inner(
-                                    system, nodes, init, b"", 0, false, 0,
-                                )? {
+                                let val = match self
+                                    .constant_int_inner(system, nodes, init, b"", 0, false, 0)?
+                                {
                                     Some(0) => 0,
                                     Some(1) => 1,
                                     _ => -1,
@@ -361,7 +361,15 @@ impl Lower {
                 } else {
                     NO_NODE
                 };
-                self.constant_int_inner(system, nodes, expr, bound, bound_val, use_locals, depth + 1)
+                self.constant_int_inner(
+                    system,
+                    nodes,
+                    expr,
+                    bound,
+                    bound_val,
+                    use_locals,
+                    depth + 1,
+                )
             }
             b"begin" => {
                 let expr = Lower::single_expr_skipping_loc(system, nodes, head.next)?;

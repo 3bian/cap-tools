@@ -12,7 +12,7 @@ use super::{Lower, linker, text};
 use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{READ, Shape, Ty, UNKNOWN};
-use crate::types::types::{Parsed, U8};
+use crate::types::types::{Parsed, U8, USIZE};
 use cap_common::text::number::decimal;
 
 const IMAGE: usize = 65536;
@@ -1217,7 +1217,7 @@ impl Lower {
         let v = nodes.get(system, index)?;
         match v.kind {
             Kind::Integer | Kind::Boolean | Kind::Character => {
-                if info.shape == Shape::Ptr || info.shape == Shape::Cap {
+                if info.shape == Shape::Ptr || info.shape == Shape::Cap || info.shape == Shape::Fn {
                     let n = if v.negative {
                         -(v.value as i128)
                     } else {
@@ -1357,7 +1357,7 @@ impl Lower {
                     }
                 }
                 if base.kind == Kind::Symbol && nodes.is(system, &base, b"nil")? {
-                    return self.lay_out(system, nodes, image, v.last, ty, offset);
+                    return self.lay_out(system, nodes, image, v.last, USIZE, offset);
                 }
                 Ok(image.fail(index, b"a global's value that is not constant"))
             }
@@ -1366,7 +1366,15 @@ impl Lower {
             }
             b"addr-of" if v.children == 2 => {
                 if let Some(const_addr) = self.const_index_address(system, nodes, v.last)? {
-                    put(image, offset, const_addr, info.size);
+                    let w = if info.shape == Shape::Ptr
+                        || info.shape == Shape::Cap
+                        || info.shape == Shape::Fn
+                    {
+                        self.xlen
+                    } else {
+                        info.size
+                    };
+                    put(image, offset, const_addr, w);
                     return Ok(true);
                 }
                 if let Some((at, _, addend, _)) =
@@ -1476,6 +1484,9 @@ impl Lower {
                 b"the" | b"cast" if n.children == 3 => {
                     cur = n.last;
                 }
+                b"cap-with-address" if n.children == 3 => {
+                    cur = n.last;
+                }
                 b"sizeof" | b"alignof" | b"offsetof" => {
                     return Ok(match self.layout_value(system, nodes, cur, &ht[..hl])? {
                         Some(v) => Some(v as i128),
@@ -1564,6 +1575,33 @@ impl Lower {
             }
             if bn.kind == Kind::List && bn.children == 3 && bn.first != NO_NODE {
                 let bh = nodes.get(system, bn.first)?;
+                if nodes.is(system, &bh, b"cap-with-address")? {
+                    let mut cbase = nodes.get(system, bh.next)?;
+                    while cbase.kind == Kind::List && cbase.children == 3 && cbase.first != NO_NODE
+                    {
+                        let ch = nodes.get(system, cbase.first)?;
+                        if nodes.is(system, &ch, b"cast")? || nodes.is(system, &ch, b"the")? {
+                            if let Parsed::Type(pt) =
+                                self.check.types.parse(system, nodes, ch.next)?
+                            {
+                                let pinfo = self.info(system, pt)?;
+                                if pinfo.shape == Shape::Ptr && pinfo.element != UNKNOWN {
+                                    let einfo = self.info(system, pinfo.element)?;
+                                    if einfo.size > 0 {
+                                        stride = einfo.size as i128;
+                                    }
+                                }
+                            }
+                            cbase = nodes.get(system, cbase.last)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    if cbase.kind == Kind::Symbol && nodes.is(system, &cbase, b"nil")? {
+                        base_idx = bn.last;
+                        continue;
+                    }
+                }
                 if nodes.is(system, &bh, b"cast")? || nodes.is(system, &bh, b"the")? {
                     if let Parsed::Type(pt) = self.check.types.parse(system, nodes, bh.next)? {
                         let pinfo = self.info(system, pt)?;
@@ -1581,10 +1619,14 @@ impl Lower {
             return Ok(None);
         };
         let mut k = nodes.get(system, n.last)?;
-        if k.kind == Kind::List && k.children == 3 && k.first != NO_NODE {
+        let mut kd = 0;
+        while kd < 8 && k.kind == Kind::List && k.children == 3 && k.first != NO_NODE {
             let kh = nodes.get(system, k.first)?;
             if nodes.is(system, &kh, b"the")? || nodes.is(system, &kh, b"cast")? {
                 k = nodes.get(system, k.last)?;
+                kd += 1;
+            } else {
+                break;
             }
         }
         if k.kind != Kind::Integer {

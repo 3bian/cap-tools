@@ -63,6 +63,7 @@ pub struct Emit {
     pub(crate) purecap: bool,
     pub(crate) cheriot: bool,
     rvy: bool,
+    rvc: bool,
     has_cfi: bool,
     frame: Frame,
     pub(crate) layout: Layout,
@@ -79,6 +80,13 @@ pub struct Emit {
     pub(crate) section: u8,
     pub function_sections: bool,
     pub data_sections: bool,
+    pub min_function_alignment: u64,
+    pub patchable_total: u32,
+    pub patchable_before: u32,
+    pub shadow_call_stack: bool,
+    pub sanitize_kcfi: bool,
+    pub sanitize_cov_trace_pc: bool,
+    pub no_cap_table_relocs: bool,
     module_seen: bool,
     sources: usize,
     result_class: Class,
@@ -516,6 +524,7 @@ impl Emit {
             purecap,
             cheriot,
             rvy: target.capabilities.y_hardware(),
+            rvc: target.isa.extensions.has(b"c") || target.isa.extensions.has(b"zca"),
             has_cfi: false,
             layout: frame.size(xlen, 0, xlen, flen, 16),
             frame,
@@ -542,6 +551,13 @@ impl Emit {
             section: NO_SECTION,
             function_sections: false,
             data_sections: false,
+            min_function_alignment: 0,
+            patchable_total: 0,
+            patchable_before: 0,
+            shadow_call_stack: false,
+            sanitize_kcfi: false,
+            sanitize_cov_trace_pc: false,
+            no_cap_table_relocs: false,
             module_seen: false,
             compartments: super::compartment::Compartments::new(),
             entry_registers: 0,
@@ -858,6 +874,13 @@ impl Emit {
         report: &mut Report,
     ) -> Result<(), Error> {
         self.prepare_varargs();
+        let emit_kcov = self.sanitize_cov_trace_pc
+            && !self.attrs.naked
+            && !self.attrs.no_sanitize
+            && !self.attrs.no_sanitize_cov;
+        if emit_kcov {
+            self.frame.has_call = true;
+        }
         let saved = self.saved();
         self.layout = self
             .frame
@@ -917,10 +940,76 @@ impl Emit {
         }
         a.linkage(self, system, out, name)?;
         self.instruction(system, out, &[b".type", name, b"function"])?;
+        let mut min_log = 2u32;
+        if self.min_function_alignment > 0 {
+            let mut l = 0u32;
+            while l < 12 && (1u64 << l) < self.min_function_alignment {
+                l += 1;
+            }
+            if l > min_log {
+                min_log = l;
+            }
+        }
         let mut align = Key::new();
-        align.number(a.align_log(2) as u128, false);
+        align.number(a.align_log(min_log) as u128, false);
         self.instruction(system, out, &[b".align", align.get()])?;
+        if self.sanitize_kcfi && !a.naked && !a.no_sanitize {
+            let mut h: u32 = 2166136261;
+            let mut hi = 0;
+            while hi < name.len() {
+                h ^= name[hi] as u32;
+                h = h.wrapping_mul(16777619);
+                hi += 1;
+            }
+            if h == 0 {
+                h = 1;
+            }
+            let mut hk = Key::new();
+            hk.number(h as u128, false);
+            self.instruction(system, out, &[b".word", hk.get()])?;
+        }
+        let emit_patch =
+            self.patchable_total > 0 && !a.naked && !a.no_instrument && !a.no_patchable;
+        if emit_patch {
+            let mut plabel = Key::new();
+            plabel.put(b".Lpatch.").put(name);
+            self.label(system, out, plabel.get())?;
+            let mut pi = 0u32;
+            while pi < self.patchable_before {
+                if self.rvc {
+                    self.instruction(system, out, &[b"c.nop"])?;
+                } else {
+                    self.instruction(system, out, &[b"addi", b"zero", b"zero", b"0"])?;
+                }
+                pi += 1;
+            }
+            self.emitter.open(system, out)?;
+            self.emitter.atom(system, out, b".pushsection")?;
+            self.emitter
+                .text(system, out, b"__patchable_function_entries")?;
+            self.emitter.open_map(system, out)?;
+            self.emitter.atom(system, out, b":flags")?;
+            self.emitter.text(system, out, b"aw")?;
+            self.emitter.atom(system, out, b":type")?;
+            self.emitter.text(system, out, b"progbits")?;
+            self.emitter.close(system, out)?;
+            self.emitter.close(system, out)?;
+            let dir: &[u8] = if self.xlen == 8 { b".dword" } else { b".word" };
+            self.instruction(system, out, &[dir, plabel.get()])?;
+            self.instruction(system, out, &[b".popsection"])?;
+        }
         self.label(system, out, name)?;
+        if emit_patch {
+            let mut pi = self.patchable_before;
+            while pi < self.patchable_total {
+                if self.rvc {
+                    self.instruction(system, out, &[b"c.nop"])?;
+                } else {
+                    self.instruction(system, out, &[b"addi", b"zero", b"zero", b"0"])?;
+                }
+                pi += 1;
+            }
+        }
         if self.has_cfi {
             self.instruction(system, out, &[b".cfi_startproc"])?;
         }
@@ -937,7 +1026,30 @@ impl Emit {
             rk.number(ra_off.unsigned_abs(), ra_off < 0);
             self.instruction(system, out, &[b".cfi_offset", b"ra", rk.get()])?;
         }
-        self.parameters(system, out)
+        self.parameters(system, out)?;
+        if emit_kcov {
+            let step = self.saved();
+            let count = self.arguments as u64;
+            let bytes = ((count * step) + 15) & !15;
+            let store = self.save_store();
+            let load = self.save_load();
+            self.move_sp(system, out, -(bytes as i128))?;
+            let mut k = 0usize;
+            while k < self.arguments {
+                let reg = Register::argument(k).name();
+                self.memory(system, out, store, reg, b"sp", (k as u64 * step) as i128)?;
+                k += 1;
+            }
+            self.call(system, out, b"__sanitizer_cov_trace_pc")?;
+            let mut k = 0usize;
+            while k < self.arguments {
+                let reg = Register::argument(k).name();
+                self.memory(system, out, load, reg, b"sp", (k as u64 * step) as i128)?;
+                k += 1;
+            }
+            self.move_sp(system, out, bytes as i128)?;
+        }
+        Ok(())
     }
 
     fn end_body(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
@@ -964,6 +1076,13 @@ impl Emit {
 
     fn prologue(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
         let l = self.layout;
+        if self.shadow_call_stack && l.save_ra && !self.attrs.no_sanitize {
+            let store = self.save_store();
+            let step = self.saved() as i128;
+            let addi = self.flavoured(b"addi");
+            self.memory(system, out, store, b"ra", b"gp", 0)?;
+            self.immediate(system, out, addi, b"gp", b"gp", step)?;
+        }
         if l.size == 0 {
             return Ok(());
         }
@@ -1146,6 +1265,13 @@ impl Emit {
                 }
                 self.move_sp(system, out, l.size as i128)?;
             }
+        }
+        if self.shadow_call_stack && l.save_ra && !self.attrs.no_sanitize {
+            let load = self.save_load();
+            let step = self.saved() as i128;
+            let addi = self.flavoured(b"addi");
+            self.memory(system, out, load, b"ra", b"gp", -step)?;
+            self.immediate(system, out, addi, b"gp", b"gp", -step)?;
         }
         let jalr = self.flavoured(b"jalr");
         self.immediate(system, out, jalr, b"zero", b"ra", 0)
@@ -1533,7 +1659,11 @@ impl Emit {
             self.sealed_address(system, out, report, r, name, size)?;
         } else if self.cheriot && capability && kind == b"global" {
             self.compartment_address(system, out, r, line.text(line.child(place, 1)), true)?;
-        } else if capability && kind == b"global" {
+        } else if capability
+            && kind == b"global"
+            && !self.no_cap_table_relocs
+            && !self.attrs.no_cap_relocs
+        {
             self.got(system, out, r, line.text(line.child(place, 1)))?;
         } else {
             if !self.callback_address(system, out, report, r, line.text(line.child(place, 1)))? {
@@ -2697,6 +2827,11 @@ pub(crate) struct Linkage {
     weak: bool,
     is_const: bool,
     naked: bool,
+    no_instrument: bool,
+    no_sanitize: bool,
+    no_sanitize_cov: bool,
+    no_patchable: bool,
+    no_cap_relocs: bool,
     variadic: bool,
     align: u64,
     section: [u8; NAME_BYTES],
@@ -2723,6 +2858,11 @@ impl Linkage {
             weak: false,
             is_const: false,
             naked: false,
+            no_instrument: false,
+            no_sanitize: false,
+            no_sanitize_cov: false,
+            no_patchable: false,
+            no_cap_relocs: false,
             variadic: false,
             align: 0,
             section: [0; NAME_BYTES],
@@ -2784,6 +2924,11 @@ impl Linkage {
                 }
                 b":const" => l.is_const = on,
                 b":naked" => l.naked = on,
+                b":no-instrument" => l.no_instrument = on,
+                b":no-sanitize" => l.no_sanitize = on,
+                b":no-sanitize-cov" => l.no_sanitize_cov = on,
+                b":no-patchable" => l.no_patchable = on,
+                b":no-cap-relocs" => l.no_cap_relocs = on,
                 b":variadic" => l.variadic = on,
                 b":align" => {
                     if let Some(v) = value
