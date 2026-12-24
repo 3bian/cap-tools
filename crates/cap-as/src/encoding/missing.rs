@@ -13,22 +13,20 @@ fn module_in(file: &'static [u8], name: &[u8]) -> Option<&'static [u8]> {
             end += 1;
         }
         let line = &file[at..end];
-        if line.starts_with(b"(table ") {
-            let mut i = 0;
-            while i + 9 < line.len() && !line[i..].starts_with(b":modules ") {
-                i += 1;
+        let mut i = 0;
+        while i + 9 < line.len() && !line[i..].starts_with(b":modules ") {
+            i += 1;
+        }
+        if i + 9 <= line.len() && line[i..].starts_with(b":modules ") {
+            let mut s = i + 9;
+            if s < line.len() && line[s] == b'[' {
+                s += 1;
             }
-            if line[i..].starts_with(b":modules ") {
-                let mut s = i + 9;
-                if s < line.len() && line[s] == b'[' {
-                    s += 1;
-                }
-                let mut e = s;
-                while e < line.len() && !b") ],}".contains(&line[e]) {
-                    e += 1;
-                }
-                module = &file[at + s..at + e];
+            let mut e = s;
+            while e < line.len() && !b") ],}".contains(&line[e]) {
+                e += 1;
             }
+            module = &file[at + s..at + e];
         }
         let head = if line.starts_with(b"(insn ") {
             6

@@ -298,7 +298,7 @@ impl Assembler {
             Directive::Subsection => {
                 let n = if s.count > 0 { self.integer(s, 0)? } else { 0 };
                 let current = self.current()?;
-                let to = self.sections.subsection(current, n)?;
+                let to = self.sections.subsection(&mut self.system, current, n)?;
                 self.sections.switch(to);
                 Ok(())
             }
@@ -339,7 +339,7 @@ impl Assembler {
         let back = self.sections.current;
         let previous = self.sections.previous;
         let (flags, kind) = defaults(b".bss");
-        let index = self.sections.add(b".bss", flags, kind)?;
+        let index = self.sections.add(&mut self.system, b".bss", flags, kind)?;
         self.sections.current = Some(index);
         self.align(align as u64, None)?;
         self.label(id, s)?;
@@ -358,13 +358,13 @@ impl Assembler {
 
     fn named_section(&mut self, name: &[u8]) -> Result<(), Fault> {
         let (flags, kind) = defaults(name);
-        let i = self.sections.add(name, flags, kind)?;
+        let i = self.sections.add(&mut self.system, name, flags, kind)?;
         self.sections.switch(i);
         Ok(())
     }
 
     fn section(&mut self, s: &Statement, push: bool) -> Result<(), Fault> {
-        let mut name = [0u8; 64];
+        let mut name = [0u8; crate::object::sections::SECTION_NAME];
         let first = match Assembler::positional(s, 0) {
             Some(i) => i,
             None => return Err(Assembler::at(b"E002", &[b"expected a section name"], s)),
@@ -422,10 +422,14 @@ impl Assembler {
             }
             i += 1;
         }
-        let index = self.sections.add(&name[..n], flags, kind)?;
+        let index = self
+            .sections
+            .add(&mut self.system, &name[..n], flags, kind)?;
         if group != crate::object::sections::NO_GROUP {
-            self.sections.list[index].group = group;
-            self.sections.list[index].comdat = comdat;
+            let mut sec = self.sections.get(&mut self.system, index)?;
+            sec.group = group;
+            sec.comdat = comdat;
+            self.sections.set(&mut self.system, index, &sec)?;
         }
         if push {
             if self.sections.depth == 16 {
@@ -807,7 +811,8 @@ impl Assembler {
             b"norvc" => self.rvc = false,
             b"relax" => self.relax = true,
             b"norelax" => self.relax = false,
-            b"pic" | b"nopic" | b"exact" | b"noexact" | b"csr-check" | b"no-csr-check" => {}
+            b"pic" | b"nopic" | b"exact" | b"noexact" | b"csr-check" | b"no-csr-check"
+            | b"capmode" | b"nocapmode" => {}
             b"push" => {
                 if self.option_depth == 16 {
                     return Err(Assembler::at(b"R010", &[b".option push too deep"], s));

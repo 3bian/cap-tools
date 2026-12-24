@@ -18,7 +18,7 @@ use cap_common_elf::writer::Writer;
 
 use crate::assembler::Assembler;
 use crate::fault::Fault;
-use crate::object::sections::SECTIONS;
+use crate::object::sections::{MAX_SUBSECTIONS, NONE, SECTION_NAME};
 use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, Symbol, VARIANT, WEAK};
 
 const ATTRIBUTES: usize = 1024;
@@ -59,7 +59,7 @@ impl Assembler {
         Ok((s, list_of(&s, dot_l)))
     }
 
-    fn elf_symbol(&self, s: &Symbol) -> ElfSymbol {
+    fn elf_symbol(&mut self, s: &Symbol) -> Result<ElfSymbol, Fault> {
         let binding = if s.has(WEAK) {
             Binding::Weak
         } else if s.has(GLOBAL) || (!s.has(DEFINED) && !s.has(LOCAL)) {
@@ -70,7 +70,9 @@ impl Assembler {
         let section = if s.has(ABSOLUTE) {
             ElfSymbol::ABSOLUTE
         } else if s.has(DEFINED) && s.section > 0 {
-            self.sections.list[s.section as usize - 1].index
+            self.sections
+                .get(&mut self.system, s.section as usize - 1)?
+                .index
         } else {
             ElfSymbol::UNDEFINED
         };
@@ -81,7 +83,7 @@ impl Assembler {
         if s.has(VARIANT) {
             e.visibility = ElfSymbol::VARIANT_CC;
         }
-        e
+        Ok(e)
     }
 
     pub fn write_object(&mut self, output: &mut Output) -> Result<(), Fault> {
@@ -117,31 +119,36 @@ impl Assembler {
         let mut mains = 0u32;
         let mut i = 0;
         while i < self.sections.count {
-            if self.sections.list[i].parent == i {
-                if self.sections.list[i].group != NO_GROUP && self.first_in_group(i) {
-                    self.sections.list[i].group_index = index;
+            let mut si = self.sections.get(&mut self.system, i)?;
+            if si.parent == i {
+                if si.group != NO_GROUP && self.first_in_group(i)? {
+                    si.group_index = index;
                     index += 1;
                 }
-                self.sections.list[i].index = index;
+                si.index = index;
                 index += 1;
                 mains += 1;
-                self.sections.list[i].symbol = mains;
-                if self.relocations_of(i) > 0 {
-                    self.sections.list[i].rela = index;
+                si.symbol = mains;
+                if self.relocations_of(i)? > 0 {
+                    si.rela = index;
                     index += 1;
                 } else {
-                    self.sections.list[i].rela = 0;
+                    si.rela = 0;
                 }
+                self.sections.set(&mut self.system, i, &si)?;
             }
             i += 1;
         }
         i = 0;
         while i < self.sections.count {
-            let p = self.sections.list[i].parent;
+            let mut si = self.sections.get(&mut self.system, i)?;
+            let p = si.parent;
             if p != i {
-                self.sections.list[i].index = self.sections.list[p].index;
-                self.sections.list[i].symbol = self.sections.list[p].symbol;
-                self.sections.list[i].rela = self.sections.list[p].rela;
+                let sp = self.sections.get(&mut self.system, p)?;
+                si.index = sp.index;
+                si.symbol = sp.symbol;
+                si.rela = sp.rela;
+                self.sections.set(&mut self.system, i, &si)?;
             }
             i += 1;
         }
@@ -181,23 +188,23 @@ impl Assembler {
             id += 1;
         }
         let symbol_count = next;
-        let mut names = [0u32; 2 * crate::object::sections::SECTIONS];
         i = 0;
         while i < self.sections.count {
-            if self.sections.list[i].parent != i {
+            let mut si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
                 i += 1;
                 continue;
             }
-            let mut n = [0u8; 80];
-            let len = self.sections.list[i].name_length;
-            n[..len].copy_from_slice(self.sections.list[i].name());
-            names[2 * i] = add(self, shstrtab, &n[..len])?;
-            if self.sections.list[i].rela != 0 {
-                let mut r = [0u8; 80];
+            let mut n = [0u8; SECTION_NAME];
+            let len = self.sections.name(&mut self.system, &si, &mut n)?;
+            si.name_str = add(self, shstrtab, &n[..len])?;
+            if si.rela != 0 {
+                let mut r = [0u8; SECTION_NAME + 5];
                 r[..5].copy_from_slice(b".rela");
                 r[5..5 + len].copy_from_slice(&n[..len]);
-                names[2 * i + 1] = add(self, shstrtab, &r[..5 + len])?;
+                si.rela_name_str = add(self, shstrtab, &r[..5 + len])?;
             }
+            self.sections.set(&mut self.system, i, &si)?;
             i += 1;
         }
         let group_name = add(self, shstrtab, b".group")?;
@@ -223,7 +230,6 @@ impl Assembler {
         let r = self.write_sections(
             output,
             &mut writer,
-            &names,
             strtab,
             shstrtab,
             [
@@ -251,7 +257,6 @@ impl Assembler {
         &mut self,
         output: &mut Output,
         writer: &mut Writer,
-        names: &[u32],
         strtab: &mut Strings,
         shstrtab: &mut Strings,
         n: [u64; 12],
@@ -277,19 +282,21 @@ impl Assembler {
         let attributes_length = riscv_attributes(&self.target, &mut attributes);
         let mut i = 0;
         while i < self.sections.count {
-            if self.sections.list[i].parent != i {
+            let si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
                 i += 1;
                 continue;
             }
-            let all = self.relocations_of(i);
-            let group = self.sections.list[i].group;
-            if group != NO_GROUP && self.first_in_group(i) {
+            let all = self.relocations_of(i)?;
+            let group = si.group;
+            if group != NO_GROUP && self.first_in_group(i)? {
                 let mut members = 0u64;
                 let mut j = i;
                 while j < self.sections.count {
-                    if self.sections.list[j].parent == j && self.sections.list[j].group == group {
+                    let sj = self.sections.get(&mut self.system, j)?;
+                    if sj.parent == j && sj.group == group {
                         members += 1;
-                        if self.sections.list[j].rela != 0 {
+                        if sj.rela != 0 {
                             members += 1;
                         }
                     }
@@ -310,17 +317,16 @@ impl Assembler {
                     return Err(elf(e));
                 }
             }
-            let s = &self.sections.list[i];
-            let size = s.total;
-            let section = Section::new(names[2 * i], s.kind, s.flags, size, s.align);
+            let size = si.total;
+            let section = Section::new(si.name_str, si.kind, si.flags, size, si.align);
             if let Err(e) = writer.section(&mut self.system, &section) {
                 return Err(elf(e));
             }
-            if s.rela != 0 {
+            if si.rela != 0 {
                 let count = all;
                 let grouped = if group != NO_GROUP { Flags::GROUP } else { 0 };
                 let mut rela = Section::new(
-                    names[2 * i + 1],
+                    si.rela_name_str,
                     SectionType::Rela,
                     Flags::new(Flags::INFO_LINK | grouped),
                     count * Relocation::size(bits) as u64,
@@ -328,7 +334,7 @@ impl Assembler {
                 );
                 rela.entry_size = Relocation::size(bits) as u64;
                 rela.link = symtab_index as u32;
-                rela.info = s.index;
+                rela.info = si.index;
                 if let Err(e) = writer.section(&mut self.system, &rela) {
                     return Err(elf(e));
                 }
@@ -387,16 +393,16 @@ impl Assembler {
         }
         i = 0;
         while i < self.sections.count {
-            if self.sections.list[i].parent != i {
+            let si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
                 i += 1;
                 continue;
             }
             self.write_group(output, writer, i)?;
-            let mut order = [0usize; SECTIONS];
-            let parts = self.children(i, &mut order);
-            let index = self.sections.list[i].index;
-            if self.sections.list[i].kind != SectionType::Nobits && self.sections.list[i].total > 0
-            {
+            let mut order = [0usize; MAX_SUBSECTIONS];
+            let parts = self.children(i, &mut order)?;
+            let index = si.index;
+            if si.kind != SectionType::Nobits && si.total > 0 {
                 if let Err(e) = writer.start(&mut self.system, output, index) {
                     return Err(elf(e));
                 }
@@ -404,42 +410,47 @@ impl Assembler {
                 let mut k = 0;
                 while k < parts {
                     let c = order[k];
+                    let sc = self.sections.get(&mut self.system, c)?;
                     let zeros = [0u8; 64];
-                    while written < self.sections.list[c].base {
-                        let gap = self.sections.list[c].base - written;
+                    while written < sc.base {
+                        let gap = sc.base - written;
                         let z = if gap > 64 { 64 } else { gap as usize };
                         if let Err(e) = writer.bytes(&mut self.system, output, &zeros[..z]) {
                             return Err(elf(e));
                         }
                         written += z as u64;
                     }
-                    let length = match &self.sections.list[c].bytes {
-                        Some(b) => b.length(),
-                        None => 0,
-                    };
-                    let mut at = 0u64;
+                    let mut cid = sc.chunk_head;
                     let mut chunk = [0u8; 4096];
-                    while at < length {
-                        let got = match &mut self.sections.list[c].bytes {
-                            Some(b) => match b.copy(&mut self.system, at, &mut chunk) {
-                                Ok(n) => n,
-                                Err(_) => 0,
-                            },
-                            None => 0,
-                        };
-                        if got == 0 {
-                            return Err(Fault::bare(b"C006", &[b"section bytes were lost"]));
+                    while cid != NONE {
+                        let (next_cid, off, len) = self.sections.chunk(&mut self.system, cid)?;
+                        let mut at = 0u64;
+                        while at < len {
+                            let want = if len - at > 4096 {
+                                4096
+                            } else {
+                                (len - at) as usize
+                            };
+                            let got = self.sections.copy_bytes(
+                                &mut self.system,
+                                off + at,
+                                &mut chunk[..want],
+                            )?;
+                            if got == 0 {
+                                return Err(Fault::bare(b"C006", &[b"section bytes were lost"]));
+                            }
+                            if let Err(e) = writer.bytes(&mut self.system, output, &chunk[..got]) {
+                                return Err(elf(e));
+                            }
+                            at += got as u64;
+                            written += got as u64;
                         }
-                        if let Err(e) = writer.bytes(&mut self.system, output, &chunk[..got]) {
-                            return Err(elf(e));
-                        }
-                        at += got as u64;
+                        cid = next_cid;
                     }
-                    written += length;
                     k += 1;
                 }
             }
-            let rela = self.sections.list[i].rela;
+            let rela = si.rela;
             if rela != 0 {
                 if let Err(e) = writer.start(&mut self.system, output, rela) {
                     return Err(elf(e));
@@ -454,12 +465,15 @@ impl Assembler {
                 let mut k = 0;
                 while k < parts {
                     let c = order[k];
-                    let count = self.sections.list[c].relocation_count();
-                    let mut n = 0u64;
-                    while n < count {
-                        let rec = self.sections.relocation(&mut self.system, c, n)?;
+                    let sc = self.sections.get(&mut self.system, c)?;
+                    let mut rid = sc.reloc_head;
+                    while rid != NONE {
+                        let (rec, next_rid) =
+                            self.sections.relocation_next(&mut self.system, rid)?;
                         let symbol = if rec.section {
-                            self.sections.list[rec.target as usize].symbol
+                            self.sections
+                                .get(&mut self.system, rec.target as usize)?
+                                .symbol
                         } else if rec.kind == cap_common_elf::relocation_type::RelocationType::Relax
                         {
                             0
@@ -474,7 +488,7 @@ impl Assembler {
                             }
                             filled = 0;
                         }
-                        n += 1;
+                        rid = next_rid;
                     }
                     k += 1;
                 }
@@ -504,17 +518,12 @@ impl Assembler {
         let mut filled = 1;
         i = 0;
         while i < self.sections.count {
-            if self.sections.list[i].parent != i {
+            let si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
                 i += 1;
                 continue;
             }
-            batch[filled] = ElfSymbol::new(
-                0,
-                Binding::Local,
-                ElfSymbol::SECTION,
-                self.sections.list[i].index,
-                0,
-            );
+            batch[filled] = ElfSymbol::new(0, Binding::Local, ElfSymbol::SECTION, si.index, 0);
             filled += 1;
             if filled == 16 {
                 if let Err(e) = writer.symbols(&mut self.system, output, &batch) {
@@ -530,7 +539,7 @@ impl Assembler {
             while (id as u64) < self.symbols.length() {
                 let (s, list) = self.symbol_list(id)?;
                 if list == pass {
-                    batch[filled] = self.elf_symbol(&s);
+                    batch[filled] = self.elf_symbol(&s)?;
                     filled += 1;
                     if filled == 16 {
                         if let Err(e) = writer.symbols(&mut self.system, output, &batch) {
@@ -566,16 +575,17 @@ impl Assembler {
 }
 
 impl Assembler {
-    fn first_in_group(&self, i: usize) -> bool {
-        let group = self.sections.list[i].group;
+    fn first_in_group(&mut self, i: usize) -> Result<bool, Fault> {
+        let group = self.sections.get(&mut self.system, i)?.group;
         let mut j = 0;
         while j < i {
-            if self.sections.list[j].parent == j && self.sections.list[j].group == group {
-                return false;
+            let sj = self.sections.get(&mut self.system, j)?;
+            if sj.parent == j && sj.group == group {
+                return Ok(false);
             }
             j += 1;
         }
-        true
+        Ok(true)
     }
 
     fn write_group(
@@ -584,12 +594,13 @@ impl Assembler {
         writer: &mut Writer,
         i: usize,
     ) -> Result<(), Fault> {
-        let group = self.sections.list[i].group;
-        if group == NO_GROUP || !self.first_in_group(i) {
+        let si = self.sections.get(&mut self.system, i)?;
+        let group = si.group;
+        if group == NO_GROUP || !self.first_in_group(i)? {
             return Ok(());
         }
-        let at = self.sections.list[i].group_index;
-        let first: u32 = if self.sections.list[i].comdat { 1 } else { 0 };
+        let at = si.group_index;
+        let first: u32 = if si.comdat { 1 } else { 0 };
         if let Err(e) = writer.start(&mut self.system, output, at) {
             return Err(elf(e));
         }
@@ -598,9 +609,10 @@ impl Assembler {
         }
         let mut j = i;
         while j < self.sections.count {
-            if self.sections.list[j].parent == j && self.sections.list[j].group == group {
-                let idx = self.sections.list[j].index;
-                let rela = self.sections.list[j].rela;
+            let sj = self.sections.get(&mut self.system, j)?;
+            if sj.parent == j && sj.group == group {
+                let idx = sj.index;
+                let rela = sj.rela;
                 if let Err(e) = writer.bytes(&mut self.system, output, &idx.to_le_bytes()) {
                     return Err(elf(e));
                 }
@@ -615,49 +627,51 @@ impl Assembler {
         Ok(())
     }
 
-    fn relocations_of(&self, i: usize) -> u64 {
+    fn relocations_of(&mut self, i: usize) -> Result<u64, Fault> {
         let mut n = 0;
-        let mut k = 0;
-        while k < self.sections.count {
-            if self.sections.list[k].parent == i {
-                n += self.sections.list[k].relocation_count();
-            }
-            k += 1;
+        let mut k = i as u32;
+        while k != NONE {
+            let sk = self.sections.get(&mut self.system, k as usize)?;
+            n += sk.relocation_count();
+            k = sk.next_child;
         }
-        n
+        Ok(n)
     }
 
-    fn children(&self, i: usize, out: &mut [usize; SECTIONS]) -> usize {
+    fn children(&mut self, i: usize, out: &mut [usize; MAX_SUBSECTIONS]) -> Result<usize, Fault> {
         let mut n = 0;
         let mut last: Option<(u64, i64)> = None;
         loop {
-            let mut best: Option<usize> = None;
-            let mut k = 0;
-            while k < self.sections.count {
-                let e = &self.sections.list[k];
+            let mut best: Option<(usize, u64, i64)> = None;
+            let mut k = i as u32;
+            while k != NONE {
+                let e = self.sections.get(&mut self.system, k as usize)?;
                 let key = (e.base, e.sub);
                 let after = match last {
                     Some(l) => key > l,
                     None => true,
                 };
-                if e.parent == i && after {
+                if after {
                     let better = match best {
-                        Some(b) => key < (self.sections.list[b].base, self.sections.list[b].sub),
+                        Some((_, bb, bs)) => key < (bb, bs),
                         None => true,
                     };
                     if better {
-                        best = Some(k);
+                        best = Some((k as usize, e.base, e.sub));
                     }
                 }
-                k += 1;
+                k = e.next_child;
             }
             match best {
-                Some(b) => {
+                Some((b, bb, bs)) => {
+                    if n >= MAX_SUBSECTIONS {
+                        return Err(Fault::bare(b"R010", &[b"too many subsections"]));
+                    }
                     out[n] = b;
                     n += 1;
-                    last = Some((self.sections.list[b].base, self.sections.list[b].sub));
+                    last = Some((bb, bs));
                 }
-                None => return n,
+                None => return Ok(n),
             }
         }
     }

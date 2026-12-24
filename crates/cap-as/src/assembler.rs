@@ -123,6 +123,10 @@ impl Assembler {
             Ok(s) => s,
             Err(f) => return Err((system, f)),
         };
+        let sections = match Sections::new(&mut system, directory, pages) {
+            Ok(s) => s,
+            Err(f) => return Err((system, f)),
+        };
         let sizes = match Store::new(&mut system, directory, 1, pages) {
             Ok(s) => s,
             Err(e) => return Err((system, system_fault(e))),
@@ -146,7 +150,7 @@ impl Assembler {
             pages,
             names,
             symbols,
-            sections: Sections::new(),
+            sections,
             sizes,
             pass: 0,
             stage: Pass::Size,
@@ -318,7 +322,7 @@ impl Assembler {
     }
 
     fn run(&mut self, source: &mut Source) -> Result<(), Fault> {
-        self.sections.start();
+        self.sections.start(&mut self.system)?;
         self.lines.restart();
         let base = self.base_extensions;
         self.retarget(base)?;
@@ -399,7 +403,7 @@ impl Assembler {
             }
         }
         self.pad_code()?;
-        if self.sections.end() {
+        if self.sections.end(&mut self.system)? {
             self.changed = true;
         }
         if !source.replayable {
@@ -424,23 +428,28 @@ impl Assembler {
     fn pad_code(&mut self) -> Result<(), Fault> {
         let mut i = 0;
         while i < self.sections.count {
-            let parent = self.sections.list[i].parent;
-            let mut last = true;
-            let mut align = 1;
-            let mut k = 0;
-            while k < self.sections.count {
-                if self.sections.list[k].parent == parent {
-                    if self.sections.list[k].sub > self.sections.list[i].sub {
-                        last = false;
-                    }
-                    if self.sections.list[k].align > align {
-                        align = self.sections.list[k].align;
-                    }
-                }
-                k += 1;
+            let si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
+                i += 1;
+                continue;
             }
-            if last && self.sections.list[i].flags.has(Flags::EXECUTE) && align > 1 {
-                self.sections.current = Some(i);
+            let mut last = i;
+            let mut max_sub = si.sub;
+            let mut align = si.align;
+            let mut k = si.next_child;
+            while k != crate::object::sections::NONE {
+                let sk = self.sections.get(&mut self.system, k as usize)?;
+                if sk.sub > max_sub {
+                    max_sub = sk.sub;
+                    last = k as usize;
+                }
+                if sk.align > align {
+                    align = sk.align;
+                }
+                k = sk.next_child;
+            }
+            if si.flags.has(Flags::EXECUTE) && align > 1 {
+                self.sections.current = Some(last);
                 self.align(align, None)?;
             }
             i += 1;
@@ -475,7 +484,9 @@ impl Assembler {
     pub fn process(&mut self, s: &Statement) {
         let code = s.form == Form::Instruction || s.name() == b".insn";
         let before = match self.sections.current {
-            Some(c) if code && self.stage == Pass::Encode => Some(self.sections.here(c)),
+            Some(c) if code && self.stage == Pass::Encode => {
+                self.sections.here(&mut self.system, c).ok()
+            }
             _ => None,
         };
         let mut r = match s.form {
@@ -525,13 +536,13 @@ impl Assembler {
         if self.lines.pending {
             self.line_record(section, offset)?;
         }
-        if s.node != NO_NODE_ID
-            && let Some(f) = &mut self.facts
-        {
-            let name = self.sections.list[section].name;
-            let length = self.sections.list[section].name_length;
-            if f.insn(&mut self.system, s.node, &name[..length], offset)
-                .is_err()
+        if s.node != NO_NODE_ID {
+            let sec = self.sections.get(&mut self.system, section)?;
+            let mut name = [0u8; crate::object::sections::SECTION_NAME];
+            let length = self.sections.name(&mut self.system, &sec, &mut name)?;
+            if let Some(f) = &mut self.facts
+                && f.insn(&mut self.system, s.node, &name[..length], offset)
+                    .is_err()
             {
                 return Err(Fault::bare(
                     b"C006",
@@ -544,7 +555,7 @@ impl Assembler {
 
     pub fn here(&mut self) -> Result<(usize, u64), Fault> {
         let section = self.current()?;
-        Ok(self.sections.here(section))
+        self.sections.here(&mut self.system, section)
     }
 
     pub fn current(&mut self) -> Result<usize, Fault> {
@@ -552,14 +563,14 @@ impl Assembler {
             return Ok(c);
         }
         let (flags, kind) = defaults(b".text");
-        let i = self.sections.add(b".text", flags, kind)?;
+        let i = self.sections.add(&mut self.system, b".text", flags, kind)?;
         self.sections.switch(i);
         Ok(i)
     }
 
     pub fn label(&mut self, name: u32, s: &Statement) -> Result<(), Fault> {
         let section = self.current()?;
-        let (parent, value) = self.sections.here(section);
+        let (parent, value) = self.sections.here(&mut self.system, section)?;
         self.define(name, parent, value, s)
     }
 
@@ -605,7 +616,7 @@ impl Assembler {
     pub fn place(&mut self, name: u32) -> Result<Place, Fault> {
         if name == HERE {
             let section = self.current()?;
-            let (parent, offset) = self.sections.here(section);
+            let (parent, offset) = self.sections.here(&mut self.system, section)?;
             return Ok(Place::Defined(parent, offset));
         }
         let mut sym = self.symbol(name)?;
@@ -687,7 +698,8 @@ impl Assembler {
 
     pub fn emit(&mut self, data: &[u8], n: u64) -> Result<(), Fault> {
         let section = self.current()?;
-        if self.stage == Pass::Encode && self.sections.list[section].kind != SectionType::Nobits {
+        let mut sec = self.sections.get(&mut self.system, section)?;
+        if self.stage == Pass::Encode && sec.kind != SectionType::Nobits {
             if data.is_empty() {
                 let zeros = [0u8; 256];
                 let mut left = n;
@@ -700,8 +712,10 @@ impl Assembler {
             } else {
                 self.sections.write(&mut self.system, section, data)?;
             }
+            sec = self.sections.get(&mut self.system, section)?;
         }
-        self.sections.list[section].offset += n;
+        sec.offset += n;
+        self.sections.set(&mut self.system, section, &sec)?;
         Ok(())
     }
 
@@ -872,15 +886,17 @@ impl Assembler {
 
     pub fn align(&mut self, align: u64, fill: Option<u8>) -> Result<(), Fault> {
         let section = self.current()?;
-        if align > self.sections.list[section].align {
-            self.sections.list[section].align = align;
+        let mut sec = self.sections.get(&mut self.system, section)?;
+        if align > sec.align {
+            sec.align = align;
+            self.sections.set(&mut self.system, section, &sec)?;
         }
         if align <= 1 {
             return Ok(());
         }
-        let (_, offset) = self.sections.here(section);
+        let (_, offset) = self.sections.here(&mut self.system, section)?;
         let mut pad = (align - offset % align) % align;
-        let code = self.sections.list[section].flags.has(Flags::EXECUTE) && fill.is_none();
+        let code = sec.flags.has(Flags::EXECUTE) && fill.is_none();
         if !code {
             let b = match fill {
                 Some(x) => x,

@@ -232,11 +232,14 @@ impl Assembler {
         let bits = self.bits();
         let align = if bits == 64 { 8usize } else { 4usize };
         let eh = self.sections.add(
+            &mut self.system,
             b".eh_frame",
             Flags::new(Flags::ALLOC),
             SectionType::Progbits,
         )?;
-        self.sections.list[eh].align = align as u64;
+        let mut eh_sec = self.sections.get(&mut self.system, eh)?;
+        eh_sec.align = align as u64;
+        self.sections.set(&mut self.system, eh, &eh_sec)?;
         let d = self.directory;
         let dn = self.directory_length;
         self.sections.open(&mut self.system, &d[..dn], self.pages)?;
@@ -262,7 +265,7 @@ impl Assembler {
             let has_pers = personality_sym != NO_SYMBOL;
             let has_lsda = lsda_sym != NO_SYMBOL;
 
-            let cie_start = self.sections.list[eh].offset;
+            let cie_start = self.sections.get(&mut self.system, eh)?.offset;
             let mut cie_buf = [0u8; 64];
             let mut pers_off = None;
             let cie_len = write_cie(bits, has_pers, has_lsda, &mut pers_off, &mut cie_buf);
@@ -278,7 +281,7 @@ impl Assembler {
             }
             self.emit(&cie_buf[..cie_len], cie_len as u64)?;
 
-            let fde_start = self.sections.list[eh].offset;
+            let fde_start = self.sections.get(&mut self.system, eh)?.offset;
             let aug_data_len: usize = if has_lsda { 4 } else { 0 };
             let mut aug_hdr = [0u8; leb::MOST];
             let aug_hdr_len = leb::write_unsigned(aug_data_len as u64, &mut aug_hdr);
@@ -304,7 +307,7 @@ impl Assembler {
 
             self.emit(&aug_hdr[..aug_hdr_len], aug_hdr_len as u64)?;
             if has_lsda {
-                let lsda_off = self.sections.list[eh].offset;
+                let lsda_off = self.sections.get(&mut self.system, eh)?.offset;
                 let lsda_rel = Recorded {
                     offset: lsda_off,
                     target: lsda_sym,
@@ -336,7 +339,7 @@ impl Assembler {
             }
             i += 1;
         }
-        self.sections.end();
+        self.sections.end(&mut self.system)?;
         Ok(())
     }
 }
