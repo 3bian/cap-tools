@@ -1492,7 +1492,7 @@ impl Gnu {
                 Ok(defined == (word == b".ifdef"))
             }
             b".ifb" | b".ifnb" => Ok(rest.is_empty() == (word == b".ifb")),
-            b".ifc" | b".ifnc" => {
+            b".ifc" | b".ifnc" | b".ifeqs" | b".ifnes" => {
                 let mut parts = [(0usize, 0usize); OPERANDS];
                 let n = split(rest, &mut parts);
                 let a: &[u8] = if n > 0 {
@@ -1505,7 +1505,7 @@ impl Gnu {
                 } else {
                     b""
                 };
-                Ok((a == b) == (word == b".ifc"))
+                Ok((a == b) == (word == b".ifc" || word == b".ifeqs"))
             }
             _ => {
                 let v = self.evaluate(asm, rest)?;
@@ -2250,12 +2250,26 @@ impl Gnu {
         } else {
             0
         };
-        let (_, here) = asm.here()?;
+        let (cur_sec, here) = asm.here()?;
         let here = here as i64;
         let target = if v.plus_count == 1 && v.minus_count == 0 && v.plus[0] == HERE {
             here + v.addend
         } else if v.constant() {
             v.addend
+        } else if v.plus_count == 1 && v.minus_count == 0 && v.operator == Operator::None && !v.bad
+        {
+            let sym = asm.symbol(v.plus[0])?;
+            if sym.has(crate::object::symbols::DEFINED)
+                && sym.section > 0
+                && sym.section as usize - 1 == cur_sec
+            {
+                sym.value as i64 + v.addend
+            } else {
+                if asm.stage == Pass::Size {
+                    return Ok(());
+                }
+                return Err(self.fault(b"A002", &[b".org needs an offset in the current section"]));
+            }
         } else {
             if asm.stage == Pass::Size {
                 return Ok(());
@@ -2402,6 +2416,45 @@ impl Gnu {
             b[..row.len()].copy_from_slice(row);
             s.set_name(&b[..row.len()]);
         }
+        if asm.y() {
+            let mapped: Option<&[u8]> = match s.name() {
+                b"modesw.cap" => Some(b"ymodeswy"),
+                b"modesw.int" => Some(b"ymodeswi"),
+                b"gctag" => Some(b"ytagr"),
+                b"gcbase" => Some(b"ybaser"),
+                b"gclen" => Some(b"ylenr"),
+                b"gcperm" => Some(b"ypermr"),
+                b"gctype" => Some(b"ytyper"),
+                b"gcmode" => Some(b"ymoder"),
+                b"gchi" => Some(b"yhir"),
+                b"gctop" => Some(b"ytopr"),
+                b"acperm" => Some(b"ypermc"),
+                b"scaddr" => Some(b"yaddrw"),
+                b"scbnds" => Some(b"ybndsw"),
+                b"scbndsr" => Some(b"ybndsrw"),
+                b"scbndsi" => Some(b"ybndswi"),
+                b"scmode" => Some(b"ymodew"),
+                b"schi" => Some(b"yhiw"),
+                b"cram" => Some(b"yamask"),
+                b"cbld" => Some(b"ybld"),
+                b"sentry" => Some(b"yseale"),
+                b"lc" => Some(b"ly"),
+                b"sc" => Some(b"sy"),
+                b"caddi" => Some(b"yaddi"),
+                b"cadd" => Some(b"yadd"),
+                b"cmv" => Some(b"ymv"),
+                b"sceq" => Some(b"yeq"),
+                b"scss" => Some(b"yss"),
+                b"csh1add" => Some(b"ysh1add"),
+                b"csh2add" => Some(b"ysh2add"),
+                b"csh3add" => Some(b"ysh3add"),
+                b"csh4add" => Some(b"ysh4add"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                s.set_name(m);
+            }
+        }
         let mut nb = [0u8; NAME];
         let nl = s.name_length;
         nb[..nl].copy_from_slice(s.name());
@@ -2424,8 +2477,8 @@ impl Gnu {
                 self.li(asm, o[0], value)?;
                 Ok(true)
             }
-            b"la" | b"lla" | b"lga" if count == 2 => {
-                let got = name == b"lga";
+            b"la" | b"lla" | b"lga" | b"llc" | b"lgc" if count == 2 => {
+                let got = name == b"lga" || name == b"lgc";
                 let label = self.pcrel_label(asm)?;
                 self.emit_label(label)?;
                 let mut hi = o[1].expr;
@@ -2647,6 +2700,10 @@ impl Gnu {
                 let mut prefixed = [0u8; NAME];
                 let row = if integer {
                     &base[1..]
+                } else if alias && asm.y() {
+                    prefixed[..base.len()].copy_from_slice(base);
+                    prefixed[base.len() - 1] = b'y';
+                    &prefixed[..base.len()]
                 } else if alias {
                     prefixed[0] = b'c';
                     prefixed[1..=base.len()].copy_from_slice(base);

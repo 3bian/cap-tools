@@ -274,7 +274,7 @@ impl Assembler {
             Some(c) => c,
             None => return Ok(()),
         };
-        let (section, offset) = self.sections.here(current);
+        let (section, offset) = self.sections.here(&mut self.system, current)?;
         self.line_record(section, offset)
     }
 
@@ -371,7 +371,7 @@ impl Assembler {
             if sink.write {
                 let current = self.current()?;
                 let r = Recorded {
-                    offset: self.sections.list[current].offset,
+                    offset: self.sections.get(&mut self.system, current)?.offset,
                     target: t as u32,
                     section: true,
                     kind: if width == 8 {
@@ -428,8 +428,9 @@ impl Assembler {
         let width = (self.bits() / 8) as usize;
         let mut p = 0;
         while p < self.sections.count {
-            if self.sections.list[p].parent == p {
-                let end = self.sections.list[p].total;
+            let sp = self.sections.get(&mut self.system, p)?;
+            if sp.parent == p {
+                let end = sp.total;
                 let mut open = false;
                 let mut last = 0u64;
                 let mut state = Loc {
@@ -513,7 +514,7 @@ impl Assembler {
     fn debug_section(&mut self, name: &[u8]) -> Result<usize, Fault> {
         let i = self
             .sections
-            .add(name, Flags::new(0), SectionType::Progbits)?;
+            .add(&mut self.system, name, Flags::new(0), SectionType::Progbits)?;
         let d = self.directory;
         let dn = self.directory_length;
         self.sections.open(&mut self.system, &d[..dn], self.pages)?;
@@ -540,7 +541,10 @@ impl Assembler {
             }
             k += 1;
         }
-        let unit = self.sections.find(b".debug_info").is_none();
+        let unit = self
+            .sections
+            .find(&mut self.system, b".debug_info")?
+            .is_none();
         let line = self.debug_section(b".debug_line")?;
         let mut count = Sink {
             write: false,
@@ -591,7 +595,7 @@ impl Assembler {
             self.line_put(&mut info, &[width as u8])?;
             self.unit_die(&mut info, width, line, range)?;
         }
-        if self.sections.end() {
+        if self.sections.end(&mut self.system)? {
             return Err(Fault::bare(b"A002", &[b"the debug sections moved code"]));
         }
         Ok(())
@@ -607,7 +611,7 @@ impl Assembler {
         self.line_put(sink, &[1])?;
         self.line_word(sink, 4, Some(line), 0)?;
         if let Some(r) = range {
-            let size = self.sections.list[r].total;
+            let size = self.sections.get(&mut self.system, r)?.total;
             self.line_word(sink, width, Some(r), 0)?;
             self.line_word(sink, 4, None, size as i64)?;
         }
