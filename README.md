@@ -139,12 +139,12 @@ find /tmp/cap-os-build/cheri-linux/rootfs -maxdepth 1 -printf '%P\n' \
   | cpio -D /tmp/cap-os-build/cheri-linux/rootfs -o -H newc \
   > /tmp/cap-os-build/cheri-linux/initramfs.cpio
 
-# Configure and build Linux 7.1 out-of-tree with CAP
+# Configure and build Linux 7.1 out-of-tree using CAP tools only
 mkdir -p /tmp/cap-os-build/cheri-linux/build
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
-  ARCH=riscv CROSS_COMPILE=riscv-none-elf- \
+  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  LD=ld.lld tinyconfig
+  tinyconfig
 printf '%s\n' CONFIG_MMU=y CONFIG_PRINTK=y CONFIG_TTY=y \
   CONFIG_SERIAL_EARLYCON=y CONFIG_SERIAL_EARLYCON_RISCV_SBI=y \
   CONFIG_RISCV_SBI_V01=y CONFIG_SERIAL_8250=y CONFIG_SERIAL_8250_CONSOLE=y \
@@ -155,13 +155,13 @@ printf '%s\n' CONFIG_MMU=y CONFIG_PRINTK=y CONFIG_TTY=y \
   '# CONFIG_RD_ZSTD is not set' \
   >> /tmp/cap-os-build/cheri-linux/build/.config
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
-  ARCH=riscv CROSS_COMPILE=riscv-none-elf- \
+  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  LD=ld.lld olddefconfig
+  olddefconfig
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
-  ARCH=riscv CROSS_COMPILE=riscv-none-elf- \
+  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  LD=ld.lld Image
+  Image
 
 # Boot the kernel in cap-riscv with built-in SBI v2.0 and FDT v17
 ~/cap-tools/cap-riscv --sbi --target rv64imac_zicsr_zifencei --memory 256MiB \
@@ -202,7 +202,7 @@ Assembles CAP Assembly LISP (or GNU assembly with `--gnu`) into ELF objects, or 
 ```
 
 ### `cap-compat`
-Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`, `ld`, `ld.bfd`, `ld.lld`, `ar`, `llvm-ar`, `ranlib`, `llvm-ranlib`, `nm`, `llvm-nm`, `objcopy`, `llvm-objcopy`, `rustc`, and `cargo` (also runnable as `~/cap-tools/cap-compat <tool> ...`).
+Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`, `ld`, `ld.bfd`, `ld.lld`, `ar`, `llvm-ar`, `ranlib`, `llvm-ranlib`, `nm`, `llvm-nm`, `objcopy`, `llvm-objcopy`, `objdump`, `llvm-objdump`, `readelf`, `llvm-readelf`, `strip`, `llvm-strip`, `rustc`, and `cargo` (also runnable as `~/cap-tools/cap-compat <tool> ...`).
 
 ```sh
 ~/cap-tools/cap-compat-gcc -c main.c -o main.o
