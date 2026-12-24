@@ -1839,10 +1839,7 @@ impl Parser {
         m: u64,
         word: &[u8],
     ) -> Result<bool, Error> {
-        if !self.is(b"(")
-            || self.cpp.recording
-            || self.cpp.dependent
-            || self.cpp.evaluation.active
+        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
         {
             return Ok(false);
         }
@@ -1864,10 +1861,7 @@ impl Parser {
         system: &mut System,
         m: u64,
     ) -> Result<bool, Error> {
-        if !self.is(b"(")
-            || self.cpp.recording
-            || self.cpp.dependent
-            || self.cpp.evaluation.active
+        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
         {
             return Ok(false);
         }
@@ -1908,12 +1902,7 @@ impl Parser {
         self.cpp_consteval_eval(system, m, f)
     }
 
-    fn cpp_consteval_eval(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        f: usize,
-    ) -> Result<bool, Error> {
+    fn cpp_consteval_eval(&mut self, system: &mut System, m: u64, f: usize) -> Result<bool, Error> {
         let start = self.cpp_record(system)?;
         if let Err(e) = self.advance(system) {
             self.cpp_stop();
@@ -7027,11 +7016,7 @@ impl Parser {
         if !live {
             return Ok(Value::int(0));
         }
-        if n < row.count
-            && n < 32
-            && (row.str_mask & (1u32 << n)) != 0
-            && row.default_str_len > 0
-        {
+        if n < row.count && n < 32 && (row.str_mask & (1u32 << n)) != 0 && row.default_str_len > 0 {
             str_arg_idx = n;
             str_arg_len = row.default_str_len.min(str_arg.len());
             str_arg[..str_arg_len].copy_from_slice(&row.default_str[..str_arg_len]);

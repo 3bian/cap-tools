@@ -712,8 +712,20 @@ impl Plan {
         let headers_node = crate::zephyr::lookup_layered(store, resolved, b":generated-headers");
         let links_node = crate::zephyr::lookup_layered(store, resolved, b":include-links");
         let kobj_node = crate::zephyr::lookup_layered(store, resolved, b":kobj-interfaces");
-        self.function_sections = has_flag_layered(store, self.sdk, self.project, self.firmware, b"-ffunction-sections");
-        self.data_sections = has_flag_layered(store, self.sdk, self.project, self.firmware, b"-fdata-sections");
+        self.function_sections = has_flag_layered(
+            store,
+            self.sdk,
+            self.project,
+            self.firmware,
+            b"-ffunction-sections",
+        );
+        self.data_sections = has_flag_layered(
+            store,
+            self.sdk,
+            self.project,
+            self.firmware,
+            b"-fdata-sections",
+        );
         self.medany = has_flag_layered(store, self.sdk, self.project, self.firmware, b"medany");
         if has_kconfig
             || has_version
@@ -726,7 +738,12 @@ impl Plan {
         {
             self.gen_inc_len =
                 join(places.build, b"include/generated", &mut self.gen_inc).unwrap_or(0);
-            if has_kconfig || has_version || has_dts || strerror_node != NONE || syscalls_node != NONE {
+            if has_kconfig
+                || has_version
+                || has_dts
+                || strerror_node != NONE
+                || syscalls_node != NONE
+            {
                 self.gen_z_inc_len = join(
                     places.build,
                     b"include/generated/zephyr",
@@ -818,11 +835,7 @@ impl Plan {
         }
         if headers_node != NONE {
             let mut dst = [0u8; PATH];
-            let dn = self.generated(
-                places.build,
-                b"include/generated/.headers.stamp",
-                &mut dst,
-            );
+            let dn = self.generated(places.build, b"include/generated/.headers.stamp", &mut dst);
             self.start(
                 Stage::Generate,
                 Tool::Internal,
@@ -834,11 +847,7 @@ impl Plan {
         }
         if links_node != NONE {
             let mut dst = [0u8; PATH];
-            let dn = self.generated(
-                places.build,
-                b"include/generated/.links.stamp",
-                &mut dst,
-            );
+            let dn = self.generated(places.build, b"include/generated/.links.stamp", &mut dst);
             self.start(
                 Stage::Generate,
                 Tool::Internal,
@@ -850,11 +859,7 @@ impl Plan {
         }
         if kobj_node != NONE {
             let mut dst = [0u8; PATH];
-            let dn = self.generated(
-                places.build,
-                b"include/generated/.kobj.stamp",
-                &mut dst,
-            );
+            let dn = self.generated(places.build, b"include/generated/.kobj.stamp", &mut dst);
             self.start(
                 Stage::Generate,
                 Tool::Internal,
@@ -1692,7 +1697,11 @@ fn has_flag_layered(store: &Store, sdk: u32, project: u32, firmware: u32, want: 
     while i < layers.len() {
         if layers[i] != NONE {
             let list = store.lookup(layers[i], b":flags");
-            let mut e = if list == NONE { NONE } else { store.first(list) };
+            let mut e = if list == NONE {
+                NONE
+            } else {
+                store.first(list)
+            };
             while e != NONE {
                 if store.shape(e) == Shape::Text && store.text(e) == want {
                     return true;
