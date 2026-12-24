@@ -76,6 +76,8 @@ pub struct Local {
     pub consts: u8,
     pub reg: ShortName,
     pub const_value: Option<i128>,
+    pub const_sym: ShortName,
+    pub const_sym_off: i128,
     pub entry_callee: u16,
     pub cleanup: ShortName,
     pub is_static: bool,
@@ -90,6 +92,8 @@ impl Local {
             consts: 0,
             reg: ShortName::new(),
             const_value: None,
+            const_sym: ShortName::new(),
+            const_sym_off: 0,
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: false,
@@ -107,9 +111,9 @@ pub struct Jump {
     pub local_base: usize,
 }
 
-pub const INLINE_TEMPLATES: usize = 256;
+pub const INLINE_TEMPLATES: usize = 1024;
 pub const MAX_SPEC_ARGS: usize = 8;
-pub const MAX_SPECS: usize = 512;
+pub const MAX_SPECS: usize = 1024;
 pub const DEFERRED_EXTERNS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -134,6 +138,9 @@ pub struct InlineSpec {
     pub arg_count: u8,
     pub has_const: [bool; MAX_SPEC_ARGS],
     pub const_vals: [i128; MAX_SPEC_ARGS],
+    pub has_sym: [bool; MAX_SPEC_ARGS],
+    pub const_syms: [ShortName; MAX_SPEC_ARGS],
+    pub const_sym_offs: [i128; MAX_SPEC_ARGS],
     pub ne_param: u8,
     pub ne_field: ShortName,
     pub ne_val: i128,
@@ -148,6 +155,9 @@ impl InlineSpec {
             arg_count: 0,
             has_const: [false; MAX_SPEC_ARGS],
             const_vals: [0; MAX_SPEC_ARGS],
+            has_sym: [false; MAX_SPEC_ARGS],
+            const_syms: [ShortName::new(); MAX_SPEC_ARGS],
+            const_sym_offs: [0; MAX_SPEC_ARGS],
             ne_param: u8::MAX,
             ne_field: ShortName::new(),
             ne_val: 0,
@@ -253,6 +263,8 @@ pub struct Typing {
     pub deferred_externs: [(Name, Text, u32); DEFERRED_EXTERNS],
     pub deferred_extern_done: [bool; DEFERRED_EXTERNS],
     pub deferred_extern_count: usize,
+    pub deferred_aliases: [(Name, Name, bool); 64],
+    pub deferred_alias_count: usize,
     pub form_pos: u64,
     pub inline_templates: [InlineTemplate; INLINE_TEMPLATES],
     pub inline_template_count: usize,
@@ -290,6 +302,7 @@ fn matches_advisory_type_attr(w: &[u8]) -> bool {
         | b"nonnull"
         | b"always_inline"
         | b"noinline"
+        | b"nocaprelocs"
         | b"no_instrument_function"
         | b"no_profile_instrument_function"
         | b"no_sanitize"
@@ -429,6 +442,8 @@ impl Typing {
             deferred_externs: [(Name::new(), Text::new(), VOID); DEFERRED_EXTERNS],
             deferred_extern_done: [false; DEFERRED_EXTERNS],
             deferred_extern_count: 0,
+            deferred_aliases: [(Name::new(), Name::new(), false); 64],
+            deferred_alias_count: 0,
             form_pos: 0,
             inline_templates: [InlineTemplate::new(); INLINE_TEMPLATES],
             inline_template_count: 0,
@@ -1343,6 +1358,24 @@ impl Typing {
         false
     }
 
+    pub fn flush_deferred_aliases(&mut self, system: &mut System) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < self.deferred_alias_count {
+            let (cap, t, weak) = self.deferred_aliases[i];
+            self.w(system, b"(defalias ")?;
+            self.w(system, cap.get())?;
+            if weak {
+                self.w(system, b" {:weak true}")?;
+            }
+            self.w(system, b" ")?;
+            self.w(system, t.get())?;
+            self.w(system, b")\n")?;
+            i += 1;
+        }
+        self.deferred_alias_count = 0;
+        Ok(())
+    }
+
     pub fn flush_deferred_externs(&mut self, system: &mut System) -> Result<(), Fault> {
         let mut i = 0;
         while i < self.deferred_extern_count {
@@ -1584,7 +1617,8 @@ impl Typing {
                         }
                         let mut cbuf = [0u8; 16];
                         if let Ok(Some(cl)) = bytes(system, nodes, p, &mut cbuf)
-                            && crate::typing::gnu::immediate_constraint(&cbuf[..cl])
+                            && (crate::typing::gnu::immediate_constraint(&cbuf[..cl])
+                                || (cl == 1 && cbuf[0] == b'S'))
                         {
                             let expr = next(system, nodes, p)?;
                             if expr != NO_NODE && !self.is_literal_node(system, nodes, expr, 0)? {
@@ -1627,6 +1661,132 @@ impl Typing {
         Ok(false)
     }
 
+    pub fn symbolic_address_offset(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut index: u32,
+    ) -> Result<Option<(ShortName, i128)>, Fault> {
+        let mut depth = 0u32;
+        let mut off: i128 = 0;
+        while index != NO_NODE && depth < 16 {
+            depth += 1;
+            if is_head(system, nodes, index, b"cast")? {
+                index = child(system, nodes, index, 2)?;
+                continue;
+            }
+            if is_head(system, nodes, index, b"add")? || is_head(system, nodes, index, b"sub")? {
+                let is_sub = is_head(system, nodes, index, b"sub")?;
+                let a = child(system, nodes, index, 1)?;
+                let b = next(system, nodes, a)?;
+                if let Some(cv) = self.constant_value(system, nodes, b)? {
+                    let ta = self.type_of(system, nodes, a)?;
+                    let ta = self.decay(ta)?;
+                    let step = if self.types.is_pointer(ta) {
+                        let s = self.types.get(self.types.get(ta).inner).size;
+                        if s == 0 { 1 } else { s as i128 }
+                    } else {
+                        1
+                    };
+                    off += if is_sub { -cv * step } else { cv * step };
+                    index = a;
+                    continue;
+                }
+                return Ok(None);
+            }
+            if is_head(system, nodes, index, b"addr-of")? {
+                let mut inner = child(system, nodes, index, 1)?;
+                let mut fdepth = 0u32;
+                while inner != NO_NODE && fdepth < 16 {
+                    fdepth += 1;
+                    if is_head(system, nodes, inner, b"field")? {
+                        let base = child(system, nodes, inner, 1)?;
+                        let fname_node = next(system, nodes, base)?;
+                        let bt = self.type_of(system, nodes, base)?;
+                        let fsym = match symbol(system, nodes, fname_node)? {
+                            Some(s) => s,
+                            None => return Ok(None),
+                        };
+                        let fname = match Name::from(fsym.get()) {
+                            Some(n) => n,
+                            None => return Ok(None),
+                        };
+                        match self.field_offset(system, bt, &fname, 0)? {
+                            Some((_, fo)) => {
+                                off += fo as i128;
+                                inner = base;
+                                continue;
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    if is_head(system, nodes, inner, b"index")? {
+                        let base = child(system, nodes, inner, 1)?;
+                        let idx_node = next(system, nodes, base)?;
+                        let idx_val = match self.constant_value(system, nodes, idx_node)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        };
+                        let bt = self.type_of(system, nodes, base)?;
+                        let elem = self.types.get(self.types.get(bt).inner).size;
+                        off += idx_val * (if elem == 0 { 1 } else { elem as i128 });
+                        inner = base;
+                        continue;
+                    }
+                    if is_head(system, nodes, inner, b"deref")? {
+                        index = child(system, nodes, inner, 1)?;
+                        inner = NO_NODE;
+                        break;
+                    }
+                    break;
+                }
+                if inner == NO_NODE {
+                    continue;
+                }
+                if let Some(s) = symbol(system, nodes, inner)? {
+                    if let Some(l) = self.local(&s) {
+                        if l.is_static {
+                            return Ok(Some((l.cap, off)));
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(sn) = ShortName::from(s.get()) {
+                        return Ok(Some((sn, off)));
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(s) = symbol(system, nodes, index)? {
+                if let Some(l) = self.local(&s) {
+                    if !l.const_sym.is_empty() {
+                        return Ok(Some((l.const_sym, l.const_sym_off + off)));
+                    }
+                    return Ok(None);
+                }
+                if let Some(e) = self.decls.find(system, &s)?
+                    && (e.meaning == Meaning::Function || self.types.get(e.ty).kind == Kind::Array)
+                    && let Some(sn) = ShortName::from(s.get())
+                {
+                    return Ok(Some((sn, off)));
+                }
+            }
+            break;
+        }
+        Ok(None)
+    }
+
+    pub fn symbolic_address(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<Option<ShortName>, Fault> {
+        match self.symbolic_address_offset(system, nodes, index)? {
+            Some((sym, 0)) => Ok(Some(sym)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn get_or_add_spec(
         &mut self,
         template_idx: usize,
@@ -1634,6 +1794,9 @@ impl Typing {
         arg_count: u8,
         has_const: &[bool; MAX_SPEC_ARGS],
         const_vals: &[i128; MAX_SPEC_ARGS],
+        has_sym: &[bool; MAX_SPEC_ARGS],
+        const_syms: &[ShortName; MAX_SPEC_ARGS],
+        const_sym_offs: &[i128; MAX_SPEC_ARGS],
         ne_param: u8,
         ne_field: ShortName,
         ne_val: i128,
@@ -1651,6 +1814,10 @@ impl Typing {
                 while k < arg_count as usize && k < MAX_SPEC_ARGS {
                     if s.has_const[k] != has_const[k]
                         || (has_const[k] && s.const_vals[k] != const_vals[k])
+                        || s.has_sym[k] != has_sym[k]
+                        || (has_sym[k]
+                            && (s.const_syms[k] != const_syms[k]
+                                || s.const_sym_offs[k] != const_sym_offs[k]))
                     {
                         same = false;
                         break;
@@ -1678,6 +1845,9 @@ impl Typing {
             arg_count,
             has_const: *has_const,
             const_vals: *const_vals,
+            has_sym: *has_sym,
+            const_syms: *const_syms,
+            const_sym_offs: *const_sym_offs,
             ne_param,
             ne_field,
             ne_val,
@@ -2952,15 +3122,6 @@ impl Typing {
                 | b"clang/trivial_abi"
                 | b"clang/no_destroy"
                 | b"no_destroy"
-                | b"no_sanitize"
-                | b"__no_sanitize__"
-                | b"no_instrument_function"
-                | b"no_profile_instrument_function"
-                | b"no_sanitize_address"
-                | b"no_sanitize_coverage"
-                | b"no_sanitize_thread"
-                | b"no_sanitize_undefined"
-                | b"disable_sanitizer_instrumentation"
                 | b"noclone"
                 | b"noipa"
                 | b"flatten"
@@ -2979,7 +3140,6 @@ impl Typing {
                 | b"no_caller_saved_registers"
                 | b"preserve_most"
                 | b"btf_type_tag"
-                | b"patchable_function_entry"
                 | b"hotpatch"
                 | b"designated_init"
                 | b"no_randomize_layout"
@@ -2996,6 +3156,39 @@ impl Typing {
                 | b"sentinel"
                 | b"artificial"
                 | b"optimize" => {}
+                b"no_instrument_function" | b"no_profile_instrument_function" => {
+                    if on == b"function" && !self.has_key(out, b"no-instrument") {
+                        out.put(b", :no-instrument true");
+                    }
+                }
+                b"no_sanitize"
+                | b"__no_sanitize__"
+                | b"no_sanitize_address"
+                | b"no_sanitize_thread"
+                | b"no_sanitize_undefined"
+                | b"disable_sanitizer_instrumentation" => {
+                    if on == b"function" && !self.has_key(out, b"no-sanitize") {
+                        out.put(b", :no-sanitize true");
+                    }
+                }
+                b"no_sanitize_coverage" => {
+                    if on == b"function" && !self.has_key(out, b"no-sanitize-cov") {
+                        out.put(b", :no-sanitize-cov true");
+                    }
+                }
+                b"patchable_function_entry" => {
+                    if on == b"function"
+                        && let Some(0) = self.constant_value(system, nodes, v).unwrap_or(None)
+                        && !self.has_key(out, b"no-patchable")
+                    {
+                        out.put(b", :no-patchable true");
+                    }
+                }
+                b"nocaprelocs" => {
+                    if on == b"function" && !self.has_key(out, b"no-cap-relocs") {
+                        out.put(b", :no-cap-relocs true");
+                    }
+                }
                 b"cheri_no_subobject_bounds" if !self.types.target.cheriot => {}
                 b"access" | b"returns_twice" => {}
                 b"cleanup" => {
@@ -3885,15 +4078,22 @@ impl Typing {
                 ]));
             }
             let cap = cap_name(&name);
-            self.w(system, b"(defalias ")?;
-            self.w(system, cap.get())?;
-            if weak {
-                self.w(system, b" {:weak true}")?;
-            }
-            self.w(system, b" ")?;
             let t = cap_name(&target);
-            self.w(system, t.get())?;
-            self.w(system, b")\n")?;
+            if !self.quiet {
+                if self.decls.marked(system, &target, true)? {
+                    self.w(system, b"(defalias ")?;
+                    self.w(system, cap.get())?;
+                    if weak {
+                        self.w(system, b" {:weak true}")?;
+                    }
+                    self.w(system, b" ")?;
+                    self.w(system, t.get())?;
+                    self.w(system, b")\n")?;
+                } else if self.deferred_alias_count < self.deferred_aliases.len() {
+                    self.deferred_aliases[self.deferred_alias_count] = (cap, t, weak);
+                    self.deferred_alias_count += 1;
+                }
+            }
             return self.decls.add(
                 system,
                 &Entry {
@@ -4204,6 +4404,10 @@ impl Typing {
                     || (rest.len() >= 5 && &rest[..5] == b"alias")
                     || (rest.len() >= 6 && &rest[..6] == b"inline")
                     || (rest.len() >= 4 && &rest[..4] == b"cpp/")
+                    || rest.starts_with(b"no-instrument")
+                    || rest.starts_with(b"no-sanitize")
+                    || rest.starts_with(b"no-patchable")
+                    || rest.starts_with(b"no-cap-relocs")
                     || (self.cpp
                         && (rest.starts_with(b"const true")
                             || rest.starts_with(b"noexcept true")
@@ -4832,7 +5036,7 @@ impl Typing {
             return Ok(match self.constant_value(system, nodes, b)? {
                 Some(v) => {
                     if self.types.is_pointer(t) {
-                        Some(v)
+                        Some(self.wrap(USIZE, v))
                     } else {
                         Some(self.wrap(t, v))
                     }
@@ -4901,6 +5105,22 @@ impl Typing {
                 return Ok(Some(0));
             }
         }
+        if h.is(b"sub")
+            && xa.is_none()
+            && let Some((sa, oa)) = self.symbolic_address_offset(system, nodes, a)?
+            && let Some((sb, ob)) = self.symbolic_address_offset(system, nodes, b)?
+            && sa == sb
+        {
+            let ta = self.type_of(system, nodes, a)?;
+            let ta = self.decay(ta)?;
+            let elem = if self.types.is_pointer(ta) {
+                let s = self.types.get(self.types.get(ta).inner).size;
+                if s == 0 { 1 } else { s as i128 }
+            } else {
+                1
+            };
+            return Ok(Some((oa - ob) / elem));
+        }
         let x = match xa {
             Some(v) => v,
             None => return Ok(None),
@@ -4920,11 +5140,23 @@ impl Typing {
                 (self.wrap(p, x), y)
             }
             _ => {
-                if !self.types.is_integer(ta) || !self.types.is_integer(tb) {
-                    return Ok(None);
+                let cmp = match w {
+                    b"lt" | b"le" | b"gt" | b"ge" | b"eq" | b"ne" => true,
+                    _ => false,
+                };
+                if cmp
+                    && (self.types.is_integer(ta) || self.types.is_pointer(ta))
+                    && (self.types.is_integer(tb) || self.types.is_pointer(tb))
+                    && (self.types.is_pointer(ta) || self.types.is_pointer(tb))
+                {
+                    (self.wrap(USIZE, x), self.wrap(USIZE, y))
+                } else {
+                    if !self.types.is_integer(ta) || !self.types.is_integer(tb) {
+                        return Ok(None);
+                    }
+                    let c = self.common(ta, tb);
+                    (self.wrap(c, x), self.wrap(c, y))
                 }
-                let c = self.common(ta, tb);
-                (self.wrap(c, x), self.wrap(c, y))
             }
         };
         let r = match w {

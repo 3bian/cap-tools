@@ -307,3 +307,16 @@ fn flat_scoped_guard_runs_cleanup_attribute() {
         "expected cleanup attribute to run on exit from flat scoped_guard for-loop:\n{out}"
     );
 }
+
+#[test]
+fn wrapv_signed_left_shift_uses_mask_not_trap() {
+    let out = typed(&["-fwrapv"], "unsigned f(int k) { return 1 << k; }");
+    assert!(
+        out.contains("(shl.mask "),
+        "expected -fwrapv signed << to lower to shl.mask:\n{out}"
+    );
+    assert!(
+        !out.contains("(shl.trap "),
+        "did not expect shl.trap under -fwrapv:\n{out}"
+    );
+}

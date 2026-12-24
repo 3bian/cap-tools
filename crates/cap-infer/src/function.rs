@@ -410,11 +410,7 @@ impl Function {
         }
         let mut v = 0;
         while v < self.var_count {
-            if self.vars[v].ty.is_pointer()
-                && state.length[v].is_constant()
-                && state.length[v].constant == 0
-                && self.is_addressed(&self.vars[v].name)
-            {
+            if self.vars[v].ty.is_pointer() && self.is_addressed(&self.vars[v].name) {
                 state.length[v] = Length::unknown(Reason::MissingBound);
                 state.behind[v] = Length::unknown(Reason::MissingBound);
                 state.from[v] = NONE;

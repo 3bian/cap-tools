@@ -88,7 +88,7 @@ fn module_name(path: &[u8], out: &mut [u8; 128]) -> usize {
     if n == 0 {
         out[..5].copy_from_slice(b"stdin");
         n = 5;
-    } else if out[0].is_ascii_digit() || (out[0] == b'-' && n > 1 && out[1].is_ascii_digit()) {
+    } else if out[0].is_ascii_digit() || out[0] == b'-' {
         let len = if n < out.len() { n } else { out.len() - 1 };
         let mut k = len;
         while k > 0 {

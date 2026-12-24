@@ -37,12 +37,14 @@ impl Typing {
         self.access_count = 0;
         if is_map(system, nodes, part)? {
             unprototyped = lookup(system, nodes, part, b":unprototyped")? != NO_NODE;
-            is_static_always_inline = lookup(system, nodes, part, b":static")? != NO_NODE
-                && lookup(system, nodes, part, b":always_inline")? != NO_NODE;
+            let is_static_fn = lookup(system, nodes, part, b":static")? != NO_NODE;
             self.set_declaring(name.get());
             let r = self.attributes(system, nodes, part, b"function", &mut attrs);
             self.declaring_length = 0;
             r?;
+            is_static_always_inline = (is_static_fn || self.has_key(&attrs, b"private"))
+                && (lookup(system, nodes, part, b":always_inline")? != NO_NODE
+                    || crate::typing::typing::has_bytes(attrs.get(), b":inline :always"));
             let params = next(system, nodes, part)?;
             let mut at = first(system, nodes, part)?;
             while at != NO_NODE {
@@ -383,6 +385,19 @@ impl Typing {
             } else {
                 None
             };
+            let (param_sym, param_sym_off) = if self.active_spec != u16::MAX {
+                let sp = &self.specs[self.active_spec as usize];
+                if (i as usize) < (sp.arg_count as usize)
+                    && (i as usize) < crate::typing::typing::MAX_SPEC_ARGS
+                    && sp.has_sym[i as usize]
+                {
+                    (sp.const_syms[i as usize], sp.const_sym_offs[i as usize])
+                } else {
+                    (ShortName::new(), 0)
+                }
+            } else {
+                (ShortName::new(), 0)
+            };
             let l = Local {
                 name: p,
                 cap: p,
@@ -390,6 +405,8 @@ impl Typing {
                 consts,
                 reg: ShortName::new(),
                 const_value: param_const,
+                const_sym: param_sym,
+                const_sym_off: param_sym_off,
                 entry_callee: u16::MAX,
                 cleanup: ShortName::new(),
                 is_static: false,
@@ -1331,6 +1348,8 @@ impl Typing {
                 consts,
                 reg,
                 const_value,
+                const_sym: ShortName::new(),
+                const_sym_off: 0,
                 entry_callee,
                 cleanup,
                 is_static,
@@ -1381,6 +1400,8 @@ impl Typing {
             consts: 0,
             reg: ShortName::new(),
             const_value: None,
+            const_sym: ShortName::new(),
+            const_sym_off: 0,
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: true,
@@ -1455,6 +1476,8 @@ impl Typing {
             consts: l.consts,
             reg: ShortName::new(),
             const_value: l.const_value,
+            const_sym: l.const_sym,
+            const_sym_off: l.const_sym_off,
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: true,
@@ -2284,6 +2307,8 @@ impl Typing {
                 consts: l.consts,
                 reg: l.reg,
                 const_value: l.const_value,
+                const_sym: l.const_sym,
+                const_sym_off: l.const_sym_off,
                 entry_callee: l.entry_callee,
                 cleanup: l.cleanup,
                 is_static: l.is_static,
