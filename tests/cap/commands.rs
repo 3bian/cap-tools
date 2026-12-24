@@ -81,6 +81,12 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
         "llvm-nm",
         "objcopy",
         "llvm-objcopy",
+        "objdump",
+        "llvm-objdump",
+        "readelf",
+        "llvm-readelf",
+        "strip",
+        "llvm-strip",
         "rustc",
         "cargo",
     ]
@@ -88,6 +94,7 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     .map(|n| format!("cap-compat-{n}"))
     .collect();
     names.extend(compat.iter().map(|s| s.as_str()));
+    names.push("include");
     let mut found: Vec<String> = std::fs::read_dir(&t)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -96,6 +103,8 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     let mut wanted: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     wanted.sort();
     assert_eq!(found, wanted);
+    assert!(t.join("include/cheriintrin.h").is_file());
+    assert!(t.join("include/cheri_init_globals_bw.h").is_file());
     #[cfg(unix)]
     {
         assert!(
