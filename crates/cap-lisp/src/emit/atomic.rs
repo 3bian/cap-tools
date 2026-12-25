@@ -329,7 +329,7 @@ impl Lower {
         }
         let info = self.info(system, ty)?;
         Ok(Some(if h == b"sizeof" {
-            if self.c_or_cpp
+            if self.is_cpp
                 && info.size == 0
                 && (info.shape == Shape::Record || info.shape == Shape::Union)
             {
@@ -1170,7 +1170,21 @@ impl Lower {
                 constraint_lengths[count] = cl;
                 let c = &ct[..cl];
                 let e = n.next;
-                let letter = asm_letter(c);
+                let mut letter = asm_letter(c);
+                if !is_out
+                    && (letter == b'i'
+                        || letter == b'n'
+                        || letter == b'I'
+                        || letter == b'K'
+                        || letter == b'J')
+                    && c.contains(&b'r')
+                {
+                    let en = nodes.get(system, e)?;
+                    let use_imm = en.kind == Kind::Integer && (letter != b'J' || en.value == 0);
+                    if !use_imm {
+                        letter = b'r';
+                    }
+                }
                 match letter {
                     b'i' | b'n' | b'I' | b'K' | b'J' if !is_out => {
                         let en = nodes.get(system, e)?;

@@ -58,6 +58,14 @@ impl Check {
         if h[0] == b'v' {
             self.through_read(system, &place, ty, index)?;
         }
+        if (h == b"vreset!" || h == b"reset!")
+            && place.root != NONE
+            && !place.through_deref()
+            && place.length == 0
+        {
+            self.leases
+                .emit(system, super::ASSIGN, place.root, 0, index)?;
+        }
         self.leases.emit(system, WRITE, pid, 0, index)?;
         if stored != NONE && place.root != NONE {
             let flags = self.leases.local_flags(system, place.root)?;

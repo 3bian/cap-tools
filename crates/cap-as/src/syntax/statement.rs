@@ -4,7 +4,7 @@
 use cap_common::lisp::position::Position;
 
 pub const OPERANDS: usize = 64;
-pub const TEXT: usize = 4096;
+pub const TEXT: usize = 12288;
 pub const NAME: usize = 32;
 
 pub const NO_SYMBOL: u32 = u32::MAX;

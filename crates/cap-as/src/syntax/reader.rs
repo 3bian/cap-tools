@@ -149,7 +149,7 @@ impl Reader {
             }
             let sec_node = self.node(system, at)?;
             if sec_node.kind == Kind::Text {
-                let mut t = [0u8; 4096];
+                let mut t = [0u8; crate::syntax::statement::TEXT];
                 let k = self.text(system, &sec_node, &mut t)?;
                 if !out.push_text(&t[..k], NO_SYMBOL) {
                     return Err(bad(&sec_node, b"too many operands"));
@@ -188,7 +188,7 @@ impl Reader {
                 continue;
             }
             if item.kind == Kind::Text {
-                let mut t = [0u8; 4096];
+                let mut t = [0u8; crate::syntax::statement::TEXT];
                 let k = self.text(system, &item, &mut t)?;
                 if !out.push_text(&t[..k], NO_SYMBOL) {
                     return Err(bad(&item, b"too many operands"));

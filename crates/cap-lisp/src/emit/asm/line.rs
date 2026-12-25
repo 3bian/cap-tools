@@ -111,7 +111,7 @@ impl Line {
                 Ok(self.put_token(ATOM, &d[..n]))
             }
             Kind::Text => {
-                let mut t = [0u8; 4096];
+                let mut t = [0u8; crate::emit::asm::asm::atomic::TEXT];
                 let n = nodes.text(system, &node, &mut t)?;
                 if n > t.len() {
                     return Ok(false);

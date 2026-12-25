@@ -174,6 +174,7 @@ pub struct Lower {
     scope: Scope,
     module_seen: bool,
     pub(crate) c_or_cpp: bool,
+    pub(crate) is_cpp: bool,
     name: [u8; NAME_BYTES],
     name_length: usize,
     vregs: u32,
@@ -359,6 +360,7 @@ impl Lower {
             scope: Scope::new(),
             module_seen: false,
             c_or_cpp: false,
+            is_cpp: false,
             name: [0; NAME_BYTES],
             name_length: 0,
             vregs: 0,
@@ -651,6 +653,7 @@ impl Lower {
             {
                 let v = &lang[..n];
                 self.c_or_cpp = v == b"c" || v == b"c++" || v == b":c" || v == b":c++";
+                self.is_cpp = v == b"c++" || v == b":c++";
             }
             let mut comp = [0u8; NAME_BYTES];
             if crate::shape::shape::attr_text(system, nodes, attrs, b":compartment", &mut comp)?

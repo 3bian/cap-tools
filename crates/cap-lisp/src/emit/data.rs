@@ -1765,15 +1765,9 @@ impl Lower {
             } else {
                 return Ok(None);
             };
-            let mut k = nodes.get(system, n.last)?;
-            if k.kind == Kind::List && k.children == 3 {
-                let kh = nodes.get(system, k.first)?;
-                if nodes.is(system, &kh, b"the")? || nodes.is(system, &kh, b"cast")? {
-                    k = nodes.get(system, k.last)?;
-                }
-            }
-            if k.kind == Kind::Integer && !k.negative {
-                return Ok(Some((sym, elem_ty, boff + k.value as u64 * stride, false)));
+            if let Some(kv) = self.const_int_expr(system, nodes, n.last)? {
+                let off = (boff as i128).wrapping_add(kv.wrapping_mul(stride as i128)) as u64;
+                return Ok(Some((sym, elem_ty, off, false)));
             }
             return Ok(None);
         }
