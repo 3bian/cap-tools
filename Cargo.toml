@@ -16,6 +16,7 @@ members = [
     "crates/cap-lisp",
     "crates/cap-make",
     "crates/cap-opt",
+    "crates/cap-policy",
     "crates/cap-prove",
     "crates/cap-query",
     "crates/cap-riscv",

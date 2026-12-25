@@ -10,7 +10,6 @@ mod fmt;
 mod incremental;
 mod inprocess;
 mod lint;
-mod policy;
 mod reader;
 
 #[allow(dead_code)]
@@ -41,6 +40,7 @@ pub fn tools() {
             "cap-opt",
             "cap-query",
             "cap-kernel",
+            "cap-policy",
             "cap-prove",
             "cap-make",
             "cap-test",
