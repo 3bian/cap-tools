@@ -11,7 +11,6 @@ pub mod help;
 pub mod install;
 pub mod lint;
 pub mod options;
-pub mod policy;
 pub mod print;
 pub mod record;
 pub mod rows;

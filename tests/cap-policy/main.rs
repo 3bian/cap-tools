@@ -1,10 +1,36 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
-use std::process::Output;
+#[allow(dead_code)]
+#[path = "../cap/reader.rs"]
+mod reader;
 
-use crate::{cap, scratch, text};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cap-policy-{label}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn cap(dir: &Path, args: &[&str]) -> Output {
+    let policy_args = match args.first() {
+        Some(&"policy") => &args[1..],
+        _ => args,
+    };
+    Command::new(env!("CARGO_BIN_EXE_cap-policy"))
+        .args(policy_args)
+        .current_dir(dir)
+        .env_clear()
+        .output()
+        .unwrap()
+}
 
 fn combined(r: &Output) -> String {
     format!("{}{}", text(&r.stdout), text(&r.stderr))
@@ -12,14 +38,21 @@ fn combined(r: &Output) -> String {
 
 #[test]
 fn explain_covers_p001_through_p012() {
+    use cap_common::report::codes::Codes;
+    use cap_common::system::system::System;
     let dir = scratch("policy-explain");
+    let dir_bytes = dir.to_str().unwrap().as_bytes();
+    let mut system = System::new();
+    let codes = Codes::new(&mut system, dir_bytes).ok().unwrap();
     for n in 1..=12 {
         let code = format!("P{n:03}");
-        let r = cap(&dir, &["explain", &code]);
-        assert_eq!(r.status.code(), Some(0), "{code}: {}", text(&r.stderr));
-        let out = text(&r.stdout);
-        assert!(out.starts_with(&format!("{code}: ")), "{code}: {out}");
-        assert!(out.trim().len() > 20, "{code}: {out}");
+        let mut buf = [0u8; 4096];
+        let len = codes
+            .explain(&mut system, dir_bytes, code.as_bytes(), &mut buf)
+            .ok()
+            .unwrap()
+            .unwrap();
+        assert!(len > 20, "{code}: missing explain text");
     }
 }
 

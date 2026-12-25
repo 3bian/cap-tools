@@ -201,6 +201,9 @@ fn run(system: &mut System) -> i32 {
     if command == Command::Prove {
         return tool.run(system, b"cap-prove", 2);
     }
+    if command == Command::Policy {
+        return tool.run(system, b"cap-policy", 2);
+    }
     let (flags, program, summary) = table(command);
     let mut arguments = Arguments::new(program, summary, flags);
     let mut o = Options::new(command);
@@ -246,11 +249,15 @@ fn run(system: &mut System) -> i32 {
         Command::Help => help(system, &o, &tool),
         Command::Install => cap::install::run(system, &o, &tool),
         Command::Lint => cap::lint::run(system, &o, &tool),
-        Command::Policy => cap::policy::run(system, &o),
         Command::Version => {
             help::version(system);
             0
         }
-        Command::Query | Command::Test | Command::Make | Command::Infer | Command::Prove => 0,
+        Command::Query
+        | Command::Test
+        | Command::Make
+        | Command::Infer
+        | Command::Policy
+        | Command::Prove => 0,
     }
 }

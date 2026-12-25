@@ -15,6 +15,7 @@ cap-ld = { path = "../cap-ld" }
 cap-lisp = { path = "../cap-lisp" }
 cap-infer = { path = "../cap-infer" }
 cap-kernel = { path = "../cap-kernel" }
+cap-policy = { path = "../cap-policy" }
 cap-prove = { path = "../cap-prove" }
 cap-lang-asm = { path = "../cap-lang-asm" }
 cap-lang-cc = { path = "../cap-lang-cc" }

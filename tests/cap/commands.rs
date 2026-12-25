@@ -56,6 +56,7 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
         "cap-compat",
         "cap-infer",
         "cap-kernel",
+        "cap-policy",
         "cap-prove",
         "cap-make",
         "cap-lang-asm",
@@ -341,6 +342,7 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
         "cap-lisp",
         "cap-make",
         "cap-opt",
+        "cap-policy",
         "cap-prove",
         "cap-query",
         "cap-riscv",
@@ -402,7 +404,7 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
             );
         }
     }
-    for sub in ["opt", "as", "ld", "lisp", "kernel", "compat"] {
+    for sub in ["opt", "as", "ld", "lisp", "kernel", "compat", "policy"] {
         let r = cap(&dir, &[sub, "--help"]);
         assert_eq!(
             r.status.code(),
