@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# GCC-compatible driver wrapper that builds static RV64GC musl programs using cap-tools.
+# Expects CAP_MUSL_TOOLS and CAP_MUSL_SYSROOT to be set by the caller.
+set -euo pipefail
+
+TOOLS="${CAP_MUSL_TOOLS:?CAP_MUSL_TOOLS must be set}"
+SYSROOT="${CAP_MUSL_SYSROOT:?CAP_MUSL_SYSROOT must be set}"
+
+COMPILE_ONLY=0
+RELOCATABLE=0
+OUT=""
+ARGS=()
+PASS_NEXT=""
+for a in "$@"; do
+  if [[ -n "$PASS_NEXT" ]]; then
+    if [[ "$PASS_NEXT" == "-o" ]]; then OUT="$a"; else ARGS+=("$PASS_NEXT" "$a"); fi
+    PASS_NEXT=""
+    continue
+  fi
+  case "$a" in
+    -c|-S|-E) COMPILE_ONLY=1; ARGS+=("$a") ;;
+    -r) RELOCATABLE=1 ;;
+    -nostdlib|-static|-Wl,*) ;;
+    -o) PASS_NEXT="-o" ;;
+    -o*) OUT="${a#-o}" ;;
+    -lm|-lresolv|-lc|-lgcc|-lrt|-lpthread) ;;
+    -falign-*|-fno-guess-branch-probability|-finline-limit=*|-fno-builtin-strlen|-funsigned-char|-fomit-frame-pointer|-fno-unwind-tables|-fno-asynchronous-unwind-tables|-fstrict-aliasing|-fno-strict-aliasing) ;;
+    -include|-isystem|-MF|-MT|-MQ|-x) PASS_NEXT="$a" ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+
+BASE_FLAGS=(
+  --target=riscv64-unknown-linux-musl
+  -march=rv64imafdc_zicsr_zifencei
+  -mabi=lp64d
+  -mcmodel=medany
+  --ignore-temporal
+  --ignore-spatial
+  -std=gnu11
+  -nostdinc
+  -ffreestanding
+  -isystem "$SYSROOT/include"
+)
+
+if [[ "$COMPILE_ONLY" -eq 1 ]]; then
+  if [[ -n "$OUT" ]]; then
+    exec "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${ARGS[@]}" -o "$OUT"
+  else
+    exec "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${ARGS[@]}"
+  fi
+fi
+
+if [[ "$RELOCATABLE" -eq 1 ]]; then
+  LINK_INPUTS=()
+  for a in "${ARGS[@]}"; do
+    case "$a" in
+      *.o|*.a) LINK_INPUTS+=("$a") ;;
+    esac
+  done
+  exec "$TOOLS/cap-compat-ld" -r -o "$OUT" "${LINK_INPUTS[@]}"
+fi
+
+TMPDIR_L="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_L"' EXIT
+CFLAGS_L=()
+LINK_INPUTS=()
+IDX=0
+for a in "${ARGS[@]}"; do
+  case "$a" in
+    *.c|*.S|*.s)
+      OBJ="$TMPDIR_L/in_$IDX.o"
+      IDX=$((IDX+1))
+      "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${CFLAGS_L[@]}" -c "$a" -o "$OBJ"
+      LINK_INPUTS+=("$OBJ")
+      ;;
+    *.o|*.a) LINK_INPUTS+=("$a") ;;
+    -l*|-L*) ;;
+    *) CFLAGS_L+=("$a") ;;
+  esac
+done
+
+exec "$TOOLS/cap-compat-ld" -static --gc-sections -o "${OUT:-a.out}" \
+  "$SYSROOT/lib/crt1.o" "$SYSROOT/lib/crti.o" \
+  "${LINK_INPUTS[@]}" \
+  --start-group "$SYSROOT/lib/libc.a" --end-group \
+  "$SYSROOT/lib/crtn.o"

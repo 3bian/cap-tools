@@ -1,0 +1,65 @@
+--- a/libbb/hash_md5_sha.c	2024-09-26 14:00:52.000000000 +0000
++++ b/libbb/hash_md5_sha.c	2026-12-25 12:17:20.673190888 +0000
+@@ -1239,7 +1239,7 @@
+    (FIPS 180-2:5.3.2)  */
+ void FAST_FUNC sha256_begin(sha256_ctx_t *ctx)
+ {
+-	memcpy(&ctx->total64, init256, sizeof(init256));
++	memcpy((char *)ctx + offsetof(sha256_ctx_t, total64), init256, sizeof(init256));
+ 	/*ctx->total64 = 0; - done by prepending two 32-bit zeros to init256 */
+ 	ctx->process_block = sha256_process_block64;
+ #if ENABLE_SHA256_HWACCEL
+--- a/libbb/kernel_version.c	2023-01-05 15:29:10.000000000 +0000
++++ b/libbb/kernel_version.c	2026-12-25 12:17:20.669190878 +0000
+@@ -22,13 +22,14 @@
+ 	int r;
+ 
+ 	uname(&name); /* never fails */
+-	t = name.release - 1;
++	t = name.release;
+ 	r = 1;
+ 	do {
+ 		r <<= 8;
+ 		if (t) {
+-			r += atoi(++t);
++			r += atoi(t);
+ 			t = strchr(t, '.');
++			if (t) t++;
+ 		}
+ 	} while (r < 0x1000000);
+ 	return r - 0x1000000;
+--- a/libbb/procps.c	2023-01-05 15:29:10.000000000 +0000
++++ b/libbb/procps.c	2026-12-25 12:17:20.673190888 +0000
+@@ -329,7 +329,7 @@
+ 		 * "continue": try next /proc/XXX
+ 		 */
+ 
+-		memset(&sp->vsz, 0, sizeof(*sp) - offsetof(procps_status_t, vsz));
++		memset((char *)sp + offsetof(procps_status_t, vsz), 0, sizeof(*sp) - offsetof(procps_status_t, vsz));
+ 
+ 		sp->pid = pid;
+ 		if (!(flags & ~PSSCAN_PID))
+--- a/networking/interface.c	2023-01-05 15:29:10.000000000 +0000
++++ b/networking/interface.c	2026-12-25 12:17:20.673190888 +0000
+@@ -599,7 +599,7 @@
+ 
+ 	/* set up default values if ioctl's would fail */
+ 	ife->tx_queue_len = -1;	/* unknown value */
+-	memset(&ife->FIRST_TO_ZERO, 0,
++	memset((char *)ife + offsetof(struct interface, FIRST_TO_ZERO), 0,
+ 		offsetof(struct interface, LAST_TO_ZERO)
+ 			- offsetof(struct interface, FIRST_TO_ZERO)
+ 		+ sizeof(ife->LAST_TO_ZERO)
+--- a/procps/free.c	2024-04-16 07:23:50.000000000 +0000
++++ b/procps/free.c	2026-12-25 12:17:20.673190888 +0000
+@@ -52,9 +52,7 @@
+ //NB: if we implement -s or -c, need to stop being NOFORK!
+ 
+ #include "libbb.h"
+-#ifdef __linux__
+-# include <sys/sysinfo.h>
+-#endif
++#include <sys/sysinfo.h>
+ 
+ struct globals {
+ 	unsigned mem_unit;
