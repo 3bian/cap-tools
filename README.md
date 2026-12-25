@@ -11,7 +11,7 @@ CAP is a capability-aware RISC-V (RV32, RV64, RVY, CHERIoT) compiler, safety ver
 | Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` and queried or refactored with `cap-query`. |
 | Kernel | `cap-kernel` is the small, zero-search trusted checker that independently verifies `.proof.lisp` certificates and `rv64-refines` ELF proofs so neither `cap-prove` nor the compiler has to be trusted. |
 | Origins | Source-location metadata carried through parsing, lowering, and optimisation so diagnostics, facts, and emitted instructions map back to source lines. |
-| Policy | `cap policy` audits contracts and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules) so proofs cannot be bypassed with vacuous `:post`, contradictory `:pre`, `(axiom ...)`, `(unsafe {:ignore ...})`, unverified `extern`/`asm`, or missing ELF proofs. |
+| Policy | `cap-policy` (also `cap policy`) audits contracts and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules) so proofs cannot be bypassed with vacuous `:post`, contradictory `:pre`, `(axiom ...)`, `(unsafe {:ignore ...})`, unverified `extern`/`asm`, or missing ELF proofs. |
 | Proofs | `cap-prove` searches for proofs of `:pre`, `:post`, and `:total` contracts, upgrades unproven sites, erases proved overflow traps, and writes `.proof.lisp` certificates for `cap-kernel` to check. |
 | Safety Inference | `cap-infer` infers RAII ownership, temporal lifetimes, and spatial pointer bounds on CAP LISP and marks remaining sites as `unsafe` regions. |
 | Targets | `--target`, `--abi`, and `--environment` select RV32, RV64, CHERI RV64Y (`y`), CHERIoT (`xcheriot`), or software capabilities (`-softcaps`), driven by the data tables under `tables/`. |
@@ -116,28 +116,18 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
   examples/cheribsd/project.lisp
 ~/cap-tools/cap make run --sdk ~/git/cheribsd --jobs 2 \
   examples/cheribsd/kernel/project.lisp
+
+# Or build and boot with the sample CPIO rootfs and VirtIO-net networking (net-bridge.py):
+examples/cheribsd/run-cheribsd.sh --tools ~/cap-tools
 ```
 
-### 6. CHERI-Linux Demo
+### 6. Linux 7.1 Demo
 
-Builds a standalone purecap RV64Y `/init` self-test and the Linux 7.1 kernel (`CHERI-Alliance/linux`) with CAP tools and boots directly in `cap-riscv --sbi` (no external OpenSBI blob required).
+Builds the Linux 7.1 kernel (`CHERI-Alliance/linux`) with CAP tools and boots directly in `cap-riscv --sbi` (no external OpenSBI blob required), with serial console (`ttyS0`), `devtmpfs`, BusyBox sample rootfs, and VirtIO-net networking.
 
 ```sh
 git clone --depth 1 --branch codasip-cheri-riscv-7.1 \
   https://github.com/CHERI-Alliance/linux.git ~/git/linux
-
-# Build the purecap RV64Y /init and pack initramfs.cpio
-mkdir -p /tmp/cap-os-build/cheri-linux/rootfs
-~/cap-tools/cap-compat-gcc -march=rv64imacy -mabi=l64pc128 -O2 \
-  -ffreestanding -nostdinc -nostdlib -Wl,-e,_start \
-  --ignore-temporal --ignore-spatial \
-  examples/cheri-linux/init.c -o /tmp/cap-os-build/cheri-linux/init
-cp /tmp/cap-os-build/cheri-linux/init /tmp/cap-os-build/cheri-linux/rootfs/init
-chmod +x /tmp/cap-os-build/cheri-linux/rootfs/init
-find /tmp/cap-os-build/cheri-linux/rootfs -maxdepth 1 -printf '%P\n' \
-  | grep -v '^$' \
-  | cpio -D /tmp/cap-os-build/cheri-linux/rootfs -o -H newc \
-  > /tmp/cap-os-build/cheri-linux/initramfs.cpio
 
 # Configure and build Linux 7.1 out-of-tree using CAP tools only
 mkdir -p /tmp/cap-os-build/cheri-linux/build
@@ -145,10 +135,14 @@ make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   tinyconfig
-printf '%s\n' CONFIG_MMU=y CONFIG_PRINTK=y CONFIG_TTY=y \
+printf '%s\n' CONFIG_MMU=y CONFIG_FPU=y CONFIG_PRINTK=y CONFIG_TTY=y \
+  CONFIG_DEVTMPFS=y CONFIG_DEVTMPFS_MOUNT=y \
   CONFIG_SERIAL_EARLYCON=y CONFIG_SERIAL_EARLYCON_RISCV_SBI=y \
   CONFIG_RISCV_SBI_V01=y CONFIG_SERIAL_8250=y CONFIG_SERIAL_8250_CONSOLE=y \
-  CONFIG_BLK_DEV_INITRD=y CONFIG_BINFMT_ELF=y \
+  CONFIG_SERIAL_OF_PLATFORM=y CONFIG_BLK_DEV_INITRD=y CONFIG_BINFMT_ELF=y \
+  CONFIG_BINFMT_SCRIPT=y CONFIG_PROC_FS=y CONFIG_SYSFS=y CONFIG_TMPFS=y \
+  CONFIG_NET=y CONFIG_INET=y CONFIG_PACKET=y CONFIG_UNIX=y \
+  CONFIG_NETDEVICES=y CONFIG_VIRTIO=y CONFIG_VIRTIO_MMIO=y CONFIG_VIRTIO_NET=y \
   '# CONFIG_RD_GZIP is not set' '# CONFIG_RD_BZIP2 is not set' \
   '# CONFIG_RD_LZMA is not set' '# CONFIG_RD_XZ is not set' \
   '# CONFIG_RD_LZO is not set' '# CONFIG_RD_LZ4 is not set' \
@@ -163,17 +157,22 @@ make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   Image
 
-# Boot the kernel in cap-riscv with built-in SBI v2.0 and FDT v17
-~/cap-tools/cap-riscv --sbi --target rv64imac_zicsr_zifencei --memory 256MiB \
-  --cmdline "earlycon=sbi console=ttyS0" \
-  --initrd /tmp/cap-os-build/cheri-linux/initramfs.cpio \
-  /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image
+# Pack the sample rootfs (pass a cap-tools-built static RV64GC busybox binary)
+examples/cheri-linux/make-rootfs.sh /path/to/busybox \
+  /tmp/cap-os-build/cheri-linux/initramfs.cpio
+
+# Boot in cap-riscv with built-in SBI v2.0, FDT v17, and VirtIO-net networking
+# (pass --selftest to run automated rootfs + DHCP + ping checks and poweroff cleanly)
+examples/cheri-linux/run-linux.sh \
+  /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image \
+  /tmp/cap-os-build/cheri-linux/initramfs.cpio \
+  --selftest --tools ~/cap-tools
 ```
 
 ## Binaries & Common Examples
 
 ### `cap`
-Drives mixed-language builds, checks, conversions, formatting, linting, policy verification, diagnostics, and forwards `cap <name>` to `cap-<name>`. Intermediate LISP files from `build`/`check` are kept in `.cap-build/` (override with `--build-dir DIR`).
+Drives mixed-language builds, checks, conversions, formatting, linting, diagnostics, and forwards `cap <name>` to `cap-<name>` (such as `cap policy`, `cap make`, `cap prove`, `cap query`). Intermediate LISP files from `build`/`check` are kept in `.cap-build/` (override with `--build-dir DIR`).
 
 ```sh
 ~/cap-tools/cap build main.c util.rs --target rv64imac --abi lp64 -o prog
@@ -184,9 +183,6 @@ Drives mixed-language builds, checks, conversions, formatting, linting, policy v
 ~/cap-tools/cap fmt main.lisp
 ~/cap-tools/cap fmt --pretty --clojure main.lisp
 ~/cap-tools/cap lint main.lisp
-~/cap-tools/cap policy main.lisp main.proof.lisp
-~/cap-tools/cap policy --strict --rules rules.lisp project.lisp
-~/cap-tools/cap policy --facts policy.facts main.lisp
 ~/cap-tools/cap explain L002
 ~/cap-tools/cap targets
 ~/cap-tools/cap install ~/cap-tools
@@ -234,8 +230,8 @@ Imports GNU RISC-V / RVY / CHERIoT assembly (`.s`/`.S`) into CAP Assembly LISP a
 ~/cap-tools/cap-lang-asm export start.s.lisp -o start.out.s
 ```
 
-### `cap-lang-cc` / `cap-lang-c++`
-Imports C or C++23 into CAP LISP (with automatic safety inference) and exports CAP LISP back to C or C++. Invoked as `cap-lang-c++` (or with `--language c++`) for C++.
+### `cap-lang-cc`
+Imports C or C++23 into CAP LISP (with automatic safety inference) and exports CAP LISP back to C or C++ (alias: `cap-lang-c++`, or pass `--language c++`).
 
 ```sh
 ~/cap-tools/cap-lang-cc import main.c -o main.lisp
@@ -284,6 +280,15 @@ Optimises source, lowered, or assembly LISP (automatically run by `~/cap-tools/c
 ```sh
 ~/cap-tools/cap-opt --target rv64imac main.lisp -o main.opt.lisp
 ~/cap-tools/cap-opt --target rv64imac main.s.lisp -o main.s.opt.lisp
+```
+
+### `cap-policy`
+Audits CAP LISP contracts, proofs, and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules), emitting diagnostics and optional `.facts` records. Also available as `~/cap-tools/cap policy`.
+
+```sh
+~/cap-tools/cap-policy main.lisp main.proof.lisp
+~/cap-tools/cap-policy --strict --rules rules.lisp project.lisp
+~/cap-tools/cap-policy --facts policy.facts main.lisp
 ```
 
 ### `cap-prove`
