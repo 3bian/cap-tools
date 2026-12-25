@@ -8,7 +8,7 @@ CAP is a capability-aware RISC-V (RV32, RV64, RVY, CHERIoT) compiler, safety ver
 | --- | --- |
 | CAP LISP and Assembly LISP | Canonical Clojure-parseable `.lisp` and `.s.lisp` IR lowered from C, C++, Rust, and GNU assembly. `cap build` and `cap check` keep formatted `.lisp` files in `.cap-build/` (override with `--build-dir`). |
 | Deterministic CLI | Core programs read no dotfiles or environment variables; the command line and named inputs define the build. |
-| Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` and queried or refactored with `cap-query`. |
+| Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `enforced_by`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` (or `--facts-dir DIR` for parallel builds) and queried or refactored with `cap-query`. |
 | Kernel | `cap-kernel` is the small, zero-search trusted checker that independently verifies `.proof.lisp` certificates and `rv64-refines` ELF proofs so neither `cap-prove` nor the compiler has to be trusted. |
 | Origins | Source-location metadata carried through parsing, lowering, and optimisation so diagnostics, facts, and emitted instructions map back to source lines. |
 | Policy | `cap-policy` (also `cap policy`) audits contracts and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules) so proofs cannot be bypassed with vacuous `:post`, contradictory `:pre`, `(axiom ...)`, `(unsafe {:ignore ...})`, unverified `extern`/`asm`, or missing ELF proofs. |
@@ -36,7 +36,7 @@ mkdir -p ~/git
 
 ### 1. Live Memory Map Demos
 
-Streams live heap allocations, frees, and real hardware protection faults (RV32 PMP access faults, CHERIoT 64-bit capability faults, or CHERI RV64Y 128-bit capability faults) to a browser grid.
+Streams live heap allocations, frees, and hardware protection faults (RV32 PMP, CHERIoT, or CHERI RV64Y) to a browser grid.
 
 ```sh
 # Terminal 1: start one of the simulators on WebSocket port 9104
@@ -62,7 +62,7 @@ python3 -m http.server 8000 --directory examples/cap-riscv/browser
 
 ### 2. CHERIoT RTOS & CHERIoT Rust Demos
 
-Builds and runs upstream CHERIoT RTOS and a mixed Base Rust + C++ CHERIoT compartment (`hello-rust`) with CAP on `cap-riscv`.
+Builds and runs upstream CHERIoT RTOS and a mixed Base Rust + C++ example (`hello-rust`) on `cap-riscv`.
 
 ```sh
 git clone --depth 1 --recurse-submodules --shallow-submodules \
@@ -77,7 +77,7 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
 
 ### 3. CHERIoT RTOS Network Stack Demo
 
-Builds and boots the 28-compartment CHERIoT RTOS network stack (`DNS`, `Firewall`, `NetAPI`, `TCPIP`, `SNTP`, `wall_clock`, `randombytes`) from upstream `CHERIoT-Platform/network-stack` on `cap-riscv` (requires `~/git/cheriot-rtos` from Demo 2). `sail-net.lisp` uses a CHERIoT VirtIO-net MMIO driver (`examples/cheriot-network-stack/include/platform-ethernet.hh`) attached to `cap-riscv --device ethernet` and `examples/cap-riscv/net-bridge.py`, a zero-dependency userspace DHCP/ARP/ICMP/DNS/UDP/TCP NAT bridge that gives `01.SNTP` real internet access without root or TAP devices (and works with any VirtIO-net guest).
+Builds and boots the upstream CHERIoT RTOS network stack (`01.SNTP`) on `cap-riscv` using VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2).
 
 ```sh
 git clone --depth 1 --recurse-submodules --shallow-submodules \
@@ -87,11 +87,11 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
   examples/cheriot-network-stack/examples/01.SNTP/project.lisp
 ```
 
-For offline environments without internet access, `examples/cap-riscv/net-bridge.py --local-sntp` serves local DNS and NTP replies using the host clock.
+Pass `--local-sntp` to `net-bridge.py` for offline DNS/NTP replies.
 
 ### 4. CHERI-Zephyr Demo
 
-Builds and runs CHERI-Zephyr samples and CHERI hardware fault self-tests on RV64Y purecap using `cap-make` and `cap-riscv`.
+Builds and runs CHERI-Zephyr samples and RV64Y purecap self-tests on `cap-riscv`.
 
 ```sh
 git clone --depth 1 --branch collab-cheri-v0.5.0 \
@@ -106,7 +106,7 @@ git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
 
 ### 5. CheriBSD Demo
 
-Builds a standalone RV64Y purecap CheriBSD CheriABI userspace binary (`project.lisp`) and a bootable CheriBSD RV64Y S-mode kernel ELF (`kernel/project.lisp`) linked against upstream `CTSRD-CHERI/cheribsd` (`sbi.c`, `libfdt`, `libkern`) wholesale with `cap-make` (no `awk`, no GNU linker script), then boots it in `cap-riscv --sbi` with a sample CPIO rootfs, optional BusyBox ELF verification, and VirtIO-net networking (`examples/cap-riscv/net-bridge.py`).
+Builds an RV64Y purecap CheriABI userspace binary and S-mode CheriBSD kernel linked against upstream `CTSRD-CHERI/cheribsd`, then boots it in `cap-riscv --sbi` with a CPIO rootfs and VirtIO-net networking.
 
 ```sh
 git clone --depth 1 --branch cheri-rv64y-0910 \
@@ -127,15 +127,13 @@ examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools \
 
 ### 6. Linux 7.1 + BusyBox Demo
 
-Builds the Linux 7.1 kernel (`CHERI-Alliance/linux`), `musl 1.2.5`, and a static RV64GC `BusyBox 1.36.1` binary 100% with CAP tools, packs the sample initramfs, and boots directly in `cap-riscv --sbi` (no external OpenSBI blob required) with serial console (`ttyS0`), `devtmpfs`, BusyBox `ash`, and VirtIO-net networking.
+Builds Linux 7.1, `musl 1.2.5`, and static RV64GC `BusyBox 1.36.1` with `cap-tools`, then boots in `cap-riscv --sbi` with serial console, BusyBox `ash`, and VirtIO-net networking.
 
-**Host prerequisites:** Linux Kbuild, BusyBox `kconfig`, and initramfs packing require standard host build utilities alongside `cap-tools` (for host-side scripts/parsers and archive extraction): `make`, host `gcc`, `bc`, `bison`, `flex`, `cpio`, `python3`, `tar`, `bzip2`, and `curl` (or `wget`). On Debian/Ubuntu:
+**Host prerequisites** (for Kbuild/kconfig host tools and archive unpacking; all RISC-V target compilation, assembly, and linking uses `cap-tools`):
 
 ```sh
 sudo apt install build-essential bc bison flex cpio python3 bzip2 curl git
 ```
-
-All target RISC-V compilation, assembly, archiving, and linking for Linux, `musl`, and `BusyBox` is performed solely by `cap-tools`.
 
 ```sh
 git clone --depth 1 --branch codasip-cheri-riscv-7.1 \
@@ -216,6 +214,7 @@ Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`,
 
 ```sh
 ~/cap-tools/cap-compat-gcc -c main.c -o main.o
+~/cap-tools/cap-compat-gcc --facts-dir build/facts -c main.c -o main.o
 ~/cap-tools/cap-compat-clang++ -c app.cc -o app.o
 ~/cap-tools/cap-compat-ar rcs libfoo.a main.o
 ~/cap-tools/cap-compat-cargo build
