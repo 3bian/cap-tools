@@ -47,14 +47,20 @@ if [[ -z "$OUT" ]]; then
 fi
 
 if [[ -z "$LINUX_SRC" ]]; then
-  if [[ -d "$HOME/git/linux" ]]; then
+  if [[ -f "$HOME/git/linux/Makefile" && -d "$HOME/git/linux/include/uapi" ]]; then
     LINUX_SRC="$HOME/git/linux"
-  elif [[ -d "$REPO_ROOT/.misc/git/linux" ]]; then
+  elif [[ -f "$REPO_ROOT/.misc/git/linux/Makefile" && -d "$REPO_ROOT/.misc/git/linux/include/uapi" ]]; then
     LINUX_SRC="$REPO_ROOT/.misc/git/linux"
   else
-    echo "error: Linux source tree not found; pass --linux DIR" >&2
+    echo "error: Linux source tree not found at ~/git/linux; clone it or pass --linux DIR" >&2
     exit 1
   fi
+fi
+
+if [[ ! -f "$LINUX_SRC/Makefile" || ! -d "$LINUX_SRC/include/uapi" ]]; then
+  echo "error: '$LINUX_SRC' is not a Linux kernel source tree (missing Makefile or include/uapi)" >&2
+  echo "Clone Linux first: git clone --depth 1 --branch codasip-cheri-riscv-7.1 https://github.com/CHERI-Alliance/linux.git ~/git/linux" >&2
+  exit 1
 fi
 
 if [[ -z "$TOOLS" ]]; then
@@ -70,6 +76,7 @@ fi
 
 LINUX_SRC="$(realpath "$LINUX_SRC")"
 TOOLS="$(realpath "$TOOLS")"
+WORK="$(realpath -m "$WORK")"
 OUT="$(realpath -m "$OUT")"
 mkdir -p "$WORK"/{src,bin,extra,sysroot/usr/lib,hdr-build,musl-build,bb-build} "$(dirname "$OUT")"
 
@@ -122,10 +129,11 @@ elif [[ ! -f "$WORK/src/busybox/Makefile" ]]; then
   mv "$WORK/src/busybox-${BB_VER}" "$WORK/src/busybox"
 fi
 
-# 2. Install Linux RISC-V UAPI headers into sysroot
-echo "[2/5] Installing Linux RISC-V UAPI headers..."
-make -C "$LINUX_SRC" O="$WORK/hdr-build" ARCH=riscv \
-  headers_install INSTALL_HDR_PATH="$WORK/sysroot/usr" >/dev/null
+# 2. Build and install Linux RISC-V UAPI headers into sysroot (no rsync required)
+echo "[2/5] Installing Linux RISC-V UAPI headers from $LINUX_SRC..."
+make -C "$LINUX_SRC" O="$WORK/hdr-build" ARCH=riscv headers >/dev/null
+mkdir -p "$WORK/sysroot/usr/include"
+cp -a "$WORK/hdr-build/usr/include/." "$WORK/sysroot/usr/include/"
 
 # 3. Build musl 1.2.5 static RV64GC libc.a + crt{1,i,n}.o with cap-tools
 echo "[3/5] Building musl $MUSL_VER static libc.a with cap-tools..."
@@ -152,8 +160,14 @@ cp "$WORK/musl-build/obj/crt/crt1.o" "$WORK/musl-build/obj/crt/crti.o" "$WORK/mu
 
 # Compile musl objects (files using 128-bit long double are replaced by C11 double shims below)
 make -C "$WORK/musl-build" -j"$JOBS" -k all >/dev/null 2>&1 || true
+make -C "$WORK/musl-build" obj/src/math/frexp.o >/dev/null
 
-sed 's/\blong double\b/double/g' "$WORK/src/musl/src/stdio/vfprintf.c" > "$WORK/extra/vfprintf.c"
+sed -E \
+  -e 's/\blong double\b/double/g' \
+  -e 's/\bfrexpl\b/frexp/g' \
+  -e 's/\bLDBL_/DBL_/g' \
+  -e 's/(0[xX][0-9a-fA-F]+(\.[0-9a-fA-F]*)?[pP][+-]?[0-9]+|[0-9]+(\.[0-9]*)?[eE][+-]?[0-9]+|[0-9]+\.[0-9]+)[lL]\b/\1/g' \
+  "$WORK/src/musl/src/stdio/vfprintf.c" > "$WORK/extra/vfprintf.c"
 sed 's/\bindex\b/tz_index/g' "$WORK/src/musl/src/time/__tz.c" > "$WORK/extra/__tz.c"
 
 cat <<'EOF' > "$WORK/extra/simple_malloc.c"
