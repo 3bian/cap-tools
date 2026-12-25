@@ -42,6 +42,10 @@ impl Page {
         None
     }
 
+    pub fn pick_victim(self, count: u32, start: u32) -> (u32, u32) {
+        pool::pick_victim(self.slot, count, start)
+    }
+
     pub fn byte(self, at: usize) -> u8 {
         pool::byte(self.slot, at)
     }
@@ -56,6 +60,10 @@ impl Page {
 
     pub fn write(self, at: usize, from: &[u8]) -> usize {
         pool::write(self.slot, at, from)
+    }
+
+    pub fn write_dirty(self, at: usize, from: &[u8]) -> usize {
+        pool::write_dirty(self.slot, at, from)
     }
 
     pub fn fill(self, at: usize, count: usize, value: u8) {

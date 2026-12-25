@@ -225,7 +225,11 @@ pub fn run(system: &mut System) -> i32 {
         arguments.help_lisp(system, File::OUTPUT);
         return 0;
     }
-    let pages = common.window_pages;
+    let pages = if common.window_pages == cap_common::window::window::DEFAULT_PAGES {
+        128
+    } else {
+        common.window_pages
+    };
     let d = &directory[..dn];
     let mut options = match Options::new(system, d, pages) {
         Some(o) => o,

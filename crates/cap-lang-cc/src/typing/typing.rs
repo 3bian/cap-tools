@@ -262,6 +262,8 @@ pub struct Typing {
     pub column: u32,
     pub cpp: bool,
     pub cpp_consts: [(Name, [u8; CONST_SLOTS]); 8192],
+    pub cpp_const_heads: [u16; 4096],
+    pub cpp_const_next: [u16; 8192],
     pub cpp_const_count: usize,
     pub cpp_field_consts: [(u32, Name, u8); 2048],
     pub cpp_field_const_count: usize,
@@ -277,6 +279,8 @@ pub struct Typing {
     pub spec_count: usize,
     pub active_spec: u16,
     pub const_fns: [(u64, i64); 4096],
+    pub const_fn_heads: [u16; 4096],
+    pub const_fn_next: [u16; 4096],
     pub const_fn_count: usize,
     pub for_step_ne: (ShortName, ShortName, i128),
     pub strict_ice: bool,
@@ -443,6 +447,8 @@ impl Typing {
             column: 0,
             cpp: false,
             cpp_consts: [(Name::new(), [0; CONST_SLOTS]); 8192],
+            cpp_const_heads: [u16::MAX; 4096],
+            cpp_const_next: [u16::MAX; 8192],
             cpp_const_count: 0,
             cpp_field_consts: [(0, Name::new(), 0); 2048],
             cpp_field_const_count: 0,
@@ -458,6 +464,8 @@ impl Typing {
             spec_count: 0,
             active_spec: u16::MAX,
             const_fns: [(0, 0); 4096],
+            const_fn_heads: [u16::MAX; 4096],
+            const_fn_next: [u16::MAX; 4096],
             const_fn_count: 0,
             for_step_ne: (ShortName::new(), ShortName::new(), 0),
             strict_ice: false,
@@ -1404,29 +1412,34 @@ impl Typing {
             return;
         }
         let h = fnv1a_name(name);
+        let b = (h as usize) & 4095;
         let v = val as i64;
-        let mut i = 0;
-        while i < self.const_fn_count {
-            if self.const_fns[i].0 == h {
-                self.const_fns[i].1 = v;
+        let mut idx = self.const_fn_heads[b];
+        while idx != u16::MAX {
+            if self.const_fns[idx as usize].0 == h {
+                self.const_fns[idx as usize].1 = v;
                 return;
             }
-            i += 1;
+            idx = self.const_fn_next[idx as usize];
         }
         if self.const_fn_count < self.const_fns.len() {
-            self.const_fns[self.const_fn_count] = (h, v);
+            let pos = self.const_fn_count;
+            self.const_fns[pos] = (h, v);
+            self.const_fn_next[pos] = self.const_fn_heads[b];
+            self.const_fn_heads[b] = pos as u16;
             self.const_fn_count += 1;
         }
     }
 
     pub fn find_const_fn(&self, name: &Name) -> Option<i128> {
         let h = fnv1a_name(name.get());
-        let mut i = 0;
-        while i < self.const_fn_count {
-            if self.const_fns[i].0 == h {
-                return Some(self.const_fns[i].1 as i128);
+        let b = (h as usize) & 4095;
+        let mut idx = self.const_fn_heads[b];
+        while idx != u16::MAX {
+            if self.const_fns[idx as usize].0 == h {
+                return Some(self.const_fns[idx as usize].1 as i128);
             }
-            i += 1;
+            idx = self.const_fn_next[idx as usize];
         }
         None
     }
@@ -2159,17 +2172,8 @@ impl Typing {
             }
             _ => return Ok(()),
         };
-        let mut other = 0;
-        while other < self.types.count() {
-            let o = self.types.get(other);
-            if (o.kind == Kind::Record || o.kind == Kind::Union)
-                && (o.kind != e.kind || o.name != e.name)
-                && let Some((_, otag)) = crate::typing::types::c_tag(o.name.get())
-                && self.types.tag_of(otag) == tag.get()
-            {
-                return Ok(());
-            }
-            other += 1;
+        if self.types.has_tag_conflict(e.kind, &e.name, tag.get()) {
+            return Ok(());
         }
         let free = match self.decls.find(system, &tag)? {
             None => Some(false),

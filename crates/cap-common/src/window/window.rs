@@ -15,6 +15,8 @@ pub struct Window {
     first: Page,
     count: u32,
     victim: u32,
+    last_number: u64,
+    last_slot: u32,
 }
 
 impl Window {
@@ -40,7 +42,14 @@ impl Window {
             first,
             count: pages,
             victim: 0,
+            last_number: NONE,
+            last_slot: 0,
         })
+    }
+
+    pub fn remember(&mut self, number: u64, page: Page) {
+        self.last_number = number;
+        self.last_slot = page.slot;
     }
 
     pub fn pages(&self) -> u32 {
@@ -72,11 +81,15 @@ impl Window {
     }
 
     pub fn evict(&mut self, system: &mut System) -> Result<Page, Error> {
-        let page = self.first.at(self.victim);
+        let (chosen, next) = self.first.pick_victim(self.count, self.victim);
+        self.victim = next;
+        let page = self.first.at(chosen);
+        if page.slot == self.last_slot {
+            self.last_number = NONE;
+        }
         if page.number() != NONE && page.dirty() {
             self.write_out(system, page)?;
         }
-        self.victim = (self.victim + 1) % self.count;
         page.set_number(NONE);
         page.set_dirty(false);
         page.set_length(0);
@@ -84,7 +97,14 @@ impl Window {
     }
 
     pub fn get(&mut self, system: &mut System, number: u64) -> Result<Page, Error> {
+        if number == self.last_number {
+            return Ok(Page {
+                slot: self.last_slot,
+            });
+        }
         if let Some(page) = self.find(number) {
+            self.last_number = number;
+            self.last_slot = page.slot;
             return Ok(page);
         }
         let file = match self.backing {
@@ -107,6 +127,8 @@ impl Window {
         page.write(0, &bytes[..got]);
         page.set_length(got);
         page.set_number(number);
+        self.last_number = number;
+        self.last_slot = page.slot;
         Ok(page)
     }
 
@@ -143,6 +165,7 @@ impl Window {
     }
 
     pub fn discard(&mut self) {
+        self.last_number = NONE;
         if self.count > 0 {
             let mut i = 0;
             while i < self.count {

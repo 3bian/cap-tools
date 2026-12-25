@@ -48,7 +48,7 @@ pub struct Entry {
     pub value: i64,
 }
 
-const BUCKETS: usize = 1024;
+const BUCKETS: usize = 16384;
 const NO_LINK: u32 = u32::MAX;
 
 fn hash_bytes(bytes: &[u8]) -> usize {
@@ -64,6 +64,18 @@ fn hash_bytes(bytes: &[u8]) -> usize {
 
 fn hash_record(record: u32) -> usize {
     (record.wrapping_mul(2654435761) as usize) & (BUCKETS - 1)
+}
+
+fn hash_record_name(record: u32, name: &[u8]) -> usize {
+    let mut h: u32 = 2166136261 ^ record;
+    h = h.wrapping_mul(16777619);
+    let mut i = 0;
+    while i < name.len() {
+        h ^= name[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    (h as usize) & (BUCKETS - 1)
 }
 
 const WIDTH: usize = 2 * NAME_WIDTH + 1 + 4 + 8 + 4;
@@ -97,7 +109,7 @@ pub struct Field {
     pub offset: u32,
 }
 
-const FIELD_WIDTH: usize = NAME_WIDTH + 16;
+const FIELD_WIDTH: usize = NAME_WIDTH + 20;
 const MARK_WIDTH: usize = NAME_WIDTH + 4;
 
 fn window(e: cap_common::window::error::Error) -> Fault {
@@ -111,12 +123,18 @@ pub struct Declarations {
     written: Store,
     entry_heads: [u32; BUCKETS],
     field_heads: [u32; BUCKETS],
+    field_name_heads: [u32; BUCKETS],
     defined_heads: [u32; BUCKETS],
     written_heads: [u32; BUCKETS],
 }
 
 impl Declarations {
     pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Declarations, Fault> {
+        let pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+            128
+        } else {
+            pages
+        };
         let entries = match Store::new(system, directory, WIDTH, pages) {
             Ok(s) => s,
             Err(e) => return Err(window(e)),
@@ -140,6 +158,7 @@ impl Declarations {
             written,
             entry_heads: [NO_LINK; BUCKETS],
             field_heads: [NO_LINK; BUCKETS],
+            field_name_heads: [NO_LINK; BUCKETS],
             defined_heads: [NO_LINK; BUCKETS],
             written_heads: [NO_LINK; BUCKETS],
         })
@@ -183,7 +202,9 @@ impl Declarations {
 
     pub fn add_field(&mut self, system: &mut System, f: &Field) -> Result<(), Fault> {
         let h = hash_record(f.record);
+        let hn = hash_record_name(f.record, f.name.get());
         let prev = self.field_heads[h];
+        let prev_name = self.field_name_heads[hn];
         let idx = self.fields.length() as u32;
         let mut b = [0u8; FIELD_WIDTH];
         cap_common::text::field::Field::put32(&mut b, 0, f.record);
@@ -191,9 +212,11 @@ impl Declarations {
         cap_common::text::field::Field::put32(&mut b, 4 + NAME_WIDTH, f.ty);
         cap_common::text::field::Field::put32(&mut b, 8 + NAME_WIDTH, f.offset);
         cap_common::text::field::Field::put32(&mut b, 12 + NAME_WIDTH, prev);
+        cap_common::text::field::Field::put32(&mut b, 16 + NAME_WIDTH, prev_name);
         match self.fields.add(system, &b) {
             Ok(_) => {
                 self.field_heads[h] = idx;
+                self.field_name_heads[hn] = idx;
                 Ok(())
             }
             Err(e) => Err(window(e)),
@@ -206,8 +229,8 @@ impl Declarations {
         record: u32,
         name: &Name,
     ) -> Result<Option<Field>, Fault> {
-        let h = hash_record(record);
-        let mut idx = self.field_heads[h];
+        let hn = hash_record_name(record, name.get());
+        let mut idx = self.field_name_heads[hn];
         let mut b = [0u8; FIELD_WIDTH];
         let mut found: Option<Field> = None;
         while idx != NO_LINK {
@@ -222,7 +245,7 @@ impl Declarations {
                     offset: cap_common::text::field::Field::get32(&b, 8 + NAME_WIDTH),
                 });
             }
-            idx = cap_common::text::field::Field::get32(&b, 12 + NAME_WIDTH);
+            idx = cap_common::text::field::Field::get32(&b, 16 + NAME_WIDTH);
         }
         Ok(found)
     }
@@ -332,6 +355,20 @@ impl Declarations {
                     }
                     self.field_heads[k] =
                         cap_common::text::field::Field::get32(&b, 12 + NAME_WIDTH);
+                }
+                while self.field_name_heads[k] != NO_LINK
+                    && (self.field_name_heads[k] as u64) >= lengths.1
+                {
+                    if self
+                        .fields
+                        .get(system, self.field_name_heads[k] as u64, &mut b)
+                        .is_err()
+                    {
+                        self.field_name_heads[k] = NO_LINK;
+                        break;
+                    }
+                    self.field_name_heads[k] =
+                        cap_common::text::field::Field::get32(&b, 16 + NAME_WIDTH);
                 }
                 k += 1;
             }

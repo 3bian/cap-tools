@@ -72,12 +72,17 @@ impl Preprocessor {
         dialect: &'static Dialect,
         origins: Origins,
     ) -> Result<Preprocessor, Error> {
-        let names = match Names::new(system, directory, pages) {
+        let big_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+            128
+        } else {
+            pages
+        };
+        let names = match Names::new(system, directory, big_pages) {
             Ok(n) => n,
             Err(e) => return Err(Error::window(e)),
         };
         let includes = Includes::new(system, directory, pages)?;
-        let macros = Macros::new(system, directory, pages)?;
+        let macros = Macros::new(system, directory, big_pages)?;
         let tokens = Buffer::new(system, directory, pages)?;
         let expanded = Buffer::new(system, directory, pages)?;
         let mut d = [0u8; PATH];
