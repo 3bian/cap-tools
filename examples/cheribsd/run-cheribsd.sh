@@ -8,8 +8,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SDK="${CHERIBSD_SRC:-$REPO_ROOT/.misc/git/cheribsd}"
-TOOLS="${CAP_TOOLS_DIR:-$REPO_ROOT/target/release}"
+SDK="${CHERIBSD_SRC:-}"
+TOOLS="${CAP_TOOLS_DIR:-}"
 BUILD_DIR="${BUILD_DIR:-/tmp/cap-cheribsd-run}"
 BUSYBOX=""
 SHELL_MODE=0
@@ -23,6 +23,22 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$SDK" ]]; then
+  if [[ -d "$HOME/git/cheribsd" ]]; then
+    SDK="$HOME/git/cheribsd"
+  else
+    SDK="$REPO_ROOT/.misc/git/cheribsd"
+  fi
+fi
+
+if [[ -z "$TOOLS" ]]; then
+  if [[ -x "$REPO_ROOT/target/release/cap-riscv" ]]; then
+    TOOLS="$REPO_ROOT/target/release"
+  else
+    TOOLS="$HOME/cap-tools"
+  fi
+fi
 
 mkdir -p "$BUILD_DIR"
 "$SCRIPT_DIR/make-rootfs.sh" "$BUILD_DIR/cheribsd-rootfs.cpio" "$BUSYBOX"

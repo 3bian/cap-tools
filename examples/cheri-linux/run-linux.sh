@@ -17,7 +17,7 @@ shift 2
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-TOOLS="${CAP_TOOLS_DIR:-$REPO_ROOT/target/release}"
+TOOLS="${CAP_TOOLS_DIR:-}"
 SELFTEST=0
 
 while [[ $# -gt 0 ]]; do
@@ -27,6 +27,14 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$TOOLS" ]]; then
+  if [[ -x "$REPO_ROOT/target/release/cap-riscv" ]]; then
+    TOOLS="$REPO_ROOT/target/release"
+  else
+    TOOLS="$HOME/cap-tools"
+  fi
+fi
 
 CMDLINE="earlycon=sbi console=ttyS0 pty.legacy_count=0"
 if [[ "$SELFTEST" -eq 1 ]]; then
