@@ -95,15 +95,25 @@ MUSL_VER="1.2.5"
 BB_VER="1.36.1"
 
 fetch() {
-  local url="$1" dst="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dst"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dst" "$url"
-  else
-    echo "error: need curl or wget to download $url" >&2
-    exit 1
-  fi
+  local dst="$1"
+  shift
+  local url
+  for url in "$@"; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL "$url" -o "$dst"; then
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$dst" "$url"; then
+        return 0
+      fi
+    else
+      echo "error: need curl or wget to download $url" >&2
+      exit 1
+    fi
+  done
+  echo "error: failed to download $dst from all mirrors" >&2
+  return 1
 }
 
 # 1. Prepare musl 1.2.5 and BusyBox 1.36.1 working copies (never mutate caller's trees)
@@ -112,7 +122,9 @@ if [[ -n "$MUSL_SRC" ]]; then
   cp -a "$MUSL_SRC" "$WORK/src/musl"
 elif [[ ! -f "$WORK/src/musl/configure" ]]; then
   echo "[1/5] Downloading musl-$MUSL_VER..."
-  fetch "https://musl.libc.org/releases/musl-${MUSL_VER}.tar.gz" "$WORK/musl.tar.gz"
+  fetch "$WORK/musl.tar.gz" \
+    "https://musl.libc.org/releases/musl-${MUSL_VER}.tar.gz" \
+    "https://git.musl-libc.org/cgit/musl/snapshot/musl-${MUSL_VER}.tar.gz"
   rm -rf "$WORK/src/musl" "$WORK/src/musl-${MUSL_VER}"
   tar -xzf "$WORK/musl.tar.gz" -C "$WORK/src"
   mv "$WORK/src/musl-${MUSL_VER}" "$WORK/src/musl"
@@ -123,10 +135,17 @@ if [[ -n "$BUSYBOX_SRC" ]]; then
   cp -a "$BUSYBOX_SRC" "$WORK/src/busybox"
 elif [[ ! -f "$WORK/src/busybox/Makefile" ]]; then
   echo "[1/5] Downloading busybox-$BB_VER..."
-  fetch "https://busybox.net/downloads/busybox-${BB_VER}.tar.bz2" "$WORK/busybox.tar.bz2"
-  rm -rf "$WORK/src/busybox" "$WORK/src/busybox-${BB_VER}"
-  tar -xjf "$WORK/busybox.tar.bz2" -C "$WORK/src"
-  mv "$WORK/src/busybox-${BB_VER}" "$WORK/src/busybox"
+  if fetch "$WORK/busybox.tar.bz2" "https://busybox.net/downloads/busybox-${BB_VER}.tar.bz2"; then
+    rm -rf "$WORK/src/busybox" "$WORK/src/busybox-${BB_VER}"
+    tar -xjf "$WORK/busybox.tar.bz2" -C "$WORK/src"
+    mv "$WORK/src/busybox-${BB_VER}" "$WORK/src/busybox"
+  else
+    BB_TAG="${BB_VER//./_}"
+    fetch "$WORK/busybox.tar.gz" "https://github.com/mirror/busybox/archive/refs/tags/${BB_TAG}.tar.gz"
+    rm -rf "$WORK/src/busybox" "$WORK/src/busybox-${BB_TAG}"
+    tar -xzf "$WORK/busybox.tar.gz" -C "$WORK/src"
+    mv "$WORK/src/busybox-${BB_TAG}" "$WORK/src/busybox"
+  fi
 fi
 
 # 2. Build and install Linux RISC-V UAPI headers into sysroot (no rsync required)
@@ -493,7 +512,9 @@ xargs -a "$WORK/musl_objs.list" "$TOOLS/cap-compat-ar" rcs "$WORK/sysroot/usr/li
 # 4. Create cap-musl-* cross-compiler wrappers
 echo "[4/5] Creating cap-musl-* wrappers..."
 for tool in ar ranlib nm strip objcopy objdump ld; do
-  ln -sf "$TOOLS/cap-compat-$tool" "$WORK/bin/cap-musl-$tool"
+  rm -f "$WORK/bin/cap-musl-$tool"
+  printf '#!/usr/bin/env bash\nexec "%s/cap-compat-%s" "$@"\n' "$TOOLS" "$tool" > "$WORK/bin/cap-musl-$tool"
+  chmod +x "$WORK/bin/cap-musl-$tool"
 done
 
 cat <<EOF > "$WORK/bin/cap-musl-gcc"
@@ -676,7 +697,9 @@ enable \
   CONFIG_IP CONFIG_FEATURE_IP_ADDRESS CONFIG_FEATURE_IP_LINK CONFIG_FEATURE_IP_ROUTE
 sed -i "s|^CONFIG_CROSS_COMPILER_PREFIX=.*|CONFIG_CROSS_COMPILER_PREFIX=\"$WORK/bin/cap-musl-\"|" "$CFG"
 
+set +o pipefail
 yes "" | make -C "$WORK/src/busybox" O="$WORK/bb-build" oldconfig >/dev/null
+set -o pipefail
 make -C "$WORK/bb-build" -j"$JOBS" \
   ARCH=riscv CROSS_COMPILE="$WORK/bin/cap-musl-" \
   CC="$WORK/bin/cap-musl-gcc" HOSTCC=gcc busybox

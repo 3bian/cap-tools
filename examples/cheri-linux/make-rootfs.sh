@@ -11,6 +11,11 @@ if [[ $# -lt 2 ]]; then
   exit 1
 fi
 
+if [[ ! -f "$1" ]]; then
+  echo "error: busybox binary not found at '$1' (run build-busybox.sh first)" >&2
+  exit 1
+fi
+
 BUSYBOX="$(realpath "$1")"
 OUT="$(realpath -m "$2")"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
