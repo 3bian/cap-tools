@@ -305,33 +305,6 @@ impl Gate {
         }
         r
     }
-
-    pub fn summary(&self, out: &mut Text) {
-        let c = self.counts;
-        out.put(b"(summary {:functions ");
-        out.number(c.functions as i64);
-        out.put(b", :proven ");
-        out.number(c.proven as i64);
-        if c.capability > 0 {
-            out.put(b", :capability ");
-            out.number(c.capability as i64);
-        }
-        if c.soft_capability > 0 {
-            out.put(b", :soft-capability ");
-            out.number(c.soft_capability as i64);
-        }
-        out.put(b", :temporal-unproven ");
-        out.number(c.temporal_unproven as i64);
-        out.put(b", :spatial-unproven ");
-        out.number(c.spatial_unproven as i64);
-        if c.raii_unproven > 0 {
-            out.put(b", :raii-unproven ");
-            out.number(c.raii_unproven as i64);
-        }
-        out.put(b", :violations ");
-        out.number(c.violations as i64);
-        out.put(b"})\n");
-    }
 }
 
 pub fn fix_key(fix: &cap_common::report::fix::Fix) -> u64 {

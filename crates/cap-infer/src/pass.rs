@@ -144,11 +144,6 @@ impl Infer {
                 }
             }
         }
-        if !options.quiet || reporter.status() != 0 {
-            let mut t = Text::new();
-            self.gate.summary(&mut t);
-            let _ = system.write(report, t.get());
-        }
         outcome.status = reporter.status();
         outcome.counts = self.gate.counts;
         outcome

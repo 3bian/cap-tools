@@ -267,11 +267,6 @@ fn hand_built_container_separates_hardware_and_softcaps_across_targets() {
     assert_eq!(rv64.spatial_unproven, 2);
     assert_eq!(rv64.count("W020"), 2, "{}", rv64.report);
     assert_eq!(rv64.count("W022"), 1, "{}", rv64.report);
-    let summary = rv64.report.lines().last().unwrap();
-    assert_eq!(
-        summary,
-        "(summary {:functions 3, :proven 1, :temporal-unproven 1, :spatial-unproven 2, :violations 0})"
-    );
     assert!(
         rv64.facts
             .contains("\"read_vec\" temporal unproven hand-built-container])"),
@@ -316,11 +311,6 @@ fn hand_built_container_separates_hardware_and_softcaps_across_targets() {
     assert_eq!(rvy.spatial_unproven, 0);
     assert_eq!(rvy.count("W020"), 0, "{}", rvy.report);
     assert_eq!(rvy.count("W022"), 1, "{}", rvy.report);
-    let summary = rvy.report.lines().last().unwrap();
-    assert_eq!(
-        summary,
-        "(summary {:functions 3, :proven 1, :capability 1, :temporal-unproven 1, :spatial-unproven 0, :violations 0})"
-    );
     assert!(
         rvy.facts
             .contains("\"read_vec\" temporal unproven hand-built-container])"),
@@ -365,11 +355,6 @@ fn hand_built_container_separates_hardware_and_softcaps_across_targets() {
     assert_eq!(cheriot.spatial_unproven, 0);
     assert_eq!(cheriot.count("W020"), 0, "{}", cheriot.report);
     assert_eq!(cheriot.count("W022"), 0, "{}", cheriot.report);
-    let summary = cheriot.report.lines().last().unwrap();
-    assert_eq!(
-        summary,
-        "(summary {:functions 3, :proven 1, :capability 2, :temporal-unproven 0, :spatial-unproven 0, :violations 0})"
-    );
     assert!(
         cheriot
             .facts
@@ -414,11 +399,6 @@ fn hand_built_container_separates_hardware_and_softcaps_across_targets() {
     assert_eq!(soft_y.spatial_unproven, 0);
     assert_eq!(soft_y.count("W020"), 0, "{}", soft_y.report);
     assert_eq!(soft_y.count("W022"), 1, "{}", soft_y.report);
-    let summary = soft_y.report.lines().last().unwrap();
-    assert_eq!(
-        summary,
-        "(summary {:functions 3, :proven 1, :soft-capability 1, :temporal-unproven 1, :spatial-unproven 0, :violations 0})"
-    );
     assert!(
         soft_y
             .facts
@@ -471,11 +451,6 @@ fn hand_built_container_separates_hardware_and_softcaps_across_targets() {
     assert_eq!(soft_c.spatial_unproven, 0);
     assert_eq!(soft_c.count("W020"), 0, "{}", soft_c.report);
     assert_eq!(soft_c.count("W022"), 0, "{}", soft_c.report);
-    let summary = soft_c.report.lines().last().unwrap();
-    assert_eq!(
-        summary,
-        "(summary {:functions 3, :proven 1, :soft-capability 2, :temporal-unproven 0, :spatial-unproven 0, :violations 0})"
-    );
     assert!(
         soft_c
             .facts

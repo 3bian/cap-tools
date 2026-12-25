@@ -52,6 +52,8 @@
   [cap-compat flag "cap-compat-gcc --ignore-temporal" 1 "generated/flag.lisp"]
   [cap-compat flag "cap-compat-gcc --ignore-spatial" 1 "generated/flag.lisp"]
   [cap-compat flag "cap-compat-gcc --temp-dir" 1 "generated/flag.lisp"]
+  [cap-compat flag "cap-compat-gcc --facts" 1 "generated/flag.lisp"]
+  [cap-compat flag "cap-compat-gcc --facts-dir" 1 "generated/flag.lisp"]
   [cap-compat flag "cap-compat-gcc -nostdinc" 1 "generated/flag.lisp"]
   [cap-compat flag "cap-compat-gcc -pipe" 1 "generated/flag.lisp"]
   [cap-compat flag "cap-compat-gcc -L" 1 "generated/flag.lisp"]

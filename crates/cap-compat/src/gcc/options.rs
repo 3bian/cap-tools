@@ -92,8 +92,10 @@ const END_OPTIONS: u8 = 67;
 const CHERI_BOUNDS: u8 = 68;
 const PARAM: u8 = 69;
 const MLLVM: u8 = 70;
+const FACTS: u8 = 71;
+const FACTS_DIR: u8 = 72;
 
-pub static FLAGS: [Flag; 84] = [
+pub static FLAGS: [Flag; 86] = [
     Flag::new(b"-c", Style::Single, COMPILE),
     Flag::new(b"-S", Style::Single, ASSEMBLY),
     Flag::new(b"-E", Style::Single, PREPROCESS),
@@ -142,6 +144,8 @@ pub static FLAGS: [Flag; 84] = [
     Flag::new(b"--ignore-temporal", Style::Single, IGNORE_TEMPORAL),
     Flag::new(b"--ignore-spatial", Style::Single, IGNORE_SPATIAL),
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
+    Flag::new(b"--facts", Style::Separate, FACTS),
+    Flag::new(b"--facts-dir", Style::Separate, FACTS_DIR),
     Flag::new(b"-nostdinc", Style::Single, NOTHING),
     Flag::new(b"-pipe", Style::Single, NOTHING),
     Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
@@ -310,6 +314,8 @@ pub struct Options {
     pub no_cap_table_relocs: bool,
     pub freestanding: bool,
     pub temp_dir: Option<Value>,
+    pub facts: Option<Value>,
+    pub facts_dir: Option<Value>,
     pub print: bool,
     pub version: Option<Value>,
     pub probe_version: bool,
@@ -397,6 +403,8 @@ impl Options {
             no_cap_table_relocs: false,
             freestanding: false,
             temp_dir: None,
+            facts: None,
+            facts_dir: None,
             print: false,
             version: None,
             probe_version: false,
@@ -893,6 +901,14 @@ impl Options {
                 self.temp_dir = Some(at);
                 true
             }
+            FACTS => {
+                self.facts = Some(at);
+                true
+            }
+            FACTS_DIR => {
+                self.facts_dir = Some(at);
+                true
+            }
             LIBRARY_DIR => self.link.add(b"-L") && self.link.add(v),
             LIBRARY => self.link.add(b"-l") && self.link.add(v),
             NO_STANDARD => {
@@ -1310,6 +1326,7 @@ pub fn steps(
     temp: &[u8],
     version: &[u8],
     facts: Option<&[u8]>,
+    unit: u64,
 ) {
     let mut lisp = [0u8; PATH];
     let ln = concat(&[stem, b".cap.lisp"], &mut lisp).unwrap_or(0);
@@ -1328,6 +1345,12 @@ pub fn steps(
                 if let Some(f) = facts {
                     c.arg(b"--facts");
                     c.arg(f);
+                    if unit > 0 {
+                        let mut ub = [0u8; 20];
+                        let un = decimal(unit, &mut ub);
+                        c.arg(b"--unit");
+                        c.arg(&ub[..un]);
+                    }
                 }
                 if !out.is_empty() {
                     c.arg(b"-o");
@@ -1342,6 +1365,12 @@ pub fn steps(
             if let Some(f) = facts {
                 c.arg(b"--facts");
                 c.arg(f);
+                if unit > 0 {
+                    let mut ub = [0u8; 20];
+                    let un = decimal(unit, &mut ub);
+                    c.arg(b"--unit");
+                    c.arg(&ub[..un]);
+                }
             }
             c.arg(b"-o");
             c.arg(&lisp[..ln]);
@@ -1408,6 +1437,12 @@ pub fn steps(
                 if let Some(f) = facts {
                     c.arg(b"--facts");
                     c.arg(f);
+                    if unit > 0 {
+                        let mut ub = [0u8; 20];
+                        let un = decimal(unit, &mut ub);
+                        c.arg(b"--unit");
+                        c.arg(&ub[..un]);
+                    }
                 }
                 if o.mode == Mode::Preprocess {
                     if !out.is_empty() {
@@ -1511,7 +1546,34 @@ pub fn all(
                 || language == Language::AssemblerCpp);
         let mut c = Commands::new();
         let mut facts = [0u8; PATH];
-        let fnn = concat(&[stem, b".cap.facts"], &mut facts).unwrap_or(0);
+        let mut fnn = concat(&[stem, b".cap.facts"], &mut facts).unwrap_or(0);
+        let mut want_facts = deps;
+        let mut user_facts = false;
+        let key_src: &[u8] = if !out.is_empty() && dirname(out) != b"/dev" {
+            out
+        } else if input != b"-" {
+            input
+        } else {
+            base
+        };
+        if let Some(fv) = o.facts {
+            let fp = value(line, fv);
+            if fp.len() <= facts.len() {
+                facts[..fp.len()].copy_from_slice(fp);
+                fnn = fp.len();
+                want_facts = true;
+                user_facts = true;
+            }
+        } else if let Some(fdv) = o.facts_dir {
+            let dir = value(line, fdv);
+            let _ = system.make_directory(dir);
+            fnn = facts_dir_path(dir, key_src, &mut facts);
+            if fnn > 0 {
+                want_facts = true;
+                user_facts = true;
+            }
+        }
+        let unit = if user_facts { facts_unit(key_src) } else { 0 };
         let mut parsed = [0u8; PATH];
         let pn = concat(&[stem, b".cap.parse"], &mut parsed).unwrap_or(0);
         if deps && o.deps_only {
@@ -1529,6 +1591,12 @@ pub fn all(
             }
             c.arg(b"--facts");
             c.arg(&facts[..fnn]);
+            if unit > 0 {
+                let mut ub = [0u8; 20];
+                let un = decimal(unit, &mut ub);
+                c.arg(b"--unit");
+                c.arg(&ub[..un]);
+            }
             c.arg(b"-o");
             c.arg(&parsed[..pn]);
             if input != b"-" {
@@ -1536,9 +1604,13 @@ pub fn all(
             }
         }
         if !o.deps_only {
-            let step_facts = if deps { Some(&facts[..fnn]) } else { None };
+            let step_facts = if want_facts {
+                Some(&facts[..fnn])
+            } else {
+                None
+            };
             steps(
-                o, line, &mut c, input, language, out, stem, temp, version, step_facts,
+                o, line, &mut c, input, language, out, stem, temp, version, step_facts, unit,
             );
         }
         if c.full() {
@@ -1549,6 +1621,9 @@ pub fn all(
             c.write(system);
         } else {
             let status = c.run(system, directory);
+            if status == 0 && user_facts && fnn > 0 {
+                append_compilation_fact(system, o, line, &facts[..fnn], unit);
+            }
             if status == 0 && deps {
                 let target_default: &[u8] = if o.deps_only && o.output.is_none() {
                     b""
@@ -1723,6 +1798,156 @@ fn remove_all(system: &mut System, files: &Words) {
         let _ = system.remove(files.get(i));
         i += 1;
     }
+}
+
+fn facts_dir_path(dir: &[u8], key: &[u8], out: &mut [u8; PATH]) -> usize {
+    let mut dlen = dir.len();
+    while dlen > 1 && dir[dlen - 1] == b'/' {
+        dlen -= 1;
+    }
+    if dlen + 1 >= PATH {
+        return 0;
+    }
+    out[..dlen].copy_from_slice(&dir[..dlen]);
+    let mut n = dlen;
+    if dlen == 0 || out[n - 1] != b'/' {
+        out[n] = b'/';
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < key.len()
+        && (key[i] == b'/' || (key[i] == b'.' && i + 1 < key.len() && key[i + 1] == b'/'))
+    {
+        if key[i] == b'/' {
+            i += 1;
+        } else {
+            i += 2;
+        }
+    }
+    let start = n;
+    while i < key.len() {
+        if n + 7 >= PATH {
+            return 0;
+        }
+        let b = key[i];
+        out[n] = if b == b'/' || b == b'\\' { b'_' } else { b };
+        n += 1;
+        i += 1;
+    }
+    if n == start {
+        if n + 10 >= PATH {
+            return 0;
+        }
+        out[n..n + 4].copy_from_slice(b"unit");
+        n += 4;
+    }
+    let suf = b".facts";
+    if n + suf.len() > PATH {
+        return 0;
+    }
+    out[n..n + suf.len()].copy_from_slice(suf);
+    n + suf.len()
+}
+
+fn facts_unit(key: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < key.len() {
+        h ^= key[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    let id = h & 0x000f_ffff;
+    if id == 0 { 1 } else { id }
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let avail = buf.len() - *pos;
+    let n = if bytes.len() < avail {
+        bytes.len()
+    } else {
+        avail
+    };
+    buf[*pos..*pos + n].copy_from_slice(&bytes[..n]);
+    *pos += n;
+}
+
+fn push_lisp_escaped(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' {
+            if *pos + 2 > buf.len() {
+                break;
+            }
+            buf[*pos] = b'\\';
+            buf[*pos + 1] = b;
+            *pos += 2;
+        } else if b == b'\n' {
+            if *pos + 2 > buf.len() {
+                break;
+            }
+            buf[*pos] = b'\\';
+            buf[*pos + 1] = b'n';
+            *pos += 2;
+        } else if b >= 0x20 && b != 0x7f {
+            if *pos + 1 > buf.len() {
+                break;
+            }
+            buf[*pos] = b;
+            *pos += 1;
+        }
+        i += 1;
+    }
+}
+
+fn append_compilation_fact(
+    system: &mut System,
+    o: &Options,
+    line: &Words,
+    facts_path: &[u8],
+    unit: u64,
+) {
+    let file = match system.open(facts_path, Access::Both) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if let Ok(end) = system.size(facts_path) {
+        let _ = system.seek(file, end);
+    }
+    let mut buf = [0u8; 4096];
+    let mut n = 0usize;
+    push_bytes(
+        &mut buf,
+        &mut n,
+        b"(relation compilation [id u64, tool sym, version str, target str, command str] {:key [id]})\n(facts compilation [",
+    );
+    let mut ub = [0u8; 20];
+    let un = decimal(unit, &mut ub);
+    push_bytes(&mut buf, &mut n, &ub[..un]);
+    push_bytes(&mut buf, &mut n, b" ");
+    push_bytes(&mut buf, &mut n, o.tool.name());
+    push_bytes(&mut buf, &mut n, b" \"");
+    push_bytes(&mut buf, &mut n, cap_common::options::common::VERSION);
+    push_bytes(&mut buf, &mut n, b"\" \"");
+    if let Ok(t) = translated(o, line)
+        && !t.target().is_empty()
+    {
+        push_lisp_escaped(&mut buf, &mut n, t.target());
+    } else {
+        push_bytes(&mut buf, &mut n, b"rv64gc");
+    }
+    push_bytes(&mut buf, &mut n, b"\" \"");
+    push_lisp_escaped(&mut buf, &mut n, o.tool.name());
+    let mut i = 0;
+    while i < line.count() && n + 16 < buf.len() {
+        push_bytes(&mut buf, &mut n, b" ");
+        push_lisp_escaped(&mut buf, &mut n, line.get(i));
+        i += 1;
+    }
+    push_bytes(&mut buf, &mut n, b"\"])\n");
+    let _ = system.write(file, &buf[..n]);
+    system.close(file);
 }
 
 fn remove_intermediates(system: &mut System, stem: &[u8]) {
