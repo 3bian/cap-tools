@@ -594,6 +594,23 @@ impl Typing {
                 if self.types.is_arithmetic(x) && self.types.is_arithmetic(y) {
                     return Ok(self.common(x, y));
                 }
+                if self.types.is_pointer(x) && self.types.is_pointer(y) {
+                    let x_void = self.types.get(ex.inner).kind == Kind::Void;
+                    let y_void = self.types.get(ey.inner).kind == Kind::Void;
+                    if x_void && !y_void && self.is_null_ptr_const(system, nodes, b)? {
+                        return Ok(y);
+                    }
+                    if y_void && !x_void && self.is_null_ptr_const(system, nodes, c)? {
+                        return Ok(x);
+                    }
+                    if x_void {
+                        return Ok(x);
+                    }
+                    if y_void {
+                        return Ok(y);
+                    }
+                    return Ok(x);
+                }
                 if self.types.is_pointer(x) {
                     return Ok(x);
                 }
@@ -631,6 +648,32 @@ impl Typing {
             }
             _ => self.cpp_type_of(system, nodes, w, a),
         }
+    }
+
+    fn is_null_ptr_const(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<bool, Fault> {
+        let saved = self.strict_ice;
+        self.strict_ice = true;
+        let res = if is_head(system, nodes, index, b"cast")? {
+            let ty_node = child(system, nodes, index, 1)?;
+            let inner = next(system, nodes, ty_node)?;
+            let ct = self.ctype(system, nodes, ty_node)?;
+            let ce = self.types.get(ct);
+            if ce.kind == Kind::Pointer && self.types.get(ce.inner).kind == Kind::Void {
+                Ok(self.constant_value(system, nodes, inner)? == Some(0))
+            } else {
+                Ok(false)
+            }
+        } else {
+            let t = self.type_of(system, nodes, index)?;
+            Ok(self.types.is_integer(t) && self.constant_value(system, nodes, index)? == Some(0))
+        };
+        self.strict_ice = saved;
+        res
     }
 
     pub fn construct(&mut self, w: &[u8]) -> Fault {
@@ -987,6 +1030,13 @@ impl Typing {
 
     fn same(&self, from: u32, to: u32) -> bool {
         if !self.types.is_pointer(from) || !self.types.is_pointer(to) {
+            return false;
+        }
+        let fi = self.types.get(self.types.get(from).inner);
+        let ti = self.types.get(self.types.get(to).inner);
+        let f_unsized = fi.kind == Kind::Array && fi.length == crate::typing::types::NO_LENGTH;
+        let t_unsized = ti.kind == Kind::Array && ti.length == crate::typing::types::NO_LENGTH;
+        if f_unsized != t_unsized {
             return false;
         }
         let mut a = Text::new();
@@ -4271,6 +4321,17 @@ impl Typing {
         if t.kind != Kind::Fam
             && first_el != NO_NODE
             && next(system, nodes, first_el)? == NO_NODE
+            && (get(system, nodes, first_el)?.kind == Atom::Text
+                || get(system, nodes, first_el)?.kind == Atom::Bytes)
+        {
+            let ie = self.types.get(t.inner);
+            if ie.kind == Kind::Int && ie.size == 1 {
+                return self.string_initializer(system, nodes, first_el, ty);
+            }
+        }
+        if t.kind != Kind::Fam
+            && first_el != NO_NODE
+            && next(system, nodes, first_el)? == NO_NODE
             && !crate::typing::source::is_head(system, nodes, first_el, b"designate")?
             && self.is_aggregate(t.inner)
             && !is_vector(system, nodes, first_el)?
@@ -4299,7 +4360,8 @@ impl Typing {
                 return Err(self.uncovered(&[b"an initializer past the end of its array"]));
             }
             if sub == NO_NODE && self.is_aggregate(t.inner) && !is_vector(system, nodes, v)? {
-                let is_char_str = get(system, nodes, v)?.kind == Atom::Text && {
+                let vk = get(system, nodes, v)?.kind;
+                let is_char_str = (vk == Atom::Text || vk == Atom::Bytes) && {
                     let ie = self.types.get(t.inner);
                     ie.kind == Kind::Array && {
                         let ce = self.types.get(ie.inner);
@@ -4738,7 +4800,8 @@ impl Typing {
             self.w(system, f.name.get())?;
             self.w(system, b" ")?;
             if self.is_aggregate(f.ty) && !is_vector(system, nodes, v)? {
-                let is_char_str = get(system, nodes, v)?.kind == Atom::Text && {
+                let vk = get(system, nodes, v)?.kind;
+                let is_char_str = (vk == Atom::Text || vk == Atom::Bytes) && {
                     let fe = self.types.get(f.ty);
                     fe.kind == Kind::Array && {
                         let ce = self.types.get(fe.inner);
@@ -4834,9 +4897,69 @@ impl Typing {
             let p = child(system, nodes, index, 1)?;
             return self.emit(system, nodes, p);
         }
+        if let Some((addr, elem_ty)) = self.const_null_addr_offset(system, nodes, index, 0)? {
+            let ptr_ty = self.types.pointer(elem_ty)?;
+            return self.literal(system, ptr_ty, addr);
+        }
         self.w(system, b"(addr-of ")?;
         self.place(system, nodes, index)?;
         self.w(system, b")")
+    }
+
+    fn const_null_addr_offset(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u32,
+    ) -> Result<Option<(i128, u32)>, Fault> {
+        if index == NO_NODE || depth > 16 {
+            return Ok(None);
+        }
+        if is_head(system, nodes, index, b"deref")? {
+            let p = child(system, nodes, index, 1)?;
+            let pt = self.type_of(system, nodes, p)?;
+            let pe = self.types.get(pt);
+            if pe.kind == Kind::Pointer
+                && let Some(v) = self.constant_value(system, nodes, p)?
+            {
+                return Ok(Some((v, pe.inner)));
+            }
+            return Ok(None);
+        }
+        if is_head(system, nodes, index, b"field")? {
+            let base = child(system, nodes, index, 1)?;
+            let fname_node = next(system, nodes, base)?;
+            if let Some((base_addr, base_ty)) =
+                self.const_null_addr_offset(system, nodes, base, depth + 1)?
+                && let Some(fname) = symbol(system, nodes, fname_node)?
+                && let Some((fty, foff)) = self.field_offset(system, base_ty, &fname, 0)?
+            {
+                return Ok(Some((base_addr.wrapping_add(foff as i128), fty)));
+            }
+            return Ok(None);
+        }
+        if is_head(system, nodes, index, b"index")? {
+            let base = child(system, nodes, index, 1)?;
+            let idx_node = next(system, nodes, base)?;
+            if let Some(iv) = self.constant_value(system, nodes, idx_node)?
+                && let Some((base_addr, base_ty)) =
+                    self.const_null_addr_offset(system, nodes, base, depth + 1)?
+            {
+                let be = self.types.get(base_ty);
+                if be.kind == Kind::Array {
+                    let esz = self.types.get(be.inner).size as i128;
+                    if esz > 0 {
+                        return Ok(Some((
+                            base_addr.wrapping_add(iv.wrapping_mul(esz)),
+                            be.inner,
+                        )));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Ok(None)
     }
 
     fn find_field_step(

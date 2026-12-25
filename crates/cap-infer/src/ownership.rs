@@ -1142,6 +1142,11 @@ impl Function {
                 result.length = Length::unknown(Reason::UnknownAllocator);
             }
         }
+        if let Some((_, c)) = found
+            && c.noreturn
+        {
+            state.dead = true;
+        }
         Ok(result)
     }
 

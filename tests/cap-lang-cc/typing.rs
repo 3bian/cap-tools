@@ -200,8 +200,14 @@ fn forceful_attributes_are_kept() {
         "int g(void); int h(void) __attribute__((alias(\"g\"), section(\".x\")));",
     );
     assert_eq!(r.codes(), vec!["X005"], "{}", r.stderr);
-    let r = typed_run(&[], "int h(void) __attribute__((weak));");
-    assert_eq!(r.codes(), vec!["X005"], "{}", r.stderr);
+    let out = typed(
+        &[],
+        "int h(void) __attribute__((weak)); int f(void) { return h(); }",
+    );
+    assert!(
+        out.contains("(extern c/h {:abi :c, :weak true} [] i32)"),
+        "{out}"
+    );
     let r = typed_run(&[], "__attribute__((naked)) int k(void);");
     assert_eq!(r.codes(), vec!["X005"], "{}", r.stderr);
     let out = typed(

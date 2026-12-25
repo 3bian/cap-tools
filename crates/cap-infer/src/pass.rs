@@ -78,6 +78,7 @@ impl Infer {
         let mut function = Function::new(options.pointer_bytes);
         function.address_bytes = options.address_bytes;
         function.checks = options.checks;
+        function.lenient_step = options.ignore.spatial && options.map_locations;
         let mut gate = Gate::new(options.ignore);
         gate.strict_safety = options.strict_safety;
         gate.checks = options.checks;
@@ -492,8 +493,10 @@ impl Infer {
             let has_violations = region.temporal == Verdict::Violation
                 || region.spatial == Verdict::Violation
                 || region.raii == Verdict::Violation;
-            self.raii
-                .function_edits(system, nodes, &mut self.leasing.edits, has_violations)?;
+            if !options.ignore.raii && !options.map_locations {
+                self.raii
+                    .function_edits(system, nodes, &mut self.leasing.edits, has_violations)?;
+            }
             self.write(system, nodes, o, &region, &insert)?;
         }
         Ok(())

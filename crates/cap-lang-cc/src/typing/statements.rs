@@ -16,6 +16,19 @@ use crate::typing::typing::{
 
 const RANGE: i128 = 256;
 
+fn local_cap_name(name: ShortName) -> ShortName {
+    if !cap_common::lisp::forms::is_head(name.get()) {
+        return name;
+    }
+    let mut t = Text::new();
+    t.put(b"c.");
+    t.put(name.get());
+    match ShortName::from(t.get()) {
+        Some(n) => n,
+        None => name,
+    }
+}
+
 impl Typing {
     pub fn defun(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Fault> {
         let mut name = self.name_at(system, nodes, 0, 1)?;
@@ -317,10 +330,12 @@ impl Typing {
             };
             let t = next(system, nodes, c)?;
             let pt = self.types.param(ty, i);
+            let p_short = self.short(&p)?;
+            let p_cap = local_cap_name(p_short);
             if i > 0 {
                 self.w(system, b", ")?;
             }
-            self.w(system, p.get())?;
+            self.w(system, p_cap.get())?;
             self.w(system, b" ")?;
             self.spell_written(system, nodes, pt, t)?;
             let mut pmap = Text::new();
@@ -370,7 +385,7 @@ impl Typing {
             if !self.cpp_parameter_attributes(system, nodes, t, opened)? && opened {
                 self.w(system, b"}")?;
             }
-            let p = self.short(&p)?;
+            let p = p_short;
             let consts = self.type_const_levels(system, nodes, t)? as u8;
             let param_const = if self.active_spec != u16::MAX {
                 let sp = &self.specs[self.active_spec as usize];
@@ -400,7 +415,7 @@ impl Typing {
             };
             let l = Local {
                 name: p,
-                cap: p,
+                cap: p_cap,
                 ty: pt,
                 consts,
                 reg: ShortName::new(),
@@ -410,6 +425,8 @@ impl Typing {
                 entry_callee: u16::MAX,
                 cleanup: ShortName::new(),
                 is_static: false,
+                scope_node: body,
+                decl_node: NO_NODE,
             };
             self.bind(l)?;
             let pe = self.types.get(pt);
@@ -429,14 +446,16 @@ impl Typing {
         let mut k = 0;
         while k < rebound {
             self.w(system, b"\n(let [^:mut ")?;
-            self.w(system, rebind[k].name.get())?;
+            self.w(system, rebind[k].cap.get())?;
             self.w(system, b" ")?;
-            self.w(system, rebind[k].name.get())?;
+            self.w(system, rebind[k].cap.get())?;
             self.w(system, b"]")?;
             k += 1;
         }
         self.flat = self.needs_flat(system, nodes, body)?;
         self.function_flat = self.flat;
+        let saved_scope = self.current_scope;
+        self.current_scope = body;
         if self.flat {
             self.flat_function(system, nodes, body)?;
         } else {
@@ -449,6 +468,7 @@ impl Typing {
             self.tail(system, nodes, body)?;
             self.closes(system, opened)?;
         }
+        self.current_scope = saved_scope;
         k = 0;
         while k < rebound {
             self.w(system, b")")?;
@@ -502,43 +522,134 @@ impl Typing {
         false
     }
 
+    fn emit_one_cleanup(&mut self, system: &mut System, idx: usize) -> Result<(), Fault> {
+        let cl = self.locals[idx].cleanup;
+        if cl.get().is_empty() {
+            return Ok(());
+        }
+        let var = self.locals[idx].cap;
+        let var_ptr_ty = self.types.pointer(self.locals[idx].ty)?;
+        let fname = cl.name();
+        let mut callee = cap_name(&fname);
+        let mut param_ty = var_ptr_ty;
+        if let Some(e) = self.decls.find(system, &fname)?
+            && e.meaning == Meaning::Function
+        {
+            self.mention(system, &fname, e.ty)?;
+            callee = self.callee_name(system, &fname)?;
+            let fe = self.types.get(e.ty);
+            if fe.count > 0 {
+                param_ty = self.types.param(e.ty, 0);
+            }
+        }
+        self.w(system, b"\n(")?;
+        self.w(system, callee.get())?;
+        if param_ty != var_ptr_ty {
+            self.w(system, b" (cast ")?;
+            self.spell(system, param_ty)?;
+            self.w(system, b" (addr-of ")?;
+            self.w(system, var.get())?;
+            self.w(system, b")))")?;
+        } else {
+            self.w(system, b" (addr-of ")?;
+            self.w(system, var.get())?;
+            self.w(system, b"))")?;
+        }
+        Ok(())
+    }
+
     pub fn emit_cleanups(&mut self, system: &mut System, from_base: usize) -> Result<(), Fault> {
         let mut i = self.local_count;
         while i > from_base {
             i -= 1;
-            let cl = self.locals[i].cleanup;
-            if !cl.get().is_empty() {
-                let var = self.locals[i].cap;
-                let var_ptr_ty = self.types.pointer(self.locals[i].ty)?;
-                let fname = cl.name();
-                let mut callee = cap_name(&fname);
-                let mut param_ty = var_ptr_ty;
-                if let Some(e) = self.decls.find(system, &fname)?
-                    && e.meaning == Meaning::Function
-                {
-                    self.mention(system, &fname, e.ty)?;
-                    callee = self.callee_name(system, &fname)?;
-                    let fe = self.types.get(e.ty);
-                    if fe.count > 0 {
-                        param_ty = self.types.param(e.ty, 0);
-                    }
-                }
-                self.w(system, b"\n(")?;
-                self.w(system, callee.get())?;
-                if param_ty != var_ptr_ty {
-                    self.w(system, b" (cast ")?;
-                    self.spell(system, param_ty)?;
-                    self.w(system, b" (addr-of ")?;
-                    self.w(system, var.get())?;
-                    self.w(system, b")))")?;
-                } else {
-                    self.w(system, b" (addr-of ")?;
-                    self.w(system, var.get())?;
-                    self.w(system, b"))")?;
+            self.emit_one_cleanup(system, i)?;
+        }
+        Ok(())
+    }
+
+    fn label_after_decl_walk(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        decl: u32,
+        target: &Name,
+        seen: &mut bool,
+        depth: u32,
+    ) -> Result<bool, Fault> {
+        if index == NO_NODE || depth > 128 {
+            return Ok(false);
+        }
+        if index == decl {
+            *seen = true;
+            return Ok(false);
+        }
+        let n = crate::typing::source::get(system, nodes, index)?;
+        if n.kind != cap_common::lisp::kind::Kind::List || n.first == NO_NODE {
+            return Ok(false);
+        }
+        if let Some(h) = head(system, nodes, index)?
+            && h.is(b"label")
+        {
+            let a = child(system, nodes, index, 1)?;
+            if *seen
+                && let Some(ln) = symbol(system, nodes, a)?
+                && ln == *target
+            {
+                return Ok(true);
+            }
+            let b = next(system, nodes, a)?;
+            return self.label_after_decl_walk(system, nodes, b, decl, target, seen, depth + 1);
+        }
+        let mut c = n.first;
+        while c != NO_NODE {
+            if self.label_after_decl_walk(system, nodes, c, decl, target, seen, depth + 1)? {
+                return Ok(true);
+            }
+            c = next(system, nodes, c)?;
+        }
+        Ok(false)
+    }
+
+    fn emit_goto(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        label: &Name,
+    ) -> Result<(), Fault> {
+        let resolved = self.resolve_label(label);
+        let mut to_run = [0usize; 64];
+        let mut count = 0usize;
+        let mut i = self.local_count;
+        while i > 0 {
+            i -= 1;
+            if !self.locals[i].cleanup.get().is_empty() {
+                let scope = self.locals[i].scope_node;
+                let decl = self.locals[i].decl_node;
+                let mut seen = decl == NO_NODE;
+                let inside_after = scope != NO_NODE
+                    && self
+                        .label_after_decl_walk(system, nodes, scope, decl, label, &mut seen, 0)?;
+                if !inside_after && count < to_run.len() {
+                    to_run[count] = i;
+                    count += 1;
                 }
             }
         }
-        Ok(())
+        if count == 0 {
+            self.w(system, b"(go ")?;
+            self.w(system, resolved.get())?;
+            return self.w(system, b")");
+        }
+        self.w(system, b"(begin")?;
+        let mut k = 0usize;
+        while k < count {
+            self.emit_one_cleanup(system, to_run[k])?;
+            k += 1;
+        }
+        self.w(system, b"\n(go ")?;
+        self.w(system, resolved.get())?;
+        self.w(system, b"))")
     }
 
     fn body_ends_with_jump(
@@ -862,6 +973,8 @@ impl Typing {
             h.ty = l.ty;
             h.consts = l.consts;
             h.cleanup = l.cleanup;
+            h.scope_node = l.scope_node;
+            h.decl_node = l.decl_node;
             self.bind(h)?;
             if init != NO_NODE {
                 self.w(system, b"(set! ")?;
@@ -1098,6 +1211,7 @@ impl Typing {
         nodes: &mut Nodes,
         mut c: u32,
     ) -> Result<(), Fault> {
+        let start = c;
         let saved = self.local_count;
         let saved_labels = self.local_label_count;
         let mut opened = 0;
@@ -1128,6 +1242,9 @@ impl Typing {
                 self.statement(system, nodes, item)?;
             }
             c = next(system, nodes, c)?;
+        }
+        if !self.body_ends_with_jump(system, nodes, start)? {
+            self.emit_cleanups(system, saved)?;
         }
         while opened > 0 {
             self.w(system, b"))")?;
@@ -1232,7 +1349,7 @@ impl Typing {
                 match key.get() {
                     b":static" => is_static = true,
                     b":register" | b":auto" | b":unused" | b":maybe_unused" | b":used"
-                    | b":section" | b":aligned" => {}
+                    | b":section" | b":aligned" | b":may_alias" => {}
                     b":cheri_ccallback" | b":cheriot_ccallback" => is_callback = true,
                     b":asm" => {
                         let v = next(system, nodes, k)?;
@@ -1343,7 +1460,7 @@ impl Typing {
         Ok((
             Local {
                 name,
-                cap: name,
+                cap: local_cap_name(name),
                 ty,
                 consts,
                 reg,
@@ -1353,6 +1470,8 @@ impl Typing {
                 entry_callee,
                 cleanup,
                 is_static,
+                scope_node: self.current_scope,
+                decl_node: index,
             },
             init,
             is_static,
@@ -1405,6 +1524,8 @@ impl Typing {
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: true,
+            scope_node: self.current_scope,
+            decl_node: index,
         })
     }
 
@@ -1481,6 +1602,8 @@ impl Typing {
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: true,
+            scope_node: self.current_scope,
+            decl_node: NO_NODE,
         };
         let saved_count = self.local_count;
         let saved_locals = self.locals;
@@ -1559,6 +1682,8 @@ impl Typing {
             b"begin" => {
                 let saved = self.local_count;
                 let saved_labels = self.local_label_count;
+                let saved_scope = self.current_scope;
+                self.current_scope = index;
                 self.w(system, b"(begin")?;
                 let opened = self.items(system, nodes, a)?;
                 if !self.body_ends_with_jump(system, nodes, a)? {
@@ -1567,6 +1692,7 @@ impl Typing {
                 self.closes(system, opened)?;
                 self.local_count = saved;
                 self.local_label_count = saved_labels;
+                self.current_scope = saved_scope;
                 self.w(system, b")")
             }
             b"try" if self.cpp => self.cpp_try_typed(system, nodes, a),
@@ -1626,6 +1752,8 @@ impl Typing {
                 let step = next(system, nodes, cond)?;
                 let body = next(system, nodes, step)?;
                 let saved = self.local_count;
+                let saved_scope = self.current_scope;
+                self.current_scope = index;
                 self.w(system, b"(begin")?;
                 let opened = if is_head(system, nodes, a, b"begin")? {
                     let items = child(system, nodes, a, 1)?;
@@ -1640,6 +1768,7 @@ impl Typing {
                 self.emit_cleanups(system, saved)?;
                 self.closes(system, opened)?;
                 self.local_count = saved;
+                self.current_scope = saved_scope;
                 self.w(system, b")")
             }
             b"do-while" => self.while_loop(system, nodes, b, a, NO_NODE, index),
@@ -1695,7 +1824,7 @@ impl Typing {
                 match self.constant_value(system, nodes, e)? {
                     Some(0) => Err(Fault::new(b"X006", b"static assertion failed")),
                     Some(_) => self.w(system, b"(begin)"),
-                    None if self.cpp => self.w(system, b"(begin)"),
+                    None if self.cpp || self.in_header() => self.w(system, b"(begin)"),
                     None => {
                         Err(self
                             .uncovered(&[b"a `_Static_assert` whose condition is not constant"]))
@@ -1707,10 +1836,7 @@ impl Typing {
                     Some(l) => l,
                     None => return Err(self.uncovered(&[b"computed `goto`"])),
                 };
-                let resolved = self.resolve_label(&l);
-                self.w(system, b"(go ")?;
-                self.w(system, resolved.get())?;
-                self.w(system, b")")
+                self.emit_goto(system, nodes, &l)
             }
             b"record" | b"union" | b"enum" | b"deftype" => {
                 self.deferred += 1;
@@ -2237,9 +2363,6 @@ impl Typing {
         self.w(system, b"\n(tagbody\n")?;
         let c = child(system, nodes, body, 1)?;
         self.flat_items(system, nodes, c)?;
-        if !self.body_ends_with_jump(system, nodes, c)? {
-            self.emit_cleanups(system, saved)?;
-        }
         self.w(system, b")")?;
         self.tail(system, nodes, body)?;
         if self.hoisted_count > 0 {
@@ -2287,12 +2410,12 @@ impl Typing {
             if self.hoisted_count == 512 {
                 return Err(Fault::new(b"R010", b"more than 512 locals in one function"));
             }
-            let mut cap = l.name;
+            let mut cap = l.cap;
             let mut k = 1;
             while self.taken(&cap) {
                 k += 1;
                 let mut t = Text::new();
-                t.put(l.name.get());
+                t.put(l.cap.get());
                 t.put(b".");
                 t.number(k);
                 cap = match ShortName::from(t.get()) {
@@ -2312,6 +2435,8 @@ impl Typing {
                 entry_callee: l.entry_callee,
                 cleanup: l.cleanup,
                 is_static: l.is_static,
+                scope_node: l.scope_node,
+                decl_node: l.decl_node,
             };
             self.hoisted[self.hoisted_count] = h;
             self.hoisted_attrs[self.hoisted_count] = child(system, nodes, index, 2)?;
@@ -2430,12 +2555,12 @@ impl Typing {
             b"begin" => {
                 let saved = self.local_count;
                 let saved_labels = self.local_label_count;
+                let saved_scope = self.current_scope;
+                self.current_scope = index;
                 self.flat_items(system, nodes, a)?;
-                if !self.body_ends_with_jump(system, nodes, a)? {
-                    self.emit_cleanups(system, saved)?;
-                }
                 self.local_count = saved;
                 self.local_label_count = saved_labels;
+                self.current_scope = saved_scope;
                 Ok(())
             }
             b"try" if self.cpp => self.cpp_try_typed(system, nodes, a),
@@ -2511,9 +2636,12 @@ impl Typing {
                 let step = next(system, nodes, b)?;
                 let body = next(system, nodes, step)?;
                 let saved = self.local_count;
+                let saved_scope = self.current_scope;
+                self.current_scope = index;
                 self.flat_loop(system, nodes, a, b, body, step, false)?;
                 self.emit_cleanups(system, saved)?;
                 self.local_count = saved;
+                self.current_scope = saved_scope;
                 Ok(())
             }
             b"switch" => self.flat_switch(system, nodes, a, b),
@@ -2564,10 +2692,7 @@ impl Typing {
                     Some(l) => l,
                     None => return Err(self.uncovered(&[b"computed `goto`"])),
                 };
-                let resolved = self.resolve_label(&l);
-                self.w(system, b"(go ")?;
-                self.w(system, resolved.get())?;
-                self.w(system, b")")
+                self.emit_goto(system, nodes, &l)
             }
             _ => self.statement_node(system, nodes, index),
         }

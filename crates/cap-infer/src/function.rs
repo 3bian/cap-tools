@@ -99,6 +99,7 @@ pub struct Function {
     pub name: Name,
     pub pointer_bytes: u64,
     pub address_bytes: u64,
+    pub lenient_step: bool,
     pub start: Span,
     pub vars: [Variable; VARS],
     pub var_count: usize,
@@ -157,6 +158,7 @@ impl Function {
             name: Name::new(),
             pointer_bytes,
             address_bytes: pointer_bytes,
+            lenient_step: false,
             start: Span::new(0, cap_common::lisp::position::Position::new(), 0),
             vars: [Variable::new(Name::new(), TypeInfo::other(), 0); VARS],
             var_count: 0,
@@ -1662,6 +1664,14 @@ impl Function {
         let untyped = v.element.is_empty()
             && (v.element_size == 0 || v.length.is_constant() && v.length.constant == 0);
         if v.element == ty.element || untyped {
+            if untyped
+                && v.element_size == 0
+                && v.from == NONE
+                && v.length.known
+                && !(v.length.is_constant() && v.length.constant == 0)
+            {
+                v.length = Length::unknown(Reason::MissingBound);
+            }
             v.element = ty.element;
             v.element_size = ty.element_size;
             v.element_pointer = ty.element_pointer;
