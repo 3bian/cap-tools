@@ -50,6 +50,8 @@
 (case flag "cap-compat-gcc --ignore-temporal" accept "--ignore-temporal")
 (case flag "cap-compat-gcc --ignore-spatial" accept "--ignore-spatial")
 (case flag "cap-compat-gcc --temp-dir" accept "--temp-dir" value "DIR")
+(case flag "cap-compat-gcc --facts" accept "--facts" value "FILE")
+(case flag "cap-compat-gcc --facts-dir" accept "--facts-dir" value "DIR")
 (case flag "cap-compat-gcc -nostdinc" accept "-nostdinc")
 (case flag "cap-compat-gcc -pipe" accept "-pipe")
 (case flag "cap-compat-gcc -L" accept "-L" value "DIR")

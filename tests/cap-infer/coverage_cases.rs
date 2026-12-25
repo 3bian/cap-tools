@@ -248,8 +248,9 @@ fn every_reason_under_every_flag() {
                 r.output
             );
             assert!(
-                r.report.ends_with("})\n")
-                    && r.report.lines().last().unwrap().starts_with("(summary ")
+                !r.report.contains("(summary "),
+                "{reason} {label}: {}",
+                r.report
             );
         }
     }

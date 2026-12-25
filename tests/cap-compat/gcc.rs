@@ -273,7 +273,7 @@ fn findings_and_summary_are_those_of_the_cap_pipeline() {
         &["import", "--temp-dir", ".", "-o", "direct.lisp", "f.c"],
     );
     let through = compat(&dir, "gcc", &["-c", "f.c", "-o", "f.o"]);
-    assert!(direct.stderr.contains("(summary "), "{}", direct.stderr);
+    assert!(!direct.stderr.contains("(summary "), "{}", direct.stderr);
     assert_eq!(through.stderr, direct.stderr);
     assert_eq!(through.status != 0, direct.status != 0);
     let direct = cap(
@@ -303,6 +303,53 @@ fn findings_and_summary_are_those_of_the_cap_pipeline() {
         ],
     );
     assert_eq!(through.stderr, direct.stderr);
+
+    // Clean compile emits no stderr at all
+    std::fs::write(dir.join("clean.c"), "int ok(int a) { return a + 1; }\n").unwrap();
+    let clean = compat(
+        &dir,
+        "gcc",
+        &["--facts", "clean.facts", "-c", "clean.c", "-o", "clean.o"],
+    );
+    assert_eq!(clean.status, 0, "{}", clean.stderr);
+    assert!(
+        clean.stderr.is_empty(),
+        "expected clean stderr, got: {}",
+        clean.stderr
+    );
+    let facts = std::fs::read_to_string(dir.join("clean.facts")).unwrap();
+    assert!(facts.contains("(facts file "), "{facts}");
+    assert!(facts.contains("\"ok\" spatial proven none])"), "{facts}");
+    assert!(facts.contains("(facts compilation ["), "{facts}");
+    assert!(!facts.contains("(facts verdict [0 "), "{facts}");
+
+    // --facts-dir writes one .facts file per compilation unit with unique unit IDs
+    let dir_out = compat(
+        &dir,
+        "gcc",
+        &[
+            "--facts-dir",
+            "facts_out",
+            "--ignore-temporal",
+            "--ignore-spatial",
+            "-c",
+            "f.c",
+            "-o",
+            "f.o",
+        ],
+    );
+    assert_eq!(dir_out.status, 0, "{}", dir_out.stderr);
+    let unit_facts = std::fs::read_to_string(dir.join("facts_out/f.o.facts")).unwrap();
+    assert!(
+        unit_facts.contains("\"third\" spatial unproven "),
+        "{unit_facts}"
+    );
+    assert!(
+        unit_facts.contains("\"ok\" spatial proven none])"),
+        "{unit_facts}"
+    );
+    assert!(unit_facts.contains("(facts compilation ["), "{unit_facts}");
+    assert!(!unit_facts.contains("(facts verdict [0 "), "{unit_facts}");
 }
 
 #[test]

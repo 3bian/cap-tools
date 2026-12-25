@@ -30,10 +30,6 @@ fn import(args: &[&str], source: &str) -> Run {
     cc(&all, source)
 }
 
-fn summary(r: &Run) -> String {
-    r.stderr.lines().last().unwrap_or("").to_string()
-}
-
 const ALLOC: &str = "typedef unsigned long size_t;\n\
                      void *malloc(size_t n);\n\
                      void free(void *p);\n\
@@ -257,7 +253,7 @@ fn memcpy_bounds_are_checked_against_n_for_both_pointers() {
     let ok = format!("{ALLOC}void f(void) {{ char a[4] = \"abc\"; char b[4]; memcpy(b, a, 4); }}");
     let r = import(&[], &ok);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert!(summary(&r).contains(":proven 1"), "{}", r.stderr);
+    assert!(r.stderr.is_empty(), "{}", r.stderr);
     let r = import(
         &[],
         &format!("{ALLOC}void f(void) {{ char a[8] = \"abc\"; char b[4]; memcpy(b, a, 8); }}"),
@@ -287,10 +283,9 @@ fn malloc_index_free_is_proven() {
     );
     let r = import(&[], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert_eq!(
-        summary(&r),
-        "(summary {:functions 1, :proven 0, :temporal-unproven 0, :spatial-unproven 0, :raii-unproven 1, :violations 0})"
-    );
+    assert!(!r.stderr.contains("W035"), "{}", r.stderr);
+    assert!(!r.stderr.contains("W036"), "{}", r.stderr);
+    assert!(!r.stderr.contains("(summary "), "{}", r.stderr);
     assert!(
         r.stdout
             .contains("(cast (ptr i32) (c/malloc (mul.wrap (cast usize n) (sizeof i32))))"),
@@ -459,7 +454,7 @@ fn flat_functions_are_still_proven() {
     );
     assert!(r.stdout.contains("(while (lt i n)"), "{}", r.stdout);
     assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    assert!(summary(&r).contains(":proven 1"), "{}", r.stderr);
+    assert!(r.stderr.is_empty(), "{}", r.stderr);
 }
 
 #[test]
@@ -562,7 +557,7 @@ fn zero_terminated_contracts_are_unproven_without_a_size() {
     assert!(r.stderr.contains("warning[W036]"), "{}", r.stderr);
     assert!(r.stderr.contains("`c/strlen` reads"), "{}", r.stderr);
     assert!(r.stderr.contains("<stdin>:9:3"), "{}", r.stderr);
-    assert!(summary(&r).contains(":proven 1"), "{}", r.stderr);
+    assert!(!r.stderr.contains("<stdin>:5:"), "{}", r.stderr);
     let r = import(&[], &source.replace("strnlen(b, 4)", "strnlen(b, 5)"));
     assert!(r.codes().contains(&"X002".to_string()), "{}", r.stderr);
 }

@@ -50,6 +50,8 @@
 (flag "--ignore-temporal" nothing "compile regions not proven temporally safe")
 (flag "--ignore-spatial" nothing "compile regions not proven spatially safe")
 (flag "--temp-dir" value "DIR" "where intermediate files go")
+(flag "--facts" value "FILE" "write relational compilation and inference facts to FILE")
+(flag "--facts-dir" value "DIR" "write one .facts file per compilation unit into DIR")
 (flag "-nostdinc" nothing "accepted; Cap has no system include path")
 (flag "-pipe" nothing "accepted; Cap pipes anyway")
 (flag "-L" value "DIR" "a library folder, for the link")

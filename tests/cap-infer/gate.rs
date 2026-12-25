@@ -338,13 +338,7 @@ fn summary_agrees_with_the_findings() {
         forms.push_str(&s);
     }
     let r = infer("g-summary", &module(&forms), &["--strict-safety"]);
-    let last = r.report.lines().last().unwrap();
-    assert_eq!(
-        last,
-        "(summary {:functions 10, :proven 3, :temporal-unproven 3, :spatial-unproven 3, :raii-unproven 1, :violations 2})",
-        "{}",
-        r.report
-    );
+    assert!(!r.report.contains("(summary "), "{}", r.report);
     let verdicts: Vec<&str> = r
         .facts
         .lines()
@@ -368,12 +362,12 @@ fn summary_agrees_with_the_findings() {
 }
 
 #[test]
-fn summary_is_written_when_nothing_is_found() {
+fn nothing_is_written_when_nothing_is_found() {
     let r = infer("g-empty", &module(""), &[]);
-    assert_eq!(
-        r.report,
-        "(summary {:functions 0, :proven 0, :temporal-unproven 0, :spatial-unproven 0, :violations 0})\n"
-    );
+    assert_eq!(r.report, "");
+    assert_eq!(r.functions, 0);
+    assert_eq!(r.proven, 0);
+    assert_eq!(r.violations, 0);
     assert_eq!(r.status, 0);
 }
 

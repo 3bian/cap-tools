@@ -299,7 +299,6 @@ fn deep_nesting_fails_closed() {
     let deep = infer("t-deep", &nested(400), &[]);
     assert!(deep.report.contains(":code R010,"), "{}", deep.report);
     assert_eq!(deep.status, 1);
-    assert!(deep.report.lines().last().unwrap().starts_with("(summary "));
 }
 
 #[test]
