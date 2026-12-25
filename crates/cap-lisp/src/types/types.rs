@@ -312,6 +312,54 @@ impl Types {
         Ok(name.index())
     }
 
+    pub fn fn_type_from_decl(
+        &mut self,
+        system: &mut System,
+        params: u32,
+        first: u64,
+        result: Ty,
+        variadic: bool,
+    ) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        if variadic {
+            key.put(b"(fn {:variadic true} [");
+        } else {
+            key.put(b"(fn [");
+        }
+        let mut collected = [Field::new(NO_WORD, UNKNOWN); 64];
+        let mut count = 0usize;
+        let mut i = 0u32;
+        while i < params {
+            let p = self.field(system, first + i as u64)?.ty;
+            if i > 0 {
+                key.put(b" ");
+            }
+            let mut tt = [0u8; 512];
+            let tn = self.text(system, p, &mut tt)?;
+            key.put(&tt[..tn]);
+            if count < 64 {
+                collected[count] = Field::new(NO_WORD, p);
+                count += 1;
+            }
+            i += 1;
+        }
+        key.put(b"]");
+        self.put_type(system, &mut key, result)?;
+        key.put(b")");
+        let first_field = self.parts.length();
+        let mut ci = 0usize;
+        while ci < count {
+            self.add_part(system, &collected[ci])?;
+            ci += 1;
+        }
+        let mut f = self.pointer(Shape::Fn, false);
+        f.element = result;
+        f.first = first_field;
+        f.fields = count as u32;
+        f.variadic = variadic;
+        self.intern(system, key.get(), &f)
+    }
+
     pub fn info(&mut self, system: &mut System, ty: Ty) -> Result<Info, Error> {
         let mut b = [0u8; INFO];
         self.info.get(system, ty as u64, &mut b).map_err(window)?;

@@ -21,6 +21,69 @@ use crate::types::key::Key;
 use crate::types::types::{BOOL, NEVER, UNIT, text};
 
 impl Lower {
+    fn resolve_fn_expr(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u32,
+    ) -> Result<Option<Ty>, Error> {
+        if index == NO_NODE || depth > 16 {
+            return Ok(None);
+        }
+        let n = nodes.get(system, index)?;
+        if n.kind == Kind::Symbol {
+            let mut w = [0u8; NAME_BYTES];
+            let l = text(system, nodes, &n, &mut w)?;
+            let word = &w[..l];
+            if let Ok(Some(v)) = self.check.declarations.value(system, word)
+                && v.function
+            {
+                let ft = self
+                    .check
+                    .types
+                    .fn_type_from_decl(system, v.params, v.first, v.ty, v.variadic)?;
+                return Ok(Some(ft));
+            }
+            return Ok(None);
+        }
+        if n.kind != Kind::List || n.first == NO_NODE {
+            return Ok(None);
+        }
+        let head = nodes.get(system, n.first)?;
+        if head.kind != Kind::Symbol {
+            return Ok(None);
+        }
+        let mut hb = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &head, &mut hb)?;
+        let h = &hb[..hl];
+        if h == b"if" {
+            let cond = head.next;
+            if cond == NO_NODE {
+                return Ok(None);
+            }
+            let then = nodes.get(system, cond)?.next;
+            if let Some(ft) = self.resolve_fn_expr(system, nodes, then, depth + 1)? {
+                return Ok(Some(ft));
+            }
+            if then != NO_NODE {
+                let other = nodes.get(system, then)?.next;
+                return self.resolve_fn_expr(system, nodes, other, depth + 1);
+            }
+            return Ok(None);
+        }
+        if h == b"begin" || h == b"unsafe" || h == b"meta" {
+            let mut last = NO_NODE;
+            let mut c = head.next;
+            while c != NO_NODE {
+                last = c;
+                c = nodes.get(system, c)?.next;
+            }
+            return self.resolve_fn_expr(system, nodes, last, depth + 1);
+        }
+        Ok(None)
+    }
+
     fn const_bool_declare(&mut self, name: &[u8], val: i8) {
         if name.is_empty() || name.len() > 32 {
             return;
@@ -436,7 +499,7 @@ impl Lower {
                 }
                 Ok(None)
             }
-            b"ne" | b"eq" => {
+            b"ne" | b"eq" | b"gt" | b"lt" | b"ge" | b"le" => {
                 let lhs = head.next;
                 let rhs = if lhs != NO_NODE {
                     nodes.get(system, lhs)?.next
@@ -460,7 +523,14 @@ impl Lower {
                     use_locals,
                     depth + 1,
                 )? {
-                    let res = if h == b"ne" { lv != rv } else { lv == rv };
+                    let res = match h {
+                        b"ne" => lv != rv,
+                        b"eq" => lv == rv,
+                        b"gt" => lv > rv,
+                        b"lt" => lv < rv,
+                        b"ge" => lv >= rv,
+                        _ => lv <= rv,
+                    };
                     return Ok(Some(if res { 1 } else { 0 }));
                 }
                 Ok(None)
@@ -514,7 +584,23 @@ impl Lower {
                 }
                 Ok(None)
             }
-            _ => Ok(None),
+            _ => {
+                if self.check.leases.lookup_const_fn(h) == 1 {
+                    let mut pure_args = true;
+                    let mut a = head.next;
+                    while a != NO_NODE {
+                        if !self.is_side_effect_free(system, nodes, a, 0)? {
+                            pure_args = false;
+                            break;
+                        }
+                        a = nodes.get(system, a)?.next;
+                    }
+                    if pure_args {
+                        return Ok(Some(0));
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -889,6 +975,8 @@ impl Lower {
             let t = self.type_of(system, nodes, node.first, UNKNOWN, report)?;
             if t != UNKNOWN && self.info(system, t)?.shape == Shape::Fn {
                 fn_value = Some(t);
+            } else if let Some(ft) = self.resolve_fn_expr(system, nodes, node.first, 0)? {
+                fn_value = Some(ft);
             }
         }
         let mut cold_cond_guard = false;

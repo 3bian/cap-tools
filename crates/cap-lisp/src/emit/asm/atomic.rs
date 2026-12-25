@@ -12,7 +12,7 @@ use crate::emit::asm::register::Register;
 use crate::report::Report;
 use crate::types::key::Key;
 
-pub(crate) const TEXT: usize = 4096;
+pub(crate) const TEXT: usize = 12288;
 pub(crate) const ESCAPED: usize = 5 * TEXT + 2;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

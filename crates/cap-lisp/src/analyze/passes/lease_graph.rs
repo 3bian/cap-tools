@@ -102,7 +102,15 @@ impl Check {
             at = crate::shape::shape::next_field(system, nodes, at)?;
         }
         let result_node = nodes.get(system, params)?.next;
-        let mut body = nodes.get(system, result_node)?.next;
+        let first_body = nodes.get(system, result_node)?.next;
+        let ret_kind = self.body_const_return_kind(system, nodes, first_body)?;
+        if ret_kind != 0 {
+            let mut fn_buf = [0u8; NAME_BYTES];
+            let fl = self.leases.function_length;
+            fn_buf[..fl].copy_from_slice(&self.leases.function[..fl]);
+            self.leases.note_const_fn(&fn_buf[..fl], ret_kind);
+        }
+        let mut body = first_body;
         let mut last = NONE;
         let mut last_node = form;
         while body != NO_NODE {
@@ -620,7 +628,7 @@ impl Check {
             b"field" | b"index" | b"deref" | b"addr-of" => {
                 let target = if h == b"addr-of" { head.next } else { index };
                 let (place, ty) = self.flow_place(system, nodes, target)?;
-                if h == b"addr-of" && (place.root as usize) < 64 {
+                if h == b"addr-of" && (place.root as usize) < 512 {
                     self.leases.const_int[place.root as usize] = 0;
                 }
                 let pid = self.leases.add_place(system, &place)?;
@@ -1211,7 +1219,8 @@ impl Check {
             if cn.kind == Kind::List && cn.children == 3 {
                 let ch = nodes.get(system, cn.first)?;
                 let is_ne = nodes.is(system, &ch, b"ne")?;
-                let is_eq = !is_ne && nodes.is(system, &ch, b"eq?")?;
+                let is_eq =
+                    !is_ne && (nodes.is(system, &ch, b"eq")? || nodes.is(system, &ch, b"eq?")?);
                 if is_ne || is_eq {
                     let lhs = ch.next;
                     let rhs = cn.last;
@@ -1230,7 +1239,7 @@ impl Check {
                             let mut w = [0u8; NAME_BYTES];
                             let n = text(system, nodes, &sn, &mut w)?;
                             let lid = self.root(system, &w[..n])?;
-                            if lid != NONE && (lid as usize) < 64 {
+                            if lid != NONE && (lid as usize) < 512 {
                                 let k = self.leases.const_int[lid as usize];
                                 if k == 2 {
                                     const_branch = if is_ne { 1 } else { 2 };
@@ -1252,7 +1261,8 @@ impl Check {
             if cn.kind == Kind::List && cn.children == 3 {
                 let ch = nodes.get(system, cn.first)?;
                 let is_ne = nodes.is(system, &ch, b"ne")?;
-                let is_eq = !is_ne && nodes.is(system, &ch, b"eq?")?;
+                let is_eq =
+                    !is_ne && (nodes.is(system, &ch, b"eq")? || nodes.is(system, &ch, b"eq?")?);
                 if is_ne || is_eq {
                     let lhs = ch.next;
                     let rhs = cn.last;
@@ -1330,7 +1340,7 @@ impl Check {
             self.leases.emit(system, SUBSET, he, result, index)?;
         }
         let mut end_else = self.leases.current;
-        self.leases.const_int = [0; 64];
+        self.leases.const_int = [0; 512];
         if result != NONE {
             if ht == NONE && end_then != NONE {
                 self.leases.current = end_then;
@@ -1378,7 +1388,7 @@ impl Check {
     ) -> Result<u32, Error> {
         let node = nodes.get(system, index)?;
         let head = nodes.get(system, node.first)?;
-        self.leases.const_int = [0; 64];
+        self.leases.const_int = [0; 512];
         let filled = if test {
             self.counted_fill(system, nodes, index)?
         } else {
@@ -1518,7 +1528,7 @@ impl Check {
     ) -> Result<u32, Error> {
         let node = nodes.get(system, index)?;
         let head = nodes.get(system, node.first)?;
-        self.leases.const_int = [0; 64];
+        self.leases.const_int = [0; 512];
         let mark = self.leases.tag_count;
         let mut at = head.next;
         while at != NO_NODE {
@@ -1599,7 +1609,7 @@ impl Check {
                     }
                 }
             }
-            if (l as usize) < 64 {
+            if (l as usize) < 512 {
                 self.leases.const_int[l as usize] = self.const_int_kind(system, nodes, value)?;
             }
             let pid = self.leases.add_place(system, &Place::new(l))?;
@@ -1968,6 +1978,45 @@ impl Check {
         Ok(index)
     }
 
+    fn body_const_return_kind(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut at: u32,
+    ) -> Result<u8, Error> {
+        let mut expr = NO_NODE;
+        while at != NO_NODE {
+            let n = nodes.get(system, at)?;
+            let is_loc = if n.kind == Kind::List && n.first != NO_NODE {
+                let h = nodes.get(system, n.first)?;
+                nodes.is(system, &h, b"loc")?
+            } else {
+                false
+            };
+            if !is_loc {
+                if expr != NO_NODE {
+                    return Ok(0);
+                }
+                expr = at;
+            }
+            at = n.next;
+        }
+        if expr == NO_NODE {
+            return Ok(0);
+        }
+        let en = nodes.get(system, expr)?;
+        if en.kind == Kind::List && en.first != NO_NODE {
+            let eh = nodes.get(system, en.first)?;
+            if en.children == 2 && nodes.is(system, &eh, b"return")? {
+                return self.const_int_kind(system, nodes, en.last);
+            }
+            if nodes.is(system, &eh, b"begin")? {
+                return self.body_const_return_kind(system, nodes, eh.next);
+            }
+        }
+        self.const_int_kind(system, nodes, expr)
+    }
+
     fn const_int_kind(
         &mut self,
         system: &mut System,
@@ -1975,17 +2024,30 @@ impl Check {
         mut index: u32,
     ) -> Result<u8, Error> {
         let mut depth = 0;
-        while index != NO_NODE && depth < 4 {
+        while index != NO_NODE && depth < 8 {
             let n = nodes.get(system, index)?;
             if n.kind == Kind::Integer {
                 return Ok(if n.value == 0 { 1 } else { 2 });
             }
-            if n.kind == Kind::List && n.children == 3 && n.first != NO_NODE {
+            if n.kind == Kind::Boolean {
+                return Ok(if n.value == 0 { 1 } else { 2 });
+            }
+            if n.kind == Kind::List && n.first != NO_NODE {
                 let h = nodes.get(system, n.first)?;
-                if nodes.is(system, &h, b"the")? {
+                if (n.children == 3 && nodes.is(system, &h, b"the")?)
+                    || nodes.is(system, &h, b"unsafe")?
+                {
                     index = n.last;
                     depth += 1;
                     continue;
+                }
+                if h.kind == Kind::Symbol {
+                    let mut w = [0u8; NAME_BYTES];
+                    let l = text(system, nodes, &h, &mut w)?;
+                    let k = self.leases.lookup_const_fn(&w[..l]);
+                    if k != 0 {
+                        return Ok(k);
+                    }
                 }
             }
             break;
@@ -2510,7 +2572,7 @@ impl Check {
             {
                 let l = self.contract_fill(system, nodes, cv.first, count, index)?;
                 if l != NONE {
-                    if (l as usize) < 64 {
+                    if (l as usize) < 512 {
                         self.leases.const_int[l as usize] = 0;
                     }
                     let pid = self.leases.add_place(system, &Place::new(l))?;

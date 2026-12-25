@@ -449,7 +449,9 @@ pub struct Leases {
     guarded_by: [(u32, u32); 16],
     guarded_count: usize,
     last_init_local: u32,
-    const_int: [u8; 64],
+    const_int: [u8; 512],
+    const_fns: [([u8; 48], usize, u8); 1024],
+    const_fn_count: usize,
 }
 
 impl Leases {
@@ -516,8 +518,45 @@ impl Leases {
             guarded_by: [(NONE, NONE); 16],
             guarded_count: 0,
             last_init_local: NONE,
-            const_int: [0; 64],
+            const_int: [0; 512],
+            const_fns: [([0; 48], 0, 0); 1024],
+            const_fn_count: 0,
         })
+    }
+
+    pub fn note_const_fn(&mut self, name: &[u8], kind: u8) {
+        if name.is_empty() || name.len() > 48 || kind == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.const_fn_count {
+            if self.const_fns[i].1 == name.len() && &self.const_fns[i].0[..name.len()] == name {
+                self.const_fns[i].2 = kind;
+                return;
+            }
+            i += 1;
+        }
+        if self.const_fn_count < self.const_fns.len() {
+            let idx = self.const_fn_count;
+            self.const_fns[idx].0[..name.len()].copy_from_slice(name);
+            self.const_fns[idx].1 = name.len();
+            self.const_fns[idx].2 = kind;
+            self.const_fn_count += 1;
+        }
+    }
+
+    pub fn lookup_const_fn(&self, name: &[u8]) -> u8 {
+        if name.is_empty() || name.len() > 48 {
+            return 0;
+        }
+        let mut i = 0;
+        while i < self.const_fn_count {
+            if self.const_fns[i].1 == name.len() && &self.const_fns[i].0[..name.len()] == name {
+                return self.const_fns[i].2;
+            }
+            i += 1;
+        }
+        0
     }
 
     pub fn finish(&mut self, system: &mut System) {
@@ -590,7 +629,7 @@ impl Leases {
         self.nil_init = [false; 64];
         self.guarded_count = 0;
         self.last_init_local = NONE;
-        self.const_int = [0; 64];
+        self.const_int = [0; 512];
     }
 
     fn noted(&mut self, code: &'static [u8], loan: u32, point: u32) {

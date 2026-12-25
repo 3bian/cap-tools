@@ -28,7 +28,7 @@ const CONDITIONS: usize = 64;
 const NUMERIC: usize = 256;
 const QUEUE: usize = 6;
 const ITEMS: usize = 64;
-const TEXT: usize = 4096;
+const TEXT: usize = 12288;
 const NAME: usize = 256;
 const DEPTH: usize = 64;
 const SEARCH: usize = 2304;
@@ -2624,6 +2624,11 @@ impl Gnu {
                     _ => b"csrci",
                 };
                 self.emit_instruction(row, &[o[0], o[1]])?;
+                Ok(true)
+            }
+            b"fscsr" | b"fsrm" | b"fsflags" | b"fsrmi" | b"fsflagsi" if count == 1 => {
+                let zero = self.reg(asm, b"zero")?;
+                self.emit_instruction(name, &[zero, o[0]])?;
                 Ok(true)
             }
             b"zext.h" if count == 2 && !asm.target.isa.extensions.has(b"zbb") => {

@@ -246,7 +246,25 @@ impl Emitting {
                     self.emit.loc_line(system, out, &self.line)?;
                 }
             }
-            b"declare" | b"extern" => e.note_declaration(system, nodes, report)?,
+            b"declare" | b"extern" => {
+                e.note_declaration(system, nodes, report)?;
+                let name_at = nodes.get(system, root.first)?.next;
+                if name_at != NO_NODE {
+                    let nn = nodes.get(system, name_at)?;
+                    let next_at = nn.next;
+                    if next_at != NO_NODE
+                        && crate::shape::shape::is_map(&nodes.get(system, next_at)?)
+                    {
+                        let linkage = Linkage::read(system, nodes, next_at)?;
+                        if linkage.weak {
+                            let mut a = [0u8; NAME_BYTES];
+                            let al = nodes.text(system, &nn, &mut a)?.min(NAME_BYTES);
+                            let sym = crate::emit::emit::linker(&a[..al]);
+                            e.instruction(system, out, &[b".weak", sym])?;
+                        }
+                    }
+                }
+            }
             b"import" | b"mmio-import" | b"declare-record" => {}
             b"defalias" => {
                 let h_at = nodes.get(system, root.first)?.next;
