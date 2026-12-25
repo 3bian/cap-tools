@@ -1,5 +1,5 @@
 ============================================================
-  CAP-Linux (RISC-V RV64GC) + BusyBox 1.36.1 + musl 1.2.5
+  CAP-Linux (RISC-V RV64GC) + BusyBox 1.37.0 + musl 1.2.6
   Built 100% with cap-tools (cap-compat-gcc / cap-compat-ld)
 ============================================================
 Sample filesystem: /etc, /root/README.txt, /bin/busybox
