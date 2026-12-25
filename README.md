@@ -106,7 +106,7 @@ git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
 
 ### 5. CheriBSD Demo
 
-Builds a standalone RV64Y purecap CheriBSD CheriABI userspace binary (`project.lisp`) and a bootable CheriBSD RV64Y S-mode kernel ELF (`kernel/project.lisp`) linked against upstream `CTSRD-CHERI/cheribsd` (`sbi.c`, `libfdt`, `libkern`) wholesale with `cap-make` (no `awk`, no GNU linker script), then boots it in `cap-riscv --sbi`.
+Builds a standalone RV64Y purecap CheriBSD CheriABI userspace binary (`project.lisp`) and a bootable CheriBSD RV64Y S-mode kernel ELF (`kernel/project.lisp`) linked against upstream `CTSRD-CHERI/cheribsd` (`sbi.c`, `libfdt`, `libkern`) wholesale with `cap-make` (no `awk`, no GNU linker script), then boots it in `cap-riscv --sbi` with a sample CPIO rootfs, optional BusyBox ELF verification, and VirtIO-net networking (`examples/cap-riscv/net-bridge.py`).
 
 ```sh
 git clone --depth 1 --branch cheri-rv64y-0910 \
@@ -117,19 +117,37 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
 ~/cap-tools/cap make run --sdk ~/git/cheribsd --jobs 2 \
   examples/cheribsd/kernel/project.lisp
 
-# Or build and boot with the sample CPIO rootfs and VirtIO-net networking (net-bridge.py):
-examples/cheribsd/run-cheribsd.sh --tools ~/cap-tools
+# Boot with the sample CPIO rootfs and VirtIO-net networking (net-bridge.py):
+examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools
+
+# Or include the cap-tools-built BusyBox binary from Demo 6 below:
+examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools \
+  --busybox /tmp/cap-os-build/cheri-linux/busybox
 ```
 
-### 6. Linux 7.1 Demo
+### 6. Linux 7.1 + BusyBox Demo
 
-Builds the Linux 7.1 kernel (`CHERI-Alliance/linux`) with CAP tools and boots directly in `cap-riscv --sbi` (no external OpenSBI blob required), with serial console (`ttyS0`), `devtmpfs`, BusyBox sample rootfs, and VirtIO-net networking.
+Builds the Linux 7.1 kernel (`CHERI-Alliance/linux`), `musl 1.2.5`, and a static RV64GC `BusyBox 1.36.1` binary 100% with CAP tools, packs the sample initramfs, and boots directly in `cap-riscv --sbi` (no external OpenSBI blob required) with serial console (`ttyS0`), `devtmpfs`, BusyBox `ash`, and VirtIO-net networking.
+
+**Host prerequisites:** Linux Kbuild, BusyBox `kconfig`, and initramfs packing require standard host build utilities alongside `cap-tools` (for host-side scripts/parsers and archive extraction): `make`, host `gcc`, `bc`, `bison`, `flex`, `cpio`, `python3`, `tar`, `bzip2`, and `curl` (or `wget`). On Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential bc bison flex cpio python3 bzip2 curl git
+```
+
+All target RISC-V compilation, assembly, archiving, and linking for Linux, `musl`, and `BusyBox` is performed solely by `cap-tools`.
 
 ```sh
 git clone --depth 1 --branch codasip-cheri-riscv-7.1 \
   https://github.com/CHERI-Alliance/linux.git ~/git/linux
 
-# Configure and build Linux 7.1 out-of-tree using CAP tools only
+# 1. Build musl 1.2.5 + static RV64GC BusyBox 1.36.1 with CAP tools and pack initramfs.cpio
+examples/cheri-linux/build-busybox.sh --linux ~/git/linux --tools ~/cap-tools --jobs 2 \
+  /tmp/cap-os-build/cheri-linux/busybox
+examples/cheri-linux/make-rootfs.sh /tmp/cap-os-build/cheri-linux/busybox \
+  /tmp/cap-os-build/cheri-linux/initramfs.cpio
+
+# 2. Configure and build Linux 7.1 out-of-tree using CAP tools only
 mkdir -p /tmp/cap-os-build/cheri-linux/build
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
@@ -157,12 +175,8 @@ make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   Image
 
-# Pack the sample rootfs (pass a cap-tools-built static RV64GC busybox binary)
-examples/cheri-linux/make-rootfs.sh /path/to/busybox \
-  /tmp/cap-os-build/cheri-linux/initramfs.cpio
-
-# Boot in cap-riscv with built-in SBI v2.0, FDT v17, and VirtIO-net networking
-# (pass --selftest to run automated rootfs + DHCP + ping checks and poweroff cleanly)
+# 3. Boot in cap-riscv with built-in SBI v2.0, FDT v17, and VirtIO-net networking
+# (omit --selftest for an interactive BusyBox ash shell; --selftest verifies rootfs + DHCP + ping and powers off)
 examples/cheri-linux/run-linux.sh \
   /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image \
   /tmp/cap-os-build/cheri-linux/initramfs.cpio \
