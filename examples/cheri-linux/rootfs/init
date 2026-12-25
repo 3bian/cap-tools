@@ -1,0 +1,51 @@
+#!/bin/sh
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export HOME=/root
+export TERM=vt100
+
+/bin/mount -t proc proc /proc 2>/dev/null || true
+/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/mkdir -p /dev/pts /tmp /var/run
+/bin/mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+/bin/hostname -F /etc/hostname 2>/dev/null || true
+
+# Redirect stdio to /dev/console if available
+if [ -c /dev/console ]; then
+    exec </dev/console >/dev/console 2>&1
+fi
+
+/bin/cat /etc/motd
+
+# Bring up loopback and VirtIO-net (eth0) via DHCP
+/sbin/ifconfig lo 127.0.0.1 up 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+    echo "[net] Bringing up eth0 via DHCP..."
+    /sbin/ifconfig eth0 up 2>/dev/null || true
+    /sbin/udhcpc -i eth0 -n -q -t 3 -T 2 -s /usr/share/udhcpc/default.script || true
+    /sbin/ifconfig eth0
+    /sbin/route -n
+else
+    echo "[net] No eth0 VirtIO-net device attached."
+fi
+
+CMDLINE=$(/bin/cat /proc/cmdline 2>/dev/null || true)
+case "$CMDLINE" in
+    *cap.selftest=1*)
+        echo "=== CAP-Linux + BusyBox Automated Verification ==="
+        echo "[fs] /root/README.txt:"
+        /bin/head -n 3 /root/README.txt
+        echo "[sys] uname: $(/bin/uname -a)"
+        echo "[sys] busybox applets: $(/bin/busybox --list | /usr/bin/wc -l)"
+        if [ -d /sys/class/net/eth0 ]; then
+            echo "[net] Pinging gateway 10.0.2.2..."
+            /bin/ping -c 2 -W 2 10.0.2.2 || true
+        fi
+        echo "=== CAP-Linux Verification Complete; powering off ==="
+        /bin/sync
+        /sbin/poweroff -f
+        ;;
+esac
+
+echo "Starting interactive BusyBox ash shell..."
+exec /bin/sh -i
