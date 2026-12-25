@@ -119,10 +119,6 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
 
 # Boot with the sample CPIO rootfs and VirtIO-net networking (net-bridge.py):
 examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools
-
-# Or include the cap-tools-built BusyBox binary from Demo 6 below:
-examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools \
-  --busybox /tmp/cap-os-build/cheri-linux/busybox
 ```
 
 ### 6. Linux 7.1 + BusyBox Demo
