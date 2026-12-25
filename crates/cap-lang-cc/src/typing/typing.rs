@@ -81,6 +81,8 @@ pub struct Local {
     pub entry_callee: u16,
     pub cleanup: ShortName,
     pub is_static: bool,
+    pub scope_node: u32,
+    pub decl_node: u32,
 }
 
 impl Local {
@@ -97,6 +99,8 @@ impl Local {
             entry_callee: u16::MAX,
             cleanup: ShortName::new(),
             is_static: false,
+            scope_node: NO_NODE,
+            decl_node: NO_NODE,
         }
     }
 }
@@ -232,6 +236,7 @@ pub struct Typing {
     pub function: Name,
     pub result: u32,
     pub body: u32,
+    pub current_scope: u32,
     pub counter: u32,
     pub strings: u32,
     pub flat: bool,
@@ -274,6 +279,7 @@ pub struct Typing {
     pub const_fns: [(u64, i64); 4096],
     pub const_fn_count: usize,
     pub for_step_ne: (ShortName, ShortName, i128),
+    pub strict_ice: bool,
 }
 
 pub const CONST_SLOTS: usize = 9;
@@ -411,6 +417,7 @@ impl Typing {
             function: Name::new(),
             result: VOID,
             body: NO_NODE,
+            current_scope: NO_NODE,
             counter: 0,
             strings: 0,
             flat: false,
@@ -453,6 +460,7 @@ impl Typing {
             const_fns: [(0, 0); 4096],
             const_fn_count: 0,
             for_step_ne: (ShortName::new(), ShortName::new(), 0),
+            strict_ice: false,
         }
     }
 
@@ -3586,6 +3594,39 @@ impl Typing {
         if prev_weak && !is_weak_now {
             attrs.put(b", :weak true");
         }
+        if let Some(target) = self.alias(&attrs) {
+            let cap = cap_name(&name);
+            let t = cap_name(&target);
+            if !self.quiet {
+                self.w(system, b"(asm-global ")?;
+                if is_weak_now {
+                    self.w(system, b"(.weak ")?;
+                } else {
+                    self.w(system, b"(.globl ")?;
+                }
+                self.w(system, cap.get())?;
+                self.w(system, b") (.set ")?;
+                self.w(system, cap.get())?;
+                self.w(system, b" ")?;
+                self.w(system, t.get())?;
+                self.w(system, b"))\n")?;
+                let mut fmeta = Text::new();
+                if is_weak_now {
+                    fmeta.put(b", :weak true");
+                }
+                self.foreign_def(system, cap, &fmeta, ty)?;
+            }
+            return self.decls.add(
+                system,
+                &Entry {
+                    name,
+                    cap,
+                    meaning: Meaning::Global,
+                    ty,
+                    value: 1 | levels | weak_bit,
+                },
+            );
+        }
         if external && init == NO_NODE {
             let mut cap = Text::new();
             cap.put(b"c/");
@@ -3970,6 +4011,16 @@ impl Typing {
             self.wide_string_len(system, nodes, s)? + 1
         } else if is_vector(system, nodes, init)? {
             let mut c = first(system, nodes, init)?;
+            if c != NO_NODE && next(system, nodes, c)? == NO_NODE {
+                let cn = get(system, nodes, c)?;
+                let e = self.types.get(t.inner);
+                if (cn.kind == Atom::Text || cn.kind == Atom::Bytes)
+                    && e.kind == Kind::Int
+                    && e.size == 1
+                {
+                    return self.types.array(t.inner, cn.text_length + 1);
+                }
+            }
             let mut at: u64 = 0;
             let mut high: u64 = 0;
             while c != NO_NODE {
@@ -4189,6 +4240,8 @@ impl Typing {
                 || rest.starts_with(b"interrupts ")
                 || rest.starts_with(b"min-stack ")
                 || rest.starts_with(b"section ")
+                || rest.starts_with(b"weak ")
+                || rest.starts_with(b"noreturn ")
                 || rest.starts_with(b"cpp/mangled ")
             {
                 if n + piece.len() > CALLEE_ATTRS {
@@ -5094,7 +5147,7 @@ impl Typing {
                 return Ok(Some(1));
             }
         }
-        if h.is(b"and") || h.is(b"mul") {
+        if !self.strict_ice && (h.is(b"and") || h.is(b"mul")) {
             if xa == Some(0) && self.pure(system, nodes, b)? {
                 return Ok(Some(0));
             }
@@ -5546,7 +5599,10 @@ fn fnv1a_name(s: &[u8]) -> u64 {
 }
 
 pub fn cap_name(name: &Name) -> Name {
-    if !cap_common::lisp::forms::is_head(name.get()) {
+    let w = name.get();
+    let renamed =
+        w == b"defun" || w == b"module" || w == b"defconst" || w == b"defglobal" || w == b"let-mut";
+    if !renamed && !cap_common::lisp::forms::is_head(w) {
         return *name;
     }
     let mut t = Text::new();

@@ -627,7 +627,16 @@ impl Function {
         match proof {
             PROVEN => Ok(()),
             VIOLATION => {
-                let mut f = Finding::violation(Safety::Spatial, Wrong::OutOfBounds, at, subject);
+                let zero_pun = len.is_constant()
+                    && len.constant == 0
+                    && index.linear.is_constant()
+                    && index.linear.constant == 0;
+                let downgrade = (step || zero_pun) && self.lenient_step;
+                let mut f = if downgrade {
+                    Finding::unproven(Safety::Spatial, Reason::MissingBound, at, subject)
+                } else {
+                    Finding::violation(Safety::Spatial, Wrong::OutOfBounds, at, subject)
+                };
                 let mut d = Text::new();
                 d.put(b"index ");
                 d.number(index.linear.constant);
@@ -650,6 +659,10 @@ impl Function {
                     d.put(b"elements");
                 }
                 f.detail(d.get());
+                if downgrade {
+                    self.unsafe_fix(system, nodes, &mut f, node)?;
+                    return self.report(f);
+                }
                 let needed = if step {
                     index.linear.constant
                 } else {
@@ -766,12 +779,22 @@ impl Function {
         match proof {
             PROVEN => Ok(()),
             VIOLATION => {
-                let mut f = Finding::violation(Safety::Spatial, Wrong::PastEnd, at, subject);
+                let downgrade =
+                    self.lenient_step && v.length.is_constant() && v.length.constant == 1;
+                let mut f = if downgrade {
+                    Finding::unproven(Safety::Spatial, Reason::MissingBound, at, subject)
+                } else {
+                    Finding::violation(Safety::Spatial, Wrong::PastEnd, at, subject)
+                };
                 let mut d = Text::new();
                 d.put(b"the call reaches past the end of `");
                 d.put(subject.get());
                 d.put(b"`");
                 f.detail(d.get());
+                if downgrade {
+                    self.unsafe_fix(system, nodes, &mut f, node)?;
+                    return self.report(f);
+                }
                 self.enlarge_or_check(
                     system,
                     nodes,

@@ -89,6 +89,7 @@ pub struct Contract {
     pub verdict: Verdict,
     pub result_size: Size,
     pub allocates: bool,
+    pub noreturn: bool,
     pub acquires: ShortName,
     pub releases: ShortName,
     pub destructor: ShortName,
@@ -134,6 +135,7 @@ impl Contract {
             verdict: Verdict::Proven,
             result_size: Size::none(),
             allocates: false,
+            noreturn: false,
             acquires: ShortName::new(),
             releases: ShortName::new(),
             destructor: ShortName::new(),
@@ -250,6 +252,10 @@ impl Contract {
         nodes: &mut Nodes,
         map: u32,
     ) -> Result<(), Error> {
+        let v = lookup(system, nodes, map, b":noreturn")?;
+        if v != NO_NODE && crate::module::is_true(system, nodes, v)? {
+            self.noreturn = true;
+        }
         let v = lookup(system, nodes, map, b":retains")?;
         if v != NO_NODE {
             self.has_contract = true;
@@ -631,8 +637,10 @@ impl Contract {
         Field::put32(b, at + 16, self.zero_terminated);
         Field::put32(b, at + 20, self.nullable);
         at += 24;
-        b[at] =
-            self.result_pointer as u8 | (self.result_one as u8) << 1 | (self.allocates as u8) << 2;
+        b[at] = self.result_pointer as u8
+            | (self.result_one as u8) << 1
+            | (self.allocates as u8) << 2
+            | (self.noreturn as u8) << 3;
         b[at + 1] = self.has_contract as u8;
         b[at + 2] = self.defined as u8;
         b[at + 3] = self.retains_said as u8;
@@ -685,6 +693,7 @@ impl Contract {
         c.result_pointer = b[at] & 1 != 0;
         c.result_one = b[at] & 2 != 0;
         c.allocates = b[at] & 4 != 0;
+        c.noreturn = b[at] & 8 != 0;
         c.has_contract = b[at + 1] != 0;
         c.defined = b[at + 2] != 0;
         c.retains_said = b[at + 3] != 0;

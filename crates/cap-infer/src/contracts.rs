@@ -86,6 +86,7 @@ impl Contracts {
                 merged = old;
                 merged.defined = old.defined || c.defined;
             }
+            merged.noreturn = old.noreturn || c.noreturn;
             if merged.map.kind == crate::place::NOWHERE {
                 merged.map = old.map;
             }
