@@ -1,0 +1,4 @@
+#!/bin/sh
+# CheriBSD RV64Y sample startup configuration
+hostname="cheribsd-rv64y"
+ifconfig_vtnet0="DHCP"

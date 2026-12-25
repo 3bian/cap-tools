@@ -1,0 +1,5 @@
+============================================================
+  CheriBSD RV64Y Pure-Capability Kernel (CAP Toolchain Build)
+  Sample CPIO RootFS + BusyBox ELF + VirtIO-net (vtnet0)
+============================================================
+Type `help` for BusyBox/BSD commands, or `poweroff` to exit.

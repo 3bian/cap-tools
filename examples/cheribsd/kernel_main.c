@@ -10,6 +10,8 @@
 #include <machine/pte.h>
 #include <machine/cherireg.h>
 #include <contrib/libfdt/libfdt.h>
+#include "virtio_net.h"
+#include "fs_shell.h"
 
 register_t mvendorid;
 register_t marchid;
@@ -67,6 +69,9 @@ int printf(const char *fmt, ...)
             continue;
         }
         fmt++;
+        while (*fmt >= '0' && *fmt <= '9') {
+            fmt++;
+        }
         int is_long = 0;
         while (*fmt == 'l') {
             is_long = 1;
@@ -85,6 +90,12 @@ int printf(const char *fmt, ...)
             uint64_t v = is_long ? (uint64_t)va_arg(ap, unsigned long)
                                  : (uint64_t)va_arg(ap, unsigned int);
             kput_uint(v, 10, 0);
+            break;
+        }
+        case 'o': {
+            uint64_t v = is_long ? (uint64_t)va_arg(ap, unsigned long)
+                                 : (uint64_t)va_arg(ap, unsigned int);
+            kput_uint(v, 8, 0);
             break;
         }
         case 'd': {
@@ -231,8 +242,23 @@ static uint32_t be32_load(const uint8_t *p)
          | (uint32_t)p[3];
 }
 
+static uint64_t be64_load(const uint8_t *p)
+{
+    return ((uint64_t)be32_load(p) << 32) | (uint64_t)be32_load(p + 4);
+}
+
+static uint64_t fdt_initrd_start;
+static uint64_t fdt_initrd_end;
+static uint64_t fdt_virtio_base;
+static int fdt_want_shell;
+
 static void inspect_fdt(const void *dtb)
 {
+    fdt_initrd_start = 0;
+    fdt_initrd_end = 0;
+    fdt_virtio_base = 0;
+    fdt_want_shell = 0;
+
     if (dtb == NULL) {
         printf("FDT: none provided by firmware\n");
         return;
@@ -255,24 +281,61 @@ static void inspect_fdt(const void *dtb)
     int offset = 0;
     int nextoffset = 0;
     int depth = 0;
+    int in_chosen = 0;
+    int in_virtio = 0;
     while (offset >= 0 && (uint32_t)offset < totalsize) {
         uint32_t tag = fdt_next_tag(dtb, offset, &nextoffset);
         if (tag == FDT_BEGIN_NODE) {
+            const char *nname = (const char *)(base + off_struct + (uint32_t)offset + 4U);
             depth++;
+            if (depth == 2 && strcmp(nname, "chosen") == 0) {
+                in_chosen = 1;
+            }
+            if (depth == 3 && strncmp(nname, "virtio_mmio@", 12) == 0) {
+                in_virtio = 1;
+            }
         } else if (tag == FDT_END_NODE) {
+            if (depth == 2) {
+                in_chosen = 0;
+            }
+            if (depth == 3) {
+                in_virtio = 0;
+            }
             depth--;
             if (depth <= 0) {
                 break;
             }
-        } else if (tag == FDT_PROP && depth == 1) {
+        } else if (tag == FDT_PROP) {
             const uint8_t *prop = base + off_struct + (uint32_t)offset;
+            uint32_t plen = be32_load(prop + 4);
             uint32_t nameoff = be32_load(prop + 8);
             const char *pname = strings + nameoff;
-            const char *pval = (const char *)(prop + 12);
-            if (strcmp(pname, "model") == 0) {
-                printf("FDT model: %s\n", pval);
-            } else if (strcmp(pname, "compatible") == 0) {
-                printf("FDT compatible: %s\n", pval);
+            const uint8_t *pval = prop + 12;
+            if (depth == 1) {
+                if (strcmp(pname, "model") == 0) {
+                    printf("FDT model: %s\n", (const char *)pval);
+                } else if (strcmp(pname, "compatible") == 0) {
+                    printf("FDT compatible: %s\n", (const char *)pval);
+                }
+            } else if (in_chosen && depth == 2) {
+                if (strcmp(pname, "linux,initrd-start") == 0 && plen >= 8U) {
+                    fdt_initrd_start = be64_load(pval);
+                } else if (strcmp(pname, "linux,initrd-end") == 0 && plen >= 8U) {
+                    fdt_initrd_end = be64_load(pval);
+                } else if (strcmp(pname, "bootargs") == 0 && plen > 0U) {
+                    const char *ba = (const char *)pval;
+                    printf("FDT bootargs: %s\n", ba);
+                    for (uint32_t i = 0; i + 11U <= plen; i++) {
+                        if (strncmp(ba + i, "cap.shell=1", 11) == 0) {
+                            fdt_want_shell = 1;
+                            break;
+                        }
+                    }
+                }
+            } else if (in_virtio && depth == 3 && fdt_virtio_base == 0) {
+                if (strcmp(pname, "reg") == 0 && plen >= 8U) {
+                    fdt_virtio_base = be64_load(pval);
+                }
             }
         } else if (tag == FDT_END) {
             break;
@@ -304,11 +367,32 @@ void cheribsd_kmain(unsigned long hartid, const void *dtb)
     int pte_rc = verify_rvy_sv39_pte();
     int cap_rc = verify_rvy_capabilities();
 
-    if (pte_rc == 0 && cap_rc == 0) {
+    if (fdt_initrd_end > fdt_initrd_start && dtb != NULL) {
+        int entries = cpio_mount_initrd(dtb, fdt_initrd_start, fdt_initrd_end);
+        printf("Initrd: mounted CPIO at 0x%lx..0x%lx (%d entries)\n",
+               (unsigned long)fdt_initrd_start,
+               (unsigned long)fdt_initrd_end,
+               entries);
+    }
+
+    if (fdt_virtio_base != 0 && dtb != NULL) {
+        if (vtnet_init(dtb, fdt_virtio_base) == 0) {
+            printf("VirtIO-net: vtnet0 initialized at MMIO 0x%lx\n",
+                   (unsigned long)fdt_virtio_base);
+        }
+    }
+
+    int fsnet_rc = cheribsd_run_selftest_fs_and_net();
+
+    if (pte_rc == 0 && cap_rc == 0 && fsnet_rc == 0) {
         printf("CheriBSD RV64Y kernel self-test: ALL PASSED\n");
     } else {
-        printf("CheriBSD RV64Y kernel self-test: FAILED (pte=%d cap=%d)\n",
-               pte_rc, cap_rc);
+        printf("CheriBSD RV64Y kernel self-test: FAILED (pte=%d cap=%d fsnet=%d)\n",
+               pte_rc, cap_rc, fsnet_rc);
+    }
+
+    if (fdt_want_shell && dtb != NULL) {
+        cheribsd_run_shell(dtb);
     }
 
     printf("Shutting down via SBI SRST...\n");
