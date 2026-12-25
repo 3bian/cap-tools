@@ -123,6 +123,106 @@ pub const CF64: u32 = 28;
 pub const CF128: u32 = 29;
 pub const VA_LIST: u32 = 30;
 
+const RENAMES: usize = 1024;
+const INTERN_BUCKETS: usize = 8192;
+const FN_BUCKETS: usize = 4096;
+const TAG_BUCKETS: usize = 4096;
+const NO_TYPE: u32 = u32::MAX;
+
+fn kind_code(k: Kind) -> u32 {
+    match k {
+        Kind::Void => 0,
+        Kind::Bool => 1,
+        Kind::Int => 2,
+        Kind::Float => 3,
+        Kind::Pointer => 4,
+        Kind::Array => 5,
+        Kind::Record => 6,
+        Kind::Union => 7,
+        Kind::Function => 8,
+        Kind::Label => 9,
+        Kind::Complex => 10,
+        Kind::Imaginary => 11,
+        Kind::Vla => 12,
+        Kind::Fam => 13,
+        Kind::VaList => 14,
+    }
+}
+
+fn fnv_u32(mut h: u32, v: u32) -> u32 {
+    h ^= v & 0xff;
+    h = h.wrapping_mul(16777619);
+    h ^= (v >> 8) & 0xff;
+    h = h.wrapping_mul(16777619);
+    h ^= (v >> 16) & 0xff;
+    h = h.wrapping_mul(16777619);
+    h ^= (v >> 24) & 0xff;
+    h.wrapping_mul(16777619)
+}
+
+fn fnv_bytes(mut h: u32, bytes: &[u8]) -> u32 {
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    h
+}
+
+fn hash_type(t: &Type) -> usize {
+    let mut h: u32 = 2166136261;
+    h = fnv_u32(h, kind_code(t.kind));
+    h = fnv_u32(h, t.inner);
+    h = fnv_u32(h, t.length as u32);
+    h = fnv_u32(h, (t.length >> 32) as u32);
+    h = fnv_u32(h, t.size as u32);
+    h = fnv_u32(h, t.align as u32);
+    h = fnv_u32(h, t.alias);
+    h = fnv_u32(h, t.first);
+    h = fnv_u32(h, t.count);
+    let flags: u32 = (t.signed as u32)
+        | ((t.plain as u32) << 1)
+        | ((t.typedef as u32) << 2)
+        | ((t.variadic as u32) << 3)
+        | ((t.complete as u32) << 4)
+        | ((t.word as u32) << 5)
+        | ((t.intcap as u32) << 6)
+        | ((t.volatile as u32) << 7)
+        | ((t.atomic as u32) << 8)
+        | ((t.callback as u32) << 9)
+        | ((t.enumeration as u32) << 10)
+        | ((t.has_lease as u32) << 11)
+        | ((t.forward as u32) << 12)
+        | ((t.emitted as u32) << 13)
+        | ((t.owner as u32) << 16)
+        | ((t.spelling as u32) << 24);
+    h = fnv_u32(h, flags);
+    if !t.name.get().is_empty() {
+        h = fnv_bytes(h, t.name.get());
+    }
+    (h as usize) & (INTERN_BUCKETS - 1)
+}
+
+fn hash_fn(result: u32, params: &[u32], variadic: bool) -> usize {
+    let mut h: u32 = 2166136261;
+    h = fnv_u32(h, result);
+    h = fnv_u32(h, (params.len() as u32) | ((variadic as u32) << 31));
+    let mut k = 0;
+    while k < params.len() {
+        h = fnv_u32(h, params[k]);
+        k += 1;
+    }
+    (h as usize) & (FN_BUCKETS - 1)
+}
+
+fn hash_tag(kind: Kind, name: &Name) -> usize {
+    let mut h: u32 = 2166136261;
+    h = fnv_u32(h, kind_code(kind));
+    h = fnv_bytes(h, name.get());
+    (h as usize) & (TAG_BUCKETS - 1)
+}
+
 pub struct Types {
     pub target: Target,
     entries: [Type; TYPES],
@@ -134,9 +234,13 @@ pub struct Types {
     record_names: [(Name, u32); RENAMES],
     record_name_written: [bool; RENAMES],
     record_name_count: usize,
+    intern_heads: [u32; INTERN_BUCKETS],
+    intern_next: [u32; TYPES],
+    fn_heads: [u32; FN_BUCKETS],
+    fn_next: [u32; TYPES],
+    tag_heads: [u32; TAG_BUCKETS],
+    tag_next: [u32; TYPES],
 }
-
-const RENAMES: usize = 1024;
 
 fn full() -> Fault {
     Fault::new(b"R010", b"more than 32768 distinct C types in one file")
@@ -155,6 +259,12 @@ impl Types {
             record_names: [(Name::new(), 0); RENAMES],
             record_name_written: [false; RENAMES],
             record_name_count: 0,
+            intern_heads: [NO_TYPE; INTERN_BUCKETS],
+            intern_next: [NO_TYPE; TYPES],
+            fn_heads: [NO_TYPE; FN_BUCKETS],
+            fn_next: [NO_TYPE; TYPES],
+            tag_heads: [NO_TYPE; TAG_BUCKETS],
+            tag_next: [NO_TYPE; TYPES],
         }
     }
 
@@ -245,6 +355,28 @@ impl Types {
         va.align = target.pointer;
         self.entries[VA_LIST as usize] = va;
         self.count = 31;
+        let mut h = 0;
+        while h < INTERN_BUCKETS {
+            self.intern_heads[h] = NO_TYPE;
+            h += 1;
+        }
+        h = 0;
+        while h < FN_BUCKETS {
+            self.fn_heads[h] = NO_TYPE;
+            h += 1;
+        }
+        h = 0;
+        while h < TAG_BUCKETS {
+            self.tag_heads[h] = NO_TYPE;
+            h += 1;
+        }
+        let mut idx = 0;
+        while idx < self.count {
+            let b = hash_type(&self.entries[idx]);
+            self.intern_next[idx] = self.intern_heads[b];
+            self.intern_heads[b] = idx as u32;
+            idx += 1;
+        }
     }
 
     pub fn new(target: Target) -> Types {
@@ -436,19 +568,46 @@ impl Types {
     }
 
     pub fn intern(&mut self, t: &Type) -> Result<u32, Fault> {
-        let mut i = 0;
-        while i < self.count {
-            if self.entries[i] == *t {
-                return Ok(i as u32);
+        if t.kind == Kind::Record || t.kind == Kind::Union {
+            let b = hash_tag(t.kind, &t.name);
+            let mut idx = self.tag_heads[b];
+            let mut best = NO_TYPE;
+            while idx != NO_TYPE {
+                if self.entries[idx as usize] == *t && idx < best {
+                    best = idx;
+                }
+                idx = self.tag_next[idx as usize];
             }
-            i += 1;
+            if best != NO_TYPE {
+                return Ok(best);
+            }
+            if self.count == TYPES {
+                return Err(full());
+            }
+            let pos = self.count;
+            self.entries[pos] = *t;
+            self.tag_next[pos] = self.tag_heads[b];
+            self.tag_heads[b] = pos as u32;
+            self.count += 1;
+            return Ok(pos as u32);
+        }
+        let b = hash_type(t);
+        let mut idx = self.intern_heads[b];
+        while idx != NO_TYPE {
+            if self.entries[idx as usize] == *t {
+                return Ok(idx);
+            }
+            idx = self.intern_next[idx as usize];
         }
         if self.count == TYPES {
             return Err(full());
         }
-        self.entries[self.count] = *t;
+        let pos = self.count;
+        self.entries[pos] = *t;
+        self.intern_next[pos] = self.intern_heads[b];
+        self.intern_heads[b] = pos as u32;
         self.count += 1;
-        Ok((self.count - 1) as u32)
+        Ok(pos as u32)
     }
 
     pub fn pointer(&mut self, to: u32) -> Result<u32, Fault> {
@@ -527,18 +686,19 @@ impl Types {
     }
 
     pub fn function(&mut self, result: u32, params: &[u32], variadic: bool) -> Result<u32, Fault> {
-        let mut i = 0;
-        while i < self.count {
-            let e = self.entries[i];
+        let fb = hash_fn(result, params, variadic);
+        let mut idx = self.fn_heads[fb];
+        while idx != NO_TYPE {
+            let e = self.entries[idx as usize];
             if e.kind == Kind::Function
                 && e.inner == result
                 && e.variadic == variadic
                 && e.count as usize == params.len()
                 && self.same_params(e.first as usize, params)
             {
-                return Ok(i as u32);
+                return Ok(idx);
             }
-            i += 1;
+            idx = self.fn_next[idx as usize];
         }
         if self.param_count + params.len() > PARAMS {
             return Err(full());
@@ -558,9 +718,15 @@ impl Types {
         if self.count == TYPES {
             return Err(full());
         }
-        self.entries[self.count] = t;
+        let pos = self.count;
+        self.entries[pos] = t;
+        self.fn_next[pos] = self.fn_heads[fb];
+        self.fn_heads[fb] = pos as u32;
+        let ib = hash_type(&t);
+        self.intern_next[pos] = self.intern_heads[ib];
+        self.intern_heads[ib] = pos as u32;
         self.count += 1;
-        Ok((self.count - 1) as u32)
+        Ok(pos as u32)
     }
 
     pub fn with_result(&mut self, f: u32, result: u32) -> Result<u32, Fault> {
@@ -596,37 +762,36 @@ impl Types {
     }
 
     pub fn find_tagged(&self, kind: Kind, name: &Name) -> Option<u32> {
-        let name = *name;
-        let mut i = 0;
-        while i < self.count {
-            let e = self.entries[i];
-            if e.kind == kind && e.name == name {
-                return Some(i as u32);
+        let b = hash_tag(kind, name);
+        let mut idx = self.tag_heads[b];
+        let mut best = NO_TYPE;
+        while idx != NO_TYPE {
+            let e = &self.entries[idx as usize];
+            if e.kind == kind && e.name == *name && idx < best {
+                best = idx;
             }
-            i += 1;
+            idx = self.tag_next[idx as usize];
         }
-        None
+        if best != NO_TYPE { Some(best) } else { None }
     }
 
     pub fn tagged(&mut self, kind: Kind, name: &Name) -> Result<u32, Fault> {
-        let name = *name;
-        let mut i = 0;
-        while i < self.count {
-            let e = self.entries[i];
-            if e.kind == kind && e.name == name {
-                return Ok(i as u32);
-            }
-            i += 1;
+        if let Some(found) = self.find_tagged(kind, name) {
+            return Ok(found);
         }
         let mut t = Type::new(kind);
-        t.name = name;
+        t.name = *name;
         t.complete = false;
         if self.count == TYPES {
             return Err(full());
         }
-        self.entries[self.count] = t;
+        let pos = self.count;
+        let b = hash_tag(kind, name);
+        self.entries[pos] = t;
+        self.tag_next[pos] = self.tag_heads[b];
+        self.tag_heads[b] = pos as u32;
         self.count += 1;
-        Ok((self.count - 1) as u32)
+        Ok(pos as u32)
     }
 
     pub fn count(&self) -> u32 {
@@ -638,13 +803,14 @@ impl Types {
         if (one.kind != Kind::Record && one.kind != Kind::Union) || one.complete {
             return;
         }
-        let mut i = 0;
-        while i < self.count {
-            let e = &mut self.entries[i];
+        let b = hash_tag(one.kind, &one.name);
+        let mut idx = self.tag_heads[b];
+        while idx != NO_TYPE {
+            let e = &mut self.entries[idx as usize];
             if e.kind == one.kind && e.name == one.name {
                 e.forward = true;
             }
-            i += 1;
+            idx = self.tag_next[idx as usize];
         }
     }
 
@@ -653,13 +819,14 @@ impl Types {
         if one.kind != Kind::Record && one.kind != Kind::Union {
             return;
         }
-        let mut i = 0;
-        while i < self.count {
-            let e = &mut self.entries[i];
+        let b = hash_tag(one.kind, &one.name);
+        let mut idx = self.tag_heads[b];
+        while idx != NO_TYPE {
+            let e = &mut self.entries[idx as usize];
             if e.kind == one.kind && e.name == one.name {
                 e.emitted = true;
             }
-            i += 1;
+            idx = self.tag_next[idx as usize];
         }
     }
 
@@ -683,6 +850,19 @@ impl Types {
 
     pub fn set_plain(&mut self, t: u32, typedef: bool) {
         let one = self.get(t);
+        if one.kind == Kind::Record || one.kind == Kind::Union {
+            let b = hash_tag(one.kind, &one.name);
+            let mut idx = self.tag_heads[b];
+            while idx != NO_TYPE {
+                let e = &mut self.entries[idx as usize];
+                if e.kind == one.kind && e.name == one.name {
+                    e.plain = true;
+                    e.typedef = typedef;
+                }
+                idx = self.tag_next[idx as usize];
+            }
+            return;
+        }
         let mut i = 0;
         while i < self.count {
             let e = &mut self.entries[i];
@@ -696,6 +876,20 @@ impl Types {
 
     pub fn declared_before(&self, t: u32) -> bool {
         let one = self.get(t);
+        if one.kind == Kind::Record || one.kind == Kind::Union {
+            let b = hash_tag(one.kind, &one.name);
+            let mut idx = self.tag_heads[b];
+            while idx != NO_TYPE {
+                if idx < t {
+                    let e = &self.entries[idx as usize];
+                    if e.kind == one.kind && e.name == one.name {
+                        return true;
+                    }
+                }
+                idx = self.tag_next[idx as usize];
+            }
+            return false;
+        }
         let mut i = 0;
         while i < t as usize && i < self.count {
             let e = &self.entries[i];
@@ -724,6 +918,46 @@ impl Types {
             i += 1;
         }
         tag
+    }
+
+    fn tag_conflict_candidate(&self, kind: Kind, name: &Name, cand_tag: &[u8]) -> bool {
+        let prefixes: [(Kind, &[u8]); 2] = [(Kind::Record, b"struct."), (Kind::Union, b"union.")];
+        let mut p = 0;
+        while p < prefixes.len() {
+            let (pk, pref) = prefixes[p];
+            let mut full = Text::new();
+            full.put(pref);
+            full.put(cand_tag);
+            if let Some(cname) = Name::from(full.get()) {
+                let b = hash_tag(pk, &cname);
+                let mut idx = self.tag_heads[b];
+                while idx != NO_TYPE {
+                    let o = &self.entries[idx as usize];
+                    if o.kind == pk && o.name == cname && (o.kind != kind || o.name != *name) {
+                        return true;
+                    }
+                    idx = self.tag_next[idx as usize];
+                }
+            }
+            p += 1;
+        }
+        false
+    }
+
+    pub fn has_tag_conflict(&self, kind: Kind, name: &Name, tag: &[u8]) -> bool {
+        if self.tag_conflict_candidate(kind, name, tag) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.rename_count {
+            if self.renames[i].1.get() == tag
+                && self.tag_conflict_candidate(kind, name, self.renames[i].0.get())
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     pub fn name_unnamed(&mut self, t: u32, name: &[u8]) {

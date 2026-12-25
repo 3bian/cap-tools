@@ -16,6 +16,18 @@ pub const OWN: u8 = 1;
 pub const READ: u8 = 2;
 pub const WRITE: u8 = 3;
 
+fn cpp_const_bucket(name: &Name) -> usize {
+    let bytes = name.get();
+    let mut h: u32 = 2166136261;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    (h as usize) & 4095
+}
+
 impl Types {
     pub fn owner(&mut self, to: u32, owner: u8) -> Result<u32, Fault> {
         if owner == READ || owner == WRITE {
@@ -261,20 +273,26 @@ impl Typing {
         if !any {
             return Ok(());
         }
-        let mut i = 0;
-        while i < self.cpp_const_count && self.cpp_consts[i].0 != *name {
-            i += 1;
+        let b = cpp_const_bucket(name);
+        let mut idx = self.cpp_const_heads[b];
+        while idx != u16::MAX {
+            if self.cpp_consts[idx as usize].0 == *name {
+                self.cpp_consts[idx as usize].1 = masks;
+                return Ok(());
+            }
+            idx = self.cpp_const_next[idx as usize];
         }
-        if i == self.cpp_consts.len() {
+        if self.cpp_const_count == self.cpp_consts.len() {
             return Err(Fault::new(
                 b"R010",
-                b"more than 128 C++ prototypes with `const` pointees",
+                b"more than 8192 prototypes with `const` pointees",
             ));
         }
-        self.cpp_consts[i] = (*name, masks);
-        if i == self.cpp_const_count {
-            self.cpp_const_count += 1;
-        }
+        let pos = self.cpp_const_count;
+        self.cpp_consts[pos] = (*name, masks);
+        self.cpp_const_next[pos] = self.cpp_const_heads[b];
+        self.cpp_const_heads[b] = pos as u16;
+        self.cpp_const_count += 1;
         Ok(())
     }
 
@@ -341,21 +359,28 @@ impl Typing {
     }
 
     pub fn cpp_consts_of(&self, name: &Name, slot: usize) -> u32 {
-        let mut i = 0;
-        while i < self.cpp_const_count {
-            if self.cpp_consts[i].0 == *name && slot < self.cpp_consts[i].1.len() {
-                return (self.cpp_consts[i].1[slot] & !(INITIALIZES_BIT | COUNTED_ONE_BIT)) as u32;
+        let b = cpp_const_bucket(name);
+        let mut idx = self.cpp_const_heads[b];
+        while idx != u16::MAX {
+            if self.cpp_consts[idx as usize].0 == *name
+                && slot < self.cpp_consts[idx as usize].1.len()
+            {
+                return (self.cpp_consts[idx as usize].1[slot]
+                    & !(INITIALIZES_BIT | COUNTED_ONE_BIT)) as u32;
             }
-            i += 1;
+            idx = self.cpp_const_next[idx as usize];
         }
         0
     }
 
     pub fn cpp_kept_attributes(&self, name: &Name, slot: usize) -> &'static [u8] {
-        let mut i = 0;
-        while i < self.cpp_const_count {
-            if self.cpp_consts[i].0 == *name && slot < self.cpp_consts[i].1.len() {
-                let m = self.cpp_consts[i].1[slot];
+        let b = cpp_const_bucket(name);
+        let mut idx = self.cpp_const_heads[b];
+        while idx != u16::MAX {
+            if self.cpp_consts[idx as usize].0 == *name
+                && slot < self.cpp_consts[idx as usize].1.len()
+            {
+                let m = self.cpp_consts[idx as usize].1[slot];
                 return match (m & INITIALIZES_BIT != 0, m & COUNTED_ONE_BIT != 0) {
                     (true, true) => b" {:initializes true, :counted-by 1}",
                     (true, false) => b" {:initializes true}",
@@ -363,7 +388,7 @@ impl Typing {
                     (false, false) => b"",
                 };
             }
-            i += 1;
+            idx = self.cpp_const_next[idx as usize];
         }
         b""
     }

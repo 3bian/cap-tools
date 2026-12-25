@@ -146,7 +146,12 @@ fn reading(
         Err(e) => return Err(Fault::window(e)),
     };
     let mut reader = Reader::new(input, 0, Limits::new());
-    let mut nodes = match Nodes::new(system, directory, pages) {
+    let node_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+        64
+    } else {
+        pages
+    };
+    let mut nodes = match Nodes::new(system, directory, node_pages) {
         Ok(n) => n,
         Err(e) => {
             reader.input.finish();

@@ -11,7 +11,7 @@ use crate::window::store::Store;
 
 const ENTRY: usize = 24;
 const NO_ENTRY: u32 = u32::MAX;
-const FIRST_BUCKETS: u64 = 1024;
+const FIRST_BUCKETS: u64 = 4096;
 
 pub struct Names {
     bytes: Bytes,
@@ -86,12 +86,18 @@ impl Names {
             return Ok(false);
         }
         let start = Field::get64(e, 0);
+        let mut buf = [0u8; 64];
         let mut i = 0;
         while i < word.len() {
-            if self.bytes.get(system, start + i as u64)? != word[i] {
+            let rem = word.len() - i;
+            let chunk = if rem < buf.len() { rem } else { buf.len() };
+            let got = self
+                .bytes
+                .copy(system, start + i as u64, &mut buf[..chunk])?;
+            if got != chunk || buf[..chunk] != word[i..i + chunk] {
                 return Ok(false);
             }
-            i += 1;
+            i += chunk;
         }
         Ok(true)
     }
@@ -157,10 +163,13 @@ impl Names {
         let e = self.entry(system, name.index)?;
         let length = Field::get32(&e, 16) as usize;
         let start = Field::get64(&e, 0);
-        let mut i = 0;
-        while i < length && i < out.len() {
-            out[i] = self.bytes.get(system, start + i as u64)?;
-            i += 1;
+        let take = if length < out.len() {
+            length
+        } else {
+            out.len()
+        };
+        if take > 0 {
+            self.bytes.copy(system, start, &mut out[..take])?;
         }
         Ok(length)
     }

@@ -58,6 +58,7 @@ impl Store {
             page.set_length(SIZE);
             page.set_number(number);
             page.set_dirty(true);
+            self.window.remember(number, page);
             self.made = number + 1;
             page
         };
@@ -87,14 +88,14 @@ impl Store {
     }
 
     pub fn set(&mut self, system: &mut System, index: u64, record: &[u8]) -> Result<(), Error> {
-        let page = self.page(system, index / self.per_page, true)?;
+        let page = self.page(system, index / self.per_page, false)?;
         let start = (index % self.per_page) as usize * self.width;
         let n = if self.width < record.len() {
             self.width
         } else {
             record.len()
         };
-        page.write(start, &record[..n]);
+        page.write_dirty(start, &record[..n]);
         if n < self.width {
             page.fill(start + n, self.width - n, 0);
         }

@@ -7,6 +7,8 @@ use super::window::Window;
 use crate::system::file::File;
 use crate::system::system::System;
 
+const CACHE: usize = 512;
+
 pub struct Input {
     window: Window,
     source: File,
@@ -14,6 +16,9 @@ pub struct Input {
     position: u64,
     fetched: u64,
     end: u64,
+    cache_start: u64,
+    cache_len: usize,
+    cache: [u8; CACHE],
 }
 
 impl Input {
@@ -33,6 +38,9 @@ impl Input {
             position: 0,
             fetched: 0,
             end: NONE,
+            cache_start: NONE,
+            cache_len: 0,
+            cache: [0; CACHE],
         })
     }
 
@@ -61,6 +69,12 @@ impl Input {
     }
 
     pub fn byte(&mut self, system: &mut System, offset: u64) -> Result<Option<u8>, Error> {
+        if self.cache_start != NONE
+            && offset >= self.cache_start
+            && offset - self.cache_start < self.cache_len as u64
+        {
+            return Ok(Some(self.cache[(offset - self.cache_start) as usize]));
+        }
         if offset >= self.end {
             return Ok(None);
         }
@@ -80,11 +94,17 @@ impl Input {
                 }
             }
         };
-        if within < page.length() {
-            return Ok(Some(page.byte(within)));
+        let plen = page.length();
+        if within < plen {
+            let avail = plen - within;
+            let take = if avail < CACHE { avail } else { CACHE };
+            page.read(within, &mut self.cache[..take]);
+            self.cache_start = offset;
+            self.cache_len = take;
+            return Ok(Some(self.cache[0]));
         }
         if self.seekable {
-            self.end = number * SIZE as u64 + page.length() as u64;
+            self.end = number * SIZE as u64 + plen as u64;
         }
         Ok(None)
     }
