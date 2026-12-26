@@ -683,7 +683,7 @@ fn run_flavour(part: &'static str) {
 }
 
 fn run_flavour_inner(part: &str) -> Vec<String> {
-    let path = root().join("tests/cap-as").join(part);
+    let path = root().join("tests/crates/cap-as").join(part);
     let cases = parse_cases(&path);
     let mut system = System::new();
     let mut set = load(&mut system, None).ok().unwrap();

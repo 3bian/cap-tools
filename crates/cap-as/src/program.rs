@@ -24,7 +24,7 @@ use cap_common::text::words::copy;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 use cap_common::window::page::SIZE;
-use cap_common_riscv::flavour::Flavour;
+use cap_common_riscv::flavour::{Flavour, RvyProfile};
 
 use crate::assembler::{Assembler, PATH, Source};
 use crate::facts::Facts;
@@ -32,7 +32,7 @@ use crate::fault::Fault;
 use crate::syntax::gnu::Gnu;
 use crate::syntax::reader::Reader;
 
-static FLAGS: [Flag; 14] = [
+static FLAGS: [Flag; 16] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
@@ -71,6 +71,18 @@ static FLAGS: [Flag; 14] = [
         b"FILE",
         b"write the input's nodes and an insn fact per instruction to FILE",
     ),
+    Flag::new(
+        b"--rvy-profile",
+        Takes::Value,
+        b"PROFILE",
+        b"RVY ISA/ABI profile version: rvy-0.9.10 (default) or rvy-1.0",
+    ),
+    Flag::new(
+        b"--embed-lisp",
+        Takes::Value,
+        b"FILE",
+        b"embed canonical CAP LISP and FormIndex summary into .cap.lisp section",
+    ),
     UNIT_FLAG,
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
@@ -90,6 +102,9 @@ struct Options {
     relax: bool,
     facts: [u8; PATH],
     facts_length: usize,
+    rvy_profile: RvyProfile,
+    embed_lisp: [u8; PATH],
+    embed_lisp_length: usize,
     unit: u64,
     search: [u8; SEARCH],
     search_length: usize,
@@ -143,7 +158,7 @@ fn assemble(
     if status != 0 {
         return status;
     }
-    let sink = if o.output_length > 0 {
+    let sink = if o.output_length > 0 && &o.output[..o.output_length] != b"-" {
         match asm.system.open(&o.output[..o.output_length], Access::Write) {
             Ok(f) => f,
             Err(_) => {
@@ -208,7 +223,7 @@ fn to_lisp(
     o: &Options,
     name: &[u8],
 ) -> i32 {
-    let sink = if o.output_length > 0 {
+    let sink = if o.output_length > 0 && &o.output[..o.output_length] != b"-" {
         match asm.system.open(&o.output[..o.output_length], Access::Write) {
             Ok(f) => f,
             Err(_) => {
@@ -268,7 +283,7 @@ fn disassemble(
     o: &Options,
     input: Input,
 ) -> i32 {
-    let sink = if o.output_length > 0 {
+    let sink = if o.output_length > 0 && &o.output[..o.output_length] != b"-" {
         match asm.system.open(&o.output[..o.output_length], Access::Write) {
             Ok(f) => f,
             Err(_) => {
@@ -379,6 +394,9 @@ pub fn run(system: &mut System) -> i32 {
         relax: false,
         facts: [0; PATH],
         facts_length: 0,
+        rvy_profile: RvyProfile::DEFAULT,
+        embed_lisp: [0; PATH],
+        embed_lisp_length: 0,
         unit: 0,
         search: [0; SEARCH],
         search_length: 0,
@@ -457,6 +475,28 @@ pub fn run(system: &mut System) -> i32 {
             } else {
                 o.facts[..v.len()].copy_from_slice(v);
                 o.facts_length = v.len();
+                true
+            }
+        } else if arguments.is(b"--rvy-profile") {
+            match RvyProfile::parse(v) {
+                Some(p) => {
+                    o.rvy_profile = p;
+                    true
+                }
+                None => {
+                    usage = Some(b"C004");
+                    let n = if v.len() > 256 { 256 } else { v.len() };
+                    detail[..n].copy_from_slice(&v[..n]);
+                    detail_length = n;
+                    break;
+                }
+            }
+        } else if arguments.is(b"--embed-lisp") {
+            if v.is_empty() || v.len() > PATH {
+                false
+            } else {
+                o.embed_lisp[..v.len()].copy_from_slice(v);
+                o.embed_lisp_length = v.len();
                 true
             }
         } else if arguments.is(b"--unit") {
@@ -538,12 +578,13 @@ pub fn run(system: &mut System) -> i32 {
     } else {
         Flavour::Plain
     };
-    let name: &[u8] = if o.input_length > 0 {
+    let input_is_stdin = o.input_length == 0 || &o.input[..o.input_length] == b"-";
+    let name: &[u8] = if !input_is_stdin {
         &o.input[..o.input_length]
     } else {
         b"<stdin>"
     };
-    let source = if o.input_length > 0 {
+    let source = if !input_is_stdin {
         match system.open(&o.input[..o.input_length], Access::Read) {
             Ok(f) => f,
             Err(_) => {
@@ -555,6 +596,13 @@ pub fn run(system: &mut System) -> i32 {
         File::INPUT
     };
     let spill = match common.spill() {
+        Some(path) if path == b"-" => match system.open(&directory[..dn], Access::Temporary) {
+            Ok(f) => Some(f),
+            Err(_) => {
+                reporter.bare(system, &codes, b"C006", b"cannot make a temporary file");
+                return 1;
+            }
+        },
         Some(path) => match system.open(path, Access::Both) {
             Ok(f) => Some(f),
             Err(_) => {
@@ -582,6 +630,9 @@ pub fn run(system: &mut System) -> i32 {
         }
     };
     asm.relax_default = o.relax;
+    asm.rvy_profile = o.rvy_profile;
+    asm.embed_lisp[..o.embed_lisp_length].copy_from_slice(&o.embed_lisp[..o.embed_lisp_length]);
+    asm.embed_lisp_length = o.embed_lisp_length;
     if o.facts_length > 0 && !o.disassemble {
         let path = &o.facts[..o.facts_length];
         let object: &[u8] = if o.output_length > 0 {
@@ -622,6 +673,9 @@ pub fn run(system: &mut System) -> i32 {
         assemble(&mut asm, &mut src, &mut reporter, &codes, &o, input, name)
     };
     src.finish(&mut asm.system);
+    if let Some(f) = spill {
+        asm.system.close(f);
+    }
     asm.finish();
     reporter.summary(&mut asm.system);
     *system = asm.system;

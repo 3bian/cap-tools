@@ -446,7 +446,9 @@ fn instructions(text: &[u8]) -> Vec<(u64, u16)> {
 fn a_rust_program_keeps_its_lines() {
     for (bits, target) in [("64", "rv64imac"), ("32", "rv32imac")] {
         let dir = folder(&format!("lines-rust-{bits}"));
-        let input = crate::root().join(format!("tests/cap-as/data/lines/collatz-rv{bits}.lisp"));
+        let input = crate::root().join(format!(
+            "tests/crates/cap-as/data/lines/collatz-rv{bits}.lisp"
+        ));
         let facts = dir.join("f.facts");
         let r = run(
             &dir,
@@ -558,7 +560,9 @@ fn a_rust_program_keeps_its_lines() {
 }
 
 fn golden_lines(name: &str, actual: &str) {
-    let path = crate::root().join("tests/cap-as/data/lines").join(name);
+    let path = crate::root()
+        .join("tests/crates/cap-as/data/lines")
+        .join(name);
     if std::env::var_os("CAP_BLESS").is_some() {
         std::fs::write(&path, actual).unwrap();
         return;

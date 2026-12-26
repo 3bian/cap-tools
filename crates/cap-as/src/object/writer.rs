@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 use crate::object::sections::NO_GROUP;
+use cap_common::lisp::form_index::FormIndex;
+use cap_common::system::access::Access;
+use cap_common::text::number::decimal;
+use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 use cap_common_elf::binding::Binding;
 use cap_common_elf::error::Error;
@@ -15,6 +19,7 @@ use cap_common_elf::section_type::SectionType;
 use cap_common_elf::strings::Strings;
 use cap_common_elf::symbol::Symbol as ElfSymbol;
 use cap_common_elf::writer::Writer;
+use cap_common_riscv::flavour::{Flavour, RvyProfile};
 
 use crate::assembler::Assembler;
 use crate::fault::Fault;
@@ -152,6 +157,14 @@ impl Assembler {
             }
             i += 1;
         }
+        let has_embed = self.embed_lisp_length > 0;
+        let embed_index = if has_embed {
+            let idx = index;
+            index += 1;
+            idx
+        } else {
+            0
+        };
         let note_index = index;
         let attributes_index = index + 1;
         let symtab_index = index + 2;
@@ -208,17 +221,22 @@ impl Assembler {
             i += 1;
         }
         let group_name = add(self, shstrtab, b".group")?;
+        let embed_name = if has_embed {
+            add(self, shstrtab, b".cap.lisp")?
+        } else {
+            0
+        };
         let note_name = add(self, shstrtab, Note::SECTION)?;
         let attributes_name = add(self, shstrtab, b".riscv.attributes")?;
         let symtab_name = add(self, shstrtab, b".symtab")?;
         let strtab_name = add(self, shstrtab, b".strtab")?;
         let shstrtab_name = add(self, shstrtab, b".shstrtab")?;
-        let note = match Note::target(&self.target) {
-            Ok(n) => n,
-            Err(e) => return Err(elf(e)),
-        };
+        let note = self.build_target_note()?;
         let mut header = Header::new(bits, Header::RELOCATABLE);
         header.flags = Header::target_flags(&self.target);
+        if self.flavour == Flavour::Y && self.rvy_profile == RvyProfile::V1_0 {
+            header.flags |= self.rvy_profile.elf_flag();
+        }
         header.names = shstrtab_index;
         header.section_count = shstrtab_index + 1;
         let d = self.directory;
@@ -245,11 +263,129 @@ impl Assembler {
                 attributes_name as u64,
                 attributes_index as u64,
                 group_name as u64,
+                embed_name as u64,
+                embed_index as u64,
             ],
             &note,
         );
         writer.discard(&mut self.system);
         r
+    }
+
+    fn build_target_note(&self) -> Result<Note, Fault> {
+        let base = match Note::target(&self.target) {
+            Ok(n) => n,
+            Err(e) => return Err(elf(e)),
+        };
+        if self.flavour != Flavour::Y || self.rvy_profile != RvyProfile::V1_0 {
+            return Ok(base);
+        }
+        let desc = base.description();
+        let mut out = [0u8; cap_common_elf::note::DESCRIPTION];
+        let suffix = b" :rvy-profile :rvy-1.0";
+        if desc.len() + suffix.len() > out.len() {
+            return Err(elf(Error::Limit));
+        }
+        let mut cut = desc.len();
+        while cut > 0 && desc[cut - 1] != b'}' {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return Ok(base);
+        }
+        let insert_at = cut - 1;
+        out[..insert_at].copy_from_slice(&desc[..insert_at]);
+        out[insert_at..insert_at + suffix.len()].copy_from_slice(suffix);
+        let tail = desc.len() - insert_at;
+        out[insert_at + suffix.len()..insert_at + suffix.len() + tail]
+            .copy_from_slice(&desc[insert_at..]);
+        let total = desc.len() + suffix.len();
+        match Note::new(Note::CAP, Note::TARGET, &out[..total]) {
+            Ok(n) => Ok(n),
+            Err(e) => Err(elf(e)),
+        }
+    }
+
+    fn build_embed_summary(&mut self, summary: &mut [u8; 4096]) -> Result<(usize, u64), Fault> {
+        if self.embed_lisp_length == 0 {
+            return Ok((0, 0));
+        }
+        let mut pbuf = [0u8; crate::assembler::PATH];
+        let plen = self.embed_lisp_length;
+        pbuf[..plen].copy_from_slice(&self.embed_lisp[..plen]);
+        let file_size = match self.system.size(&pbuf[..plen]) {
+            Ok(sz) => sz,
+            Err(_) => {
+                return Err(Fault::bare(
+                    b"C006",
+                    &[&pbuf[..plen], b": cannot stat embedded CAP LISP"],
+                ));
+            }
+        };
+        let f = match self.system.open(&pbuf[..plen], Access::Read) {
+            Ok(fd) => fd,
+            Err(_) => {
+                return Err(Fault::bare(
+                    b"C006",
+                    &[&pbuf[..plen], b": cannot open embedded CAP LISP"],
+                ));
+            }
+        };
+        let mut input = match Input::new(&mut self.system, f, None, self.pages) {
+            Ok(inp) => inp,
+            Err(_) => {
+                self.system.close(f);
+                return Err(Fault::bare(b"C006", &[b"cannot read embedded CAP LISP"]));
+            }
+        };
+        let dir = self.directory;
+        let dn = self.directory_length;
+        let mut fidx = match FormIndex::build(&mut self.system, &mut input, &dir[..dn]) {
+            Ok(fi) => fi,
+            Err(_) => {
+                input.finish();
+                self.system.close(f);
+                return Err(Fault::bare(b"C006", &[b"cannot index embedded CAP LISP"]));
+            }
+        };
+        let mut pos = 0usize;
+        let prefix = b";; cap-lisp-summary {:forms ";
+        summary[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        let count = fidx.count();
+        let mut dbuf = [0u8; 20];
+        let dlen = decimal(count, &mut dbuf);
+        summary[pos..pos + dlen].copy_from_slice(&dbuf[..dlen]);
+        pos += dlen;
+        let mid = b", :symbols [";
+        summary[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        let mut i = 0u64;
+        let mut wrote_syms = 0usize;
+        while i < count && wrote_syms < 64 && pos + 80 < summary.len() {
+            if let Ok(entry) = fidx.entry(&mut self.system, i) {
+                let mut nbuf = [0u8; 64];
+                if let Ok(nl) = fidx.name_bytes(&mut self.system, &entry, &mut nbuf)
+                    && nl > 0
+                {
+                    if wrote_syms > 0 {
+                        summary[pos] = b' ';
+                        pos += 1;
+                    }
+                    summary[pos..pos + nl].copy_from_slice(&nbuf[..nl]);
+                    pos += nl;
+                    wrote_syms += 1;
+                }
+            }
+            i += 1;
+        }
+        let tail = b"]}\n";
+        summary[pos..pos + tail.len()].copy_from_slice(tail);
+        pos += tail.len();
+        fidx.finish(&mut self.system);
+        input.finish();
+        self.system.close(f);
+        Ok((pos, file_size))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -259,7 +395,7 @@ impl Assembler {
         writer: &mut Writer,
         strtab: &mut Strings,
         shstrtab: &mut Strings,
-        n: [u64; 12],
+        n: [u64; 14],
         note: &Note,
     ) -> Result<(), Fault> {
         let bits = self.bits();
@@ -277,7 +413,15 @@ impl Assembler {
             attributes_name,
             attributes_index,
             group_name,
+            embed_name,
+            embed_index,
         ] = n;
+        let mut embed_summary = [0u8; 4096];
+        let (embed_summary_len, embed_file_size) = if embed_index != 0 {
+            self.build_embed_summary(&mut embed_summary)?
+        } else {
+            (0, 0)
+        };
         let mut attributes = [0u8; ATTRIBUTES];
         let attributes_length = riscv_attributes(&self.target, &mut attributes);
         let mut i = 0;
@@ -340,6 +484,18 @@ impl Assembler {
                 }
             }
             i += 1;
+        }
+        if embed_index != 0 {
+            let embed_sec = Section::new(
+                embed_name as u32,
+                SectionType::Progbits,
+                Flags::new(0),
+                embed_summary_len as u64 + embed_file_size,
+                1,
+            );
+            if let Err(e) = writer.section(&mut self.system, &embed_sec) {
+                return Err(elf(e));
+            }
         }
         let mut sections = [
             Section::new(
@@ -497,6 +653,41 @@ impl Assembler {
                 }
             }
             i += 1;
+        }
+        if embed_index != 0 {
+            if let Err(e) = writer.start(&mut self.system, output, embed_index as u32) {
+                return Err(elf(e));
+            }
+            if embed_summary_len > 0
+                && let Err(e) =
+                    writer.bytes(&mut self.system, output, &embed_summary[..embed_summary_len])
+            {
+                return Err(elf(e));
+            }
+            let mut pbuf = [0u8; crate::assembler::PATH];
+            let plen = self.embed_lisp_length;
+            pbuf[..plen].copy_from_slice(&self.embed_lisp[..plen]);
+            let f = match self.system.open(&pbuf[..plen], Access::Read) {
+                Ok(fd) => fd,
+                Err(_) => return Err(Fault::bare(b"C006", &[&pbuf[..plen]])),
+            };
+            let mut chunk = [0u8; 4096];
+            loop {
+                match self.system.read(f, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(got) => {
+                        if let Err(e) = writer.bytes(&mut self.system, output, &chunk[..got]) {
+                            self.system.close(f);
+                            return Err(elf(e));
+                        }
+                    }
+                    Err(_) => {
+                        self.system.close(f);
+                        return Err(Fault::bare(b"C006", &[&pbuf[..plen]]));
+                    }
+                }
+            }
+            self.system.close(f);
         }
         let ni = n[8] as u32;
         if let Err(e) = writer.start(&mut self.system, output, ni) {

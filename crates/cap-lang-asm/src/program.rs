@@ -200,7 +200,7 @@ pub fn run(system: &mut System) -> i32 {
 
     if !is_export {
         if mod_len == 0 {
-            let base = if input_len > 0 {
+            let base = if input_len > 0 && &input_path[..input_len] != b"-" {
                 basename(&input_path[..input_len])
             } else {
                 b"asm_unit"
@@ -232,7 +232,7 @@ pub fn run(system: &mut System) -> i32 {
         };
     }
 
-    let src_file = if input_len == 0 {
+    let src_file = if input_len == 0 || &input_path[..input_len] == b"-" {
         File::INPUT
     } else {
         match system.open(&input_path[..input_len], Access::Read) {
@@ -243,7 +243,7 @@ pub fn run(system: &mut System) -> i32 {
             }
         }
     };
-    let dst_file = if out_len == 0 {
+    let dst_file = if out_len == 0 || &out_path[..out_len] == b"-" {
         File::OUTPUT
     } else {
         match system.open(&out_path[..out_len], Access::Write) {
@@ -255,9 +255,22 @@ pub fn run(system: &mut System) -> i32 {
         }
     };
 
-    let input = match Input::new(system, src_file, None, 4) {
+    let spill = if system.seek(src_file, 0).is_err() {
+        match system.open(&dir_buf[..dir_len], Access::Temporary) {
+            Ok(f) => Some(f),
+            Err(_) => return 1,
+        }
+    } else {
+        None
+    };
+    let input = match Input::new(system, src_file, spill, 4) {
         Ok(inp) => inp,
-        Err(_) => return 1,
+        Err(_) => {
+            if let Some(f) = spill {
+                system.close(f);
+            }
+            return 1;
+        }
     };
 
     let status = {
@@ -275,6 +288,9 @@ pub fn run(system: &mut System) -> i32 {
         let _ = out.finish(system);
         if res.is_ok() { 0 } else { 1 }
     };
+    if let Some(f) = spill {
+        system.close(f);
+    }
     if dst_file != File::OUTPUT {
         system.close(dst_file);
     }

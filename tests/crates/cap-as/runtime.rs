@@ -52,7 +52,7 @@ pub fn target(file: &str) -> Vec<&'static str> {
 }
 
 fn golden(name: &str, actual: &str) {
-    let path = root().join("tests/cap-as/data/runtime").join(name);
+    let path = root().join("tests/crates/cap-as/data/runtime").join(name);
     if std::env::var_os("CAP_BLESS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, actual).unwrap();

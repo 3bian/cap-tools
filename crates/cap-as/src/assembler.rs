@@ -12,7 +12,7 @@ use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_elf::section_names::defaults;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol as ElfSymbol;
-use cap_common_riscv::flavour::Flavour;
+use cap_common_riscv::flavour::{Flavour, RvyProfile};
 use cap_common_riscv::tables::Tables;
 use cap_common_riscv::tables::set::Set;
 
@@ -70,6 +70,9 @@ pub struct Assembler {
     pub set: Set,
     pub target: Target,
     pub flavour: Flavour,
+    pub rvy_profile: RvyProfile,
+    pub embed_lisp: [u8; PATH],
+    pub embed_lisp_length: usize,
     pub directory: [u8; PATH],
     pub directory_length: usize,
     pub pages: u32,
@@ -145,6 +148,9 @@ impl Assembler {
             set: Set::new(),
             target,
             flavour,
+            rvy_profile: RvyProfile::DEFAULT,
+            embed_lisp: [0; PATH],
+            embed_lisp_length: 0,
             directory: d,
             directory_length: dn,
             pages,

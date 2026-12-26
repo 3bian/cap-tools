@@ -295,3 +295,17 @@ fn comdat_groups_are_kept() {
     }
     assert!(found, "no SHT_GROUP section");
 }
+
+#[test]
+fn semicolon_separated_macro_invocations_are_all_expanded() {
+    let dir = folder("gnu-semi-macro");
+    let with_macros = Elf::read(gnu(
+        &dir,
+        ".macro sr, rs, mem\nsd \\rs, \\mem\n.endm\n.text\nsr t0, 8(sp); sr t1, 16(sp); sr a0, 64(sp); sr ra, 0(sp)\n",
+    ));
+    let plain = Elf::read(gnu(
+        &dir,
+        ".text\nsd t0, 8(sp)\nsd t1, 16(sp)\nsd a0, 64(sp)\nsd ra, 0(sp)\n",
+    ));
+    assert_eq!(with_macros.section(".text"), plain.section(".text"));
+}

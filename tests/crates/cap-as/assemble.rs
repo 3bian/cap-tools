@@ -618,7 +618,7 @@ fn corpus() -> Vec<(&'static str, Vec<&'static str>)> {
 fn emitted_corpus_assembles_and_round_trips() {
     let dir = folder("corpus");
     for (name, args) in corpus() {
-        let path = root().join(format!("tests/cap-lisp/data/emit/{name}.emitted"));
+        let path = root().join(format!("tests/crates/cap-lisp/data/emit/{name}.emitted"));
         let source = std::fs::read_to_string(&path).unwrap();
         round_trip(&dir, &source, &args);
     }
@@ -848,4 +848,95 @@ fn rvy_purecap_lla_csrs_and_c_aliases() {
     assert_eq!(w[1] & 0x707f, 0x407b);
     assert_eq!((w[2] >> 20) & 0xfff, 0x03f);
     assert_eq!((w[3] >> 20) & 0xfff, 0x37f);
+}
+
+#[test]
+fn rvy_profile_default_and_v1_0_tags() {
+    use cap_common_riscv::flavour::EF_RISCV_RVY_V1_0;
+    let dir = folder("rvy_profile_tags");
+    let src = "(.text)\n(nop)\n";
+    let def_elf = Elf::read(assemble(
+        &dir,
+        src,
+        &["--target", "rv64imacy", "--allow-draft", "y=0.9.10"],
+    ));
+    let def_flags = cap_common_elf::header::Header::read(&def_elf.bytes)
+        .ok()
+        .unwrap()
+        .flags;
+    assert_eq!(
+        def_flags & EF_RISCV_RVY_V1_0,
+        0,
+        "default RVY profile must stay rvy-0.9.10"
+    );
+    let def_note = String::from_utf8_lossy(def_elf.section(".note.cap.target"));
+    assert!(
+        !def_note.contains(":rvy-profile :rvy-1.0"),
+        "default note must stay backward-compatible: {def_note}"
+    );
+
+    let v1_elf = Elf::read(assemble(
+        &dir,
+        src,
+        &[
+            "--target",
+            "rv64imacy",
+            "--allow-draft",
+            "y=0.9.10",
+            "--rvy-profile",
+            "rvy-1.0",
+        ],
+    ));
+    let v1_flags = cap_common_elf::header::Header::read(&v1_elf.bytes)
+        .ok()
+        .unwrap()
+        .flags;
+    assert_eq!(
+        v1_flags & EF_RISCV_RVY_V1_0,
+        EF_RISCV_RVY_V1_0,
+        "rvy-1.0 profile must set EF_RISCV_RVY_V1_0"
+    );
+    let v1_note = String::from_utf8_lossy(v1_elf.section(".note.cap.target"));
+    assert!(
+        v1_note.contains(":rvy-profile :rvy-1.0"),
+        "rvy-1.0 note must tag profile: {v1_note}"
+    );
+
+    let r = run(
+        &dir,
+        &["--target", "rv64imacy", "--rvy-profile", "rvy-9.9"],
+        src.as_bytes(),
+    );
+    assert_ne!(r.status, 0);
+    assert!(r.stderr.contains("[C004]"), "expected C004: {}", r.stderr);
+}
+
+#[test]
+fn embed_lisp_section_includes_form_index_summary() {
+    let dir = folder("embed_lisp_section");
+    let lisp_path = dir.join("unit.lisp");
+    std::fs::write(
+        &lisp_path,
+        "(ns unit {})\n(defn add [a i32, b i32] i32 (+ a b))\n",
+    )
+    .unwrap();
+    let elf = Elf::read(assemble(
+        &dir,
+        "(.text)\n(.global add)\n(label add)\n(ret)\n",
+        &[
+            "--target",
+            "rv64imac",
+            "--embed-lisp",
+            lisp_path.to_str().unwrap(),
+        ],
+    ));
+    let cap_lisp = String::from_utf8_lossy(elf.section(".cap.lisp"));
+    assert!(
+        cap_lisp.contains(";; cap-lisp-summary {:forms 2"),
+        "missing FormIndex summary: {cap_lisp}"
+    );
+    assert!(
+        cap_lisp.contains("(defn add"),
+        "missing embedded canonical CAP LISP: {cap_lisp}"
+    );
 }

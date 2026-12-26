@@ -38,6 +38,7 @@ enum Source {
     File,
     Text,
     Body,
+    RawBody,
 }
 
 #[derive(Clone, Copy)]
@@ -613,7 +614,7 @@ impl Gnu {
             Some(s) => s,
             None => at,
         };
-        self.push_frame(start, start + total + 1)?;
+        self.push_frame(asm, start, start + total + 1)?;
         Ok(())
     }
 
@@ -810,7 +811,7 @@ impl Gnu {
                     }
                     self.line_at = f.origin;
                 }
-                Source::Body => {
+                Source::Body | Source::RawBody => {
                     let (at, end) = (self.frames[top].at, self.frames[top].end);
                     if at < end {
                         got = true;
@@ -1236,7 +1237,7 @@ impl Gnu {
                 if count == 0 {
                     return Ok(());
                 }
-                let f = self.push_frame(self.collect_start, end)?;
+                let f = self.push_frame(asm, self.collect_start, end)?;
                 self.frames[f].repeats = count - 1;
                 Ok(())
             }
@@ -1258,7 +1259,7 @@ impl Gnu {
                 let mut values = [0u8; ARGS];
                 let vn = if rest.len() > ARGS { ARGS } else { rest.len() };
                 values[..vn].copy_from_slice(&rest[..vn]);
-                let f = self.push_frame(self.collect_start, end)?;
+                let f = self.push_frame(asm, self.collect_start, end)?;
                 let fr = &mut self.frames[f];
                 fr.args_length = 0;
                 let mut an = 0;
@@ -1303,7 +1304,35 @@ impl Gnu {
         }
     }
 
-    fn push_frame(&mut self, start: u64, end: u64) -> Result<usize, Fault> {
+    fn push_frame(&mut self, asm: &mut Assembler, start: u64, end: u64) -> Result<usize, Fault> {
+        if self.line_used < self.line_length {
+            let mut tail = [0u8; LINE];
+            let tn = self.line_length - self.line_used;
+            tail[..tn].copy_from_slice(&self.line[self.line_used..self.line_length]);
+            self.line_used = self.line_length;
+            let trimmed = trim(&tail[..tn]);
+            if !trimmed.is_empty() {
+                if self.depth > 0
+                    && self.frames[self.depth - 1].kind == Source::RawBody
+                    && self.frames[self.depth - 1].at >= self.frames[self.depth - 1].end
+                {
+                    self.depth -= 1;
+                }
+                if self.depth == FRAMES {
+                    return Err(self.fault(b"R010", &[b"macros or repeats nested too deeply"]));
+                }
+                let s = self.keep(asm, trimmed)?;
+                let _ = self.keep(asm, b"\n")?;
+                let rf = self.depth;
+                self.frames[rf] = BLANK;
+                self.frames[rf].kind = Source::RawBody;
+                self.frames[rf].start = s;
+                self.frames[rf].end = s + trimmed.len() as u64 + 1;
+                self.frames[rf].at = s;
+                self.frames[rf].origin = self.line_at;
+                self.depth += 1;
+            }
+        }
         if self.depth == FRAMES {
             return Err(self.fault(b"R010", &[b"macros or repeats nested too deeply"]));
         }
@@ -1353,7 +1382,7 @@ impl Gnu {
         let (body, length) = (self.macros[m].body, self.macros[m].body_length);
         self.invocations += 1;
         let invocation = self.invocations;
-        let f = self.push_frame(body, body + length)?;
+        let f = self.push_frame(asm, body, body + length)?;
         let fr = &mut self.frames[f];
         fr.is_macro = true;
         fr.invocation = invocation;
