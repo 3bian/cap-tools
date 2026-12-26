@@ -96,6 +96,35 @@ impl Linker {
             }
             pass += 1;
         }
+        if self.cheriot() {
+            self.emit_cheriot_facts(writer)?;
+        }
+        Ok(())
+    }
+
+    fn emit_cheriot_facts(&mut self, writer: &mut Writer) -> Result<(), Stop> {
+        let sec_count = self.sections.length() as u32;
+        let mut s = 0u32;
+        while s < sec_count {
+            let sec = self.section(s)?;
+            if sec.size > 0 {
+                let mut name = [0u8; NAME];
+                let n = self.section_name(s, &mut name);
+                if n > 0 {
+                    let ok = writer.row(&mut self.system, b"section_digest").is_ok()
+                        && writer.u64(0).is_ok()
+                        && writer.sym(b"post-link").is_ok()
+                        && writer.str(&name[..n]).is_ok()
+                        && writer.u64(sec.size).is_ok()
+                        && writer.str(b"linked").is_ok()
+                        && writer.end(&mut self.system).is_ok();
+                    if !ok {
+                        return Err(self.window());
+                    }
+                }
+            }
+            s += 1;
+        }
         Ok(())
     }
 

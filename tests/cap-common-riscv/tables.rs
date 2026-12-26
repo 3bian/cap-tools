@@ -125,7 +125,7 @@ fn requires_gates_a_row() {
 #[test]
 fn a_fused_hex_row_is_r006() {
     let mut system = System::new();
-    let extra = b"(table bad {:bases rv32, :modules i, :status ratified, :source x})\n(insn fused [rd rs1 rs2] #xe800603bxfe00707f)\n";
+    let extra = b"(table bad {:bases rv32, :modules i, :status ratified, :source x})\n(insn fused [rd rs1 rs2] 0xe800603bxfe00707f)\n";
     let p = load(&mut system, Some(extra)).err().unwrap();
     assert_eq!(p.code, b"R006", "{}", text(&p));
     assert!(text(&p).contains("extra.lisp, form 2"), "{}", text(&p));
@@ -134,7 +134,7 @@ fn a_fused_hex_row_is_r006() {
 #[test]
 fn an_unknown_operand_names_row_and_operand() {
     let mut system = System::new();
-    let extra = b"(table bad {:bases rv32, :modules i, :status ratified, :source x})\n(insn typo [p__p] #x0000 #xffff)\n";
+    let extra = b"(table bad {:bases rv32, :modules i, :status ratified, :source x})\n(insn typo [p__p] 0x0000 0xffff)\n";
     let p = load(&mut system, Some(extra)).err().unwrap();
     assert_eq!(p.code, b"E003");
     assert!(

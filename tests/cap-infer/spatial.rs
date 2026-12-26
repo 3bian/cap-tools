@@ -275,9 +275,9 @@ fn hand_built_container_field_is_w020() {
         "{}",
         r.output
     );
-    assert!(
-        r.report
-            .contains(":proven 0, :temporal-unproven 1, :spatial-unproven 1"),
+    assert_eq!(
+        (r.proven, r.temporal_unproven, r.spatial_unproven),
+        (0, 1, 1),
         "{}",
         r.report
     );
@@ -430,4 +430,18 @@ fn slice_types_and_pointer_length_promotion() {
         "{}",
         r.output
     );
+}
+
+#[test]
+fn record_address_byte_cast_does_not_falsely_violate_bounds() {
+    let src = module(
+        "(record in_addr {:repr :c} [s_addr u32])
+(defn read_byte1 [in in_addr] u8
+  (let [^:mut a (the (ptr u8) (cast (ptr u8) (addr-of in)))]
+    (index a (the i32 1))))
+",
+    );
+    let r = infer("s-rec-byte-cast", &src, &[]);
+    assert_eq!(r.status, 0, "{}", r.report);
+    assert_eq!(r.count("X002"), 0, "{}", r.report);
 }

@@ -100,11 +100,11 @@ fn for_async_gen_union_and_let_else_emit() {
     assert!(out.contains("(future u32)"), "{out}");
     assert!(out.contains("(let-pat (Some base) opt "), "{out}");
     assert!(out.contains("(return 0)"), "{out}");
-    assert!(out.contains("(for-iter i (range 0u32 4u32)"), "{out}");
+    assert!(out.contains("(for-iter i (range #u32 0 #u32 4)"), "{out}");
     assert!(out.contains("(async-block"), "{out}");
     assert!(out.contains("(await fut)"), "{out}");
     assert!(out.contains("(gen-block"), "{out}");
-    assert!(out.contains("(yield 1u32)"), "{out}");
+    assert!(out.contains("(yield #u32 1)"), "{out}");
 }
 
 #[test]

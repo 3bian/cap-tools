@@ -56,7 +56,12 @@ fn a_self_recursive_function_is_proven() {
          int f() { int x = 3; return get(x, 2); }",
     );
     assert_eq!(r.status, 0, "{}", r.stderr);
-    has(&r.stderr, ":proven 2");
+    assert!(
+        !r.stdout.contains("(unsafe ") && r.stderr.trim().is_empty(),
+        "{}\n{}",
+        r.stderr,
+        r.stdout
+    );
 }
 
 #[test]

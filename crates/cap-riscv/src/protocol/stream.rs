@@ -163,7 +163,7 @@ fn decimal(line: &mut Line, value: u64) {
 }
 
 fn hexadecimal(line: &mut Line, value: u64) {
-    line.extend(b"#x");
+    line.extend(b"0x");
     let mut shift: i32 = 60;
     while shift > 0 && (value >> shift) & 0xf == 0 {
         shift -= 4;

@@ -3,15 +3,15 @@
 (deftype unsigned-long-long u64)
 (deftype char u8)
 (loc "<stdin>" 3 1)
-(defn duff [to (ptr u8), from (ptr u8), count i32] unit
+(defn duff [to (ptr u8), from (ptr u8), c.count i32] unit
 (let [^:mut to to]
 (let [^:mut from from]
 (let [^:mut n (the i32 (uninit i32))]
 (tagbody
 (loc "<stdin>" 4 3)
-(set! n (div.trap (add.trap count (the i32 7)) (the i32 8)))
+(set! n (div.trap (add.trap c.count (the i32 7)) (the i32 8)))
 (loc "<stdin>" 5 3)
-(switch (rem.trap count (the i32 8))
+(switch (rem.trap c.count (the i32 8))
 (case 0 (go sw.1.c1))
 (case 7 (go sw.1.c2))
 (case 6 (go sw.1.c3))

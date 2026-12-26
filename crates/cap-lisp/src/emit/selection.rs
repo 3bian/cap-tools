@@ -1003,16 +1003,28 @@ impl Lower {
         mut index: u32,
     ) -> Result<bool, Error> {
         let mut depth = 0u32;
-        while depth < 8 && index != NO_NODE {
+        while depth < 12 && index != NO_NODE {
             depth += 1;
             let n = nodes.get(system, index)?;
             match n.kind {
                 Kind::Integer | Kind::Boolean | Kind::Character => return Ok(true),
-                Kind::List if n.children == 3 && n.first != NO_NODE => {
+                Kind::Symbol if nodes.is(system, &n, b"nil")? => return Ok(true),
+                Kind::List if n.first != NO_NODE => {
                     let h = nodes.get(system, n.first)?;
-                    if nodes.is(system, &h, b"the")? {
+                    if (nodes.is(system, &h, b"the")?
+                        || nodes.is(system, &h, b"cast")?
+                        || nodes.is(system, &h, b"unsafe")?)
+                        && n.last != NO_NODE
+                    {
                         index = n.last;
                         continue;
+                    }
+                    if nodes.is(system, &h, b"cap-with-address")? && h.next != NO_NODE {
+                        index = h.next;
+                        continue;
+                    }
+                    if nodes.is(system, &h, b"null")? {
+                        return Ok(true);
                     }
                     return Ok(false);
                 }

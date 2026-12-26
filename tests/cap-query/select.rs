@@ -195,7 +195,7 @@ fn chain_follows_origins_to_a_span() {
             &f,
             "(view chain [origin id] (select [id id] {:from origin}) (select [origin parent] {:from origin, :join chain}))",
             "(view files [file path] (select [id path] {:from file}))",
-            "(select [kind path start end] {:from addr_of, :join [node_origin chain origin files], :where (and (eq offset #x1a4) (eq kind file-span))})",
+            "(select [kind path start end] {:from addr_of, :join [node_origin chain origin files], :where (and (eq offset 0x1a4) (eq kind file-span))})",
         ],
     );
     assert_eq!(rows(&out), vec!["file-span \"main.c\" 120 131"], "{out}");
@@ -302,4 +302,59 @@ fn why_is_a_lease_still_live() {
         ],
     );
     assert_eq!(rows(&live), vec!["2", "3", "4", "5", "6", "7"]);
+}
+
+#[test]
+fn qry_tst_003_cyclic_two_compartment_mutual_callback_bounded_graph() {
+    use cap_query::graph::Graph;
+
+    // Two compartments A (0) <-> B (1) with mutual callbacks plus a confused-deputy
+    // sink C (2) holding interrupt-disabled privileged authority.
+    let mut g = Graph::new(3);
+    g.set_node(0, 512, 1, false); // A: 512B stack, 1 trusted frame
+    g.set_node(1, 256, 1, false); // B: 256B stack, 1 trusted frame
+    g.set_node(2, 128, 1, true); // C: 128B stack, 1 trusted frame, interrupts-disabled
+    assert!(g.add_edge(0, 1, 64, 1, false)); // A -> B cross-compartment call
+    assert!(g.add_edge(1, 0, 64, 1, false)); // B -> A mutual callback (cycle!)
+    assert!(g.add_edge(1, 2, 32, 1, true)); // B -> C confused-deputy call
+
+    let reach = g.reachable(0, 64);
+    assert!(
+        reach.cycle_detected,
+        "must detect A <-> B mutual callback cycle"
+    );
+    assert!(!reach.fuel_exhausted, "must terminate cleanly within fuel");
+    assert!(reach.reached[0] && reach.reached[1] && reach.reached[2]);
+    assert!(
+        reach.flag_reached,
+        "must detect interrupt-disabled sink reachability"
+    );
+
+    let fold = g.max_weighted_path(0, 64);
+    assert!(
+        fold.cycle_detected,
+        "weighted path fold must memoize cycle without infinite loop"
+    );
+    assert!(!fold.fuel_exhausted);
+    // Max simple path A -> B -> C: stack = 512 + 64 + 256 + 32 + 128 = 992, frames = 1+1+1+1+1 = 5
+    assert_eq!(fold.max_weight, 992);
+    assert_eq!(fold.max_secondary, 5);
+    assert!(fold.flag_on_path);
+
+    // Exhausting fuel fails deterministically without hanging.
+    let starved = g.reachable(0, 1);
+    assert!(starved.fuel_exhausted);
+
+    // Task 1.4: Indirect function-pointer / __cheri_callback conservative expansion + fail-closed flag.
+    let mut ig = Graph::new(3);
+    ig.mark_indirect_call(0);
+    ig.mark_callback_target(2);
+    ig.set_node(2, 64, 1, true);
+    let ireach = ig.reachable(0, 32);
+    assert!(ireach.indirect_call_reached);
+    assert!(
+        ireach.reached[2],
+        "indirect call must conservatively reach callback target"
+    );
+    assert!(ireach.flag_reached);
 }

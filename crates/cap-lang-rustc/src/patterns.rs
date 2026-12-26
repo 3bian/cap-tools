@@ -6,6 +6,7 @@ use crate::parser::Parser;
 use crate::problem::Problem;
 
 impl Parser {
+    /// `pattern = alternative , { "|" , alternative } ;`
     pub fn pattern(&mut self) -> Result<(), Problem> {
         self.enter()?;
         let mark = self.out.mark();
@@ -23,6 +24,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `alternative = "_" | ".." | literal_pattern | tuple_pattern | array_pattern | ( "&" | "&&" ) , [ "mut" ] , alternative | binding | path , [ variant_pattern | structure ] ;`
     pub fn alternative(&mut self) -> Result<(), Problem> {
         if self.at(b"_") {
             self.take()?;
@@ -74,27 +76,39 @@ impl Parser {
         Ok(())
     }
 
+    /// `literal_pattern = [ "-" ] , literal , [ "..=" , [ "-" ] , literal ] ;`
     pub fn literal_pattern(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
-        if self.at(b"-") {
+        let neg = if self.at(b"-") {
             self.take()?;
-            self.write(b"-")?;
+            true
+        } else {
+            false
+        };
+        if !self.starts_literal() {
+            return Err(self.expected(&[b"a literal"]));
         }
-        self.literal()?;
+        self.write_literal_signed(neg)?;
         if self.at(b"..=") {
             self.take()?;
             self.out.insert(mark, b"(range-inclusive ")?;
             self.write(b" ")?;
-            if self.at(b"-") {
+            let neg2 = if self.at(b"-") {
                 self.take()?;
-                self.write(b"-")?;
+                true
+            } else {
+                false
+            };
+            if !self.starts_literal() {
+                return Err(self.expected(&[b"a literal"]));
             }
-            self.literal()?;
+            self.write_literal_signed(neg2)?;
             self.write(b")")?;
         }
         Ok(())
     }
 
+    /// `tuple_pattern = "(" , [ patterns ] , ")" ;`
     pub fn tuple_pattern(&mut self) -> Result<(), Problem> {
         self.expect(b"(")?;
         if self.starts_pattern() {
@@ -117,6 +131,7 @@ impl Parser {
         self.write(b"]")
     }
 
+    /// `array_pattern = "[" , [ patterns ] , "]" ;`
     pub fn array_pattern(&mut self) -> Result<(), Problem> {
         self.expect(b"[")?;
         self.write(b"(array")?;
@@ -128,6 +143,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `patterns = pattern , [ "," , [ patterns ] ] ;`
     pub fn patterns(&mut self) -> Result<(), Problem> {
         self.pattern()?;
         if self.at(b",") {
@@ -142,6 +158,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `binding = "mut" , identifier | "ref" , [ "mut" ] , identifier ;`
     pub fn binding(&mut self) -> Result<(), Problem> {
         if self.at(b"mut") {
             let mark = self.out.mark();
@@ -172,6 +189,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `variant_pattern = "(" , [ patterns ] , ")" ;`
     pub fn variant_pattern(&mut self, mark: u64) -> Result<(), Problem> {
         self.expect(b"(")?;
         self.out.insert(mark, b"(")?;
@@ -183,6 +201,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `structure = "{" , [ field_patterns ] , "}" ;`
     pub fn structure(&mut self, mark: u64) -> Result<(), Problem> {
         self.expect(b"{")?;
         self.out.insert(mark, b"(")?;
@@ -194,6 +213,7 @@ impl Parser {
         self.write(b"})")
     }
 
+    /// `field_patterns = ".." | field_pattern , [ "," , [ field_patterns ] ] ;`
     pub fn field_patterns(&mut self) -> Result<(), Problem> {
         if self.at(b"..") {
             self.take()?;
@@ -212,6 +232,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `field_pattern = identifier , [ ":" , pattern ] ;`
     pub fn field_pattern(&mut self) -> Result<(), Problem> {
         self.name()?;
         self.write_saved()?;

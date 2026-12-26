@@ -910,3 +910,195 @@ fn store_local_enforcement_on_cheriot_and_rvy() {
         ym.release();
     });
 }
+
+#[test]
+fn five_class_negative_capability_security_and_representable_padding_suite() {
+    on_a_large_stack(|| {
+        // Class 2: Compressed-bounds representability & padding disjointness (CAP-012)
+        // RV64Y: 4,097 B is unrepresentable -> exact set_bounds reports !exact; rounded length = 4,104 B.
+        let y_base = platform::RAM + 0x1_0000;
+        let y_req = 4097u64;
+        let y_round_len = Y128::representable_length(y_req);
+        let y_align_mask = Y128::representable_mask(y_req);
+        assert_eq!(y_round_len, 4104, "RV64Y 4,097 B must round to 4,104 B");
+        let y_inexact = Y128::root().set_bounds(y_base, u128::from(y_base + y_req));
+        assert!(!y_inexact.exact, "RV64Y 4,097 B must not be exact");
+        let y_adj_base = (y_base + y_round_len + !y_align_mask) & y_align_mask;
+        let y_first = Y128::root()
+            .set_bounds(y_base, u128::from(y_base + y_round_len))
+            .capability;
+        let y_second = Y128::root()
+            .set_bounds(y_adj_base, u128::from(y_adj_base + 64))
+            .capability;
+        assert!(
+            y_first.bounds().unwrap().top <= u128::from(y_second.bounds().unwrap().base),
+            "RV64Y padded adjacent objects must remain disjoint"
+        );
+
+        // CHERIoT v1.0: >511-unit window (513 B -> exponent 1 -> 514 B) must round cleanly and stay disjoint.
+        let c_base = (platform::RAM + 0x1_0000) as u32;
+        let c_req = 513u32;
+        let c_round_len = CheriotCap::representable_length(c_req);
+        assert!(c_round_len >= c_req && c_round_len.is_multiple_of(2));
+        let c_inexact = CheriotCap::memory_root().set_bounds(c_base, c_req);
+        assert!(!c_inexact.exact, "CHERIoT 513 B must not be exact");
+        let c_first = CheriotCap::memory_root()
+            .set_bounds(c_base, c_round_len)
+            .capability;
+        let c_second = CheriotCap::memory_root()
+            .set_bounds(c_base + c_round_len, 64)
+            .capability;
+        assert!(
+            c_first.bounds().top <= c_second.bounds().base,
+            "CHERIoT padded adjacent objects must remain disjoint"
+        );
+
+        // Class 1, 2 (YBNDSW tag-clear), 3 (narrow store tag-clear & monotonicity) on live cap-riscv RV64Y
+        let y_set = load_set(Flavour::Y, b"rv64imacy_zba");
+        let mut ym = Machine::BLANK;
+        build_machine(&mut ym, b"rv64imacy_zba_zicsr", CapabilityKind::Y, 4 << 20);
+        let code = platform::RAM + 0x1000;
+        let data = platform::RAM + 0x4000;
+        let trap_handler = platform::RAM + 0x2000;
+        let mut outbox = Outbox::create().ok().expect("outbox");
+
+        // Class 1a: +1 byte spatial overwrite & subobject-safe field overflow trap (T01 Bounds)
+        let subobj_cap = Y128::root()
+            .set_bounds(data, u128::from(data + 8))
+            .capability;
+        load_words(
+            &mut ym,
+            code,
+            &[
+                enc(&y_set, b"sb", &[11, 10, 8]), // +1 byte past 8-byte subobject -> must trap!
+            ],
+        );
+        // Trap handler simply marks x28 = 42 to prove controlled recovery (OPT-021/SIM-TST-003)
+        load_words(&mut ym, trap_handler, &[enc(&y_set, b"addi", &[28, 0, 42])]);
+        ym.hart_mut(0).pc = code;
+        ym.hart_mut(0).y_registers.pcc = y_cap_root().set_address(code).capability;
+        ym.hart_mut(0).y_registers.mtvec = y_cap_root().set_address(trap_handler).capability;
+        ym.hart_mut(0).csrs.mtvec = trap_handler;
+        ym.hart_mut(0).y_registers.fetch_window = None;
+        set_y_reg(&mut ym, 10, subobj_cap);
+        ym.hart_mut(0).registers[11] = 0x55;
+        step_n(&mut ym, &mut outbox, 1);
+        assert_eq!(
+            ym.hart(0).csrs.mcause,
+            ExceptionCause::CheriStoreAccess.code(),
+            "Class 1: +1 B subobject overflow must trap with CheriStoreAccess"
+        );
+        assert_eq!(ym.hart(0).pc, trap_handler);
+        step_n(&mut ym, &mut outbox, 1);
+        assert_eq!(
+            ym.hart(0).registers[28],
+            42,
+            "Controlled fault handler must execute cleanly after CHERI trap"
+        );
+
+        // Class 3: Narrow scalar byte store over a stored capability clears memory tag -> Tag fault on ly + deref
+        let cap_slot = data + 0x100;
+        let full_auth = Y128::root()
+            .set_bounds(cap_slot, u128::from(cap_slot + 64))
+            .capability;
+        let victim_cap = Y128::root()
+            .set_bounds(data + 0x200, u128::from(data + 0x240))
+            .capability;
+        load_words(
+            &mut ym,
+            code + 0x100,
+            &[
+                enc(&y_set, b"sy", &[12, 10, 0]), // store valid cap at cap_slot
+                enc(&y_set, b"sb", &[11, 10, 0]), // narrow 1-byte overwrite clears tag
+                enc(&y_set, b"ly", &[13, 10, 0]), // reload corrupted cap into x13 (tag must be 0)
+                enc(&y_set, b"lb", &[14, 13, 0]), // dereference untagged cap -> must trap
+            ],
+        );
+        ym.hart_mut(0).pc = code + 0x100;
+        ym.hart_mut(0).y_registers.pcc = y_cap_root().set_address(code + 0x100).capability;
+        ym.hart_mut(0).y_registers.fetch_window = None;
+        ym.hart_mut(0).csrs.mcause = 0;
+        set_y_reg(&mut ym, 10, full_auth);
+        set_y_reg(&mut ym, 12, victim_cap);
+        ym.hart_mut(0).registers[11] = 0xAA;
+        step_n(&mut ym, &mut outbox, 3);
+        assert!(
+            !get_y_reg(&ym, 13).tag,
+            "Class 3: narrow scalar overwrite must clear stored capability tag"
+        );
+        step_n(&mut ym, &mut outbox, 1);
+        assert_eq!(
+            ym.hart(0).csrs.mcause,
+            ExceptionCause::CheriLoadAccess.code(),
+            "Class 3: dereferencing untagged capability must trap"
+        );
+
+        // Class 4: Post-free CHERIoT revocation load filter clears stale capability tag (SIM-TST-003)
+        let ch_set = load_set(Flavour::Cheriot, b"rv32emc_xcheriot");
+        let mut ch = Machine::BLANK;
+        build_machine(
+            &mut ch,
+            b"rv32emc_zicsr_xcheriot",
+            CapabilityKind::Cheriot,
+            64 << 20,
+        );
+        let stale_target = platform::RAM + 0x8000;
+        let stale_slot = platform::RAM + 0x6000;
+        let stale_cap = CheriotCap::memory_root()
+            .set_bounds(stale_target as u32, 32)
+            .capability;
+        assert!(ch.bus.write_cheriot(stale_slot, stale_cap));
+        revoke_granule(&mut ch, stale_target);
+        load_words(
+            &mut ch,
+            code,
+            &[enc(&ch_set, b"lc", &[11, 10, 0])], // load revoked cap -> hardware load filter clears tag
+        );
+        ch.hart_mut(0).pc = code;
+        ch.hart_mut(0).capability_registers.pcc = CheriotCap::executable_root()
+            .set_address(code as u32)
+            .capability;
+        set_cheriot_reg(
+            &mut ch,
+            10,
+            CheriotCap::memory_root()
+                .set_bounds(stale_slot as u32, 32)
+                .capability,
+        );
+        step_n(&mut ch, &mut outbox, 1);
+        assert!(
+            !get_cheriot_reg(&ch, 11).tag,
+            "Class 4: CHERIoT revocation load filter must clear tag of freed capability"
+        );
+
+        // Class 5: CHERIoT hardware Stack High-Water Mark (mshwm) tracks downward stack stores (CAP-013)
+        let stack_base = platform::RAM + 0x9000;
+        let stack_top = stack_base + 0x400;
+        let stack_write = stack_base + 0x100;
+        ch.hart_mut(0).capability_registers.mshwmb = stack_base;
+        ch.hart_mut(0).capability_registers.mshwm = stack_top;
+        load_words(&mut ch, code + 0x40, &[enc(&ch_set, b"sw", &[12, 10, 0])]);
+        ch.hart_mut(0).pc = code + 0x40;
+        ch.hart_mut(0).capability_registers.pcc = CheriotCap::executable_root()
+            .set_address((code + 0x40) as u32)
+            .capability;
+        set_cheriot_reg(
+            &mut ch,
+            10,
+            CheriotCap::memory_root()
+                .set_bounds(stack_write as u32, 16)
+                .capability,
+        );
+        ch.hart_mut(0).registers[12] = 0xCAFE_BABE;
+        step_n(&mut ch, &mut outbox, 1);
+        assert_eq!(
+            ch.hart(0).capability_registers.mshwm,
+            stack_write & !0xf,
+            "Class 5: CHERIoT mshwm must move downward to 16-byte aligned store address"
+        );
+
+        outbox.release();
+        ch.release();
+        ym.release();
+    });
+}

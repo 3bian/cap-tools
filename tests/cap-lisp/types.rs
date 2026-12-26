@@ -213,19 +213,19 @@ fn a_typed_literal_is_the_t_n() {
     let r = check(
         &[],
         &module(
-            "(defn h [] u32 (let [x 7u32] (add.wrap x 1u32)))\n(defn d [] f64 (let [v 2.5f64] v))",
+            "(defn h [] u32 (let [x #u32 7] (add.wrap x #u32 1)))\n(defn d [] f64 (let [v #f64 2.5] v))",
         ),
     );
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert!(
-        r.stdout.contains("(let [x 7u32] (add.wrap x 1u32))"),
+        r.stdout.contains("(let [x #u32 7] (add.wrap x #u32 1))"),
         "{}",
         r.stdout
     );
-    let r = check(&[], &module("(defn g [] u8 300u8)"));
+    let r = check(&[], &module("(defn g [] u8 #u8 300)"));
     assert_eq!(r.codes(), vec!["E005"]);
     assert!(r.stderr.contains("does not fit u8"), "{}", r.stderr);
-    let r = check(&[], &module("(defn j [x u32] u32 (add.wrap x 1u8))"));
+    let r = check(&[], &module("(defn j [x u32] u32 (add.wrap x #u8 1))"));
     assert_eq!(r.codes(), vec!["E005"]);
     assert!(r.stderr.contains("expected u32, found u8"), "{}", r.stderr);
 }

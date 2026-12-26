@@ -83,14 +83,13 @@ fn wrap(ty: u8, v: u128) -> i128 {
 }
 
 fn suffix(text: &[u8]) -> u8 {
+    let Some(s) = cap_common::lisp::atom::Atom::suffix(text) else {
+        return 0;
+    };
     let mut i = 1;
     while i < TYPES.len() {
-        let s = TYPES[i].0;
-        if text.len() > s.len() && &text[text.len() - s.len()..] == s {
-            let b = text[text.len() - s.len() - 1];
-            if b.is_ascii_hexdigit() {
-                return i as u8;
-            }
+        if TYPES[i].0 == s {
+            return i as u8;
         }
         i += 1;
     }

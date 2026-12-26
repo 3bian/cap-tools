@@ -15,7 +15,11 @@ fn b(x: bool) -> &'static str {
 }
 
 fn hex(token: &str) -> u128 {
-    u128::from_str_radix(token.strip_prefix("#x").unwrap(), 16).unwrap()
+    let s = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0x"))
+        .unwrap();
+    u128::from_str_radix(s, 16).unwrap()
 }
 
 fn text(t: &Text) -> String {
@@ -36,7 +40,7 @@ fn y_describe(c: &Y) -> String {
 
 fn y_bounds(c: &Y) -> String {
     match c.bounds() {
-        Some(bounds) => format!(":base #x{:x} :top #x{:x}", bounds.base, bounds.top),
+        Some(bounds) => format!(":base 0x{:x} :top 0x{:x}", bounds.base, bounds.top),
         None => ":base malformed :top malformed".to_string(),
     }
 }
@@ -50,7 +54,7 @@ fn recompute(line: &str) -> String {
             let c = Cheriot::memory_root().set_bounds(base, length);
             let d = Cheriot::memory_root().set_bounds_round_down(base, length);
             format!(
-                "(cheriot-bounds #x{base:x} #x{length:x} :exact {} :bits #x{:x} :round-down #x{:x})",
+                "(cheriot-bounds 0x{base:x} 0x{length:x} :exact {} :bits 0x{:x} :round-down 0x{:x})",
                 b(c.exact),
                 c.capability.encode(),
                 d.encode()
@@ -59,7 +63,7 @@ fn recompute(line: &str) -> String {
         "cheriot-length" => {
             let l = hex(words[1]) as u32;
             format!(
-                "(cheriot-length #x{l:x} :mask #x{:x} :length #x{:x})",
+                "(cheriot-length 0x{l:x} :mask 0x{:x} :length 0x{:x})",
                 Cheriot::representable_mask(l),
                 Cheriot::representable_length(l)
             )
@@ -68,7 +72,7 @@ fn recompute(line: &str) -> String {
             let (bits, address) = (hex(words[1]) as u64, hex(words[2]) as u32);
             let n = Cheriot::decode(true, bits).set_address(address);
             format!(
-                "(cheriot-address #x{bits:x} #x{address:x} :exact {} :tag {})",
+                "(cheriot-address 0x{bits:x} 0x{address:x} :exact {} :tag {})",
                 b(n.exact),
                 b(n.capability.cleared_if(!n.exact).tag)
             )
@@ -77,7 +81,7 @@ fn recompute(line: &str) -> String {
             let bits = hex(words[1]) as u64;
             let c = Cheriot::decode(true, bits);
             format!(
-                "(cheriot-decode #x{bits:x} :bits #x{:x} :permissions #x{:x} :type {} :base #x{:x} :top #x{:x} :describe \"{}\")",
+                "(cheriot-decode 0x{bits:x} :bits 0x{:x} :permissions 0x{:x} :type {} :base 0x{:x} :top 0x{:x} :describe \"{}\")",
                 c.encode(),
                 c.permissions(),
                 c.object_type,
@@ -90,7 +94,7 @@ fn recompute(line: &str) -> String {
             let (base, top) = (hex(words[1]) as u64, hex(words[2]));
             let c = Y::root().set_bounds(base, top);
             format!(
-                "(y-bounds #x{base:x} #x{top:x} :exact {} :metadata #x{:x} {})",
+                "(y-bounds 0x{base:x} 0x{top:x} :exact {} :metadata 0x{:x} {})",
                 b(c.exact),
                 c.capability.metadata,
                 y_bounds(&c.capability)
@@ -99,7 +103,7 @@ fn recompute(line: &str) -> String {
         "y-length" => {
             let l = hex(words[1]) as u64;
             format!(
-                "(y-length #x{l:x} :mask #x{:x} :length #x{:x})",
+                "(y-length 0x{l:x} :mask 0x{:x} :length 0x{:x})",
                 Y::representable_mask(l),
                 Y::representable_length(l)
             )
@@ -115,7 +119,7 @@ fn recompute(line: &str) -> String {
             let exact = c.set_address(to).exact;
             let n = c.set_address_checked(to, allow);
             format!(
-                "(y-address #x{metadata:x} #x{address:x} #x{to:x} {} :exact {} :tag {})",
+                "(y-address 0x{metadata:x} 0x{address:x} 0x{to:x} {} :exact {} :tag {})",
                 b(allow),
                 b(exact),
                 b(n.tag)
@@ -125,7 +129,7 @@ fn recompute(line: &str) -> String {
             let (metadata, address) = (hex(words[1]) as u64, hex(words[2]) as u64);
             let c = Y::from_parts(true, metadata, address);
             format!(
-                "(y-decode #x{metadata:x} #x{address:x} :malformed {} :packed #x{:x} :root {} :describe \"{}\")",
+                "(y-decode 0x{metadata:x} 0x{address:x} :malformed {} :packed 0x{:x} :root {} :describe \"{}\")",
                 b(c.is_malformed()),
                 c.packed_permissions(),
                 b(c.is_root()),
@@ -154,7 +158,7 @@ fn recompute(line: &str) -> String {
             let packed = raw.pack(bits & 1, bits >> 5);
             let unpacked = Permissions::unpack(packed);
             format!(
-                "(y-permissions #x{bits:x} :valid {} :legal #x{:x} :packed #x{packed:x} :unpacked #x{:x} {} {})",
+                "(y-permissions 0x{bits:x} :valid {} :legal 0x{:x} :packed 0x{packed:x} :unpacked 0x{:x} {} {})",
                 b(valid),
                 legal.permissions.encode(legal.mode),
                 unpacked.permissions.encode(PointerMode::Capability),

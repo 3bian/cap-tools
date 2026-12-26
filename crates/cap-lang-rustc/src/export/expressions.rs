@@ -25,7 +25,7 @@ impl Typing {
         let n = self.node(index)?;
         match n.kind {
             Kind::Boolean => self.write(if n.value != 0 { b"true" } else { b"false" }),
-            Kind::Integer | Kind::Decimal => self.copy(index),
+            Kind::Integer | Kind::Decimal => self.number_rust(index),
             Kind::Character => self.character(index),
             Kind::Text => self.copy(index),
             Kind::Bytes => self.byte_string(index),
@@ -62,20 +62,45 @@ impl Typing {
         Ok(&h[..l] == word)
     }
 
+    fn number_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let mut t = [0u8; NAME];
+        let l = self.word(index, &mut t)?;
+        let raw = &t[..l];
+        let num = cap_common::lisp::atom::Atom::number_part(raw);
+        let num = if num.len() > 1 && num[num.len() - 1] == b'N' {
+            &num[..num.len() - 1]
+        } else {
+            num
+        };
+        self.write(num)?;
+        if let Some(tag) = cap_common::lisp::atom::Atom::suffix(raw) {
+            self.write(tag)?;
+        }
+        Ok(())
+    }
+
     fn character(&mut self, index: u32) -> Result<(), Problem> {
         let mut t = [0u8; NAME];
         let l = self.word(index, &mut t)?;
-        let s = &t[2..l];
+        let s = if l >= 2 && t[0] == b'#' && t[1] == b'\\' {
+            &t[2..l]
+        } else if l >= 1 && t[0] == b'\\' {
+            &t[1..l]
+        } else {
+            &t[..l]
+        };
         self.write(b"'")?;
         match s {
             b"space" => self.write(b" ")?,
             b"newline" => self.write(b"\\n")?,
             b"tab" => self.write(b"\\t")?,
             b"return" => self.write(b"\\r")?,
+            b"formfeed" => self.write(b"\\u{c}")?,
+            b"backspace" => self.write(b"\\u{8}")?,
             b"null" => self.write(b"\\0")?,
             b"'" => self.write(b"\\'")?,
             b"\\" => self.write(b"\\\\")?,
-            _ if s.len() > 1 && s[0] == b'x' => {
+            _ if s.len() > 1 && (s[0] == b'x' || s[0] == b'u') => {
                 self.write(b"\\u{")?;
                 self.write(&s[1..])?;
                 self.write(b"}")?;

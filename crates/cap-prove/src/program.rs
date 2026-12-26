@@ -481,6 +481,23 @@ pub fn run(system: &mut System) -> i32 {
             let _ = system.write(File::ERROR, analysis.name_slice());
             let _ = system.write(File::ERROR, b"` (disallowed by `:effects`)\n");
         }
+        if analysis.pre_hyp_count > 0
+            && let Some(false_expr) = analysis.exprs.add(cap_kernel::expr::Expr::Bool(false))
+            && prove(
+                &mut analysis.exprs,
+                &analysis.pre_hyps[..analysis.pre_hyp_count],
+                false_expr,
+                &mut proof_buf,
+            )
+        {
+            verdict.contract_errors += 1;
+            let _ = system.write(File::ERROR, b"error[V004]: vacuous `:pre` contract on `");
+            let _ = system.write(File::ERROR, analysis.name_slice());
+            let _ = system.write(
+                File::ERROR,
+                b"` (precondition hypotheses are unsatisfiable; no witness exists)\n",
+            );
+        }
 
         let mut v = 0;
         while v < analysis.vc_count {

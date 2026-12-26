@@ -15,6 +15,7 @@ pub mod delete;
 pub mod editor;
 pub mod facts;
 pub mod fixes;
+pub mod graph;
 pub mod index;
 pub mod insert;
 pub mod pattern;

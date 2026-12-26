@@ -49,8 +49,8 @@ pub const HELLO: &str = r#"
 
 (board sail
   {:cpu "cheriot"
-   :memory {:code {:origin #x80000000, :size #x40000}
-            :data {:origin #x80040000, :size #x40000}}
+   :memory {:code {:origin 0x80000000, :size 0x40000}
+            :data {:origin 0x80040000, :size 0x40000}}
    :interrupts [{:name uart, :number 3, :priority 2}]
    :run {:options ["--core" "sail"]}})
 

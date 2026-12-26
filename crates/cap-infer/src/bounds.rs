@@ -1592,7 +1592,11 @@ impl Function {
                 out.length = Length::constant(1);
                 let mut text = Text::new();
                 canonical(system, nodes, x, &mut text)?;
-                out.element = ShortName::new();
+                out.element = if ty.shape == Shape::Record {
+                    ty.element
+                } else {
+                    ShortName::new()
+                };
                 out.element_size = ty.size;
             }
             return Ok(out);

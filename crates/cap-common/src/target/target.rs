@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! The target (draft section 7, design D23): one name, `--target ISA[-VARIANT...]`,
 //! from which the capability format, their realisation, the pointer model
 //! and the default ABI are worked out; with the code model, environment and
@@ -287,8 +290,20 @@ impl Target {
     }
 
     /// The ISA of the ISA part `text`: an ISA string, or a profile name
-    /// with extensions after it (`rva23u64y`).
+    /// with extensions after it (`rva23u64y`, `rv64lya`).
     fn read_isa(system: &mut System, directory: &[u8], text: &[u8]) -> Result<Isa, Problem> {
+        // Check exact profile names first so pinned profiles starting with `rv32`/`rv64`
+        // (such as `rv32y`, `rv64y`, `rv64lya`) resolve before raw ISA parsing.
+        match Profiles::find(system, directory, text) {
+            Ok(Some(isa)) => return Ok(isa),
+            Ok(None) => {}
+            Err(_) => {
+                return Err(Problem::new(
+                    b"C006",
+                    &[b"the profile table could not be read"],
+                ));
+            }
+        }
         if let Some(isa) = Isa::parse(text)? {
             return Ok(isa);
         }

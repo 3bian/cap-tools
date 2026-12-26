@@ -134,7 +134,7 @@ fn a_full_list_is_an_error_not_a_truncation() {
         format!("(operand x {{:bits [4 0], :not [{}]}})", nots.join(" ")),
     )
     .unwrap();
-    std::fs::write(dir.join("t.lisp"), "(table t)\n(insn i [x] #x13 #x7f)\n").unwrap();
+    std::fs::write(dir.join("t.lisp"), "(table t)\n(insn i [x] 0x13 0x7f)\n").unwrap();
     let r = one(
         "nots-entry",
         &format!(
@@ -225,7 +225,7 @@ fn an_unknown_operand_names_row_and_operand() {
     let dir = scratch_dir("operand");
     std::fs::write(
         dir.join("t.lisp"),
-        "(table t)\n(insn bad [rd nope] #x13 #x7f)\n",
+        "(table t)\n(insn bad [rd nope] 0x13 0x7f)\n",
     )
     .unwrap();
     let r = one(

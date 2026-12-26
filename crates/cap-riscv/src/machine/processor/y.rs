@@ -17,6 +17,7 @@ use crate::machine::trap::Trap;
 
 const CAPABILITY_BYTES: u64 = 16;
 const DEFAULT_DATA_CAPABILITY: u16 = 0x03f;
+const LEGACY_DEFAULT_DATA_CAPABILITY: u16 = 0x416;
 const MACHINE_THREAD_IDENTIFIER: u16 = 0x37f;
 const MAXIMUM_INTERRUPT_CAUSE: u64 = 11;
 const SUPERVISOR_THREAD_IDENTIFIER: u16 = 0x17f;
@@ -358,6 +359,7 @@ impl Processor<'_> {
     fn is_new_capability_csr(csr: u16) -> bool {
         match csr {
             DEFAULT_DATA_CAPABILITY
+            | LEGACY_DEFAULT_DATA_CAPABILITY
             | MACHINE_THREAD_IDENTIFIER
             | SUPERVISOR_THREAD_IDENTIFIER
             | USER_THREAD_IDENTIFIER => true,
@@ -457,7 +459,9 @@ impl Processor<'_> {
             address::STVEC if supervisor => Some(registers.stvec),
             address::SSCRATCH if supervisor => Some(registers.sscratch),
             address::SEPC if supervisor => Some(self.epc_read(registers.sepc)),
-            DEFAULT_DATA_CAPABILITY if self.hart.zyhybrid => Some(registers.ddc),
+            DEFAULT_DATA_CAPABILITY | LEGACY_DEFAULT_DATA_CAPABILITY if self.hart.zyhybrid => {
+                Some(registers.ddc)
+            }
             MACHINE_THREAD_IDENTIFIER => Some(registers.mtidc),
             SUPERVISOR_THREAD_IDENTIFIER if supervisor => Some(registers.stidc),
             USER_THREAD_IDENTIFIER => Some(registers.utidc),
@@ -504,7 +508,7 @@ impl Processor<'_> {
                 registers.sepc = value;
                 csrs.sepc = value.address;
             }
-            DEFAULT_DATA_CAPABILITY => registers.ddc = value,
+            DEFAULT_DATA_CAPABILITY | LEGACY_DEFAULT_DATA_CAPABILITY => registers.ddc = value,
             MACHINE_THREAD_IDENTIFIER => registers.mtidc = value,
             SUPERVISOR_THREAD_IDENTIFIER => registers.stidc = value,
             _ => registers.utidc = value,

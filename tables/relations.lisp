@@ -50,3 +50,20 @@
 
 (relation rule_fired [unit u64, node u64, rule str, table sym]
   {:key [unit node rule]})
+
+(relation compartment [unit u64, name str, kind sym, code_start u64, code_size u64,
+    data_start u64, data_size u64, mmio_caps str]
+  {:key [unit name]})
+(relation compartment_export [unit u64, compartment str, symbol str,
+    interrupt_status sym, register_args u32]
+  {:key [unit compartment symbol]})
+(relation compartment_import [unit u64, compartment str, target str, symbol str, kind sym]
+  {:key [unit compartment target symbol]})
+(relation sealed_object [unit u64, compartment str, name str, owner str,
+    type_name str, size u64, align u64]
+  {:key [unit compartment name]})
+(relation thread_stack [unit u64, thread str, compartment str, entry str,
+    stack_size u64, trusted_stack_frames u64]
+  {:key [unit thread]})
+(relation section_digest [unit u64, stage sym, section str, size u64, sha256 str]
+  {:key [unit stage section]})

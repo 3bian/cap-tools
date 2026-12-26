@@ -643,7 +643,7 @@ impl Check {
         let want = self.read_type(system, nodes, ty_index, report)?;
         let have = self.type_of(system, nodes, value, report)?;
         self.expect(system, nodes, value, have, want, report)?;
-        self.value_of(system, nodes, name, want)
+        self.value_of(system, nodes, name, want, false)
     }
 
     fn value_of(
@@ -652,6 +652,7 @@ impl Check {
         nodes: &mut Nodes,
         name: u32,
         ty: Ty,
+        external: bool,
     ) -> Result<(), Error> {
         let n = nodes.get(system, name)?;
         let mut t = [0u8; NAME_BYTES];
@@ -662,6 +663,7 @@ impl Check {
             first: 0,
             function: false,
             variadic: false,
+            external,
         };
         self.set_value(system, &t[..l], &value)
     }
@@ -849,7 +851,7 @@ impl Check {
                 self.declare(system, nodes, name, MMIO)?;
                 let t = nodes.get(system, name)?.next;
                 let ty = self.read_type(system, nodes, t, report)?;
-                self.value_of(system, nodes, name, ty)?;
+                self.value_of(system, nodes, name, ty, false)?;
             }
             b"import" => {
                 let list = {
@@ -870,7 +872,7 @@ impl Check {
                 let expr = nodes.get(system, t)?.next;
                 if self.types.scope > 0 {
                     let want = self.read_type(system, nodes, t, report)?;
-                    self.value_of(system, nodes, name, want)?;
+                    self.value_of(system, nodes, name, want, false)?;
                 } else {
                     self.walk(system, nodes, expr, report)?;
                     let t = nodes.get(system, name)?.next;
@@ -897,14 +899,15 @@ impl Check {
                 self.note_frozen(system, nodes, name, attrs)?;
                 self.cheriot_attributes(system, nodes, name, report)?;
                 self.note_import(system, nodes, name, attrs, report)?;
+                let external = crate::shape::shape::is_extern_def(system, nodes, index)?;
                 let ty = nodes.get(system, attrs)?.next;
                 let init = nodes.get(system, ty)?.next;
                 if init == NO_NODE || self.types.scope > 0 {
                     let want = self.read_type(system, nodes, ty, report)?;
-                    self.value_of(system, nodes, name, want)?;
+                    self.value_of(system, nodes, name, want, external)?;
                 } else {
                     let want = self.read_type(system, nodes, ty, report)?;
-                    self.value_of(system, nodes, name, want)?;
+                    self.value_of(system, nodes, name, want, external)?;
                     self.walk(system, nodes, init, report)?;
                     let init = nodes.get(system, ty)?.next;
                     let have = self.type_of(system, nodes, init, report)?;

@@ -86,7 +86,7 @@ impl Line {
     }
     fn hex(&mut self, v: u64) {
         let mut d = [0u8; 24];
-        let n = number::hex(v, b"#x", &mut d);
+        let n = number::hex(v, b"0x", &mut d);
         self.push(&d[..n]);
     }
     fn text(&self) -> &[u8] {

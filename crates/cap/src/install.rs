@@ -12,7 +12,7 @@ use crate::tool::Tool;
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
 
-pub static PROGRAMS: [(&[u8], &[u8]); 22] = [
+pub static PROGRAMS: [(&[u8], &[u8]); 25] = [
     (b"cap", b"cap"),
     (b"cap-lisp", b"cap-lisp"),
     (b"cap-infer", b"cap-infer"),
@@ -24,6 +24,9 @@ pub static PROGRAMS: [(&[u8], &[u8]); 22] = [
     (b"cap-lang-cc", b"cap-lang-cc"),
     (b"cap-lang-cc", b"cap-lang-c++"),
     (b"cap-lang-rustc", b"cap-lang-rustc"),
+    (b"cap-cc", b"cap-cc"),
+    (b"cap-compat", b"cap-c++"),
+    (b"cap-rustc", b"cap-rustc"),
     (b"cap-as", b"cap-as"),
     (b"cap-as", b"cap-as-riscv"),
     (b"cap-as", b"cap-as-riscv-y"),

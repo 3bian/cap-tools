@@ -39,9 +39,9 @@
 (loc "enums.rs" 38 1)
 (defn digit [b u8] u32
   (loc "enums.rs" 39 5)
-  (if (if (ge b 48u8) (le b 57u8) false)
-    (cast u32 (sub.trap b 48u8))
-    (if (if (eq b 97u8) true (eq b 65u8))
+  (if (if (ge b #u8 48) (le b #u8 57) false)
+    (cast u32 (sub.trap b #u8 48))
+    (if (if (eq b #u8 97) true (eq b #u8 65))
       10
       0)))
 (loc "enums.rs" 46 1)

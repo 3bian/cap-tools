@@ -281,11 +281,7 @@ pub fn integer_type(name: &[u8]) -> bool {
 }
 
 pub fn suffix(spelling: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < spelling.len() && (spelling[i].is_ascii_digit() || spelling[i] == b'-') {
-        i += 1;
-    }
-    &spelling[i..]
+    cap_common::lisp::atom::Atom::suffix(spelling).unwrap_or(b"")
 }
 
 pub fn last_dot(name: &[u8]) -> Option<usize> {

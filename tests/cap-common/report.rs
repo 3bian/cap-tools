@@ -67,10 +67,10 @@ fn report(format: Format, color: Color, diagnostics: &[(Diagnostic, &[u8])]) -> 
 fn register_lists_every_letter() {
     let mut system = System::new();
     let c = codes(&mut system);
-    assert_eq!(c.length(), 131);
+    assert_eq!(c.length(), 143);
     for name in [
         "R001", "R012", "M005", "L009", "T01", "T11", "C006", "E008", "F004", "A004", "K005",
-        "Q004", "V004", "W016", "X007",
+        "P001", "P012", "Q004", "V004", "W016", "X007",
     ] {
         assert!(c.find(name.as_bytes()).is_some(), "{name}");
     }

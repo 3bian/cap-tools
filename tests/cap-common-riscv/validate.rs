@@ -118,7 +118,7 @@ fn constraints_separate_c_jr_and_c_mv() {
 #[test]
 fn a_planted_overlap_names_both_rows_and_a_word() {
     let mut system = System::new();
-    let extra = b"(table planted {:bases rv64, :modules i, :status ratified, :source x})\n(insn copy [rd rs1 rs2] #x00000033 #xfe00707f)\n";
+    let extra = b"(table planted {:bases rv64, :modules i, :status ratified, :source x})\n(insn copy [rd rs1 rs2] 0x00000033 0xfe00707f)\n";
     let mut set = load(&mut system, Some(extra)).ok().unwrap();
     let t = target(&mut system, &[("--target", "rv64i")]);
     set.select(&t).ok().unwrap();
@@ -134,7 +134,7 @@ fn a_planted_overlap_names_both_rows_and_a_word() {
 #[test]
 fn an_alias_to_an_undefined_row_fails() {
     let mut system = System::new();
-    let extra = b"(table planted {:bases rv64, :modules i, :status ratified, :source x})\n(alias nop2 [] #x00000013 #xffffffff {:of rv_i::nothing})\n";
+    let extra = b"(table planted {:bases rv64, :modules i, :status ratified, :source x})\n(alias nop2 [] 0x00000013 0xffffffff {:of rv_i::nothing})\n";
     let mut set = load(&mut system, Some(extra)).ok().unwrap();
     let t = target(&mut system, &[("--target", "rv64i")]);
     let p = set.select(&t).err().unwrap();

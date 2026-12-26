@@ -271,7 +271,19 @@ impl Module {
         if map == NO_NODE {
             return Ok(());
         }
-        let c = lookup(system, nodes, map, b":counted-by")?;
+        let mut c = lookup(system, nodes, map, b":counted-by")?;
+        if c == NO_NODE {
+            c = lookup(system, nodes, map, b":sized-by")?;
+        }
+        if c == NO_NODE {
+            c = lookup(system, nodes, map, b":counted-by-or-null")?;
+        }
+        if c == NO_NODE {
+            c = lookup(system, nodes, map, b":sized-by-or-null")?;
+        }
+        if c == NO_NODE {
+            c = lookup(system, nodes, map, b":ended-by")?;
+        }
         if c != NO_NODE {
             if let Some(k) = integer(system, nodes, c)? {
                 m.counted = true;

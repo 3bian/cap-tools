@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! Feature requirements, as written in `cond-expand`, `:requires` and table
 //! rows: a feature name, `(and R...)`, `(or R...)`, `(not R)`, or
 //! `(version MODULE OP "VERSION")`: a draft module enabled (by

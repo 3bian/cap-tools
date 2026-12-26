@@ -16,6 +16,14 @@ path = "src/lib.rs"
 name = "cap-compat"
 path = "src/main.rs"
 
+[[bin]]
+name = "cap-cc"
+path = "src/bin/cap_cc.rs"
+
+[[bin]]
+name = "cap-rustc"
+path = "src/bin/cap_rustc.rs"
+
 [[test]]
 name = "cap-compat"
 path = "../../tests/cap-compat/main.rs"

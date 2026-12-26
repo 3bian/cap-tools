@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 /// The base ISA: RV64Y when the target has Y in hardware.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Base {

@@ -239,3 +239,33 @@ fn preserves_traps_fences_atomics_and_capability_bounds() {
         assert_eq!(fired(&r), 0, "must not fire across {c}");
     }
 }
+
+#[test]
+fn preserves_capability_provenance_clen_copies_and_bans_load_widening() {
+    // OPTC-005 / CAP-005: cap-opt must never split CLEN-wide ly/sy capability copies
+    // into scalar ld/sd, never widen narrow lb/lh loads past capability bounds, and
+    // never synthesize integer-capability coercions.
+    let cases = [
+        // CLEN-wide RV64Y capability copy must remain ly + sy (never split to ld/sd)
+        "(ly a2 (mem a0 0))\n(sy a2 (mem a1 0))\n",
+        // Adjacent narrow byte loads must not be widened across potential capability bounds
+        "(lb t0 (mem a0 0))\n(lb t1 (mem a0 1))\n(add a0 t0 t1)\n",
+        // Capability-deriving address update via yaddi must not fold into scalar integer add
+        "(yaddi a0 a1 16)\n(ybndsw a0 a0 a2)\n",
+    ];
+    for c in cases {
+        let dir = scratch("cap-prov-opt");
+        let input = format!("{HEADER}{c}{RETURN}");
+        let r = opt(&dir, &["-v", "--target", "rv64imacy_zba"], &input);
+        assert_eq!(r.status, 0, "{}", r.stderr);
+        assert_eq!(
+            r.stdout, input,
+            "OPTC-005: must preserve capability sequence {c}"
+        );
+        assert!(
+            !r.stdout.contains("(ld ") && !r.stdout.contains("(sd "),
+            "OPTC-005: must not downgrade capability copy to scalar ld/sd:\n{}",
+            r.stdout
+        );
+    }
+}

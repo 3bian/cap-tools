@@ -1,1 +1,1 @@
-(byte-array [0 #xff 7])
+(byte-array [0 0xff 7])

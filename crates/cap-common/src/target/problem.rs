@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 /// Why a target was refused: a code and a message naming the cause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Problem {

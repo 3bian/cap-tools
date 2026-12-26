@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! An ISA string: `rv32`/`rv64`, a base letter, single-letter extensions in
 //! any order, then `_`-separated multi-letter extensions in any order
 //! (draft section 7.1). Capability hardware is named in it (design D23): `y`

@@ -464,6 +464,19 @@ pub fn misc_references(root: &Path) -> Vec<String> {
     problems
 }
 
+const TAXONOMY_DIRS: &[&str] = &[
+    "unit",
+    "integration",
+    "e2e",
+    "property",
+    "fuzz",
+    "differential",
+    "regression",
+    "perf",
+    "formal",
+    "helpers",
+];
+
 pub fn test_folders(root: &Path) -> Vec<String> {
     let names = packages(root);
     let outside = excluded(root);
@@ -473,16 +486,48 @@ pub fn test_folders(root: &Path) -> Vec<String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if entry.path().is_dir()
                 && name != "workspace"
+                && !TAXONOMY_DIRS.contains(&name.as_str())
                 && !names.contains(&name)
                 && !outside.contains(&name)
             {
-                problems.push(format!("tests/{name}/ matches no package"));
+                problems.push(format!("tests/{name}/ matches no package or test category"));
             }
         }
     }
     for p in &names {
         if !root.join("tests").join(p).join("main.rs").is_file() {
             problems.push(format!("package {p} has no tests/{p}/main.rs"));
+        }
+    }
+    for cat in TAXONOMY_DIRS {
+        let dir = root.join("tests").join(cat);
+        if !dir.is_dir() {
+            problems.push(format!("missing test taxonomy folder tests/{cat}/"));
+            continue;
+        }
+        if *cat == "helpers" {
+            for file in files(&dir, ".rs") {
+                let t = tokens(&read(&file));
+                for i in 0..t.len() {
+                    if t[i].punct("#")
+                        && t.get(i + 1).is_some_and(|x| x.punct("["))
+                        && t.get(i + 2).is_some_and(|x| x.ident("test"))
+                    {
+                        problems.push(format!(
+                            "{}:{}: #[test] is forbidden inside tests/helpers/",
+                            relative(root, &file),
+                            t[i].line
+                        ));
+                    }
+                }
+            }
+        } else if !dir.join("main.rs").is_file() {
+            problems.push(format!("test taxonomy folder tests/{cat}/ has no main.rs"));
+        }
+        if *cat == "fuzz" && files(&dir.join("corpus"), "").is_empty() {
+            problems.push(String::from(
+                "tests/fuzz/corpus/ must contain offline seed files",
+            ));
         }
     }
     problems

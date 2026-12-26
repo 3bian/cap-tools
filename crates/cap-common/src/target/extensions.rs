@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! A set of extension names, in lower case.
 
 pub const NAME: usize = 32;

@@ -122,9 +122,14 @@ fn flag_cases() {
 fn flags_file_matches_the_program() {
     let dir = scratch_dir("coverage-help");
     let r = rustc(&dir, &["--help-lisp"], "");
+    let expected: String = std::fs::read_to_string(here().join("flags.lisp"))
+        .unwrap()
+        .lines()
+        .skip_while(|l| l.is_empty() || l.starts_with(';'))
+        .map(|l| format!("{l}\n"))
+        .collect();
     assert_eq!(
-        r.stdout,
-        std::fs::read_to_string(here().join("flags.lisp")).unwrap(),
+        r.stdout, expected,
         "update tests/cap-lang-rustc/flags.lisp from `cap-lang-rustc --help-lisp`"
     );
 }

@@ -210,10 +210,11 @@ impl Typing {
                 self.copy(index)?;
                 let mut t = [0u8; NAME];
                 let l = self.word(index, &mut t)?;
-                if l > 3 && &t[l - 3..l] == b"f32" {
+                let s = suffix(&t[..l]);
+                if s == b"f32" {
                     return self.tys.intern(&mut self.system, b"f32");
                 }
-                if l > 3 && &t[l - 3..l] == b"f64" {
+                if s == b"f64" {
                     return self.tys.intern(&mut self.system, b"f64");
                 }
                 if want != UNKNOWN {

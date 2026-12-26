@@ -82,7 +82,7 @@ fn an_unknown_operand_is_named() {
     }
     fs::write(
         dir.join("tables/riscv/rv_x.lisp"),
-        "(table rv_x)\n(insn odd [rd nowhere] #x13 #x7f)\n",
+        "(table rv_x)\n(insn odd [rd nowhere] 0x13 0x7f)\n",
     )
     .unwrap();
     let problems = check(&dir);

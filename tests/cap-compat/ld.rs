@@ -128,7 +128,7 @@ fn the_assembler_runs_cap_as_in_gnu_syntax() {
     );
     assert_eq!(
         r.stdout.trim(),
-        "cap-as --gnu --temp-dir . --target rv64imac --abi lp64 -o k.o k.s"
+        "cap-lang-asm import --temp-dir . --target rv64imac --abi lp64 -o k.o.s.lisp k.s\ncap-as --temp-dir . --target rv64imac --abi lp64 -o k.o k.o.s.lisp"
     );
     let r = compat(&dir, "as", &["-mno-relax", "-o", "k.o", "k.s"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
@@ -197,11 +197,32 @@ fn ld_flags_become_cap_ld_flags() {
         (&["-m", "elf_x86_64", "a.o"][..], "'-m'"),
         (&["--bogus-ld-flag", "a.o"][..], "'--bogus-ld-flag'"),
         (&["-lnothere", "a.o"][..], "'-lnothere'"),
+        (&["--icf=all", "a.o"][..], "--icf=all"),
+        (&["--crel", "a.o"][..], "--crel"),
+        (&["-z", "crel", "a.o"][..], "'crel'"),
     ] {
         let r = compat(&dir, "ld", args);
         assert_eq!(r.status, 1, "{args:?}");
         assert!(r.stderr.contains(named), "{args:?}: {}", r.stderr);
     }
+    let ok_icf = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "--gc-sections",
+            "--print-gc-sections",
+            "--icf=safe",
+            "-z",
+            "relro",
+            "-z",
+            "now",
+            "-z",
+            "nostart-stop-gc",
+            "a.o",
+        ],
+    );
+    assert_eq!(ok_icf.status, 0, "{}", ok_icf.stderr);
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib/libk.a"), "!<arch>\n").unwrap();
     let r = compat(&dir, "ld", &["--print", "-Llib", "-lk", "a.o"]);

@@ -124,17 +124,6 @@ impl Atom {
         if Atom::decimal(run) {
             return Ok(Atom::new(Kind::Decimal));
         }
-        if let Some(t) = Atom::suffix(run) {
-            let number = &run[..run.len() - t.len()];
-            match Atom::integer(number, 10) {
-                Ok(Some(atom)) => return Ok(atom),
-                Err(e) => return Err(e),
-                Ok(None) => {}
-            }
-            if (t[0] == b'f' || t == b"bf16") && Atom::decimal(number) {
-                return Ok(Atom::new(Kind::Decimal));
-            }
-        }
         if Atom::excluded(run) {
             return Err(Error::BadToken);
         }
@@ -216,25 +205,13 @@ impl Atom {
         if run == b"#t" || run == b"#f" || run == b"#true" || run == b"#false" {
             return Err(Error::OldBoolean);
         }
-        if run.len() >= 2 && run[1] == b'\\' {
-            return Atom::character(run);
-        }
         if run.len() >= 2 {
-            let radix = match run[1] {
-                b'b' => 2,
-                b'o' => 8,
-                b'd' => 10,
-                b'x' => 16,
-                b'e' | b'i' | b'B' | b'O' | b'D' | b'X' | b'E' | b'I' => {
+            match run[1] {
+                b'b' | b'o' | b'd' | b'x' | b'e' | b'i' | b'B' | b'O' | b'D' | b'X' | b'E'
+                | b'I' => {
                     return Err(Error::BadToken);
                 }
-                _ => 0,
-            };
-            if radix != 0 {
-                return match Atom::integer(&run[2..], radix)? {
-                    Some(atom) => Ok(atom),
-                    None => Err(Error::BadToken),
-                };
+                _ => {}
             }
         }
         Err(Error::UnknownHash)

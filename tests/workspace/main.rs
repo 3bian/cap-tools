@@ -356,6 +356,14 @@ fn test_folders_fail_on_planted_folder() {
     let copy = Copy::new("folders-missing");
     fs::remove_file(copy.path.join("tests/cap-lisp/main.rs")).unwrap();
     assert!(!checks::test_folders(&copy.path).is_empty());
+    let copy = Copy::new("helpers-planted-test");
+    copy.write("tests/helpers/planted.rs", "#[test]\nfn illegal() {}\n");
+    assert!(
+        checks::test_folders(&copy.path)
+            .iter()
+            .any(|p| p.contains("tests/helpers/")),
+        "tests/helpers/ must reject #[test] definitions"
+    );
 }
 
 #[test]

@@ -88,8 +88,8 @@ fn a_changed_row_is_found() {
     };
     for (from, to, table) in [
         (
-            "(insn addi [rd rs1 imm12] #x00000013",
-            "(insn addi [rd rs1 imm12] #x00000093",
+            "(insn addi [rd rs1 imm12] 0x00000013",
+            "(insn addi [rd rs1 imm12] 0x00000093",
             "tables/riscv/rv_i.lisp",
         ),
         ("(table xcheriot", "(table xcheriot2", "tables/cheriot.lisp"),

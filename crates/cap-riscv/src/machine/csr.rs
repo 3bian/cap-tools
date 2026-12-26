@@ -18,6 +18,7 @@ use cap_common_riscv::capability::y::PointerMode;
 
 pub const ENVIRONMENT_ADUE: u64 = 1 << 61;
 pub const ENVIRONMENT_CAPABILITIES: u64 = 1 << 9;
+pub const ENVIRONMENT_CAPABILITIES_ZCHERI: u64 = 1 << 28;
 pub const ENVIRONMENT_PBMTE: u64 = 1 << 62;
 pub const ENVIRONMENT_STCE: u64 = 1 << 63;
 
@@ -183,7 +184,7 @@ impl Csrs {
             debug_mode: false,
             environment_fixed: purecap,
             environment_mask: if isa.has(Extension::Zyhybrid) {
-                ENVIRONMENT_CAPABILITIES | 1
+                ENVIRONMENT_CAPABILITIES | ENVIRONMENT_CAPABILITIES_ZCHERI | 1
             } else {
                 1
             },

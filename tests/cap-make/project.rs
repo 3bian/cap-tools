@@ -57,7 +57,7 @@ fn missing_required_key() {
 fn board_override() {
     let d = scratch("override");
     let text = format!(
-        "{HELLO}\n(board sail-big {{:inherit sail, :memory {{:data {{:size #x100000}}}}}})\n"
+        "{HELLO}\n(board sail-big {{:inherit sail, :memory {{:data {{:size 0x100000}}}}}})\n"
     );
     write(&d, &[("project.lisp", &text)]);
     let (status, out, err) = run(
@@ -358,7 +358,7 @@ fn the_test_list_is_maps() {
 #[test]
 fn a_board_inherits_from_the_file_beside_it_and_removes_keys() {
     let d = scratch("inherit-file");
-    let parent = "(board parent {:cpu \"cheriot\", :clock 1000, :simulation true,\n  :memory {:ram {:origin #x80000000, :size #x40000}}})\n";
+    let parent = "(board parent {:cpu \"cheriot\", :clock 1000, :simulation true,\n  :memory {:ram {:origin 0x80000000, :size 0x40000}}})\n";
     let child = "(board child {:inherit parent, :remove [:simulation], :clock 2000})\n";
     write(
         &d,
@@ -513,12 +513,12 @@ fn zephyr_generators_and_declarative_link_layout() {
     let proj = "\
 (board virt
   {:cpu \"rv64y\"
-   :memory {:ram {:origin #x80000000, :size #x1000000}}
+   :memory {:ram {:origin 0x80000000, :size 0x1000000}}
    :kconfig {:CONFIG_BOARD \"virt\" :CONFIG_64BIT true :CONFIG_NUM_IRQS 16}
    :dts {:chosen {:zephyr_console \"uart0\"}
          :nodes [{:path \"/\" :compatible [\"riscv-virtio\"]}
                  {:path \"/uart@10000000\" :label \"uart0\" :compatible [\"ns16550\"]
-                  :reg [#x10000000 #x100]
+                  :reg [0x10000000 0x100]
                   :props {:clock_frequency 3686400 :parity \"none\"}}]}})
 (sdk z
   {:board virt
@@ -529,7 +529,7 @@ fn zephyr_generators_and_declarative_link_layout() {
    :link {:entry \"__start\"
           :gc true
           :no-relax true
-          :section-start {:rom_start #x80000000}
+          :section-start {:rom_start 0x80000000}
           :align {:rom_start 16}
           :groups [{:out \"rom_start\" :pattern \".vectors.*\" :keep true}]
           :defines {:__rom_start \"__start_rom_start\"}

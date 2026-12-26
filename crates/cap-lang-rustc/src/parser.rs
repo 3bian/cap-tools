@@ -480,39 +480,84 @@ impl Parser {
     }
 
     pub fn write_literal(&mut self) -> Result<(), Problem> {
+        self.write_literal_signed(false)
+    }
+
+    pub fn write_literal_signed(&mut self, negative: bool) -> Result<(), Problem> {
         let t = self.lexer.token;
         match t.kind {
             Kind::Number => {
-                self.write_number(t.value)?;
                 let n = self.lexer.text_length;
-                let mut i = 0;
-                while i < n {
-                    let b = [self.lexer.text[i]];
-                    self.out.token(&b)?;
-                    i += 1;
+                if n > 0 {
+                    let mut tag = [0u8; 16];
+                    let tl = if n < tag.len() { n } else { tag.len() };
+                    tag[..tl].copy_from_slice(&self.lexer.text[..tl]);
+                    self.write(b"#")?;
+                    self.write(&tag[..tl])?;
+                    self.write(b" ")?;
+                }
+                if negative {
+                    self.write(b"-")?;
+                }
+                self.write_number(t.value)?;
+                if !negative && t.value > i64::MAX as u128 {
+                    self.write(b"N")?;
                 }
             }
             Kind::Float => {
                 let n = self.lexer.text_length;
-                let mut i = 0;
-                while i < n {
-                    let b = [self.lexer.text[i]];
-                    self.out.token(&b)?;
-                    i += 1;
+                let mut raw = [0u8; 256];
+                let rl = if n < raw.len() { n } else { raw.len() };
+                raw[..rl].copy_from_slice(&self.lexer.text[..rl]);
+                if let Some(tag) = cap_common::lisp::atom::Atom::suffix(&raw[..rl]) {
+                    let tl = tag.len();
+                    let nl = rl - tl;
+                    self.write(b"#")?;
+                    self.write(&raw[nl..rl])?;
+                    self.write(b" ")?;
+                    if negative {
+                        self.write(b"-")?;
+                    }
+                    self.out.token(&raw[..nl])?;
+                } else {
+                    if negative {
+                        self.write(b"-")?;
+                    }
+                    self.out.token(&raw[..rl])?;
                 }
             }
             Kind::Character if t.byte => {
+                self.write(b"#u8 ")?;
                 self.write_number(t.value)?;
-                self.write(b"u8")?;
             }
             Kind::Character => {
                 let c = t.value as u32;
-                if c > 0x20 && c < 0x7F {
-                    self.write(b"#\\")?;
+                if c == 32 {
+                    self.write(b"\\space")?;
+                } else if c == 10 {
+                    self.write(b"\\newline")?;
+                } else if c == 9 {
+                    self.write(b"\\tab")?;
+                } else if c == 13 {
+                    self.write(b"\\return")?;
+                } else if c == 12 {
+                    self.write(b"\\formfeed")?;
+                } else if c == 8 {
+                    self.write(b"\\backspace")?;
+                } else if c > 0x20 && c < 0x7F {
+                    self.write(b"\\")?;
                     self.write(&[c as u8])?;
                 } else {
-                    self.write(b"#\\x")?;
-                    self.write_hex(c)?;
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let u = [
+                        b'\\',
+                        b'u',
+                        HEX[((c >> 12) & 0xf) as usize],
+                        HEX[((c >> 8) & 0xf) as usize],
+                        HEX[((c >> 4) & 0xf) as usize],
+                        HEX[(c & 0xf) as usize],
+                    ];
+                    self.write(&u)?;
                 }
             }
             Kind::Text if t.byte => {
@@ -1130,22 +1175,38 @@ impl Parser {
         self.nesting -= 1;
     }
 
-    pub fn number_since(&self, mark: u64) -> bool {
+    pub fn number_sign_offset(&self, mark: u64) -> Option<u64> {
         let text = self.out.since(mark);
-        if text.is_empty() || !text[0].is_ascii_digit() {
-            return false;
+        let mut start = 0usize;
+        if text.first() == Some(&b'#') {
+            let mut sp = 1usize;
+            while sp < text.len() && text[sp] != b' ' {
+                sp += 1;
+            }
+            if sp + 1 >= text.len() || !cap_common::lisp::atom::Atom::is_type_tag(&text[1..sp]) {
+                return None;
+            }
+            start = sp + 1;
         }
-        let mut i = 0;
+        if start >= text.len() || !text[start].is_ascii_digit() {
+            return None;
+        }
+        let mut i = start;
         while i < text.len() {
             let b = text[i];
-            let exp_sign =
-                (b == b'+' || b == b'-') && i > 0 && (text[i - 1] == b'e' || text[i - 1] == b'E');
+            let exp_sign = (b == b'+' || b == b'-')
+                && i > start
+                && (text[i - 1] == b'e' || text[i - 1] == b'E');
             if !b.is_ascii_alphanumeric() && b != b'.' && !exp_sign {
-                return false;
+                return None;
             }
             i += 1;
         }
-        true
+        Some(start as u64)
+    }
+
+    pub fn number_since(&self, mark: u64) -> bool {
+        self.number_sign_offset(mark).is_some()
     }
 
     pub(crate) fn struct_body(&mut self) -> Result<(), Problem> {

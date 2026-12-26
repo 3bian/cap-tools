@@ -77,6 +77,10 @@ fn usage(system: &mut System, given: &[u8]) -> i32 {
     2
 }
 
+pub fn run_tool(system: &mut System, tool: Tool) -> i32 {
+    run_with(system, tool, 1)
+}
+
 pub fn run(system: &mut System) -> i32 {
     let mut name = [0u8; PATH];
     let n = match system.arguments(0, &mut name) {
@@ -114,6 +118,10 @@ pub fn run(system: &mut System) -> i32 {
             None => return usage(system, basename(&name[..n])),
         }
     };
+    run_with(system, tool, first)
+}
+
+fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
     let mut line = Words::new();
     let mut response = Response::new();
     let mut argument = [0u8; 65536];

@@ -22,8 +22,9 @@ const VERSION: u8 = 6;
 const PRINT: u8 = 7;
 const TEMP_DIR: u8 = 8;
 const HELP: u8 = 9;
+const EMIT_LISP: u8 = 10;
 
-pub static FLAGS: [Flag; 31] = [
+pub static FLAGS: [Flag; 32] = [
     Flag::new(b"-o", Style::Separate, OUTPUT),
     Flag::new(b"-march=", Style::Joined, MARCH),
     Flag::new(b"-mabi=", Style::Joined, MABI),
@@ -33,6 +34,7 @@ pub static FLAGS: [Flag; 31] = [
     Flag::new(b"--fatal-warnings", Style::Single, NOTHING),
     Flag::new(b"--version", Style::Single, VERSION),
     Flag::new(b"--print", Style::Single, PRINT),
+    Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
     Flag::new(b"--", Style::Single, NOTHING),
     Flag::new(b"-h", Style::Single, HELP),
@@ -65,6 +67,7 @@ pub struct Options {
     pub help: bool,
     pub version: bool,
     pub print: bool,
+    pub emit_lisp: bool,
     pub temp_dir: Option<Value>,
     pub input: Option<usize>,
 }
@@ -79,6 +82,7 @@ impl Options {
             help: false,
             version: false,
             print: false,
+            emit_lisp: false,
             temp_dir: None,
             input: None,
         }
@@ -129,6 +133,7 @@ impl Options {
                 HELP => self.help = true,
                 VERSION => self.version = true,
                 PRINT => self.print = true,
+                EMIT_LISP => self.emit_lisp = true,
                 TEMP_DIR => self.temp_dir = Some(at),
                 _ => {}
             }
@@ -176,30 +181,49 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         return 0;
     }
     let mut c = Commands::new();
-    c.add(b"cap-as");
-    c.arg(b"--gnu");
-    c.arg(b"--temp-dir");
-    c.arg(match o.temp_dir {
+    if o.emit_lisp {
+        c.add(b"cap-lang-asm");
+        c.arg(b"import");
+        c.arg(b"--temp-dir");
+        c.arg(match o.temp_dir {
+            Some(t) => value(line, t),
+            None => b".",
+        });
+        c.arg(b"-o");
+        c.arg(match o.output {
+            Some(v) => value(line, v),
+            None => b"a.lisp",
+        });
+        if let Some(i) = o.input
+            && line.get(i) != b"-"
+        {
+            c.arg(line.get(i));
+        }
+        if c.full() {
+            let _ = system.write(
+                File::ERROR,
+                b"cap-compat-as: the command line is too long\n",
+            );
+            return 1;
+        }
+        if o.print {
+            c.write(system);
+            return 0;
+        }
+        return if c.run(system, directory) != 0 { 1 } else { 0 };
+    }
+    let temp_dir = match o.temp_dir {
         Some(t) => value(line, t),
         None => b".",
-    });
+    };
+    let out_path = match o.output {
+        Some(v) => value(line, v),
+        None => b"a.out",
+    };
     let march = given(line, o.target);
     let mabi = given(line, o.abi);
-    match translate(march, mabi, None) {
-        Ok(t) => {
-            if !t.target().is_empty() {
-                c.arg(b"--target");
-                c.arg(t.target());
-            }
-            if let Some(a) = t.abi {
-                c.arg(b"--abi");
-                c.arg(a);
-            }
-            if let Some(d) = t.allow_draft {
-                c.arg(b"--allow-draft");
-                c.arg(d);
-            }
-        }
+    let translated = match translate(march, mabi, None) {
+        Ok(t) => t,
         Err(reason) => {
             let mut argument = 0;
             if let Some(v) = o.target {
@@ -210,20 +234,62 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
             }
             return refuse(system, Tool::As, line, &Refusal { argument, reason });
         }
+    };
+    let mut lisp_buf = [0u8; 512];
+    let mut ln = 0usize;
+    let copy_len = out_path.len().min(500);
+    lisp_buf[..copy_len].copy_from_slice(&out_path[..copy_len]);
+    ln += copy_len;
+    let suf = b".s.lisp";
+    lisp_buf[ln..ln + suf.len()].copy_from_slice(suf);
+    ln += suf.len();
+    let lisp_path = &lisp_buf[..ln];
+
+    c.add(b"cap-lang-asm");
+    c.arg(b"import");
+    c.arg(b"--temp-dir");
+    c.arg(temp_dir);
+    if !translated.target().is_empty() {
+        c.arg(b"--target");
+        c.arg(translated.target());
     }
-    if o.relax {
-        c.arg(b"--relax");
+    if let Some(a) = translated.abi {
+        c.arg(b"--abi");
+        c.arg(a);
+    }
+    if let Some(d) = translated.allow_draft {
+        c.arg(b"--allow-draft");
+        c.arg(d);
     }
     c.arg(b"-o");
-    c.arg(match o.output {
-        Some(v) => value(line, v),
-        None => b"a.out",
-    });
+    c.arg(lisp_path);
     if let Some(i) = o.input
         && line.get(i) != b"-"
     {
         c.arg(line.get(i));
     }
+
+    c.add(b"cap-as");
+    c.arg(b"--temp-dir");
+    c.arg(temp_dir);
+    if !translated.target().is_empty() {
+        c.arg(b"--target");
+        c.arg(translated.target());
+    }
+    if let Some(a) = translated.abi {
+        c.arg(b"--abi");
+        c.arg(a);
+    }
+    if let Some(d) = translated.allow_draft {
+        c.arg(b"--allow-draft");
+        c.arg(d);
+    }
+    if o.relax {
+        c.arg(b"--relax");
+    }
+    c.arg(b"-o");
+    c.arg(out_path);
+    c.arg(lisp_path);
     if c.full() {
         let _ = system.write(
             File::ERROR,
@@ -235,5 +301,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         c.write(system);
         return 0;
     }
-    if c.run(system, directory) != 0 { 1 } else { 0 }
+    let rc = if c.run(system, directory) != 0 { 1 } else { 0 };
+    let _ = system.remove(lisp_path);
+    rc
 }

@@ -50,8 +50,9 @@ const MAP: u8 = 30;
 const HELP: u8 = 31;
 const BUILD_ID_DEFAULT: u8 = 32;
 const SONAME_OR_HELP: u8 = 33;
+const ICF: u8 = 34;
 
-pub static FLAGS: [Flag; 86] = [
+pub static FLAGS: [Flag; 88] = [
     Flag::new(b"-o", Style::Separate, OUTPUT),
     Flag::new(b"--output=", Style::Joined, OUTPUT),
     Flag::new(b"-T", Style::Separate, SCRIPT),
@@ -138,13 +139,19 @@ pub static FLAGS: [Flag; 86] = [
     Flag::new(b"--emit-relocs", Style::Single, NOTHING),
     Flag::new(b"-q", Style::Single, NOTHING),
     Flag::new(b"--discard-none", Style::Single, NOTHING),
+    Flag::new(b"--icf=", Style::Joined, ICF),
+    Flag::new(b"--print-gc-sections", Style::Single, NOTHING),
 ];
 
-static Z_TRUE: [&[u8]; 7] = [
+static Z_TRUE: [&[u8]; 11] = [
     b"notext",
     b"norelro",
+    b"relro",
+    b"now",
     b"noexecstack",
     b"nodefaultlib",
+    b"nostart-stop-gc",
+    b"pack-relative-relocs",
     b"text",
     b"common-page-size=4096",
     b"common-page-size=0x1000",
@@ -259,6 +266,22 @@ impl Options {
                 }
                 PIE => self.cap.add(b"--pie"),
                 NO_GC | NO_PIE | NOTHING => true,
+                ICF => {
+                    if v == b"safe" || v == b"none" {
+                        true
+                    } else if v == b"all" {
+                        return Err(Refusal {
+                            argument: here,
+                            reason:
+                                b"--icf=all breaks function/sentry pointer identity; use --icf=safe",
+                        });
+                    } else {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"unknown --icf mode (expected safe or none)",
+                        });
+                    }
+                }
                 NO_RELAX => self.cap.add(b"--no-relax"),
                 NO_RELAX_GP => self.cap.add(b"--no-relax-gp"),
                 COMPARTMENT => {

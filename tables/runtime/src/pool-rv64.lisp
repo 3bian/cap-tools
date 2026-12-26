@@ -219,6 +219,19 @@
         (set! i (add.trap i 1))))
     n))
 
+(defn write_dirty [slot u32, at usize, from (slice u8)] usize
+  (let [n (the usize (write slot at from))]
+    (if (lt slot REGION_TAG)
+      (unsafe {:safety "single-threaded Linux-user page pool"}
+        (set! (index pool_dirty (cast usize slot)) true)))
+    n))
+
+(defn pick_victim [first u32, count u32, start u32] (tuple u32 u32)
+  (let [c (the u32 (if (eq count 0) 1 count)),
+      chosen (the u32 (rem start c)),
+      nxt (the u32 (rem (add.wrap chosen 1) c))]
+    (make (tuple u32 u32) chosen nxt)))
+
 (defn fill [slot u32, at usize, n usize, value u8] unit
   (if (ge slot REGION_TAG)
     (let [id (the usize (cast usize (sub.trap slot REGION_TAG)))]

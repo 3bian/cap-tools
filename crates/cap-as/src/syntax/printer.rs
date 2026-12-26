@@ -24,8 +24,18 @@ pub fn statement(asm: &mut Assembler, s: &Statement, out: &mut [u8; LINE]) -> Op
         Form::Directive if name == b".file" || name == b".loc" => return Some(0),
         _ => {}
     }
+    let printed_name: &[u8] = if s.form == Form::Directive {
+        match name {
+            b".2byte" => b".half",
+            b".4byte" => b".word",
+            b".8byte" => b".dword",
+            _ => name,
+        }
+    } else {
+        name
+    };
     w.put(b"(");
-    w.put(name);
+    w.put(printed_name);
     let mut i = 0;
     while i < s.count {
         let o = &s.operands[i];

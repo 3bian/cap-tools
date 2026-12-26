@@ -93,7 +93,7 @@ fn rows(path: &Path, relation: &str) -> Vec<String> {
 #[test]
 fn facts_for_everything_read_match_their_schemas() {
     let path = facts_of(
-        b"; head\n(defn f (x) 'x)\n#| c |# (g \"s\" 1)\n",
+        b"; head\n(defn f (x) 'x)\n; c\n(g \"s\" 1)\n",
         3,
         "facts-read",
     );
@@ -121,7 +121,7 @@ fn facts_for_everything_read_match_their_schemas() {
             .all(|o| o.contains(" file-span ") || o.contains(" synthetic "))
     );
     let file = &rows(&path, "file")[0];
-    assert!(file.starts_with("int:0 str:\"in.lisp\" int:41 "), "{file}");
+    assert!(file.starts_with("int:0 str:\"in.lisp\" int:37 "), "{file}");
 }
 
 #[test]

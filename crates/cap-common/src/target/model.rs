@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 /// The code model (`--code-model`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Model {

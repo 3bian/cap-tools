@@ -878,7 +878,7 @@ fn asm_forms_are_copied_and_operands_refused() {
     assert_eq!(copies.len(), 2, "{e}");
     assert_eq!(copies[0], copies[1]);
     assert_eq!(copies[0], format!("(asm-text {{}} {text})"));
-    let long = "n".repeat(5000);
+    let long = "n".repeat(13000);
     let source = format!("(ns m)\n(defn f [] unit (asm [] \"{long}\"))\n");
     let r = lowered(&["rv64imac"], &source);
     assert_eq!(r.codes(), ["F004"], "{}", r.stderr);

@@ -592,6 +592,7 @@ impl Check {
             first,
             function: true,
             variadic,
+            external: false,
         };
         self.set_value(system, &t[..l], &value)?;
         Ok(result)

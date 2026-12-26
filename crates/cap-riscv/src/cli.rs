@@ -3,6 +3,7 @@
 
 pub mod similarity;
 
+use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
@@ -14,6 +15,8 @@ use crate::runtime::StageDescription;
 pub const VERSION: &[u8] = b"0.1.0";
 
 pub const COMMON_OPTIONS: &[OptionDefinition] = &[
+    OptionDefinition::value(b"color", b"WHEN", b"Coloring: auto, always, never")
+        .with_default(b"auto"),
     OptionDefinition::flag(b"quiet", b"Print nothing but errors").with_short(b'q'),
     OptionDefinition::flag(b"verbose", b"Print what is being done")
         .with_short(b'v')
@@ -37,6 +40,33 @@ pub const PAGE: usize = 16 * 1024;
 
 pub fn colored(stream_is_terminal: bool) -> bool {
     stream_is_terminal
+}
+
+pub fn scan_color(arguments: &[&[u8]]) -> Color {
+    let mut color = Color::Automatic;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index];
+        if argument == b"--" {
+            break;
+        }
+        if argument == b"--color" {
+            if index + 1 < arguments.len()
+                && let Some(c) = Color::parse(arguments[index + 1])
+            {
+                color = c;
+            }
+            index += 2;
+            continue;
+        }
+        if argument.starts_with(b"--color=")
+            && let Some(c) = Color::parse(&argument[8..])
+        {
+            color = c;
+        }
+        index += 1;
+    }
+    color
 }
 
 pub struct Page {
@@ -975,8 +1005,12 @@ pub struct Status {
 
 impl Status {
     pub fn new(system: &System, quiet: bool, verbose: bool) -> Status {
+        Status::with_color(system, quiet, verbose, Color::Automatic)
+    }
+
+    pub fn with_color(system: &System, quiet: bool, verbose: bool, color: Color) -> Status {
         Status {
-            colored: colored(system.is_terminal(File::ERROR)),
+            colored: color.enabled(system, File::ERROR),
             quiet,
             verbose,
         }

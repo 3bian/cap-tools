@@ -168,7 +168,12 @@ fn a_range_for_over_an_array_is_proven() {
         "int main() { int a[3] = {1, 2, 3}; int s = 0; for (int x : a) { s += x; } return s; }\n";
     let r = cc(&["--language", "c++", "import"], src);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert!(r.stderr.contains(":proven 1,"), "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(unsafe ") && r.stderr.trim().is_empty(),
+        "{}\n{}",
+        r.stderr,
+        r.stdout
+    );
     let out = exported(&r.stdout);
     assert!(out.contains("for (int x : a) {"), "{out}");
 }

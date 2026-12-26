@@ -1097,6 +1097,7 @@ impl Lower {
                 first: info.first,
                 function: true,
                 variadic: info.variadic,
+                external: false,
             }
         } else {
             match self.check.declarations.value(system, h) {

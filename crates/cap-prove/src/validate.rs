@@ -191,6 +191,92 @@ pub fn validate_function_isa(
     ValidateStatus::Validated
 }
 
+fn slice_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn max_load_width(span: &[u8]) -> u32 {
+    let mut max_w = 0u32;
+    let patterns: [(&[u8], u32); 6] = [
+        (b"(load u8", 1),
+        (b"(load i8", 1),
+        (b"(load u16", 2),
+        (b"(load i16", 2),
+        (b"(load u32", 4),
+        (b"(load i32", 4),
+    ];
+    let mut i = 0;
+    while i < patterns.len() {
+        if slice_contains(span, patterns[i].0) && patterns[i].1 > max_w {
+            max_w = patterns[i].1;
+        }
+        i += 1;
+    }
+    if (slice_contains(span, b"(load u64")
+        || slice_contains(span, b"(load i64")
+        || slice_contains(span, b"(load usize"))
+        && 8 > max_w
+    {
+        max_w = 8;
+    }
+    if (slice_contains(span, b"(load cap")
+        || slice_contains(span, b"(load (ptr")
+        || slice_contains(span, b"(cap-load"))
+        && 16 > max_w
+    {
+        max_w = 16;
+    }
+    max_w
+}
+
+/// Checks semantic soundness guards that must hold BEFORE algebraic equivalence:
+/// - SEM-005: `poison` is deferred UB and must never escalate to immediate `(trap)`.
+/// - SEM-006: `undef` must never refine to `poison`, and `(add y y)` on `undef`
+///   must never rewrite to `(mul y 2)` / `(shl y 1)`.
+/// - CAP-005: CHERI load-widening (widening a narrow load across capability bounds/tags) is banned.
+fn opt_refinement_violated(before_span: &[u8], after_span: &[u8]) -> bool {
+    let before_undef =
+        slice_contains(before_span, b"(undef") || slice_contains(before_span, b" undef)");
+    let before_poison =
+        slice_contains(before_span, b"(poison") || slice_contains(before_span, b" poison)");
+    let after_poison =
+        slice_contains(after_span, b"(poison") || slice_contains(after_span, b" poison)");
+    let after_trap = slice_contains(after_span, b"(trap");
+    let before_trap = slice_contains(before_span, b"(trap");
+
+    // SEM-006: undef -> poison is unsound because poison is strictly more undefined.
+    if before_undef && !before_poison && after_poison {
+        return true;
+    }
+    // SEM-005: deferred poison must not escalate into an unconditional immediate trap.
+    if before_poison && !before_trap && after_trap {
+        return true;
+    }
+    // SEM-006: y + y -> 2 * y (or y << 1) is unsound under the undef model.
+    if before_undef
+        && (slice_contains(before_span, b"(add.wrap ") || slice_contains(before_span, b"(add "))
+        && (slice_contains(after_span, b"(mul.wrap ")
+            || slice_contains(after_span, b"(mul ")
+            || slice_contains(after_span, b"(shl"))
+    {
+        return true;
+    }
+    // CAP-005: CHERI load-widening ban.
+    let bw = max_load_width(before_span);
+    let aw = max_load_width(after_span);
+    bw > 0 && aw > bw
+}
+
 pub fn validate_opt_source(
     before_src: &[u8],
     after_src: &[u8],
@@ -232,6 +318,13 @@ pub fn validate_opt_source(
                 continue;
             }
         };
+        let before_bytes = &before_src[bs.start..bs.end];
+        let after_bytes = &after_src[aspan.start..aspan.end];
+        if opt_refinement_violated(before_bytes, after_bytes) {
+            failed += 1;
+            bi += 1;
+            continue;
+        }
         if !analyze_defn(before_src, &bs, &mut b_func)
             || !analyze_defn(after_src, &aspan, &mut a_func)
         {

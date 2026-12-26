@@ -7,8 +7,8 @@ use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::csr::CapabilityRegisters;
 use crate::machine::csr::Csrs;
-use crate::machine::csr::ENVIRONMENT_CAPABILITIES;
 use crate::machine::csr::YRegisters;
+use crate::machine::csr::{ENVIRONMENT_CAPABILITIES, ENVIRONMENT_CAPABILITIES_ZCHERI};
 use crate::machine::float::FloatFormat;
 use crate::machine::status;
 use crate::machine::trap::InterruptCause;
@@ -249,8 +249,9 @@ impl Hart {
     }
 
     pub fn capability_registers_enabled(&self) -> bool {
-        let machine = self.csrs.menvcfg & ENVIRONMENT_CAPABILITIES != 0;
-        let supervisor = self.csrs.senvcfg & ENVIRONMENT_CAPABILITIES != 0;
+        let cre = ENVIRONMENT_CAPABILITIES | ENVIRONMENT_CAPABILITIES_ZCHERI;
+        let machine = self.csrs.menvcfg & cre != 0;
+        let supervisor = self.csrs.senvcfg & cre != 0;
         match self.privilege {
             Privilege::Machine => true,
             Privilege::Supervisor => machine,

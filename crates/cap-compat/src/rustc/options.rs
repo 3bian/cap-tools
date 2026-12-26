@@ -35,8 +35,10 @@ const VERSION_VERBOSE: u8 = 20;
 const VERBOSE: u8 = 21;
 const PRINT_KIND: u8 = 22;
 const EXPLAIN: u8 = 23;
+const EMIT_LISP: u8 = 24;
+const COLOR: u8 = 25;
 
-pub static FLAGS: [Flag; 63] = [
+pub static FLAGS: [Flag; 64] = [
     Flag::new(b"--crate-type=", Style::Joined, CRATE_TYPE),
     Flag::new(b"--crate-type", Style::Separate, CRATE_TYPE),
     Flag::new(b"--crate-name=", Style::Joined, CRATE_NAME),
@@ -45,6 +47,7 @@ pub static FLAGS: [Flag; 63] = [
     Flag::new(b"--edition", Style::Separate, EDITION),
     Flag::new(b"--emit=", Style::Joined, EMIT),
     Flag::new(b"--emit", Style::Separate, EMIT),
+    Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
     Flag::new(b"-C", Style::Separate, CODEGEN),
     Flag::new(b"--codegen=", Style::Joined, CODEGEN),
     Flag::new(b"--codegen", Style::Separate, CODEGEN),
@@ -85,8 +88,8 @@ pub static FLAGS: [Flag; 63] = [
     Flag::new(b"--forbid", Style::Separate, NOTHING),
     Flag::new(b"--cap-lints=", Style::Joined, NOTHING),
     Flag::new(b"--cap-lints", Style::Separate, NOTHING),
-    Flag::new(b"--color=", Style::Joined, NOTHING),
-    Flag::new(b"--color", Style::Separate, NOTHING),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"--error-format=", Style::Joined, NOTHING),
     Flag::new(b"--error-format", Style::Separate, NOTHING),
     Flag::new(b"--json=", Style::Joined, NOTHING),
@@ -135,6 +138,8 @@ pub struct Options {
     pub test: bool,
     pub optimise: bool,
     pub help: bool,
+    pub emit_lisp: bool,
+    pub color: Option<Value>,
     pub version: bool,
     pub version_verbose: bool,
     pub verbose: bool,
@@ -166,6 +171,8 @@ impl Options {
             test: false,
             optimise: false,
             help: false,
+            emit_lisp: false,
+            color: None,
             version: false,
             version_verbose: false,
             verbose: false,
@@ -257,6 +264,17 @@ impl Options {
                 TEST => self.test = true,
                 OPTIMISE => self.optimise = true,
                 HELP => self.help = true,
+                EMIT_LISP => self.emit_lisp = true,
+                COLOR => {
+                    let v = value(line, at);
+                    if v != b"auto" && v != b"always" && v != b"never" {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                    self.color = Some(at);
+                }
                 VERSION => self.version = true,
                 VERSION_VERBOSE => self.version_verbose = true,
                 VERBOSE => self.verbose = true,
@@ -290,6 +308,7 @@ struct Emit {
     link: bool,
     metadata: bool,
     dep_info: bool,
+    lisp: bool,
 }
 
 fn emit(text: &[u8]) -> Result<Emit, &'static [u8]> {
@@ -297,6 +316,7 @@ fn emit(text: &[u8]) -> Result<Emit, &'static [u8]> {
         link: false,
         metadata: false,
         dep_info: false,
+        lisp: false,
     };
     let mut start = 0;
     while start <= text.len() {
@@ -317,8 +337,9 @@ fn emit(text: &[u8]) -> Result<Emit, &'static [u8]> {
             b"link" => e.link = true,
             b"metadata" => e.metadata = true,
             b"dep-info" => e.dep_info = true,
+            b"lisp" => e.lisp = true,
             b"" => {}
-            _ => return Err(b"Cap writes link, metadata and dep-info only (no asm, llvm-ir, llvm-bc, mir or obj)"),
+            _ => return Err(b"Cap writes link, metadata, dep-info and lisp only (no asm, llvm-ir, llvm-bc, mir or obj)"),
         }
         start = end + 1;
     }
@@ -624,7 +645,24 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         return refuse(system, Tool::Rustc, line, &r);
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT_1);
+        let ansi = match o.color {
+            Some(v) => match value(line, v) {
+                b"always" => true,
+                b"never" => false,
+                b"auto" => system.is_terminal(File::OUTPUT),
+                _ => false,
+            },
+            None => false,
+        };
+        if ansi {
+            let _ = system.write(
+                File::OUTPUT,
+                b"\x1b[1;32mUsage:\x1b[0m \x1b[1;36mcap-compat-rustc\x1b[0m [OPTIONS] INPUT\n",
+            );
+            let _ = system.write(File::OUTPUT, &HELP_TEXT_1[40..]);
+        } else {
+            let _ = system.write(File::OUTPUT, HELP_TEXT_1);
+        }
         let _ = system.write(File::OUTPUT, HELP_TEXT_2);
         return 0;
     }
@@ -696,6 +734,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         link: true,
         metadata: false,
         dep_info: false,
+        lisp: false,
     };
     if let Some(v) = o.emit {
         kinds = match emit(value(line, v)) {
@@ -712,6 +751,58 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
                 );
             }
         };
+    }
+    if o.emit_lisp || kinds.lisp {
+        let mut nb = [0u8; 256];
+        let name: &[u8] = match o.crate_name {
+            Some(v) => value(line, v),
+            None => {
+                let n = stem_name(input, &mut nb);
+                &nb[..n]
+            }
+        };
+        let mut c = Commands::new();
+        c.add(b"cap-lang-rustc");
+        c.arg(b"import");
+        c.arg(b"--edition");
+        c.arg(edition);
+        if let Some(t) = o.temp_dir {
+            c.arg(b"--temp-dir");
+            c.arg(value(line, t));
+        }
+        let mut ob = [0u8; 4096];
+        let output: &[u8] = match o.output {
+            Some(v) => value(line, v),
+            None => {
+                let dir: &[u8] = match o.out_dir {
+                    Some(v) => value(line, v),
+                    None => b".",
+                };
+                let parts: [&[u8]; 4] = [dir, b"/", name, b".lisp"];
+                let mut n = 0;
+                let mut p = 0;
+                while p < parts.len() {
+                    if n + parts[p].len() > ob.len() {
+                        return too_long(system);
+                    }
+                    ob[n..n + parts[p].len()].copy_from_slice(parts[p]);
+                    n += parts[p].len();
+                    p += 1;
+                }
+                &ob[..n]
+            }
+        };
+        c.arg(b"-o");
+        c.arg(output);
+        c.arg(input);
+        if c.full() {
+            return too_long(system);
+        }
+        if o.print {
+            c.write(system);
+            return 0;
+        }
+        return if c.run(system, directory) != 0 { 1 } else { 0 };
     }
     let mut release = o.optimise;
     let mut k = 0;
