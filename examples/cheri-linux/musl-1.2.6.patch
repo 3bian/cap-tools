@@ -1,14 +1,790 @@
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/atomic_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/atomic_arch.h
 --- a/arch/riscv64/atomic_arch.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/atomic_arch.h	2026-12-25 12:17:07.401155779 +0000
-@@ -36,3 +36,6 @@
++++ b/arch/riscv64/atomic_arch.h	2026-12-25 20:20:46.723262371 +0000
+@@ -15,7 +15,7 @@
+ 		"	bnez %1, 1b\n"
+ 		"1:"
+ 		: "=&r"(old), "=&r"(tmp)
+-		: "r"(p), "r"((long)t), "r"((long)s)
++		: "C"(p), "r"((long)t), "r"((long)s)
+ 		: "memory");
+ 	return old;
+ }
+@@ -26,13 +26,16 @@
+ 	void *old;
+ 	int tmp;
+ 	__asm__ __volatile__ (
+-		"\n1:	lr.d.aqrl %0, (%2)\n"
++		"\n1:	lr.y.aqrl %0, (%2)\n"
+ 		"	bne %0, %3, 1f\n"
+-		"	sc.d.aqrl %1, %4, (%2)\n"
++		"	sc.y.aqrl %1, %4, (%2)\n"
+ 		"	bnez %1, 1b\n"
+ 		"1:"
+-		: "=&r"(old), "=&r"(tmp)
+-		: "r"(p), "r"(t), "r"(s)
++		: "=&C"(old), "=&r"(tmp)
++		: "C"(p), "C"(t), "C"(s)
  		: "memory");
  	return old;
  }
 +
 +#define a_crash a_crash
 +static inline void a_crash(void) { __asm__ __volatile__("ebreak" ::: "memory"); }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/bits/alltypes.h.in /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/bits/alltypes.h.in
+--- a/arch/riscv64/bits/alltypes.h.in	2026-03-20 15:40:00.000000000 +0000
++++ b/arch/riscv64/bits/alltypes.h.in	2026-12-25 20:20:46.723262371 +0000
+@@ -15,4 +15,4 @@
+ TYPEDEF float float_t;
+ TYPEDEF double double_t;
+ 
+-TYPEDEF struct { long long __ll; long double __ld; } max_align_t;
++TYPEDEF struct { long long __ll; void *__p; } max_align_t;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/bits/setjmp.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/bits/setjmp.h
+--- a/arch/riscv64/bits/setjmp.h	2026-03-20 15:40:00.000000000 +0000
++++ b/arch/riscv64/bits/setjmp.h	2026-12-25 20:20:46.723262371 +0000
+@@ -1 +1 @@
+-typedef unsigned long __jmp_buf[26];
++typedef __UINTPTR_TYPE__ __jmp_buf[20];
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/crt_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/crt_arch.h
+--- a/arch/riscv64/crt_arch.h	2026-03-20 15:40:00.000000000 +0000
++++ b/arch/riscv64/crt_arch.h	2026-12-25 20:20:46.727262383 +0000
+@@ -1,19 +1,68 @@
+ __asm__(
+-".section .sdata,\"aw\"\n"
+ ".text\n"
+ ".global " START "\n"
+ ".type " START ",%function\n"
+ START ":\n"
+-".weak __global_pointer$\n"
+-".hidden __global_pointer$\n"
+-".option push\n"
+-".option norelax\n\t"
+-"lla gp, __global_pointer$\n"
+-".option pop\n\t"
+-"mv a0, sp\n"
+-".weak _DYNAMIC\n"
+-".hidden _DYNAMIC\n\t"
+-"lla a1, _DYNAMIC\n\t"
+-"andi sp, sp, -16\n\t"
+-"tail " START "_c"
++"	mv s0, a0\n"
++"	ymv s1, a1\n"
++"	ymv s2, a2\n"
++"	ymv s3, a3\n"
++"	auipc t4, 0\n"
++"	ymv t3, t4\n"
++"	beqz a3, 2f\n"
++"	ymv t0, a3\n"
++"1:\n"
++"	ld t1, 0(t0)\n"
++"	beqz t1, 2f\n"
++"	li t2, 60\n"
++"	bne t1, t2, 10f\n"
++"	ly t3, 16(t0)\n"
++"	j 11f\n"
++"10:\n"
++"	li t2, 61\n"
++"	bne t1, t2, 11f\n"
++"	ly t4, 16(t0)\n"
++"11:\n"
++"	yaddi t0, t0, 32\n"
++"	j 1b\n"
++"2:\n"
++"	lla t0, __start___cap_relocs\n"
++"	lla t1, __stop___cap_relocs\n"
++"20:\n"
++"	bgeu t0, t1, 24f\n"
++"	yaddrw t2, t4, t0\n"
++"	ld a2, 8(t2)\n"
++"	ld a3, 16(t2)\n"
++"	ld a4, 24(t2)\n"
++"	ld a5, 32(t2)\n"
++"	blt a5, zero, 21f\n"
++"	slli t5, a5, 1\n"
++"	blt t5, zero, 22f\n"
++"	yaddrw a2, t3, a2\n"
++"	beqz a4, 23f\n"
++"	ybndsrw a2, a2, a4\n"
++"	j 23f\n"
++"21:\n"
++"	yaddrw a2, t4, a2\n"
++"	j 23f\n"
++"22:\n"
++"	yaddrw a2, t4, a2\n"
++"	beqz a4, 220f\n"
++"	ybndsrw a2, a2, a4\n"
++"220:\n"
++"	li t5, 0x20000\n"
++"	ypermc a2, a2, t5\n"
++"23:\n"
++"	yadd a2, a2, a3\n"
++"	ld a3, 0(t2)\n"
++"	yaddrw t2, t3, a3\n"
++"	sy a2, 0(t2)\n"
++"	addi t0, t0, 40\n"
++"	j 20b\n"
++"24:\n"
++"	mv a0, s0\n"
++"	ymv a1, s1\n"
++"	ymv a2, s2\n"
++"	ymv a3, s3\n"
++"	tail " START "_c\n"
+ );
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/pthread_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/pthread_arch.h
+--- a/arch/riscv64/pthread_arch.h	2026-03-20 15:40:00.000000000 +0000
++++ b/arch/riscv64/pthread_arch.h	2026-12-25 20:20:46.723262371 +0000
+@@ -1,7 +1,7 @@
+ static inline uintptr_t __get_tp()
+ {
+ 	uintptr_t tp;
+-	__asm__ __volatile__("mv %0, tp" : "=r"(tp));
++	__asm__ __volatile__("ymv %0, tp" : "=C"(tp));
+ 	return tp;
+ }
+ 
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/syscall_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/syscall_arch.h
+--- a/arch/riscv64/syscall_arch.h	2026-03-20 15:40:00.000000000 +0000
++++ b/arch/riscv64/syscall_arch.h	2026-12-25 20:20:46.723262371 +0000
+@@ -1,77 +1,76 @@
+ #define __SYSCALL_LL_E(x) (x)
+ #define __SYSCALL_LL_O(x) (x)
+ 
++typedef __INTPTR_TYPE__ syscall_arg_t;
++#define __scc(X) ((syscall_arg_t)(X))
++
+ #define __asm_syscall(...) \
+ 	__asm__ __volatile__ ("ecall\n\t" \
+-	: "=r"(a0) : __VA_ARGS__ : "memory"); \
++	: "=C"(a0) : __VA_ARGS__ : "memory"); \
+ 	return a0; \
+ 
+-static inline long __syscall0(long n)
++static inline __INTPTR_TYPE__ __syscall0(long n)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0");
++	register __INTPTR_TYPE__ a0 __asm__("a0");
+ 	__asm_syscall("r"(a7))
+ }
+ 
+-static inline long __syscall1(long n, long a)
++static inline __INTPTR_TYPE__ __syscall1(long n, __INTPTR_TYPE__ a)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
+ 	__asm_syscall("r"(a7), "0"(a0))
+ }
+ 
+-static inline long __syscall2(long n, long a, long b)
++static inline __INTPTR_TYPE__ __syscall2(long n, __INTPTR_TYPE__ a, __INTPTR_TYPE__ b)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
+-	register long a1 __asm__("a1") = b;
+-	__asm_syscall("r"(a7), "0"(a0), "r"(a1))
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a1 __asm__("a1") = b;
++	__asm_syscall("r"(a7), "0"(a0), "C"(a1))
+ }
+ 
+-static inline long __syscall3(long n, long a, long b, long c)
++static inline __INTPTR_TYPE__ __syscall3(long n, __INTPTR_TYPE__ a, __INTPTR_TYPE__ b, __INTPTR_TYPE__ c)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
+-	register long a1 __asm__("a1") = b;
+-	register long a2 __asm__("a2") = c;
+-	__asm_syscall("r"(a7), "0"(a0), "r"(a1), "r"(a2))
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a1 __asm__("a1") = b;
++	register __INTPTR_TYPE__ a2 __asm__("a2") = c;
++	__asm_syscall("r"(a7), "0"(a0), "C"(a1), "C"(a2))
+ }
+ 
+-static inline long __syscall4(long n, long a, long b, long c, long d)
++static inline __INTPTR_TYPE__ __syscall4(long n, __INTPTR_TYPE__ a, __INTPTR_TYPE__ b, __INTPTR_TYPE__ c, __INTPTR_TYPE__ d)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
+-	register long a1 __asm__("a1") = b;
+-	register long a2 __asm__("a2") = c;
+-	register long a3 __asm__("a3") = d;
+-	__asm_syscall("r"(a7), "0"(a0), "r"(a1), "r"(a2), "r"(a3))
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a1 __asm__("a1") = b;
++	register __INTPTR_TYPE__ a2 __asm__("a2") = c;
++	register __INTPTR_TYPE__ a3 __asm__("a3") = d;
++	__asm_syscall("r"(a7), "0"(a0), "C"(a1), "C"(a2), "C"(a3))
+ }
+ 
+-static inline long __syscall5(long n, long a, long b, long c, long d, long e)
++static inline __INTPTR_TYPE__ __syscall5(long n, __INTPTR_TYPE__ a, __INTPTR_TYPE__ b, __INTPTR_TYPE__ c, __INTPTR_TYPE__ d, __INTPTR_TYPE__ e)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
+-	register long a1 __asm__("a1") = b;
+-	register long a2 __asm__("a2") = c;
+-	register long a3 __asm__("a3") = d;
+-	register long a4 __asm__("a4") = e;
+-	__asm_syscall("r"(a7), "0"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4))
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a1 __asm__("a1") = b;
++	register __INTPTR_TYPE__ a2 __asm__("a2") = c;
++	register __INTPTR_TYPE__ a3 __asm__("a3") = d;
++	register __INTPTR_TYPE__ a4 __asm__("a4") = e;
++	__asm_syscall("r"(a7), "0"(a0), "C"(a1), "C"(a2), "C"(a3), "C"(a4))
+ }
+ 
+-static inline long __syscall6(long n, long a, long b, long c, long d, long e, long f)
++static inline __INTPTR_TYPE__ __syscall6(long n, __INTPTR_TYPE__ a, __INTPTR_TYPE__ b, __INTPTR_TYPE__ c, __INTPTR_TYPE__ d, __INTPTR_TYPE__ e, __INTPTR_TYPE__ f)
+ {
+ 	register long a7 __asm__("a7") = n;
+-	register long a0 __asm__("a0") = a;
+-	register long a1 __asm__("a1") = b;
+-	register long a2 __asm__("a2") = c;
+-	register long a3 __asm__("a3") = d;
+-	register long a4 __asm__("a4") = e;
+-	register long a5 __asm__("a5") = f;
+-	__asm_syscall("r"(a7), "0"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5))
++	register __INTPTR_TYPE__ a0 __asm__("a0") = a;
++	register __INTPTR_TYPE__ a1 __asm__("a1") = b;
++	register __INTPTR_TYPE__ a2 __asm__("a2") = c;
++	register __INTPTR_TYPE__ a3 __asm__("a3") = d;
++	register __INTPTR_TYPE__ a4 __asm__("a4") = e;
++	register __INTPTR_TYPE__ a5 __asm__("a5") = f;
++	__asm_syscall("r"(a7), "0"(a0), "C"(a1), "C"(a2), "C"(a3), "C"(a4), "C"(a5))
+ }
+ 
+-#define VDSO_USEFUL
+-#define VDSO_CGT_SYM "__vdso_clock_gettime"
+-#define VDSO_CGT_VER "LINUX_4.15"
+-
+ #define IPC_64 0
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/crt/crt1.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/crt/crt1.c
+--- a/crt/crt1.c	2026-03-20 15:40:00.000000000 +0000
++++ b/crt/crt1.c	2026-12-25 20:20:46.727262383 +0000
+@@ -1,4 +1,5 @@
+ #include <features.h>
++#include <stdint.h>
+ #include "libc.h"
+ 
+ #define START "_start"
+@@ -8,12 +9,10 @@
+ int main();
+ weak void _init();
+ weak void _fini();
+-int __libc_start_main(int (*)(), int, char **,
++int __libc_start_main_pcuabi(int (*)(), int, char **, char **, uintptr_t *,
+ 	void (*)(), void(*)(), void(*)());
+ 
+-hidden void _start_c(long *p)
++hidden void _start_c(int argc, char **argv, char **envp, uintptr_t *auxv)
+ {
+-	int argc = p[0];
+-	char **argv = (void *)(p+1);
+-	__libc_start_main(main, argc, argv, _init, _fini, 0);
++	__libc_start_main_pcuabi(main, argc, argv, envp, auxv, _init, _fini, 0);
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/include/alltypes.h.in /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/include/alltypes.h.in
+--- a/include/alltypes.h.in	2026-03-20 15:40:00.000000000 +0000
++++ b/include/alltypes.h.in	2026-12-25 20:20:46.723262371 +0000
+@@ -3,10 +3,10 @@
+ #define __USE_TIME_BITS64 1
+ 
+ TYPEDEF unsigned _Addr size_t;
+-TYPEDEF unsigned _Addr uintptr_t;
++TYPEDEF __UINTPTR_TYPE__ uintptr_t;
+ TYPEDEF _Addr ptrdiff_t;
+ TYPEDEF _Addr ssize_t;
+-TYPEDEF _Addr intptr_t;
++TYPEDEF __INTPTR_TYPE__ intptr_t;
+ TYPEDEF _Addr regoff_t;
+ TYPEDEF _Reg register_t;
+ TYPEDEF _Int64 time_t;
+@@ -85,8 +85,8 @@
+ TYPEDEF struct { union { int __i[sizeof(long)==8?14:9]; volatile int __vi[sizeof(long)==8?14:9]; unsigned long __s[sizeof(long)==8?7:9]; } __u; } pthread_attr_t;
+ TYPEDEF struct { union { int __i[sizeof(long)==8?10:6]; volatile int __vi[sizeof(long)==8?10:6]; volatile void *volatile __p[sizeof(long)==8?5:6]; } __u; } pthread_mutex_t;
+ TYPEDEF struct { union { int __i[sizeof(long)==8?10:6]; volatile int __vi[sizeof(long)==8?10:6]; volatile void *volatile __p[sizeof(long)==8?5:6]; } __u; } mtx_t;
+-TYPEDEF struct { union { int __i[12]; volatile int __vi[12]; void *__p[12*sizeof(int)/sizeof(void*)]; } __u; } pthread_cond_t;
+-TYPEDEF struct { union { int __i[12]; volatile int __vi[12]; void *__p[12*sizeof(int)/sizeof(void*)]; } __u; } cnd_t;
++TYPEDEF struct { union { int __i[12]; volatile int __vi[12]; void *__p[6]; } __u; } pthread_cond_t;
++TYPEDEF struct { union { int __i[12]; volatile int __vi[12]; void *__p[6]; } __u; } cnd_t;
+ TYPEDEF struct { union { int __i[sizeof(long)==8?14:8]; volatile int __vi[sizeof(long)==8?14:8]; void *__p[sizeof(long)==8?7:8]; } __u; } pthread_rwlock_t;
+ TYPEDEF struct { union { int __i[sizeof(long)==8?8:5]; volatile int __vi[sizeof(long)==8?8:5]; void *__p[sizeof(long)==8?4:5]; } __u; } pthread_barrier_t;
+ 
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__init_tls.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/env/__init_tls.c
+--- a/src/env/__init_tls.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/env/__init_tls.c	2026-12-25 20:20:46.727262383 +0000
+@@ -46,7 +46,7 @@
+ #ifdef TLS_ABOVE_TP
+ 	dtv = (uintptr_t*)(mem + libc.tls_size) - (libc.tls_cnt + 1);
+ 
+-	mem += -((uintptr_t)mem + sizeof(struct pthread)) & (libc.tls_align-1);
++	mem += -((size_t)(uintptr_t)mem + sizeof(struct pthread)) & (libc.tls_align-1);
+ 	td = (pthread_t)mem;
+ 	mem += sizeof(struct pthread);
+ 
+@@ -58,7 +58,7 @@
+ 	dtv = (uintptr_t *)mem;
+ 
+ 	mem += libc.tls_size - sizeof(struct pthread);
+-	mem -= (uintptr_t)mem & (libc.tls_align-1);
++	mem -= (size_t)(uintptr_t)mem & (libc.tls_align-1);
+ 	td = (pthread_t)mem;
+ 
+ 	for (i=1, p=libc.tls_head; p; i++, p=p->next) {
+@@ -79,20 +79,18 @@
+ 
+ extern weak hidden const size_t _DYNAMIC[];
+ 
+-static void static_init_tls(size_t *aux)
++static void static_init_tls(uintptr_t *aux)
+ {
+ 	unsigned char *p;
+ 	size_t n;
+ 	Phdr *phdr, *tls_phdr=0;
+-	size_t base = 0;
++	uintptr_t base = 0;
+ 	void *mem;
+ 
+-	for (p=(void *)aux[AT_PHDR],n=aux[AT_PHNUM]; n; n--,p+=aux[AT_PHENT]) {
++	for (p=(void *)aux[AT_PHDR],n=(size_t)aux[AT_PHNUM]; p && n; n--,p+=(size_t)aux[AT_PHENT]) {
+ 		phdr = (void *)p;
+ 		if (phdr->p_type == PT_PHDR)
+-			base = aux[AT_PHDR] - phdr->p_vaddr;
+-		if (phdr->p_type == PT_DYNAMIC && _DYNAMIC)
+-			base = (size_t)_DYNAMIC - phdr->p_vaddr;
++			base = (uintptr_t)aux[61] - ((size_t)aux[61] - ((size_t)aux[AT_PHDR] - phdr->p_vaddr));
+ 		if (phdr->p_type == PT_TLS)
+ 			tls_phdr = phdr;
+ 		if (phdr->p_type == PT_GNU_STACK &&
+@@ -111,11 +109,11 @@
+ 		libc.tls_head = &main_tls;
+ 	}
+ 
+-	main_tls.size += (-main_tls.size - (uintptr_t)main_tls.image)
++	main_tls.size += (-main_tls.size - (size_t)(uintptr_t)main_tls.image)
+ 		& (main_tls.align-1);
+ #ifdef TLS_ABOVE_TP
+ 	main_tls.offset = GAP_ABOVE_TP;
+-	main_tls.offset += (-GAP_ABOVE_TP + (uintptr_t)main_tls.image)
++	main_tls.offset += (-GAP_ABOVE_TP + (size_t)(uintptr_t)main_tls.image)
+ 		& (main_tls.align-1);
+ #else
+ 	main_tls.offset = main_tls.size;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__libc_start_main.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/env/__libc_start_main.c
+--- a/src/env/__libc_start_main.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/env/__libc_start_main.c	2026-12-25 20:20:46.727262383 +0000
+@@ -2,6 +2,7 @@
+ #include <poll.h>
+ #include <fcntl.h>
+ #include <signal.h>
++#include <stdint.h>
+ #include <unistd.h>
+ #include "syscall.h"
+ #include "atomic.h"
+@@ -15,23 +16,26 @@
+ static void dummy1(void *p) {}
+ weak_alias(dummy1, __init_ssp);
+ 
+-#define AUX_CNT 38
++#define AUX_CNT 68
+ 
+ #ifdef __GNUC__
+ __attribute__((__noinline__))
+ #endif
+-void __init_libc(char **envp, char *pn)
++void __init_libc(char **envp, char *pn, uintptr_t *auxv)
+ {
+-	size_t i, *auxv, aux[AUX_CNT] = { 0 };
++	size_t i;
++	uintptr_t aux[AUX_CNT] = { 0 };
+ 	__environ = envp;
+-	for (i=0; envp[i]; i++);
+-	libc.auxv = auxv = (void *)(envp+i+1);
+-	for (i=0; auxv[i]; i+=2) if (auxv[i]<AUX_CNT) aux[auxv[i]] = auxv[i+1];
+-	__hwcap = aux[AT_HWCAP];
+-	if (aux[AT_SYSINFO]) __sysinfo = aux[AT_SYSINFO];
+-	libc.page_size = aux[AT_PAGESZ];
++	libc.auxv = auxv;
++	if (auxv) {
++		for (i=0; (size_t)auxv[i]; i+=2)
++			if ((size_t)auxv[i] < AUX_CNT) aux[(size_t)auxv[i]] = auxv[i+1];
++	}
++	__hwcap = (size_t)aux[AT_HWCAP];
++	if ((size_t)aux[AT_SYSINFO]) __sysinfo = (size_t)aux[AT_SYSINFO];
++	libc.page_size = (size_t)aux[AT_PAGESZ] ? (size_t)aux[AT_PAGESZ] : 4096;
+ 
+-	if (!pn) pn = (void*)aux[AT_EXECFN];
++	if (!pn) pn = (void *)aux[AT_EXECFN];
+ 	if (!pn) pn = "";
+ 	__progname = __progname_full = pn;
+ 	for (i=0; pn[i]; i++) if (pn[i]=='/') __progname = pn+i+1;
+@@ -39,8 +43,8 @@
+ 	__init_tls(aux);
+ 	__init_ssp((void *)aux[AT_RANDOM]);
+ 
+-	if (aux[AT_UID]==aux[AT_EUID] && aux[AT_GID]==aux[AT_EGID]
+-		&& !aux[AT_SECURE]) return;
++	if ((size_t)aux[AT_UID]==(size_t)aux[AT_EUID] && (size_t)aux[AT_GID]==(size_t)aux[AT_EGID]
++		&& !(size_t)aux[AT_SECURE]) return;
+ 
+ 	struct pollfd pfd[3] = { {.fd=0}, {.fd=1}, {.fd=2} };
+ 	int r =
+@@ -59,39 +63,30 @@
+ static void libc_start_init(void)
+ {
+ 	_init();
+-	uintptr_t a = (uintptr_t)&__init_array_start;
+-	for (; a<(uintptr_t)&__init_array_end; a+=sizeof(void(*)()))
+-		(*(void (**)(void))a)();
++	void (*const *a)(void) = &__init_array_start;
++	for (; a < &__init_array_end; a++)
++		(*a)();
+ }
+ 
+ weak_alias(libc_start_init, __libc_start_init);
+ 
+-typedef int lsm2_fn(int (*)(int,char **,char **), int, char **);
++typedef int lsm2_fn(int (*)(int,char **,char **), int, char **, char **);
+ static lsm2_fn libc_start_main_stage2;
+ 
+-int __libc_start_main(int (*main)(int,char **,char **), int argc, char **argv,
++int __libc_start_main_pcuabi(int (*main)(int,char **,char **), int argc, char **argv,
++	char **envp, uintptr_t *auxv,
+ 	void (*init_dummy)(), void(*fini_dummy)(), void(*ldso_dummy)())
+ {
+-	char **envp = argv+argc+1;
++	__init_libc(envp, argv ? argv[0] : "", auxv);
+ 
+-	/* External linkage, and explicit noinline attribute if available,
+-	 * are used to prevent the stack frame used during init from
+-	 * persisting for the entire process lifetime. */
+-	__init_libc(envp, argv[0]);
+-
+-	/* Barrier against hoisting application code or anything using ssp
+-	 * or thread pointer prior to its initialization above. */
+ 	lsm2_fn *stage2 = libc_start_main_stage2;
+-	__asm__ ( "" : "+r"(stage2) : : "memory" );
+-	return stage2(main, argc, argv);
++	__asm__ ( "" : "+C"(stage2) : : "memory" );
++	return stage2(main, argc, argv, envp);
+ }
+ 
+-static int libc_start_main_stage2(int (*main)(int,char **,char **), int argc, char **argv)
++static int libc_start_main_stage2(int (*main)(int,char **,char **), int argc, char **argv, char **envp)
+ {
+-	char **envp = argv+argc+1;
+ 	__libc_start_init();
+-
+-	/* Pass control to the application */
+ 	exit(main(argc, argv, envp));
+ 	return 0;
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/fcntl/fcntl.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/fcntl/fcntl.c
+--- a/src/fcntl/fcntl.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/fcntl/fcntl.c	2026-12-25 20:20:46.727262383 +0000
+@@ -2,14 +2,15 @@
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <errno.h>
++#include <stdint.h>
+ #include "syscall.h"
+ 
+ int fcntl(int fd, int cmd, ...)
+ {
+-	unsigned long arg;
++	uintptr_t arg;
+ 	va_list ap;
+ 	va_start(ap, cmd);
+-	arg = va_arg(ap, unsigned long);
++	arg = va_arg(ap, uintptr_t);
+ 	va_end(ap);
+ 	if (cmd == F_SETFL) arg |= O_LARGEFILE;
+ 	if (cmd == F_SETLKW) return syscall_cp(SYS_fcntl, fd, cmd, (void *)arg);
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/libc.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/libc.h
+--- a/src/internal/libc.h	2026-03-20 15:40:00.000000000 +0000
++++ b/src/internal/libc.h	2026-12-25 20:20:46.727262383 +0000
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <limits.h>
++#include <stdint.h>
+ 
+ struct __locale_map;
+ 
+@@ -23,7 +24,7 @@
+ 	char secure;
+ 	volatile signed char need_locks;
+ 	int threads_minus_1;
+-	size_t *auxv;
++	uintptr_t *auxv;
+ 	struct tls_module *tls_head;
+ 	size_t tls_size, tls_align, tls_cnt;
+ 	size_t page_size;
+@@ -37,8 +38,8 @@
+ extern hidden struct __libc __libc;
+ #define libc __libc
+ 
+-hidden void __init_libc(char **, char *);
+-hidden void __init_tls(size_t *);
++hidden void __init_libc(char **, char *, uintptr_t *);
++hidden void __init_tls(uintptr_t *);
+ hidden void __init_ssp(void *);
+ hidden void __libc_start_init(void);
+ hidden void __funcs_on_exit(void);
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/syscall.h
+--- a/src/internal/syscall.h	2026-03-20 15:40:00.000000000 +0000
++++ b/src/internal/syscall.h	2026-12-25 20:20:46.723262371 +0000
+@@ -23,7 +23,7 @@
+ typedef long syscall_arg_t;
+ #endif
+ 
+-hidden long __syscall_ret(unsigned long),
++hidden __INTPTR_TYPE__ __syscall_ret(__UINTPTR_TYPE__),
+ 	__syscall_cp(syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t,
+ 	             syscall_arg_t, syscall_arg_t, syscall_arg_t);
+ 
+@@ -58,9 +58,9 @@
+ #define __syscall_cp(...) __SYSCALL_DISP(__syscall_cp,__VA_ARGS__)
+ #define syscall_cp(...) __syscall_ret(__syscall_cp(__VA_ARGS__))
+ 
+-static inline long __alt_socketcall(int sys, int sock, int cp, syscall_arg_t a, syscall_arg_t b, syscall_arg_t c, syscall_arg_t d, syscall_arg_t e, syscall_arg_t f)
++static inline __INTPTR_TYPE__ __alt_socketcall(int sys, int sock, int cp, syscall_arg_t a, syscall_arg_t b, syscall_arg_t c, syscall_arg_t d, syscall_arg_t e, syscall_arg_t f)
+ {
+-	long r;
++	__INTPTR_TYPE__ r;
+ 	if (cp) r = __syscall_cp(sys, a, b, c, d, e, f);
+ 	else r = __syscall(sys, a, b, c, d, e, f);
+ 	if (r != -ENOSYS) return r;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall_ret.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/syscall_ret.c
+--- a/src/internal/syscall_ret.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/internal/syscall_ret.c	2026-12-25 20:20:46.723262371 +0000
+@@ -1,11 +1,13 @@
+ #include <errno.h>
++#include <stdint.h>
+ #include "syscall.h"
+ 
+-long __syscall_ret(unsigned long r)
++intptr_t __syscall_ret(uintptr_t r)
+ {
+-	if (r > -4096UL) {
+-		errno = -r;
++	unsigned long u = (unsigned long)r;
++	if (u > -4096UL) {
++		errno = -(long)u;
+ 		return -1;
+ 	}
+-	return r;
++	return (intptr_t)r;
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/mman/mmap.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/mman/mmap.c
+--- a/src/mman/mmap.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/mman/mmap.c	2026-12-25 20:20:46.723262371 +0000
+@@ -9,11 +9,11 @@
+ weak_alias(dummy, __vm_wait);
+ 
+ #define UNIT SYSCALL_MMAP2_UNIT
+-#define OFF_MASK ((-0x2000ULL << (8*sizeof(syscall_arg_t)-1)) | (UNIT-1))
++#define OFF_MASK ((-0x2000ULL << (8*sizeof(long)-1)) | (UNIT-1))
+ 
+ void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
+ {
+-	long ret;
++	intptr_t ret;
+ 	if (off & OFF_MASK) {
+ 		errno = EINVAL;
+ 		return MAP_FAILED;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/process/riscv64/vfork.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/process/riscv64/vfork.s
+--- a/src/process/riscv64/vfork.s	2026-03-20 15:40:00.000000000 +0000
++++ b/src/process/riscv64/vfork.s	2026-12-25 20:20:46.727262383 +0000
+@@ -1,12 +1,9 @@
+ .global vfork
+ .type vfork,@function
+ vfork:
+-	/* riscv does not have SYS_vfork, so we must use clone instead */
+-	/* note: riscv's clone = clone(flags, sp, ptidptr, tls, ctidptr) */
+ 	li a7, 220
+-	li a0, 0x100 | 0x4000 | 17 /* flags = CLONE_VM | CLONE_VFORK | SIGCHLD */
+-	mv a1, sp
+-	/* the other arguments are ignoreable */
++	li a0, 0x100 | 0x4000 | 17
++	ymv a1, sp
+ 	ecall
+ 	.hidden __syscall_ret
+ 	j __syscall_ret
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/longjmp.S /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/setjmp/riscv64/longjmp.S
+--- a/src/setjmp/riscv64/longjmp.S	2026-03-20 15:40:00.000000000 +0000
++++ b/src/setjmp/riscv64/longjmp.S	2026-12-25 20:20:46.727262383 +0000
+@@ -7,20 +7,20 @@
+ __longjmp:
+ _longjmp:
+ longjmp:
+-	ld s0,    0(a0)
+-	ld s1,    8(a0)
+-	ld s2,    16(a0)
+-	ld s3,    24(a0)
+-	ld s4,    32(a0)
+-	ld s5,    40(a0)
+-	ld s6,    48(a0)
+-	ld s7,    56(a0)
+-	ld s8,    64(a0)
+-	ld s9,    72(a0)
+-	ld s10,   80(a0)
+-	ld s11,   88(a0)
+-	ld sp,    96(a0)
+-	ld ra,    104(a0)
++	ly s0,     0(a0)
++	ly s1,    16(a0)
++	ly s2,    32(a0)
++	ly s3,    48(a0)
++	ly s4,    64(a0)
++	ly s5,    80(a0)
++	ly s6,    96(a0)
++	ly s7,   112(a0)
++	ly s8,   128(a0)
++	ly s9,   144(a0)
++	ly s10,  160(a0)
++	ly s11,  176(a0)
++	ly sp,   192(a0)
++	ly ra,   208(a0)
+ 
+ #ifndef __riscv_float_abi_soft
+ #ifdef __riscv_float_abi_double
+@@ -28,19 +28,18 @@
+ #else
+ #define FLX flw
+ #endif
+-
+-	FLX fs0,  112(a0)
+-	FLX fs1,  120(a0)
+-	FLX fs2,  128(a0)
+-	FLX fs3,  136(a0)
+-	FLX fs4,  144(a0)
+-	FLX fs5,  152(a0)
+-	FLX fs6,  160(a0)
+-	FLX fs7,  168(a0)
+-	FLX fs8,  176(a0)
+-	FLX fs9,  184(a0)
+-	FLX fs10, 192(a0)
+-	FLX fs11, 200(a0)
++	FLX fs0,  224(a0)
++	FLX fs1,  232(a0)
++	FLX fs2,  240(a0)
++	FLX fs3,  248(a0)
++	FLX fs4,  256(a0)
++	FLX fs5,  264(a0)
++	FLX fs6,  272(a0)
++	FLX fs7,  280(a0)
++	FLX fs8,  288(a0)
++	FLX fs9,  296(a0)
++	FLX fs10, 304(a0)
++	FLX fs11, 312(a0)
+ #endif
+ 
+ 	seqz a0, a1
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/setjmp.S /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/setjmp/riscv64/setjmp.S
+--- a/src/setjmp/riscv64/setjmp.S	2026-03-20 15:40:00.000000000 +0000
++++ b/src/setjmp/riscv64/setjmp.S	2026-12-25 20:20:46.727262383 +0000
+@@ -7,20 +7,20 @@
+ __setjmp:
+ _setjmp:
+ setjmp:
+-	sd s0,    0(a0)
+-	sd s1,    8(a0)
+-	sd s2,    16(a0)
+-	sd s3,    24(a0)
+-	sd s4,    32(a0)
+-	sd s5,    40(a0)
+-	sd s6,    48(a0)
+-	sd s7,    56(a0)
+-	sd s8,    64(a0)
+-	sd s9,    72(a0)
+-	sd s10,   80(a0)
+-	sd s11,   88(a0)
+-	sd sp,    96(a0)
+-	sd ra,    104(a0)
++	sy s0,     0(a0)
++	sy s1,    16(a0)
++	sy s2,    32(a0)
++	sy s3,    48(a0)
++	sy s4,    64(a0)
++	sy s5,    80(a0)
++	sy s6,    96(a0)
++	sy s7,   112(a0)
++	sy s8,   128(a0)
++	sy s9,   144(a0)
++	sy s10,  160(a0)
++	sy s11,  176(a0)
++	sy sp,   192(a0)
++	sy ra,   208(a0)
+ 
+ #ifndef __riscv_float_abi_soft
+ #ifdef __riscv_float_abi_double
+@@ -28,19 +28,18 @@
+ #else
+ #define FSX fsw
+ #endif
+-
+-	FSX fs0,  112(a0)
+-	FSX fs1,  120(a0)
+-	FSX fs2,  128(a0)
+-	FSX fs3,  136(a0)
+-	FSX fs4,  144(a0)
+-	FSX fs5,  152(a0)
+-	FSX fs6,  160(a0)
+-	FSX fs7,  168(a0)
+-	FSX fs8,  176(a0)
+-	FSX fs9,  184(a0)
+-	FSX fs10, 192(a0)
+-	FSX fs11, 200(a0)
++	FSX fs0,  224(a0)
++	FSX fs1,  232(a0)
++	FSX fs2,  240(a0)
++	FSX fs3,  248(a0)
++	FSX fs4,  256(a0)
++	FSX fs5,  264(a0)
++	FSX fs6,  272(a0)
++	FSX fs7,  280(a0)
++	FSX fs8,  288(a0)
++	FSX fs9,  296(a0)
++	FSX fs10, 304(a0)
++	FSX fs11, 312(a0)
+ #endif
+ 
+ 	li a0, 0
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/signal/riscv64/sigsetjmp.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/signal/riscv64/sigsetjmp.s
+--- a/src/signal/riscv64/sigsetjmp.s	2026-03-20 15:40:00.000000000 +0000
++++ b/src/signal/riscv64/sigsetjmp.s	2026-12-25 20:20:46.727262383 +0000
+@@ -7,17 +7,16 @@
+ 	bnez a1, 1f
+ 	tail setjmp
+ 1:
+-
+-	sd ra, 208(a0)
+-	sd s0, 224(a0)
+-	mv s0, a0
++	sy ra, 336(a0)
++	sy s0, 352(a0)
++	ymv s0, a0
+ 
+ 	call setjmp
+ 
+ 	mv a1, a0
+-	mv a0, s0
+-	ld s0, 224(a0)
+-	ld ra, 208(a0)
++	ymv a0, s0
++	ly s0, 352(a0)
++	ly ra, 336(a0)
+ 
+ .hidden __sigsetjmp_tail
+ 	tail __sigsetjmp_tail
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/stdio/vfprintf.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/stdio/vfprintf.c
 --- a/src/stdio/vfprintf.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/stdio/vfprintf.c	2026-12-25 12:17:07.401155779 +0000
++++ b/src/stdio/vfprintf.c	2026-12-25 20:19:19.674992713 +0000
 @@ -102,7 +102,7 @@
  union arg
  {
@@ -104,8 +880,431 @@
  			if ((*d/i & 1) || (i==1000000000 && d>a && (d[-1]&1)))
  				round += 2;
  			if (x<i/2) small=0x0.8p0;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memccpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memccpy.c
+--- a/src/string/memccpy.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/memccpy.c	2026-12-25 21:48:42.932465054 +0000
+@@ -13,7 +13,7 @@
+ 	const unsigned char *s = src;
+ 
+ 	c = (unsigned char)c;
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	word *wd;
+ 	const word *ws;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memchr.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memchr.c
+--- a/src/string/memchr.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/memchr.c	2026-12-25 21:48:42.932465054 +0000
+@@ -12,7 +12,7 @@
+ {
+ 	const unsigned char *s = src;
+ 	c = (unsigned char)c;
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	for (; ((uintptr_t)s & ALIGN) && n && *s != c; s++, n--);
+ 	if (n && *s != c) {
+ 		typedef size_t __attribute__((__may_alias__)) word;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memcpy.c
+--- a/src/string/memcpy.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/memcpy.c	2026-12-25 20:20:46.731262396 +0000
+@@ -1,124 +1,27 @@
+ #include <string.h>
+ #include <stdint.h>
+-#include <endian.h>
+ 
+ void *memcpy(void *restrict dest, const void *restrict src, size_t n)
+ {
+ 	unsigned char *d = dest;
+ 	const unsigned char *s = src;
+ 
+-#ifdef __GNUC__
+-
+-#if __BYTE_ORDER == __LITTLE_ENDIAN
+-#define LS >>
+-#define RS <<
+-#else
+-#define LS <<
+-#define RS >>
+-#endif
+-
+-	typedef uint32_t __attribute__((__may_alias__)) u32;
+-	uint32_t w, x;
+-
+-	for (; (uintptr_t)s % 4 && n; n--) *d++ = *s++;
+-
+-	if ((uintptr_t)d % 4 == 0) {
+-		for (; n>=16; s+=16, d+=16, n-=16) {
+-			*(u32 *)(d+0) = *(u32 *)(s+0);
+-			*(u32 *)(d+4) = *(u32 *)(s+4);
+-			*(u32 *)(d+8) = *(u32 *)(s+8);
+-			*(u32 *)(d+12) = *(u32 *)(s+12);
+-		}
+-		if (n&8) {
+-			*(u32 *)(d+0) = *(u32 *)(s+0);
+-			*(u32 *)(d+4) = *(u32 *)(s+4);
+-			d += 8; s += 8;
+-		}
+-		if (n&4) {
+-			*(u32 *)(d+0) = *(u32 *)(s+0);
+-			d += 4; s += 4;
+-		}
+-		if (n&2) {
+-			*d++ = *s++; *d++ = *s++;
+-		}
+-		if (n&1) {
+-			*d = *s;
+-		}
+-		return dest;
+-	}
+-
+-	if (n >= 32) switch ((uintptr_t)d % 4) {
+-	case 1:
+-		w = *(u32 *)s;
+-		*d++ = *s++;
+-		*d++ = *s++;
+-		*d++ = *s++;
+-		n -= 3;
+-		for (; n>=17; s+=16, d+=16, n-=16) {
+-			x = *(u32 *)(s+1);
+-			*(u32 *)(d+0) = (w LS 24) | (x RS 8);
+-			w = *(u32 *)(s+5);
+-			*(u32 *)(d+4) = (x LS 24) | (w RS 8);
+-			x = *(u32 *)(s+9);
+-			*(u32 *)(d+8) = (w LS 24) | (x RS 8);
+-			w = *(u32 *)(s+13);
+-			*(u32 *)(d+12) = (x LS 24) | (w RS 8);
+-		}
+-		break;
+-	case 2:
+-		w = *(u32 *)s;
+-		*d++ = *s++;
+-		*d++ = *s++;
+-		n -= 2;
+-		for (; n>=18; s+=16, d+=16, n-=16) {
+-			x = *(u32 *)(s+2);
+-			*(u32 *)(d+0) = (w LS 16) | (x RS 16);
+-			w = *(u32 *)(s+6);
+-			*(u32 *)(d+4) = (x LS 16) | (w RS 16);
+-			x = *(u32 *)(s+10);
+-			*(u32 *)(d+8) = (w LS 16) | (x RS 16);
+-			w = *(u32 *)(s+14);
+-			*(u32 *)(d+12) = (x LS 16) | (w RS 16);
+-		}
+-		break;
+-	case 3:
+-		w = *(u32 *)s;
+-		*d++ = *s++;
+-		n -= 1;
+-		for (; n>=19; s+=16, d+=16, n-=16) {
+-			x = *(u32 *)(s+3);
+-			*(u32 *)(d+0) = (w LS 8) | (x RS 24);
+-			w = *(u32 *)(s+7);
+-			*(u32 *)(d+4) = (x LS 8) | (w RS 24);
+-			x = *(u32 *)(s+11);
+-			*(u32 *)(d+8) = (w LS 8) | (x RS 24);
+-			w = *(u32 *)(s+15);
+-			*(u32 *)(d+12) = (x LS 8) | (w RS 24);
++	if (n >= sizeof(uintptr_t) &&
++	    ((size_t)(uintptr_t)d & (sizeof(uintptr_t) - 1)) ==
++	    ((size_t)(uintptr_t)s & (sizeof(uintptr_t) - 1))) {
++		while ((size_t)(uintptr_t)d & (sizeof(uintptr_t) - 1)) {
++			*d++ = *s++;
++			n--;
++		}
++		uintptr_t *wd = (uintptr_t *)d;
++		const uintptr_t *ws = (const uintptr_t *)s;
++		while (n >= sizeof(uintptr_t)) {
++			*wd++ = *ws++;
++			n -= sizeof(uintptr_t);
+ 		}
+-		break;
+-	}
+-	if (n&16) {
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-	}
+-	if (n&8) {
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
++		d = (unsigned char *)wd;
++		s = (const unsigned char *)ws;
+ 	}
+-	if (n&4) {
+-		*d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+-	}
+-	if (n&2) {
+-		*d++ = *s++; *d++ = *s++;
+-	}
+-	if (n&1) {
+-		*d = *s;
+-	}
+-	return dest;
+-#endif
+-
+-	for (; n; n--) *d++ = *s++;
++	while (n--) *d++ = *s++;
+ 	return dest;
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memmove.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memmove.c
+--- a/src/string/memmove.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/memmove.c	2026-12-25 20:20:46.731262396 +0000
+@@ -1,42 +1,47 @@
+ #include <string.h>
+ #include <stdint.h>
+ 
+-#ifdef __GNUC__
+-typedef __attribute__((__may_alias__)) size_t WT;
+-#define WS (sizeof(WT))
+-#endif
+-
+ void *memmove(void *dest, const void *src, size_t n)
+ {
+-	char *d = dest;
+-	const char *s = src;
++	unsigned char *d = dest;
++	const unsigned char *s = src;
+ 
+-	if (d==s) return d;
+-	if ((uintptr_t)s-(uintptr_t)d-n <= -2*n) return memcpy(d, s, n);
++	if (d == s || n == 0) return dest;
++	if ((size_t)(uintptr_t)s - (size_t)(uintptr_t)d - n <= (size_t)-(2 * n))
++		return memcpy(d, s, n);
+ 
+-	if (d<s) {
+-#ifdef __GNUC__
+-		if ((uintptr_t)s % WS == (uintptr_t)d % WS) {
+-			while ((uintptr_t)d % WS) {
+-				if (!n--) return dest;
++	if ((size_t)(uintptr_t)d < (size_t)(uintptr_t)s) {
++		if (n >= sizeof(uintptr_t) &&
++		    ((size_t)(uintptr_t)d & (sizeof(uintptr_t) - 1)) ==
++		    ((size_t)(uintptr_t)s & (sizeof(uintptr_t) - 1))) {
++			while ((size_t)(uintptr_t)d & (sizeof(uintptr_t) - 1)) {
+ 				*d++ = *s++;
++				n--;
++			}
++			uintptr_t *wd = (uintptr_t *)d;
++			const uintptr_t *ws = (const uintptr_t *)s;
++			while (n >= sizeof(uintptr_t)) {
++				*wd++ = *ws++;
++				n -= sizeof(uintptr_t);
+ 			}
+-			for (; n>=WS; n-=WS, d+=WS, s+=WS) *(WT *)d = *(WT *)s;
++			d = (unsigned char *)wd;
++			s = (const unsigned char *)ws;
+ 		}
+-#endif
+-		for (; n; n--) *d++ = *s++;
++		while (n--) *d++ = *s++;
+ 	} else {
+-#ifdef __GNUC__
+-		if ((uintptr_t)s % WS == (uintptr_t)d % WS) {
+-			while ((uintptr_t)(d+n) % WS) {
+-				if (!n--) return dest;
++		if (n >= sizeof(uintptr_t) &&
++		    ((size_t)(uintptr_t)(d + n) & (sizeof(uintptr_t) - 1)) ==
++		    ((size_t)(uintptr_t)(s + n) & (sizeof(uintptr_t) - 1))) {
++			while ((size_t)(uintptr_t)(d + n) & (sizeof(uintptr_t) - 1)) {
++				n--;
+ 				d[n] = s[n];
+ 			}
+-			while (n>=WS) n-=WS, *(WT *)(d+n) = *(WT *)(s+n);
++			while (n >= sizeof(uintptr_t)) {
++				n -= sizeof(uintptr_t);
++				*(uintptr_t *)(d + n) = *(const uintptr_t *)(s + n);
++			}
+ 		}
+-#endif
+-		while (n) n--, d[n] = s[n];
++		while (n--) d[n] = s[n];
+ 	}
+-
+ 	return dest;
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/stpcpy.c
+--- a/src/string/stpcpy.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/stpcpy.c	2026-12-25 20:20:46.731262396 +0000
+@@ -9,7 +9,7 @@
+ 
+ char *__stpcpy(char *restrict d, const char *restrict s)
+ {
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	word *wd;
+ 	const word *ws;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpncpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/stpncpy.c
+--- a/src/string/stpncpy.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/stpncpy.c	2026-12-25 20:20:46.731262396 +0000
+@@ -9,7 +9,7 @@
+ 
+ char *__stpncpy(char *restrict d, const char *restrict s, size_t n)
+ {
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	word *wd;
+ 	const word *ws;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strchrnul.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strchrnul.c
+--- a/src/string/strchrnul.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/strchrnul.c	2026-12-25 20:20:46.731262396 +0000
+@@ -12,7 +12,7 @@
+ 	c = (unsigned char)c;
+ 	if (!c) return (char *)s + strlen(s);
+ 
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	const word *w;
+ 	for (; (uintptr_t)s % ALIGN; s++)
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strlcpy.c
+--- a/src/string/strlcpy.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/strlcpy.c	2026-12-25 20:20:46.731262396 +0000
+@@ -14,7 +14,7 @@
+ 	size_t *wd;
+ 
+ 	if (!n--) goto finish;
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	const word *ws;
+ 	if (((uintptr_t)s & ALIGN) == ((uintptr_t)d & ALIGN)) {
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlen.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strlen.c
+--- a/src/string/strlen.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/string/strlen.c	2026-12-25 20:20:46.731262396 +0000
+@@ -10,7 +10,7 @@
+ size_t strlen(const char *s)
+ {
+ 	const char *a = s;
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(__CHERI_CAPABILITY_WIDTH__)
+ 	typedef size_t __attribute__((__may_alias__)) word;
+ 	const word *w;
+ 	for (; (uintptr_t)s % ALIGN; s++) if (!*s) return s-a;
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/__syscall_cp.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/__syscall_cp.c
+--- a/src/thread/__syscall_cp.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/thread/__syscall_cp.c	2026-12-25 20:20:46.723262371 +0000
+@@ -1,20 +1,20 @@
+ #include "pthread_impl.h"
+ #include "syscall.h"
+ 
+-hidden long __syscall_cp_c();
++hidden intptr_t __syscall_cp_c();
+ 
+-static long sccp(syscall_arg_t nr,
+-                 syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
+-                 syscall_arg_t x, syscall_arg_t y, syscall_arg_t z)
++static intptr_t sccp(syscall_arg_t nr,
++                     syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
++                     syscall_arg_t x, syscall_arg_t y, syscall_arg_t z)
+ {
+ 	return __syscall(nr, u, v, w, x, y, z);
+ }
+ 
+ weak_alias(sccp, __syscall_cp_c);
+ 
+-long (__syscall_cp)(syscall_arg_t nr,
+-                    syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
+-                    syscall_arg_t x, syscall_arg_t y, syscall_arg_t z)
++intptr_t (__syscall_cp)(syscall_arg_t nr,
++                        syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
++                        syscall_arg_t x, syscall_arg_t y, syscall_arg_t z)
+ {
+ 	return __syscall_cp_c(nr, u, v, w, x, y, z);
+ }
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/__set_thread_area.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/__set_thread_area.s
+--- a/src/thread/riscv64/__set_thread_area.s	2026-03-20 15:40:00.000000000 +0000
++++ b/src/thread/riscv64/__set_thread_area.s	2026-12-25 20:20:46.727262383 +0000
+@@ -1,6 +1,6 @@
+ .global __set_thread_area
+ .type   __set_thread_area, %function
+ __set_thread_area:
+-	mv tp, a0
++	ymv tp, a0
+ 	li a0, 0
+ 	ret
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/clone.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/clone.s
+--- a/src/thread/riscv64/clone.s	2026-03-20 15:40:00.000000000 +0000
++++ b/src/thread/riscv64/clone.s	2026-12-25 20:20:46.727262383 +0000
+@@ -1,35 +1,27 @@
+-# __clone(func, stack, flags, arg, ptid, tls, ctid)
+-#           a0,    a1,    a2,  a3,   a4,  a5,   a6
+-
+-# syscall(SYS_clone, flags, stack, ptid, tls, ctid)
+-#                a7     a0,    a1,   a2,  a3,   a4
+-
+ .global __clone
+ .type  __clone, %function
+ __clone:
+-	# Save func and arg to stack
+-	andi a1, a1, -16
+-	addi a1, a1, -16
+-	sd a0, 0(a1)
+-	sd a3, 8(a1)
++	mv t0, a1
++	andi t0, t0, -16
++	yaddrw a1, a1, t0
++	yaddi a1, a1, -32
++	sy a0, 0(a1)
++	sy a3, 16(a1)
+ 
+-	# Call SYS_clone
+ 	mv a0, a2
+-	mv a2, a4
+-	mv a3, a5
+-	mv a4, a6
+-	li a7, 220 # SYS_clone
++	ymv a2, a4
++	ymv a3, a5
++	ymv a4, a6
++	li a7, 220
+ 	ecall
+ 
+ 	beqz a0, 1f
+-	# Parent
+ 	ret
+ 
+-	# Child
+-1:      ld a1, 0(sp)
+-	ld a0, 8(sp)
++1:
++	ly a1, 0(sp)
++	ly a0, 16(sp)
+ 	jalr a1
+ 
+-	# Exit
+-	li a7, 93 # SYS_exit
++	li a7, 93
+ 	ecall
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/syscall_cp.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/syscall_cp.s
+--- a/src/thread/riscv64/syscall_cp.s	2026-03-20 15:40:00.000000000 +0000
++++ b/src/thread/riscv64/syscall_cp.s	2026-12-25 20:20:46.727262383 +0000
+@@ -14,13 +14,13 @@
+ 	bnez t0, __cp_cancel
+ 
+ 	mv t0, a1
+-	mv a0, a2
+-	mv a1, a3
+-	mv a2, a4
+-	mv a3, a5
+-	mv a4, a6
+-	mv a5, a7
+-	ld a6, 0(sp)
++	ymv a0, a2
++	ymv a1, a3
++	ymv a2, a4
++	ymv a3, a5
++	ymv a4, a6
++	ymv a5, a7
++	ly a6, 0(sp)
+ 	mv a7, t0
+ 	ecall
+ __cp_end:
+diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/time/__tz.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/time/__tz.c
 --- a/src/time/__tz.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/time/__tz.c	2026-12-25 12:17:07.405155789 +0000
++++ b/src/time/__tz.c	2026-12-25 20:19:19.674992713 +0000
 @@ -28,7 +28,7 @@
  static int dst_off;
  static int r0[5], r1[5];

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build musl 1.2.6 static libc + static RV64GC BusyBox 1.37.0 with cap-tools.
+# Build musl 1.2.6 static libc + static purecap RV64Y BusyBox 1.37.0 with cap-tools.
 #
 # Usage:
 #   examples/cheri-linux/build-busybox.sh [OPTIONS] <output-busybox-path>
@@ -78,8 +78,8 @@ mkdir -p "$WORK/sysroot/usr/include"
 cp -a "$WORK/hdr-build/usr/include/." "$WORK/sysroot/usr/include/"
 
 # 2. Build musl 1.2.6 static libc.a + crt{1,i,n}.o out-of-tree
-echo "[2/4] Building musl static libc.a with cap-tools..."
-MUSL_CC="$TOOLS/cap-compat-gcc --target=riscv64-unknown-linux-musl -march=rv64imafdc_zicsr_zifencei -mabi=lp64d --ignore-temporal --ignore-spatial"
+echo "[2/4] Building purecap RV64Y musl static libc.a with cap-tools..."
+MUSL_CC="$TOOLS/cap-compat-gcc --target=riscv64-unknown-linux-musl -march=rv64imafdcy_zicsr_zifencei -mabi=l64pc128d --ignore-temporal --ignore-spatial"
 (
   cd "$WORK/musl-build"
   CC="$MUSL_CC" AR="$TOOLS/cap-compat-ar" RANLIB="$TOOLS/cap-compat-ranlib" \
@@ -95,7 +95,7 @@ cp "$WORK/musl-build/obj/crt/crt1.o" "$WORK/musl-build/obj/crt/crti.o" "$WORK/mu
 make -C "$WORK/musl-build" -j"$JOBS" -k all >/dev/null 2>&1 || true
 
 EXTRA_FLAGS=(
-  --target=riscv64-unknown-linux-musl -march=rv64imafdc_zicsr_zifencei -mabi=lp64d -mcmodel=medany
+  --target=riscv64-unknown-linux-musl -march=rv64imafdcy_zicsr_zifencei -mabi=l64pc128d -mcmodel=medany
   --ignore-temporal --ignore-spatial -std=gnu11 -nostdinc -ffreestanding -fno-strict-aliasing
   -D_XOPEN_SOURCE=700
   -I"$MUSL_SRC/arch/riscv64" -I"$MUSL_SRC/arch/generic"
@@ -125,8 +125,8 @@ printf '#!/usr/bin/env bash\nexport CAP_MUSL_TOOLS="%s" CAP_MUSL_SYSROOT="%s/sys
   "$TOOLS" "$WORK" "$SCRIPT_DIR" > "$WORK/bin/cap-musl-gcc"
 chmod +x "$WORK/bin/cap-musl-gcc"
 
-# 4. Configure and build static RV64GC BusyBox out-of-tree
-echo "[4/4] Building BusyBox with cap-tools..."
+# 4. Configure and build static purecap RV64Y BusyBox out-of-tree
+echo "[4/4] Building purecap RV64Y BusyBox with cap-tools..."
 make -C "$BUSYBOX_SRC" O="$WORK/bb-build" allnoconfig >/dev/null
 CFG="$WORK/bb-build/.config"
 while IFS= read -r sym; do
@@ -145,4 +145,4 @@ make -C "$WORK/bb-build" -j"$JOBS" \
 
 cp "$WORK/bb-build/busybox" "$OUT"
 chmod 755 "$OUT"
-echo "Built static RV64GC BusyBox: $OUT ($(du -h "$OUT" | cut -f1))"
+echo "Built static purecap RV64Y BusyBox: $OUT ($(du -h "$OUT" | cut -f1))"

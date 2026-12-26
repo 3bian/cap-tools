@@ -24,7 +24,7 @@ mkdir -p ~/cap-tools
 ./target/release/cap install ~/cap-tools
 ```
 
-`cap install` copies each distinct binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-lang-c++`, `cap-as-riscv*`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` on any binary for full options.
+`cap install` copies each distinct binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-as-riscv*`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` on any binary for full options. All native CAP binaries accept `--color auto|always|never` (with Cargo-style diagnostics); `cap-compat` stays uncolored for GCC/Clang/GNU tool compatibility.
 
 ## Get Started
 
@@ -75,6 +75,8 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
   examples/cheriot-rtos/examples/hello-rust/project.lisp
 ```
 
+Additional CHERIoT Rust demos live under `examples/cheriot-rtos/examples/` (`rust-entry`, `rust-compartments`, `rust-safety`, `rust-net`).
+
 ### 3. CHERIoT RTOS Network Stack Demo
 
 Builds and boots the upstream CHERIoT RTOS network stack (`01.SNTP`) on `cap-riscv` using VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2).
@@ -102,6 +104,10 @@ git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
   examples/zephyr/samples/hello-world/project.lisp
 ~/cap-tools/cap make run --sdk ~/git/cheri-zephyr --jobs 2 \
   examples/zephyr/apps/cheri-selftest/project.lisp
+
+# Standalone plain RV64 Zephyr and VirtIO-net networking runners:
+examples/zephyr/apps/rv64-net/run-zephyr-net.sh --tools ~/cap-tools
+examples/zephyr/apps/cheri-net/run-cheri-zephyr-net.sh --tools ~/cap-tools
 ```
 
 ### 5. CheriBSD Demo
@@ -119,11 +125,14 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
 
 # Boot with the sample CPIO rootfs and VirtIO-net networking (add --shell for interactive cheribsd# prompt):
 examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools
+
+# Standalone plain RV64 FreeBSD + VirtIO-net demo:
+examples/freebsd/run-freebsd.sh --tools ~/cap-tools
 ```
 
-### 6. Linux 7.1 + BusyBox Demo
+### 6. Purecap CHERI-Linux 7.1 + BusyBox Demo
 
-Builds Linux 7.1, `musl 1.2.6`, and static RV64GC `BusyBox 1.37.0` with `cap-tools`, then boots in `cap-riscv --sbi` with serial console, BusyBox `ash`, and VirtIO-net networking.
+Builds purecap CHERI-Linux 7.1 (`CONFIG_CHERI_UABI_AND_KERNEL`), purecap RV64Y `musl 1.2.6`, and static purecap RV64Y `BusyBox 1.37.0` with `cap-tools`, then boots in `cap-riscv --sbi` with serial console, BusyBox `ash`, and VirtIO-net networking.
 
 **Host prerequisites** (for Kbuild/kconfig host tools and archive unpacking; all RISC-V target compilation, assembly, and linking uses `cap-tools`):
 
@@ -136,20 +145,20 @@ sudo apt install build-essential bc bison flex cpio python3 bzip2 curl patch git
 git clone --depth 1 --branch codasip-cheri-riscv-7.1 \
   https://github.com/CHERI-Alliance/linux.git ~/git/linux
 
-curl -fsSL --retry 2 https://musl.libc.org/releases/musl-1.2.6.tar.gz | tar -xz -C ~/git
+curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz | tar -xz -C ~/git
 patch -d ~/git/musl-1.2.6 -p1 < examples/cheri-linux/musl-1.2.6.patch
 
-curl -fsSL --retry 2 https://busybox.net/downloads/busybox-1.37.0.tar.bz2 | tar -xj -C ~/git
+curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.24/busybox-1.37.0.tar.bz2 | tar -xj -C ~/git
 patch -d ~/git/busybox-1.37.0 -p1 < examples/cheri-linux/busybox-1.37.0.patch
 
-# 2. Build musl 1.2.6 + static RV64GC BusyBox 1.37.0 and pack initramfs.cpio
+# 2. Build purecap RV64Y musl 1.2.6 + static purecap BusyBox 1.37.0 and pack initramfs.cpio
 examples/cheri-linux/build-busybox.sh \
   --linux ~/git/linux --musl ~/git/musl-1.2.6 --busybox ~/git/busybox-1.37.0 \
   --tools ~/cap-tools --jobs 2 /tmp/cap-os-build/cheri-linux/busybox
 examples/cheri-linux/make-rootfs.sh \
   /tmp/cap-os-build/cheri-linux/busybox /tmp/cap-os-build/cheri-linux/initramfs.cpio
 
-# 3. Configure and build Linux 7.1 out-of-tree using cap-tools
+# 3. Configure and build purecap CHERI-Linux 7.1 out-of-tree using cap-tools
 mkdir -p /tmp/cap-os-build/cheri-linux/build
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
@@ -201,8 +210,17 @@ Assembles CAP Assembly LISP (or GNU assembly with `--gnu`) into ELF objects, or 
 ~/cap-tools/cap-as --disassemble main.o -o main.dis.s.lisp
 ```
 
+### `cap-cc`
+Unified GCC/Clang-compatible C and C++ compiler driver (`cap-cc -x c++` or `cap-c++`) supporting direct CAP LISP emission via `--emit-lisp`.
+
+```sh
+~/cap-tools/cap-cc -O2 -c main.c -o main.o
+~/cap-tools/cap-cc --emit-lisp main.c -o main.lisp
+~/cap-tools/cap-c++ --emit-lisp app.cc -o app.lisp
+```
+
 ### `cap-compat`
-Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`, `ld`, `ld.bfd`, `ld.lld`, `ar`, `llvm-ar`, `ranlib`, `llvm-ranlib`, `nm`, `llvm-nm`, `objcopy`, `llvm-objcopy`, `objdump`, `llvm-objdump`, `readelf`, `llvm-readelf`, `strip`, `llvm-strip`, `rustc`, and `cargo` (also runnable as `~/cap-tools/cap-compat <tool> ...`).
+Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`, `ld`, `ld.bfd`, `ld.lld`, `ar`, `llvm-ar`, `ranlib`, `llvm-ranlib`, `nm`, `llvm-nm`, `objcopy`, `llvm-objcopy`, `objdump`, `llvm-objdump`, `readelf`, `llvm-readelf`, `strip`, `llvm-strip`, `rustc`, and `cargo` (also runnable as `~/cap-tools/cap-compat <tool> ...`), including `--emit-lisp` on compiler/assembler aliases.
 
 ```sh
 ~/cap-tools/cap-compat-gcc -c main.c -o main.o
@@ -311,6 +329,13 @@ Queries `.facts` streams or `.lisp` ASTs (`--source`), runs structural edits, an
 ```sh
 ~/cap-tools/cap-query build.facts '(select [id tool command] {:from compilation})'
 ~/cap-tools/cap-query --source main.lisp '(select [id head] {:from node, :where (eq head "defn")})'
+```
+
+### `cap-rustc`
+Unified `rustc`-compatible Base Rust compiler driver supporting direct CAP LISP emission via `--emit-lisp` or `--emit=lisp`.
+
+```sh
+~/cap-tools/cap-rustc --target riscv64imac-unknown-none-elf --emit-lisp util.rs -o util.lisp
 ```
 
 ### `cap-riscv`

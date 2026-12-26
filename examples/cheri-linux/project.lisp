@@ -8,7 +8,7 @@
     :ignore [:spatial :temporal]})
 
 (compartment init
-  {:sources ["init.c"]})
+  {:sources ["init_start.S" "init.c"]})
 
 (firmware cheri_linux_init
   {:compartments [init]})

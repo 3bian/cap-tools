@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GCC-compatible driver wrapper that builds static RV64GC musl programs using cap-tools.
+# GCC-compatible driver wrapper that builds static purecap RV64Y musl programs using cap-tools.
 # Expects CAP_MUSL_TOOLS and CAP_MUSL_SYSROOT to be set by the caller.
 set -euo pipefail
 
@@ -32,8 +32,8 @@ done
 
 BASE_FLAGS=(
   --target=riscv64-unknown-linux-musl
-  -march=rv64imafdc_zicsr_zifencei
-  -mabi=lp64d
+  -march=rv64imafdcy_zicsr_zifencei
+  -mabi=l64pc128d
   -mcmodel=medany
   --ignore-temporal
   --ignore-spatial
