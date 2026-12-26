@@ -81,3 +81,7 @@
 (extern rust/System.symlink {:abi :rust, :reads [target link], :retains :none}
   [self (lease write System), target (lease read (slice u8)), link (lease read (slice u8))]
   (result unit i32))
+(extern rust/System.spawn_pipeline {:abi :rust, :reads [programs arguments ends], :retains :none}
+  [self (lease write System), programs (lease read (slice (slice u8))),
+    arguments (lease read (slice (slice u8))), ends (lease read (slice usize))]
+  (result i32 i32))

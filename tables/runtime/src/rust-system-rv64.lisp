@@ -1080,3 +1080,180 @@
       (if (ge r 0)
         (make (result unit i32) [:ok unit])
         (make (result unit i32) [:err (sys_errno r)])))))
+
+(defn sys_fork_exec_stage {:private true :naked true}
+  [path (ptr u8), argv (ptr (ptr u8)), envp (ptr (ptr u8)), in_fd i32, out_fd i32, close_fd i32] i64
+  (asm []
+    (addi sp sp -48)
+    (sd a0 (mem sp 0))
+    (sd a1 (mem sp 8))
+    (sd a2 (mem sp 16))
+    (sw a3 (mem sp 24))
+    (sw a4 (mem sp 28))
+    (sw a5 (mem sp 32))
+    (addi a0 zero 17)
+    (addi a1 zero 0)
+    (addi a2 zero 0)
+    (addi a3 zero 0)
+    (addi a4 zero 0)
+    (addi a7 zero 220)
+    (ecall)
+    (bne a0 zero .Lstage.parent)
+    (lw a0 (mem sp 32))
+    (blt a0 zero .Lstage.no_close)
+    (addi a7 zero 57)
+    (ecall)
+    (label .Lstage.no_close)
+    (lw a0 (mem sp 24))
+    (blt a0 zero .Lstage.no_in)
+    (addi a1 zero 0)
+    (addi a2 zero 0)
+    (addi a7 zero 24)
+    (ecall)
+    (lw a0 (mem sp 24))
+    (addi a7 zero 57)
+    (ecall)
+    (label .Lstage.no_in)
+    (lw a0 (mem sp 28))
+    (blt a0 zero .Lstage.no_out)
+    (addi a1 zero 1)
+    (addi a2 zero 0)
+    (addi a7 zero 24)
+    (ecall)
+    (lw a0 (mem sp 28))
+    (addi a7 zero 57)
+    (ecall)
+    (label .Lstage.no_out)
+    (ld a0 (mem sp 0))
+    (ld a1 (mem sp 8))
+    (ld a2 (mem sp 16))
+    (addi a7 zero 221)
+    (ecall)
+    (addi a0 zero 127)
+    (addi a7 zero 94)
+    (ecall)
+    (label .Lstage.parent)
+    (addi sp sp 48)
+    (jalr zero ra 0)))
+
+(defn System.spawn_pipeline
+  [self (lease write System), programs (lease read (slice (slice u8))),
+    arguments (lease read (slice (slice u8))), ends (lease read (slice usize))]
+  (result i32 i32)
+  (let [n (the usize (count (deref programs))),
+      ne (the usize (count (deref ends))),
+      total_args (the usize (count (deref arguments)))]
+    (if (eq n 0)
+      (return (make (result i32 i32) [:ok 0])))
+    (if (or (ne n ne) (gt n 8))
+      (return (make (result i32 i32) [:err -1])))
+    (let [^:mut pids (the (array i32 8) (make (array i32 8) 0 0 0 0 0 0 0 0)),
+        ^:mut spawned (the usize 0),
+        ^:mut prev_rd (the i32 -1),
+        ^:mut arg_start (the usize 0),
+        ^:mut idx (the usize 0),
+        ^:mut failed (the i32 0)]
+      (while (and (lt idx n) (eq failed 0))
+        (let [prog (the (slice u8) (index (deref programs) idx)),
+            plen (the usize (count prog)),
+            arg_end (the usize (index (deref ends) idx)),
+            ^:mut cur_rd (the i32 -1),
+            ^:mut cur_wr (the i32 -1)]
+          (if (or (lt arg_end arg_start) (gt arg_end total_args))
+            (set! failed -1)
+            (begin
+              (let [argc (the usize (sub.trap arg_end arg_start))]
+                (if (or (ge plen SYS_ARGS_BYTES) (gt argc SYS_ARGS_MAX))
+                  (set! failed SYS_ENAMETOOLONG)
+                  (begin
+                    (if (lt (add.trap idx 1) n)
+                      (let [^:mut fds (the (array i32 2) (make (array i32 2) 0 0)),
+                          pr (the i64 (unsafe {:safety "pipe2 into 2-element i32 array"}
+                              (sys_pipe2 (addr-of (index fds 0)) 0)))]
+                        (if (lt pr 0)
+                          (set! failed (sys_errno pr))
+                          (begin
+                            (set! cur_rd (index fds 0))
+                            (set! cur_wr (index fds 1))))))
+                    (if (eq failed 0)
+                      (let [^:mut pos (the usize 0)]
+                        (unsafe {:safety "single-threaded Linux-user spawn_pipeline scratch buffers"}
+                          (set! (index sys_spawn_argv 0)
+                            (cast usize (addr-of (index sys_spawn_buf 0))))
+                          (let [^:mut j (the usize 0)]
+                            (while (lt j plen)
+                              (set! (index sys_spawn_buf pos) (index prog j))
+                              (set! pos (add.trap pos 1))
+                              (set! j (add.trap j 1))))
+                          (set! (index sys_spawn_buf pos) 0)
+                          (set! pos (add.trap pos 1))
+                          (let [^:mut a (the usize 0)]
+                            (while (and (lt a argc) (eq failed 0))
+                              (let [arg (the (slice u8)
+                                    (index (deref arguments) (add.trap arg_start a))),
+                                  alen (the usize (count arg))]
+                                (if (ge (add.trap pos alen) SYS_ARGS_BYTES)
+                                  (set! failed SYS_ENAMETOOLONG)
+                                  (begin
+                                    (set! (index sys_spawn_argv (add.trap a 1))
+                                      (cast usize (addr-of (index sys_spawn_buf pos))))
+                                    (let [^:mut k (the usize 0)]
+                                      (while (lt k alen)
+                                        (set! (index sys_spawn_buf pos) (index arg k))
+                                        (set! pos (add.trap pos 1))
+                                        (set! k (add.trap k 1))))
+                                    (set! (index sys_spawn_buf pos) 0)
+                                    (set! pos (add.trap pos 1)))))
+                              (set! a (add.trap a 1))))
+                          (if (eq failed 0)
+                            (begin
+                              (set! (index sys_spawn_argv (add.trap argc 1)) 0)
+                              (set! (index sys_spawn_envp 0) 0)
+                              (let [pid (the i64
+                                    (sys_fork_exec_stage
+                                      (addr-of (index sys_spawn_buf 0))
+                                      (cast.ptr (ptr (ptr u8))
+                                        (cast usize (addr-of (index sys_spawn_argv 0))))
+                                      (cast.ptr (ptr (ptr u8))
+                                        (cast usize (addr-of (index sys_spawn_envp 0))))
+                                      prev_rd
+                                      cur_wr
+                                      cur_rd))]
+                                (if (lt pid 0)
+                                  (set! failed (sys_errno pid))
+                                  (begin
+                                    (set! (index pids spawned) (cast i32 pid))
+                                    (set! spawned (add.trap spawned 1))))))))))
+                    (if (ge prev_rd 0)
+                      (let [_ (the i64 (__cap_close prev_rd))] unit))
+                    (if (ge cur_wr 0)
+                      (let [_ (the i64 (__cap_close cur_wr))] unit))
+                    (if (ne failed 0)
+                      (begin
+                        (if (ge cur_rd 0)
+                          (let [_ (the i64 (__cap_close cur_rd))] unit))
+                        (set! prev_rd -1))
+                      (set! prev_rd cur_rd)))))))
+          (set! arg_start arg_end)
+          (set! idx (add.trap idx 1))))
+      (if (ge prev_rd 0)
+        (let [_ (the i64 (__cap_close prev_rd))] unit))
+      (let [^:mut first_err (the i32 0),
+          ^:mut w (the usize 0)]
+        (while (lt w spawned)
+          (let [^:mut st (the i32 0),
+              wr (the i64 (unsafe {:safety "wait4 status on stack"}
+                  (sys_wait4 (index pids w) (addr-of st))))]
+            (if (lt wr 0)
+              (if (eq first_err 0)
+                (set! first_err (sys_errno wr)))
+              (let [sig (the i32 (and st 127)),
+                  code (the i32 (if (ne sig 0)
+                      -1
+                      (and (shr.mask st #u32 8) 255)))]
+                (if (and (ne code 0) (eq first_err 0))
+                  (set! first_err code)))))
+          (set! w (add.trap w 1)))
+        (if (ne failed 0)
+          (make (result i32 i32) [:err failed])
+          (make (result i32 i32) [:ok first_err]))))))
