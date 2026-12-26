@@ -9,6 +9,7 @@ CAP is a capability-aware RISC-V (RV32, RV64, RVY, CHERIoT) compiler, safety ver
 | CAP LISP and Assembly LISP | Canonical Clojure-parseable `.lisp` and `.s.lisp` IR lowered from C, C++, Rust, and GNU assembly. `cap build` and `cap check` keep formatted `.lisp` files in `.cap-build/` (override with `--build-dir`). |
 | Deterministic CLI | Core programs read no dotfiles or environment variables; the command line and named inputs define the build. |
 | Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `enforced_by`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` (or `--facts-dir DIR` for parallel builds) and queried or refactored with `cap-query`. |
+| Formatting & Linting | `cap-fmt` (`cap fmt`) formats CAP LISP into canonical / Clojure-compatible layout; `cap-lint` (`cap lint`) checks CAP LISP (`W001`-`W015`) and Base Rust (`W016`) rules. |
 | Kernel | `cap-kernel` is the small, zero-search trusted checker that independently verifies `.proof.lisp` certificates and `rv64-refines` ELF proofs so neither `cap-prove` nor the compiler has to be trusted. |
 | Origins | Source-location metadata carried through parsing, lowering, and optimisation so diagnostics, facts, and emitted instructions map back to source lines. |
 | Policy | `cap-policy` (also `cap policy`) audits contracts and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules) so proofs cannot be bypassed with vacuous `:post`, contradictory `:pre`, `(axiom ...)`, `(unsafe {:ignore ...})`, unverified `extern`/`asm`, or missing ELF proofs. |
@@ -36,28 +37,24 @@ mkdir -p ~/git
 
 ### 1. Live Memory Map Demos
 
-Streams live heap allocations, frees, and hardware protection faults (RV32 PMP, CHERIoT, or CHERI RV64Y) to a browser grid.
+Streams live heap allocations, frees, and hardware protection faults (RV32 PMP, CHERIoT, or CHERI RV64Y) to a browser grid. Start one simulator in one terminal (RV32 PMP, CHERIoT, or CHERI RV64Y), serve the browser page in another, and open `http://127.0.0.1:8000/memory-map.html`:
 
 ```sh
-# Terminal 1: start one of the simulators on WebSocket port 9104
-# RV32 PMP:
 ~/cap-tools/cap-riscv --privileges mu \
   --device uart,at=0x10001000,io=websocket-listen:9104 \
   examples/cap-riscv/asm/memory-map/main.elf
 
-# CHERIoT (64-bit hardware capabilities: bounds, tag, and permission faults):
 ~/cap-tools/cap-riscv --target rv32emc_xcheriot \
   --device uart,at=0x10001000,io=websocket-listen:9104 \
   examples/cap-riscv/asm/memory-map-cheriot/main.elf
 
-# CHERI RV64Y (128-bit hardware capabilities: bounds, tag, and permission faults):
 ~/cap-tools/cap-riscv --target rv64imacy_zicsr_zifencei \
   --device uart,at=0x10001000,io=websocket-listen:9104 \
   examples/cap-riscv/asm/memory-map-cheri/main.elf
+```
 
-# Terminal 2: serve the browser page
+```sh
 python3 -m http.server 8000 --directory examples/cap-riscv/browser
-# Open http://127.0.0.1:8000/memory-map.html
 ```
 
 ### 2. CHERIoT RTOS & CHERIoT Rust Demos
@@ -93,7 +90,7 @@ Pass `--local-sntp` to `net-bridge.py` for offline DNS/NTP replies.
 
 ### 4. CHERI-Zephyr Demo
 
-Builds and runs CHERI-Zephyr samples and RV64Y purecap self-tests on `cap-riscv`.
+Builds and runs CHERI-Zephyr samples, RV64Y purecap self-tests, and VirtIO-net networking on `cap-riscv`.
 
 ```sh
 git clone --depth 1 --branch collab-cheri-v0.5.0 \
@@ -105,9 +102,11 @@ git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
 ~/cap-tools/cap make run --sdk ~/git/cheri-zephyr --jobs 2 \
   examples/zephyr/apps/cheri-selftest/project.lisp
 
-# Standalone plain RV64 Zephyr and VirtIO-net networking runners:
-examples/zephyr/apps/rv64-net/run-zephyr-net.sh --tools ~/cap-tools
-examples/zephyr/apps/cheri-net/run-cheri-zephyr-net.sh --tools ~/cap-tools
+~/cap-tools/cap make build --sdk ~/git/cheri-zephyr --build-dir /tmp/cap-zephyr-cheri-net --jobs 2 \
+  examples/zephyr/apps/cheri-net/project.lisp
+~/cap-tools/cap-riscv --target rv64imacy_zicsr_zifencei --privileges m --steps 40000000 \
+  --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 examples/cap-riscv/net-bridge.py" \
+  /tmp/cap-zephyr-cheri-net/zephyr_cheri_net.elf
 ```
 
 ### 5. CheriBSD Demo
@@ -120,67 +119,77 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
 
 ~/cap-tools/cap make build --sdk ~/git/cheribsd --jobs 2 \
   examples/cheribsd/project.lisp
-~/cap-tools/cap make run --sdk ~/git/cheribsd --jobs 2 \
+~/cap-tools/cap make build --sdk ~/git/cheribsd --build-dir /tmp/cap-cheribsd-build --jobs 2 \
   examples/cheribsd/kernel/project.lisp
 
-# Boot with the sample CPIO rootfs and VirtIO-net networking (add --shell for interactive cheribsd# prompt):
-examples/cheribsd/run-cheribsd.sh --sdk ~/git/cheribsd --tools ~/cap-tools
+(cd examples/cheribsd/rootfs && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0) \
+  > /tmp/cap-cheribsd-rootfs.cpio
 
-# Standalone plain RV64 FreeBSD + VirtIO-net demo:
-examples/freebsd/run-freebsd.sh --tools ~/cap-tools
+~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB \
+  --cmdline "earlycon=sbi console=ttyS0" \
+  --initrd /tmp/cap-cheribsd-rootfs.cpio \
+  --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 examples/cap-riscv/net-bridge.py" \
+  /tmp/cap-cheribsd-build/cheribsd_kernel.elf
 ```
+
+Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test instead of entering the interactive `cheribsd#` console.
 
 ### 6. Purecap CHERI-Linux 7.1 + BusyBox Demo
 
-Builds purecap CHERI-Linux 7.1 (`CONFIG_CHERI_UABI_AND_KERNEL`), purecap RV64Y `musl 1.2.6`, and static purecap RV64Y `BusyBox 1.37.0` with `cap-tools`, then boots in `cap-riscv --sbi` with serial console, BusyBox `ash`, and VirtIO-net networking.
-
-**Host prerequisites** (for Kbuild/kconfig host tools and archive unpacking; all RISC-V target compilation, assembly, and linking uses `cap-tools`):
+Install the host packages needed for Kbuild generators and archive unpacking; all target compilation, assembly, and linking uses `cap-tools`.
 
 ```sh
 sudo apt install build-essential bc bison flex cpio python3 bzip2 curl patch git
 ```
 
+Builds purecap CHERI-Linux 7.1 (`CONFIG_CHERI_UABI_AND_KERNEL`), purecap RV64Y `musl 1.2.6`, and static purecap RV64Y `BusyBox 1.37.0` using `cap-tools`, then boots in `cap-riscv --sbi` with serial console, BusyBox `ash`, and VirtIO-net networking.
+
 ```sh
-# 1. Fetch and patch upstream sources into ~/git
 git clone --depth 1 --branch codasip-cheri-riscv-7.1 \
   https://github.com/CHERI-Alliance/linux.git ~/git/linux
 
-curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz | tar -xz -C ~/git
+curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz \
+  | tar -xz -C ~/git
 patch -d ~/git/musl-1.2.6 -p1 < examples/cheri-linux/musl-1.2.6.patch
 
-curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.24/busybox-1.37.0.tar.bz2 | tar -xj -C ~/git
+curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.24/busybox-1.37.0.tar.bz2 \
+  | tar -xj -C ~/git
 patch -d ~/git/busybox-1.37.0 -p1 < examples/cheri-linux/busybox-1.37.0.patch
 
-# 2. Build purecap RV64Y musl 1.2.6 + static purecap BusyBox 1.37.0 and pack initramfs.cpio
 examples/cheri-linux/build-busybox.sh \
   --linux ~/git/linux --musl ~/git/musl-1.2.6 --busybox ~/git/busybox-1.37.0 \
   --tools ~/cap-tools --jobs 2 /tmp/cap-os-build/cheri-linux/busybox
+
 examples/cheri-linux/make-rootfs.sh \
   /tmp/cap-os-build/cheri-linux/busybox /tmp/cap-os-build/cheri-linux/initramfs.cpio
 
-# 3. Configure and build purecap CHERI-Linux 7.1 out-of-tree using cap-tools
 mkdir -p /tmp/cap-os-build/cheri-linux/build
+
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   tinyconfig
+
 cat examples/cheri-linux/linux.config >> /tmp/cap-os-build/cheri-linux/build/.config
+
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   olddefconfig
+
 make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
   ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
   CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
   Image
 
-# 4. Boot in cap-riscv with built-in SBI v2.0, FDT v17, and VirtIO-net networking
-# (omit --selftest for an interactive BusyBox ash shell)
-examples/cheri-linux/run-linux.sh \
-  /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image \
-  /tmp/cap-os-build/cheri-linux/initramfs.cpio \
-  --selftest --tools ~/cap-tools
+~/cap-tools/cap-riscv --sbi --target rv64imafdcy_zyhybrid_zicsr_zifencei --memory 256MiB \
+  --cmdline "earlycon=sbi console=ttyS0 pty.legacy_count=0 cap.selftest=1" \
+  --initrd /tmp/cap-os-build/cheri-linux/initramfs.cpio \
+  --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 examples/cap-riscv/net-bridge.py" \
+  /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image
 ```
+
+Omit `cap.selftest=1` from `--cmdline` for an interactive BusyBox `ash` shell.
 
 ## Binaries & Common Examples
 
@@ -305,6 +314,15 @@ Optimises source, lowered, or assembly LISP (automatically run by `~/cap-tools/c
 ~/cap-tools/cap-opt --target rv64imac main.s.lisp -o main.s.opt.lisp
 ```
 
+### `cap-fmt` & `cap-lint`
+Standalone CAP LISP formatter (`~/cap-tools/cap fmt`) and CAP LISP / Base Rust linter (`~/cap-tools/cap lint`).
+
+```sh
+~/cap-tools/cap-fmt --pretty --clojure main.lisp
+~/cap-tools/cap-lint main.lisp
+~/cap-tools/cap-lint --rust crates/cap/src/main.rs
+```
+
 ### `cap-policy`
 Audits CAP LISP contracts, proofs, and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules), emitting diagnostics and optional `.facts` records. Also available as `~/cap-tools/cap policy`.
 
@@ -358,7 +376,7 @@ Connects `cap-riscv` devices to host GPIO, I2C, or SPI hardware.
 Generates coverage tests, tables, runtime sources, and runs acid/bootstrap checks.
 
 ```sh
-~/cap-tools/cap-test check --root . tests/cap-common/coverage.lisp tests/cap-common/generated/covers.lisp
+~/cap-tools/cap-test check --root . tests/crates/cap-common/coverage.lisp tests/crates/cap-common/generated/covers.lisp
 ~/cap-tools/cap-test tables .
 ```
 
