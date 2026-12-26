@@ -257,7 +257,7 @@ static void inspect_fdt(const void *dtb)
     fdt_initrd_start = 0;
     fdt_initrd_end = 0;
     fdt_virtio_base = 0;
-    fdt_want_shell = 0;
+    fdt_want_shell = 1;
 
     if (dtb == NULL) {
         printf("FDT: none provided by firmware\n");
@@ -325,10 +325,13 @@ static void inspect_fdt(const void *dtb)
                 } else if (strcmp(pname, "bootargs") == 0 && plen > 0U) {
                     const char *ba = (const char *)pval;
                     printf("FDT bootargs: %s\n", ba);
-                    for (uint32_t i = 0; i + 11U <= plen; i++) {
-                        if (strncmp(ba + i, "cap.shell=1", 11) == 0) {
+                    for (uint32_t i = 0; i < plen; i++) {
+                        if (i + 14U <= plen && strncmp(ba + i, "cap.selftest=1", 14) == 0) {
+                            fdt_want_shell = 0;
+                        } else if (i + 11U <= plen && strncmp(ba + i, "cap.shell=0", 11) == 0) {
+                            fdt_want_shell = 0;
+                        } else if (i + 11U <= plen && strncmp(ba + i, "cap.shell=1", 11) == 0) {
                             fdt_want_shell = 1;
-                            break;
                         }
                     }
                 }

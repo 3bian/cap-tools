@@ -3,7 +3,7 @@
 # rootfs, BusyBox ELF, and live VirtIO-net networking in cap-riscv.
 #
 # Usage:
-#   examples/cheribsd/run-cheribsd.sh [--shell] [--busybox PATH] [--tools DIR]
+#   examples/cheribsd/run-cheribsd.sh [--selftest] [--shell] [--busybox PATH] [--tools DIR]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,11 +12,12 @@ SDK="${CHERIBSD_SRC:-}"
 TOOLS="${CAP_TOOLS_DIR:-}"
 BUILD_DIR="${BUILD_DIR:-/tmp/cap-cheribsd-run}"
 BUSYBOX=""
-SHELL_MODE=0
+SHELL_MODE=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --shell) SHELL_MODE=1; shift ;;
+    --selftest) SHELL_MODE=0; shift ;;
     --busybox) BUSYBOX="$2"; shift 2 ;;
     --tools) TOOLS="$2"; shift 2 ;;
     --sdk) SDK="$2"; shift 2 ;;
@@ -25,11 +26,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$SDK" ]]; then
-  if [[ -d "$HOME/git/cheribsd" ]]; then
-    SDK="$HOME/git/cheribsd"
-  else
-    SDK="$REPO_ROOT/.misc/git/cheribsd"
-  fi
+  SDK="$HOME/git/cheribsd"
 fi
 
 if [[ -z "$TOOLS" ]]; then
@@ -45,8 +42,8 @@ mkdir -p "$BUILD_DIR"
 "$TOOLS/cap-make" build --sdk "$SDK" --build-dir "$BUILD_DIR/build" --jobs 4 "$SCRIPT_DIR/kernel/project.lisp"
 
 CMDLINE="earlycon=sbi console=ttyS0"
-if [[ "$SHELL_MODE" -eq 1 ]]; then
-  CMDLINE="$CMDLINE cap.shell=1"
+if [[ "$SHELL_MODE" -eq 0 ]]; then
+  CMDLINE="$CMDLINE cap.selftest=1"
 fi
 
 exec "$TOOLS/cap-riscv" --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB \

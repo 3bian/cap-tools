@@ -387,35 +387,87 @@ int cheribsd_run_selftest_fs_and_net(void)
     return failures;
 }
 
+static uint8_t uart_getc(volatile uint8_t *uart)
+{
+    while ((uart[5] & 0x01U) == 0U) {
+        __asm__ volatile("nop");
+    }
+    return uart[0];
+}
+
 void cheribsd_run_shell(const void *root_cap)
 {
     volatile uint8_t *uart = (volatile uint8_t *)__builtin_cheri_bounds_set(
         __builtin_cheri_address_set((void *)root_cap, 0x10000000U), 0x100U);
     char line[128];
     int want_exit = 0;
+    int prev_was_cr = 0;
 
-    printf("\nEntering CheriBSD RV64Y shell (type 'help' or 'poweroff').\n");
+    printf("\nEntering CheriBSD RV64Y shell (type 'help', 'poweroff', or Ctrl-D).\n");
     while (!want_exit) {
         printf("cheribsd# ");
         size_t pos = 0;
+        int cancelled = 0;
         for (;;) {
-            while ((uart[5] & 0x01U) == 0U) {
-                __asm__ volatile("nop");
+            uint8_t ch = uart_getc(uart);
+            if (prev_was_cr && ch == '\n') {
+                prev_was_cr = 0;
+                continue;
             }
-            uint8_t ch = uart[0];
+            prev_was_cr = (ch == '\r');
             if (ch == '\r' || ch == '\n') {
                 printf("\n");
                 break;
             }
-            if ((ch == 0x7fU || ch == '\b') && pos > 0) {
-                pos--;
-                printf("\b \b");
+            if (ch == 0x03U) {
+                printf("^C\n");
+                pos = 0;
+                cancelled = 1;
+                break;
+            }
+            if (ch == 0x04U) {
+                if (pos == 0) {
+                    printf("poweroff\n");
+                    want_exit = 1;
+                    cancelled = 1;
+                    break;
+                }
+                continue;
+            }
+            if (ch == 0x15U) {
+                while (pos > 0) {
+                    pos--;
+                    printf("\b \b");
+                }
+                continue;
+            }
+            if (ch == 0x1bU) {
+                uint8_t next = uart_getc(uart);
+                if (next == '[') {
+                    for (;;) {
+                        uint8_t seq = uart_getc(uart);
+                        if (seq >= 0x40U && seq <= 0x7eU) {
+                            break;
+                        }
+                    }
+                } else if (next == 'O') {
+                    (void)uart_getc(uart);
+                }
+                continue;
+            }
+            if (ch == 0x7fU || ch == '\b') {
+                if (pos > 0) {
+                    pos--;
+                    printf("\b \b");
+                }
             } else if (ch >= 0x20U && ch < 0x7fU && pos + 1 < sizeof(line)) {
                 line[pos++] = (char)ch;
                 printf("%c", (int)ch);
             }
         }
-        line[pos] = '\0';
-        dispatch_line(line, &want_exit);
+        if (!cancelled) {
+            line[pos] = '\0';
+            dispatch_line(line, &want_exit);
+        }
     }
 }
