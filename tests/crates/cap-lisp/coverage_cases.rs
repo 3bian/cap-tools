@@ -6,7 +6,7 @@ use crate::{cap_lisp, root};
 #[test]
 fn every_expression_checks_and_lowers() {
     let table = std::fs::read_to_string(root().join("tables/language/forms.lisp")).unwrap();
-    let path = root().join("tests/cap-lisp/data/coverage/expressions.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/coverage/expressions.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     let lines = table.lines().filter(|l| !l.ends_with(" generic)"));
     for line in lines.filter_map(|l| l.strip_prefix("(expression ")) {

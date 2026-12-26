@@ -7,6 +7,7 @@ use cap_common::system::system::System;
 use cap_common::text::bytes::Bytes;
 use cap_common::text::field::Field;
 use cap_common::text::words::one_of;
+use cap_common::window::hash_index::{DEFAULT_INDEX_PAGES, HashIndex, hash_bytes};
 use cap_common::window::store::Store;
 use cap_common_riscv::encoding::registers::{
     CALLEE_SAVED, FLOAT_CALLEE_SAVED, float_name, integer_name,
@@ -52,6 +53,8 @@ const LABEL_JUMPS: [&[u8]; 3] = [b"jal", b"j", b"cjal"];
 
 const MOST: u32 = 1 << 20;
 const CAP_BIT: u32 = 1 << 31;
+const REGALLOC_STEP_CAP: u64 = 2_000_000;
+const REGALLOC_INTERVAL_CAP: u32 = 16384;
 
 const INTERVAL: usize = 12;
 const SEEN: u32 = 1;
@@ -300,6 +303,7 @@ pub struct Allocate {
     intervals: Store,
     cap_intervals: Store,
     labels: Store,
+    label_index: HashIndex,
     jumps: Store,
     loops: Store,
     clobbers: [u32; 4096],
@@ -336,6 +340,7 @@ impl Allocate {
             intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
             cap_intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
             labels: Store::new(system, directory, 16, 2).map_err(w)?,
+            label_index: HashIndex::new(system, directory, DEFAULT_INDEX_PAGES).map_err(w)?,
             jumps: Store::new(system, directory, 16, 2).map_err(w)?,
             loops: Store::new(system, directory, 8, 2).map_err(w)?,
             clobbers: [0; 4096],
@@ -364,6 +369,7 @@ impl Allocate {
         self.intervals.finish(system);
         self.cap_intervals.finish(system);
         self.labels.finish(system);
+        self.label_index.finish(system);
         self.jumps.finish(system);
         self.loops.finish(system);
         self.gc_edges.finish(system);
@@ -2017,8 +2023,14 @@ impl Allocate {
             }
             i += 1;
         }
+        if most_int.saturating_add(most_cap) > REGALLOC_INTERVAL_CAP {
+            return Ok(false);
+        }
         self.find_loops(system)?;
-        if !self.stretch(system, most_int, false)? || !self.stretch(system, most_cap, true)? {
+        let mut steps = 0u64;
+        if !self.stretch(system, most_int, false, &mut steps)?
+            || !self.stretch(system, most_cap, true, &mut steps)?
+        {
             return Ok(false);
         }
         let max_s0_align = if self.entry_align < 8 {
@@ -2034,13 +2046,33 @@ impl Allocate {
             has_asm,
             !has_dynamic_sp && max_slot_align <= max_s0_align,
             init_caller_busy,
+            &mut steps,
         )?;
         Ok(true)
     }
 
     fn find_loops(&mut self, system: &mut System) -> Result<(), Error> {
         let w = Error::Window;
-        let mut j = 0;
+        self.label_index.clear(system).map_err(w)?;
+        let mut l = 0u64;
+        while l < self.labels.length() {
+            let mut lr = [0u8; 16];
+            self.labels.get(system, l, &mut lr).map_err(w)?;
+            let at = Field::get32(&lr, 0);
+            let loff =
+                u64::from_le_bytes([lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11]]);
+            let llen = Field::get32(&lr, 12) as usize;
+            if llen <= 256 {
+                let mut b = [0u8; 256];
+                self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
+                let h = hash_bytes(&b[..llen]);
+                self.label_index
+                    .insert(system, h, l, at as u64)
+                    .map_err(w)?;
+            }
+            l += 1;
+        }
+        let mut j = 0u64;
         while j < self.jumps.length() {
             let mut jr = [0u8; 16];
             self.jumps.get(system, j, &mut jr).map_err(w)?;
@@ -2048,34 +2080,49 @@ impl Allocate {
             let joff =
                 u64::from_le_bytes([jr[4], jr[5], jr[6], jr[7], jr[8], jr[9], jr[10], jr[11]]);
             let jlen = Field::get32(&jr, 12) as usize;
-            let mut l = 0;
-            while l < self.labels.length() {
-                let mut lr = [0u8; 16];
-                self.labels.get(system, l, &mut lr).map_err(w)?;
-                let at = Field::get32(&lr, 0);
-                let loff =
-                    u64::from_le_bytes([lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11]]);
-                let llen = Field::get32(&lr, 12) as usize;
-                if at <= branch && llen == jlen && llen <= 256 {
-                    let mut a = [0u8; 256];
-                    let mut b = [0u8; 256];
-                    self.text.copy(system, joff, &mut a[..jlen]).map_err(w)?;
-                    self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
-                    if a[..jlen] == b[..llen] {
-                        let mut loop_record = [0u8; 8];
-                        Field::put32(&mut loop_record, 0, at);
-                        Field::put32(&mut loop_record, 4, branch);
-                        self.loops.add(system, &loop_record).map_err(w)?;
+            if jlen <= 256 {
+                let mut a = [0u8; 256];
+                self.text.copy(system, joff, &mut a[..jlen]).map_err(w)?;
+                let h = hash_bytes(&a[..jlen]);
+                let mut probe = self.label_index.probe(h);
+                while let Some((lbl_idx, at_val)) = self
+                    .label_index
+                    .probe_next(system, h, &mut probe)
+                    .map_err(w)?
+                {
+                    let at = at_val as u32;
+                    if at <= branch {
+                        let mut lr = [0u8; 16];
+                        self.labels.get(system, lbl_idx, &mut lr).map_err(w)?;
+                        let loff = u64::from_le_bytes([
+                            lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11],
+                        ]);
+                        let llen = Field::get32(&lr, 12) as usize;
+                        if llen == jlen {
+                            let mut b = [0u8; 256];
+                            self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
+                            if a[..jlen] == b[..llen] {
+                                let mut loop_record = [0u8; 8];
+                                Field::put32(&mut loop_record, 0, at);
+                                Field::put32(&mut loop_record, 4, branch);
+                                self.loops.add(system, &loop_record).map_err(w)?;
+                            }
+                        }
                     }
                 }
-                l += 1;
             }
             j += 1;
         }
         Ok(())
     }
 
-    fn stretch(&mut self, system: &mut System, most: u32, cap: bool) -> Result<bool, Error> {
+    fn stretch(
+        &mut self,
+        system: &mut System,
+        most: u32,
+        cap: bool,
+        steps: &mut u64,
+    ) -> Result<bool, Error> {
         let w = Error::Window;
         let mut changed = true;
         let mut rounds = 0;
@@ -2094,6 +2141,10 @@ impl Allocate {
                 let mut last = Field::get32(&r, 4);
                 let mut l = 0;
                 while l < self.loops.length() {
+                    *steps += 1;
+                    if *steps >= REGALLOC_STEP_CAP {
+                        return Ok(false);
+                    }
                     let mut lr = [0u8; 8];
                     self.loops.get(system, l, &mut lr).map_err(w)?;
                     let top = Field::get32(&lr, 0);
@@ -2121,6 +2172,7 @@ impl Allocate {
         Ok(!changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
         system: &mut System,
@@ -2130,6 +2182,7 @@ impl Allocate {
         has_asm: bool,
         allow_s0: bool,
         init_caller_busy: [u64; 6],
+        steps: &mut u64,
     ) -> Result<(), Error> {
         let w = Error::Window;
         self.starts.truncate(0);
@@ -2252,7 +2305,8 @@ impl Allocate {
             let crosses_clobber =
                 clobber_cursor < clobber_len && (self.clobbers[clobber_cursor] as u64) < last;
             let mut assigned = false;
-            if flags & OWNED == 0 {
+            *steps += 1;
+            if *steps < REGALLOC_STEP_CAP && flags & OWNED == 0 {
                 if !has_asm && !is_cap && is_float_only(flags) {
                     let mut g = 0;
                     while g < 12 {

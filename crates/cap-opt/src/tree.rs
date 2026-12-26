@@ -62,6 +62,48 @@ pub fn text(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Short,
     Ok(s)
 }
 
+pub fn same_text(system: &mut System, nodes: &mut Nodes, a: u32, b: u32) -> Result<bool, Error> {
+    if a == NO_NODE || b == NO_NODE {
+        return Ok(false);
+    }
+    if a == b {
+        return Ok(true);
+    }
+    let na = nodes.get(system, a)?;
+    let nb = nodes.get(system, b)?;
+    if na.kind == Kind::List
+        || nb.kind == Kind::List
+        || na.text_length != nb.text_length
+        || na.text_length == 0
+    {
+        return Ok(false);
+    }
+    let len = na.text_length;
+    let mut off = 0u64;
+    let mut ba = [0u8; 64];
+    let mut bb = [0u8; 64];
+    while off < len {
+        let want = if len - off > 64 {
+            64
+        } else {
+            (len - off) as usize
+        };
+        nodes
+            .values
+            .copy(system, na.text + off, &mut ba[..want])
+            .map_err(Error::Window)?;
+        nodes
+            .values
+            .copy(system, nb.text + off, &mut bb[..want])
+            .map_err(Error::Window)?;
+        if ba[..want] != bb[..want] {
+            return Ok(false);
+        }
+        off += want as u64;
+    }
+    Ok(true)
+}
+
 pub fn is_symbol(
     system: &mut System,
     nodes: &mut Nodes,

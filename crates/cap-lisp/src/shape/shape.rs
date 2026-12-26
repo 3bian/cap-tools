@@ -11,6 +11,55 @@ pub use cap_common::lisp::shape::{
     binding_key, binding_name, fault, get, is_const_def, is_map, is_vector, normalise_def,
 };
 
+pub fn binding_ghost(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<(u32, bool), Error> {
+    if at == NO_NODE {
+        return Ok((at, false));
+    }
+    let w = nodes.get(system, at)?;
+    if w.kind == Kind::List
+        && w.quote == cap_common::lisp::quote::Quote::Meta
+        && w.children == 3
+    {
+        let meta_at = nodes.get(system, w.first)?.next;
+        let meta = nodes.get(system, meta_at)?;
+        if meta.kind == Kind::Symbol && nodes.is(system, &meta, b":ghost")? {
+            return Ok((meta.next, true));
+        }
+        if is_map(&meta)
+            && let Some(v) = get(system, nodes, meta_at, b":ghost")?
+        {
+            let vn = nodes.get(system, v)?;
+            if nodes.is(system, &vn, b"true")? {
+                return Ok((meta.next, true));
+            }
+        }
+    }
+    Ok((at, false))
+}
+
+pub fn binding_name_any(
+    system: &mut System,
+    nodes: &mut Nodes,
+    at: u32,
+) -> Result<(u32, bool, bool), Error> {
+    let (inner, ghost) = binding_ghost(system, nodes, at)?;
+    if ghost {
+        let mut mutable = false;
+        let w = nodes.get(system, at)?;
+        let meta_at = nodes.get(system, w.first)?.next;
+        let meta = nodes.get(system, meta_at)?;
+        if is_map(&meta)
+            && let Some(v) = get(system, nodes, meta_at, b":mut")?
+        {
+            let vn = nodes.get(system, v)?;
+            mutable = nodes.is(system, &vn, b"true")?;
+        }
+        return Ok((inner, mutable, true));
+    }
+    let (name_at, mutable) = binding_name(system, nodes, at)?;
+    Ok((name_at, mutable, false))
+}
+
 pub fn attrs_position(head: &[u8]) -> Option<u32> {
     match head {
         b"ns" | b"declare" | b"defn" | b"record" | b"union" | b"enum" | b"variant" | b"def"

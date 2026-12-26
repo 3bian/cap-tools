@@ -22,7 +22,7 @@ fn check(flags: &[&str], source: &str) -> crate::Run {
 
 #[test]
 fn every_golden_layout_matches() {
-    let dir = root().join("tests/cap-lisp/data/layout");
+    let dir = root().join("tests/crates/cap-lisp/data/layout");
     let mut count = 0;
     let mut names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()

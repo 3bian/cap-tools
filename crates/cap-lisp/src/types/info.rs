@@ -89,7 +89,13 @@ pub struct Info {
     pub text: bool,
     pub callback: bool,
     pub variadic: bool,
+    pub send: u8,
+    pub sync: u8,
 }
+
+pub const MARKER_AUTO: u8 = 0;
+pub const MARKER_YES: u8 = 1;
+pub const MARKER_NO: u8 = 2;
 
 pub const READ: u8 = 1;
 pub const WRITE: u8 = 2;
@@ -116,6 +122,8 @@ impl Info {
             text: false,
             callback: false,
             variadic: false,
+            send: MARKER_AUTO,
+            sync: MARKER_AUTO,
         }
     }
 
@@ -141,7 +149,10 @@ impl Info {
         b[49..53].copy_from_slice(&self.base.to_le_bytes());
         b[53] = self.regions;
         b[54] = self.text as u8;
-        b[55] = (self.callback as u8) | ((self.variadic as u8) << 1);
+        b[55] = (self.callback as u8)
+            | ((self.variadic as u8) << 1)
+            | ((self.send & 3) << 2)
+            | ((self.sync & 3) << 4);
     }
 
     pub fn read(b: &[u8; INFO]) -> Info {
@@ -163,6 +174,8 @@ impl Info {
             text: b[54] != 0,
             callback: (b[55] & 1) != 0,
             variadic: (b[55] & 2) != 0,
+            send: (b[55] >> 2) & 3,
+            sync: (b[55] >> 4) & 3,
         }
     }
 
@@ -204,6 +217,7 @@ pub struct Field {
     pub width: u32,
     pub bitfield: bool,
     pub whole: bool,
+    pub ghost: bool,
 }
 
 impl Field {
@@ -215,6 +229,7 @@ impl Field {
             width: 0,
             bitfield: false,
             whole: false,
+            ghost: false,
         }
     }
 
@@ -225,6 +240,7 @@ impl Field {
         b[48..52].copy_from_slice(&self.width.to_le_bytes());
         b[52] = self.bitfield as u8;
         b[53] = self.whole as u8;
+        b[54] = self.ghost as u8;
     }
 
     pub fn read(b: &[u8; FIELD]) -> Field {
@@ -235,6 +251,7 @@ impl Field {
             width: Raw::get32(b, 48),
             bitfield: b[52] != 0,
             whole: b[53] != 0,
+            ghost: b[54] != 0,
         }
     }
 }

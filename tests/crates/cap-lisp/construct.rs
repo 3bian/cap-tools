@@ -161,7 +161,7 @@ fn a_template_binder_in_if_some_is_renamed() {
 
 #[test]
 fn constructor_lowerings_match_their_goldens() {
-    let path = root().join("tests/cap-lisp/data/construct/construct.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/construct/construct.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     for target in ["rv64imac", "rv32imac"] {
         let r = crate::lower::lower_with(&[target], &source);

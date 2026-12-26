@@ -92,3 +92,27 @@ fn a_real_use_after_free_still_fails_after_optimisation() {
     assert_eq!(status, 1);
     assert!(err.contains("error[L002]"), "{err}");
 }
+
+#[test]
+fn explicit_dash_flags_stream_stdin_stdout_and_temp_spill() {
+    let dir = scratch("pipe-dash");
+    let r = crate::opt(&dir, &["--spill", "-", "-o", "-", "-"], PROGRAM);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("(defn f [o (own u32)] unit (cap-free (move o)) (return))"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("(defn g [o (own u32)] unit (sink (move o)))"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "no leaked temp files from --spill -"
+    );
+}

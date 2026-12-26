@@ -293,7 +293,7 @@ fn trap_texts_describe_each_realisation() {
 }
 
 fn scenarios(target: &[&str], flavour: &str) -> String {
-    let path = root().join("tests/cap-lisp/data/capability/scenarios.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/capability/scenarios.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     let r = crate::lower::lower_with(&target[1..], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
@@ -367,7 +367,7 @@ fn each_scenario_lowers_on_each_flavour() {
     assert!(b.contains(&"(slot a 1001472 2048)"), "{b:#?}");
     assert!(body(&soft, "big").contains(&"(slot a 1000448 1024)"));
     let soft_cheriot = std::fs::read_to_string(
-        root().join("tests/cap-lisp/data/capability/scenarios.soft-cheriot.lowered"),
+        root().join("tests/crates/cap-lisp/data/capability/scenarios.soft-cheriot.lowered"),
     )
     .unwrap();
     assert!(body(&soft_cheriot, "big").contains(&"(slot a 1001472 2048)"));
@@ -504,7 +504,7 @@ fn memory_forms_keep_every_byte() {
 }
 
 fn owners(target: &[&str], flavour: &str) -> String {
-    let path = root().join("tests/cap-lisp/data/capability/owners.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/capability/owners.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     let r = crate::lower::lower_with(&target[1..], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);

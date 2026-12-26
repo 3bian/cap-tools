@@ -88,3 +88,14 @@ fn calls_and_conditional_branches_are_not_jumps() {
     assert_eq!(out, body);
     assert_eq!(n, 0);
 }
+
+#[test]
+fn long_mangled_cpp_labels_never_collide() {
+    let pfx = ".L_ZNK6loader16__cap_lambda_366clINSt3__117integral_constantI16loader.Root.TypeL16loader.Root.Type3EEEEEvT_";
+    let body = format!(
+        "(jal zero {pfx}.ret)\n(label {pfx}.T05)\n(addi t0 zero 5)\n(ebreak)\n(label {pfx}.ret)\n(jalr zero ra 0)\n"
+    );
+    let (out, n) = tidy("long-labels", &body);
+    assert_eq!(out, body, "jump over trap with >64-byte label must stay");
+    assert_eq!(n, 0);
+}

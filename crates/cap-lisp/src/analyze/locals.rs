@@ -10,6 +10,7 @@ pub struct Locals {
     names: [LocalName; LOCALS],
     types: [Ty; LOCALS],
     defs: [u64; LOCALS],
+    ghosts: [bool; LOCALS],
     count: usize,
     floor: usize,
 }
@@ -20,6 +21,7 @@ impl Locals {
             names: [LocalName::empty(); LOCALS],
             types: [UNKNOWN; LOCALS],
             defs: [0; LOCALS],
+            ghosts: [false; LOCALS],
             count: 0,
             floor: 0,
         }
@@ -34,6 +36,14 @@ impl Locals {
     }
 
     pub fn bind_def(&mut self, name: &[u8], ty: Ty, def: u64) -> bool {
+        self.bind_full(name, ty, def, false)
+    }
+
+    pub fn bind_ghost(&mut self, name: &[u8], ty: Ty, def: u64) -> bool {
+        self.bind_full(name, ty, def, true)
+    }
+
+    fn bind_full(&mut self, name: &[u8], ty: Ty, def: u64, ghost: bool) -> bool {
         if self.count == LOCALS {
             return false;
         }
@@ -42,11 +52,23 @@ impl Locals {
                 self.names[self.count] = w;
                 self.types[self.count] = ty;
                 self.defs[self.count] = def;
+                self.ghosts[self.count] = ghost;
                 self.count += 1;
                 true
             }
             None => false,
         }
+    }
+
+    pub fn is_ghost(&self, name: &[u8]) -> bool {
+        let mut i = self.count;
+        while i > self.floor {
+            i -= 1;
+            if self.names[i].get() == name {
+                return self.ghosts[i];
+            }
+        }
+        false
     }
 
     pub fn mark(&self) -> usize {

@@ -237,7 +237,7 @@ fn independent_errors_are_all_reported() {
 
 #[test]
 fn lease_facts_match_their_golden() {
-    let dir = root().join("tests/cap-lisp/data/leases");
+    let dir = root().join("tests/crates/cap-lisp/data/leases");
     let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("conflict.facts");
     let source = std::fs::read_to_string(dir.join("conflict.lisp")).unwrap();
     let r = cap_lisp(

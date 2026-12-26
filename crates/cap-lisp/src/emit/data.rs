@@ -951,13 +951,23 @@ impl Lower {
         if ty == UNKNOWN {
             return Ok(false);
         }
+        let v = nodes.get(system, index)?;
+        if v.kind == Kind::Integer
+            || v.kind == Kind::Boolean
+            || v.kind == Kind::Character
+            || v.kind == Kind::Decimal
+            || v.kind == Kind::Text
+        {
+            return Ok(true);
+        }
+        if v.kind == Kind::Symbol
+            && (nodes.is(system, &v, b"nil")? || nodes.is(system, &v, b"unit")?)
+        {
+            return Ok(true);
+        }
         let info = self.info(system, ty)?;
         if info.size as usize > IMAGE {
             return Ok(false);
-        }
-        let v = nodes.get(system, index)?;
-        if v.kind != Kind::List {
-            return Ok(true);
         }
         let mut path = [0u8; crate::analyze::inputs::PATH];
         if self.included(system, nodes, index, &mut path)?.is_some() {

@@ -196,6 +196,7 @@ pub struct Emit {
     pub sanitize_kcfi: bool,
     pub sanitize_cov_trace_pc: bool,
     pub no_cap_table_relocs: bool,
+    pub save_restore: bool,
     module_seen: bool,
     sources: usize,
     result_class: Class,
@@ -753,6 +754,7 @@ impl Emit {
             sanitize_kcfi: false,
             sanitize_cov_trace_pc: false,
             no_cap_table_relocs: false,
+            save_restore: false,
             module_seen: false,
             compartments: super::compartment::Compartments::new(),
             entry_registers: 0,
@@ -1081,6 +1083,14 @@ impl Emit {
             self.frame.has_call = true;
         }
         let saved = self.saved();
+        self.frame.save_restore = self.save_restore
+            && !self.shadow_call_stack
+            && !self.attrs.naked
+            && !self.attrs.no_sanitize
+            && self.attrs.interrupts == 0
+            && !self.attrs.entry
+            && !self.attrs.callback
+            && !self.attrs.libcall;
         self.layout = self
             .frame
             .size(self.xlen, self.cap, saved, self.flen, self.entry);
@@ -1285,6 +1295,17 @@ impl Emit {
         if l.size == 0 {
             return Ok(());
         }
+        if l.millicode_bytes > 0 && l.millicode_id != u8::MAX {
+            let jal = self.flavoured(b"jal");
+            let mut sym = Key::new();
+            sym.put(b"__riscv_save_")
+                .number(l.millicode_id as u128, false);
+            self.instruction(system, out, &[jal, b"t0", sym.get()])?;
+            if l.extra_frame > 0 {
+                self.move_sp(system, out, -(l.extra_frame as i128))?;
+            }
+            return Ok(());
+        }
         let store = self.save_store();
         if !l.realigned {
             self.move_sp(system, out, -(l.size as i128))?;
@@ -1443,6 +1464,16 @@ impl Emit {
 
     fn epilogue(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
         let l = self.layout;
+        if l.millicode_bytes > 0 && l.millicode_id != u8::MAX {
+            if l.extra_frame > 0 {
+                self.move_sp(system, out, l.extra_frame as i128)?;
+            }
+            let jal = self.flavoured(b"jal");
+            let mut sym = Key::new();
+            sym.put(b"__riscv_restore_")
+                .number(l.millicode_id as u128, false);
+            return self.instruction(system, out, &[jal, b"zero", sym.get()]);
+        }
         if l.size > 0 {
             let load = self.save_load();
             if l.dynamic_sp && !l.realigned {

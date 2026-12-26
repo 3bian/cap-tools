@@ -225,9 +225,17 @@ impl Lower {
                     let bn = nodes.get(system, bindings)?;
                     let mut c = bn.first;
                     while c != NO_NODE {
-                        let (name_at, _) = crate::shape::shape::binding_name(system, nodes, c)?;
-                        let vn = nodes.get(system, name_at)?;
+                        let (name_at, _, is_ghost) =
+                            crate::shape::shape::binding_name_any(system, nodes, c)?;
                         let init = nodes.get(system, c)?.next;
+                        if is_ghost {
+                            if init != NO_NODE {
+                                c = nodes.get(system, init)?.next;
+                                continue;
+                            }
+                            break;
+                        }
+                        let vn = nodes.get(system, name_at)?;
                         let mut nb = [0u8; NAME_BYTES];
                         let nl = if vn.kind == Kind::Symbol {
                             text(system, nodes, &vn, &mut nb)?
@@ -954,6 +962,14 @@ impl Lower {
         h: &[u8],
         report: &mut Report,
     ) -> Result<Value, Error> {
+        let mut prov_buf = [0u8; NAME_BYTES];
+        let mut prov_len = h.len();
+        prov_buf[..prov_len].copy_from_slice(h);
+        if let Some((impl_buf, impl_len)) = self.check.provider_for_name(system, h)? {
+            prov_buf[..impl_len].copy_from_slice(&impl_buf[..impl_len]);
+            prov_len = impl_len;
+        }
+        let h = &prov_buf[..prov_len];
         let saved_sret = self.sret_slot.take();
         let mut fn_slot = Key::new();
         let mut fn_value = match self.scope.find_value(h) {

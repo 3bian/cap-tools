@@ -243,10 +243,15 @@ impl Lower {
                     let l = if kl > 0 && k[0] == b':' { kl - 1 } else { kl };
                     t[..l].copy_from_slice(&k[kl - l..kl]);
                     let mut place = None;
+                    let mut is_ghost = false;
                     let mut k = 0;
                     while k < info.fields as u64 {
                         let f = self.check.types.field(system, info.first + k)?;
                         if f.name == self.check.types.find_word(system, &t[..l])? {
+                            if f.ghost {
+                                is_ghost = true;
+                                break;
+                            }
                             let mut pl = Place::new(dst, base_offset + f.offset / 8, f.ty);
                             if f.bitfield {
                                 let unit_bits = self.info(system, f.ty)?.size * 8;
@@ -271,6 +276,10 @@ impl Lower {
                             break;
                         }
                         k += 1;
+                    }
+                    if is_ghost {
+                        at = v_next(system, nodes, at)?;
+                        continue;
                     }
                     match place {
                         Some(pl) if p.next != NO_NODE => (pl, p.next),

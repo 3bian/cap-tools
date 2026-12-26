@@ -20,7 +20,7 @@ const PSEUDO: [&str; 7] = [
 ];
 
 fn cases() -> Vec<(String, String, String)> {
-    let path = root().join("tests/cap-lisp/generated/rule.lisp");
+    let path = root().join("tests/crates/cap-lisp/generated/rule.lisp");
     let text = std::fs::read_to_string(path).unwrap();
     let mut out = Vec::new();
     for line in text.lines().filter(|l| l.starts_with("(case rule \"")) {
@@ -150,7 +150,8 @@ fn rows() -> HashMap<String, Vec<(String, Sexp)>> {
 }
 
 fn index() -> HashMap<String, (String, Option<String>)> {
-    let text = std::fs::read_to_string(root().join("tests/cap-lisp/data/rules/rows.lisp")).unwrap();
+    let text =
+        std::fs::read_to_string(root().join("tests/crates/cap-lisp/data/rules/rows.lisp")).unwrap();
     let mut out = HashMap::new();
     for line in text.lines().filter(|l| l.starts_with("(row ")) {
         let words: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
@@ -235,7 +236,7 @@ fn key(head: &str, name: &str) -> String {
 }
 
 fn lowered(source: &str, target: &str) -> String {
-    let dir = root().join("tests/cap-lisp/data/rules");
+    let dir = root().join("tests/crates/cap-lisp/data/rules");
     let text = std::fs::read_to_string(dir.join(format!("{source}.lisp"))).unwrap();
     let r = crate::lower::lower_with(&flags(target), &text);
     assert_eq!(r.status, 0, "{source} on {target}: {}", r.stderr);

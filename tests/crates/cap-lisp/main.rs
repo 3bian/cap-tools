@@ -22,6 +22,7 @@ mod names;
 mod rules;
 mod selection;
 mod types;
+mod wave3;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

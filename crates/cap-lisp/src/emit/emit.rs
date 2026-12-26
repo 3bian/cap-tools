@@ -29,6 +29,8 @@ pub(crate) mod atomic;
 #[path = "atomic_library.rs"]
 pub(crate) mod atomic_library;
 
+#[path = "bounds_elision.rs"]
+pub(crate) mod bounds_elision;
 #[path = "data.rs"]
 mod data;
 #[path = "drops.rs"]
@@ -235,6 +237,7 @@ pub struct Lower {
     pub(super) const_bools: [([u8; 32], usize, i8); 32],
     pub(super) const_bool_count: usize,
     pub(crate) written: written::Written,
+    pub(crate) bounds_elision: bounds_elision::BoundsElision,
 }
 
 const RENAMED: usize = 256;
@@ -354,6 +357,7 @@ impl Lower {
             const_bools: [([0; 32], 0, -1); 32],
             const_bool_count: 0,
             written: written::Written::new(),
+            bounds_elision: bounds_elision::BoundsElision::new(),
             check,
             rules,
             emitter: Emitter::new(),
@@ -738,7 +742,13 @@ impl Lower {
             if k.next == NO_NODE {
                 break;
             }
-            if !(no_stage && nodes.is(system, &k, b":stage")?) {
+            let skip = (no_stage && nodes.is(system, &k, b":stage")?)
+                || nodes.is(system, &k, b":invariant")?
+                || nodes.is(system, &k, b":model")?
+                || nodes.is(system, &k, b":pre")?
+                || nodes.is(system, &k, b":post")?
+                || nodes.is(system, &k, b":provide")?;
+            if !skip {
                 self.datum(system, nodes, out, at)?;
                 self.datum(system, nodes, out, k.next)?;
             }
@@ -1248,7 +1258,22 @@ impl Lower {
             uninit = nodes.is(system, &h, b"uninit")?;
         }
         let zero = uninit || (v.kind == Kind::Symbol && nodes.is(system, &v, b"unit")?);
-        let cpp_const = gname[..gn].starts_with(b"__cap_me_vals_")
+        let is_str_lit = gname[..gn].len() > 4
+            && gname[..gn].starts_with(b"str.")
+            && {
+                let mut si = 4usize;
+                let mut all_d = true;
+                while si < gn {
+                    if !gname[si].is_ascii_digit() {
+                        all_d = false;
+                        break;
+                    }
+                    si += 1;
+                }
+                all_d
+            };
+        let cpp_const = is_str_lit
+            || gname[..gn].starts_with(b"__cap_me_vals_")
             || (attrs != NO_NODE
                 && !self.written.mutable_type(system, nodes, ty_index)?
                 && attrs_is_cpp_const(system, nodes, attrs)?);
@@ -1256,8 +1281,7 @@ impl Lower {
         let read_only = sealed.is_none()
             && !zero
             && (constant
-                || cpp_const
-                || self.written.never(&gname[..gn])
+                || (cpp_const || self.written.never(&gname[..gn]))
                     && self.holds_no_address(system, nodes, whole_init, ty)?);
         self.emitter.open(system, out)?;
         self.emitter.atom(system, out, b"global")?;

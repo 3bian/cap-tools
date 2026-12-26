@@ -240,7 +240,15 @@ impl Lower {
         self.const_bool_count = 0;
         self.scan_const_bools_params(system, nodes, params)?;
         self.scan_const_bools_seq(system, nodes, body, 0)?;
+        if self.check.realisation.hardware() && self.check.types.purecap {
+            self.bounds_elision
+                .scan_function(system, nodes, params, body)?;
+        } else {
+            self.bounds_elision.clear();
+        }
+        let prev_providers = self.check.push_providers_from_attrs(system, nodes, attrs, None)?;
         let value = self.body(system, nodes, out, body, result, report)?;
+        self.check.provided_count = prev_providers;
         if value != Value::Never {
             let mut value = value;
             if self.scope_owns(system, 0)? {
@@ -1360,7 +1368,10 @@ impl Lower {
         report: &mut Report,
     ) -> Result<Ty, Error> {
         self.check.whole_place = index;
+        let prev = self.check.lowering;
+        self.check.lowering = true;
         let t = self.check.type_of(system, nodes, index, report)?;
+        self.check.lowering = prev;
         if t == LITERAL || t == DECIMAL || t == UNKNOWN {
             return Ok(want);
         }

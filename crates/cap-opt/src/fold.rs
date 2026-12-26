@@ -137,6 +137,13 @@ fn literal(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Option<
     let name = tree::text(system, nodes, t)?;
     let ty = if name.get() == b"bool" {
         BOOL
+    } else if name.get() == b"isize" || name.get() == b"usize" {
+        match integer_value(system, nodes, x)? {
+            Some(v) if v.ty == 0 && (v.v == 0 || v.v == 1) => {
+                return Ok(Some(Value { ty: 0, v: v.v }));
+            }
+            _ => return Ok(None),
+        }
     } else {
         type_number(name.get())
     };
@@ -178,6 +185,12 @@ fn arithmetic(op: &[u8], ty: u8, a: i128, b: i128) -> Option<i128> {
         b"add" => a.checked_add(b),
         b"sub" => a.checked_sub(b),
         b"mul" => a.checked_mul(b),
+        b"div" => {
+            if b == 0 {
+                return None;
+            }
+            a.checked_div(b)
+        }
         b"and" | b"or" | b"xor" => {
             if ty == 0 {
                 Some(match base {
@@ -252,10 +265,69 @@ fn split(op: &[u8]) -> (&[u8], &[u8]) {
 
 pub fn foldable(op: &[u8]) -> bool {
     let (base, mode) = split(op);
-    let arithmetic = (base == b"add" || base == b"sub" || base == b"mul")
+    let arithmetic = (base == b"add" || base == b"sub" || base == b"mul" || base == b"div")
         && (mode == b"wrap" || mode == b"trap" || mode == b"sat");
     let bits = (base == b"and" || base == b"or" || base == b"xor") && mode.is_empty();
-    arithmetic || bits || compare(op, 0, 0).is_some() || op == b"not"
+    let shift = (base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask";
+    arithmetic || bits || shift || compare(op, 0, 0).is_some() || op == b"not"
+}
+
+#[allow(clippy::too_many_arguments)]
+fn identity(
+    system: &mut System,
+    nodes: &mut Nodes,
+    provenance: &mut Provenance,
+    index: u32,
+    op: &[u8],
+    first: u32,
+    second: u32,
+    a: Option<Value>,
+    b: Option<Value>,
+) -> Result<Option<u32>, Error> {
+    let (base, mode) = split(op);
+    let kept = if let Some(bv) = b
+        && bv.ty != BOOL
+    {
+        if (bv.v == 0
+            && (base == b"add"
+                || base == b"sub"
+                || op == b"or"
+                || op == b"xor"
+                || ((base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask")))
+            || (bv.v == 1 && (base == b"mul" || base == b"div"))
+        {
+            Some(first)
+        } else {
+            None
+        }
+    } else if let Some(av) = a
+        && av.ty != BOOL
+    {
+        if (av.v == 0 && (base == b"add" || op == b"or" || op == b"xor"))
+            || (av.v == 1 && base == b"mul")
+        {
+            Some(second)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(kept) = kept else {
+        return Ok(None);
+    };
+    let n = nodes.get(system, index)?;
+    tree::replace(system, nodes, index, kept)?;
+    provenance.link(
+        system,
+        nodes,
+        kept,
+        rules::FOLD,
+        n.id,
+        cap_common::facts::role::Role::Merged,
+    )?;
+    provenance.fired(system, nodes, kept, rules::FOLD)?;
+    Ok(Some(kept))
 }
 
 pub fn fold(
@@ -270,15 +342,16 @@ pub fn fold(
     if first == NO_NODE {
         return Ok(index);
     }
-    let a = match literal(system, nodes, first)? {
-        Some(v) => v,
-        None => return Ok(index),
-    };
     let op = op.get();
+    let a_opt = literal(system, nodes, first)?;
     let folded = if op == b"not" {
         if n.children != 2 {
             return Ok(index);
         }
+        let a = match a_opt {
+            Some(v) => v,
+            None => return Ok(index),
+        };
         if a.ty == BOOL {
             Folded::Boolean(a.v == 0)
         } else if a.ty != 0 {
@@ -291,9 +364,17 @@ pub fn fold(
             return Ok(index);
         }
         let second = tree::next(system, nodes, first)?;
-        let b = match literal(system, nodes, second)? {
-            Some(v) => v,
-            None => return Ok(index),
+        let b_opt = literal(system, nodes, second)?;
+        let (a, b) = match (a_opt, b_opt) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                if let Some(kept) = identity(
+                    system, nodes, provenance, index, op, first, second, a_opt, b_opt,
+                )? {
+                    return Ok(kept);
+                }
+                return Ok(index);
+            }
         };
         let bools = (a.ty == BOOL) as u8 + (b.ty == BOOL) as u8;
         if bools == 2 {

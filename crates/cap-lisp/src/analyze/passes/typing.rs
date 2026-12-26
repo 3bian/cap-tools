@@ -21,6 +21,9 @@ use crate::types::types::{
 };
 use cap_common::text::words::one_of;
 
+#[path = "contracts.rs"]
+mod contracts;
+
 #[path = "memory.rs"]
 mod memory;
 
@@ -323,6 +326,11 @@ impl Check {
                 }
                 let we = self.types.info(system, w.element)?;
                 let he = self.types.info(system, h.element)?;
+                if h.element == self.types.nil
+                    && (we.shape == Shape::Ptr || we.shape == Shape::Own || we.shape == Shape::Cap)
+                {
+                    return Ok(());
+                }
                 if we.shape == Shape::Slice
                     && he.shape == Shape::Slice
                     && we.mode == READ
@@ -761,6 +769,20 @@ impl Check {
                 let n = text(system, nodes, &node, &mut t)?;
                 let word = &t[..n];
                 if let Some(ty) = self.typed.ty(word) {
+                    if self.typed.is_ghost(word) && self.ghost_depth == 0 && !self.in_contract {
+                        self.type_error(
+                            system,
+                            nodes,
+                            report,
+                            b"E005",
+                            index,
+                            &[
+                                b"ghost binding `",
+                                word,
+                                b"` cannot be read in runtime code; use inside (ghost ...) or a contract",
+                            ],
+                        )?;
+                    }
                     if self.facts.is_some() {
                         let def = self.typed.def(word).unwrap_or(0);
                         self.fact_ref(system, &node, word, b"local", def)?;
@@ -1039,11 +1061,19 @@ impl Check {
         report: &mut Report,
     ) -> Result<Ty, Error> {
         let head = nodes.get(system, node.first)?;
-        let mut value = self.declarations.value(system, h);
+        let mut resolved = [0u8; NAME_BYTES];
+        let mut resolved_len = h.len();
+        resolved[..resolved_len].copy_from_slice(h);
+        if let Some((impl_buf, impl_len)) = self.provider_for_name(system, h)? {
+            resolved[..impl_len].copy_from_slice(&impl_buf[..impl_len]);
+            resolved_len = impl_len;
+        }
+        let target = &resolved[..resolved_len];
+        let mut value = self.declarations.value(system, target);
         if let Ok(None) = value
-            && self.find_method(system, nodes, node.first, h, report)?
+            && self.find_method(system, nodes, node.first, target, report)?
         {
-            value = self.declarations.value(system, h);
+            value = self.declarations.value(system, target);
         }
         let value = match value {
             Ok(Some(v)) if v.function => v,
@@ -1054,8 +1084,8 @@ impl Check {
             Err(e) => return Err(Error::Window(e)),
         };
         let mut name = [0u8; NAME_BYTES];
-        name[..h.len()].copy_from_slice(h);
-        let h = &name[..h.len()];
+        name[..resolved_len].copy_from_slice(target);
+        let h = &name[..resolved_len];
         if let Some(f) = self.facts.as_mut() {
             f.calls(system, node, h)?;
             f.reference(system, &head, h, b"function", 0)?;
@@ -1082,6 +1112,7 @@ impl Check {
                 ],
             )?;
             self.type_from(system, nodes, head.next, report)?;
+            self.check_call_contracts(system, nodes, node.first, h, head.next, report)?;
             return Ok(value.ty);
         }
         let mut at = head.next;
@@ -1104,6 +1135,7 @@ impl Check {
             i += 1;
             at = nodes.get(system, at)?.next;
         }
+        self.check_call_contracts(system, nodes, node.first, h, head.next, report)?;
         Ok(value.ty)
     }
 
@@ -1245,6 +1277,14 @@ impl Check {
         let head = nodes.get(system, node.first)?;
         let f = family(h);
         match h {
+            b"with-region" => return self.check_with_region(system, nodes, &head, report),
+            b"region-alloc" => return self.check_region_alloc(system, nodes, &head, report),
+            b"ghost" => return self.check_ghost(system, nodes, &head, report),
+            b"old" | b"new" => return self.check_old_new(system, nodes, &head, h, report),
+            b"with-provider" => return self.check_with_provider(system, nodes, &head, report),
+            b"fail" => return self.check_fail(system, nodes, &head, report),
+            b"handle" => return self.check_handle(system, nodes, &head, report),
+            b"spawn" => return self.check_spawn(system, nodes, &head, report),
             b"let" => return self.binding(system, nodes, node, report),
             b"begin" | b"loop" => {
                 let t = self.type_from(system, nodes, head.next, report)?;
@@ -1342,6 +1382,16 @@ impl Check {
                 let want = self.type_of(system, nodes, place, report)?;
                 self.not_loaded(system, nodes, place, report)?;
                 self.not_read_only_slice(system, nodes, place, report)?;
+                if self.ghost_depth > 0 && !self.is_ghost_place(system, nodes, place)? {
+                    self.type_error(
+                        system,
+                        nodes,
+                        report,
+                        b"E005",
+                        place,
+                        &[b"ghost code cannot mutate runtime state"],
+                    )?;
+                }
                 let value = nodes.get(system, place)?.next;
                 if value != NO_NODE {
                     let have = self.type_of(system, nodes, value, report)?;
@@ -1415,6 +1465,14 @@ impl Check {
             b"return" => {
                 if head.next != NO_NODE {
                     let have = self.type_of(system, nodes, head.next, report)?;
+                    self.check_any_active_region_escape(
+                        system,
+                        nodes,
+                        head.next,
+                        have,
+                        b"be returned out of (with-region ...)",
+                        report,
+                    )?;
                     let want = self.result;
                     self.expect(system, nodes, head.next, have, want, report)?;
                     self.no_more(system, nodes, head.next, b"(return [value])", report)?;
@@ -1449,6 +1507,22 @@ impl Check {
                 return Ok(NEVER);
             }
             b"break" | b"continue" | b"unreachable" | b"trap" | b"fallthrough" => {
+                if h == b"trap"
+                    && self.current_contract.flags
+                        & crate::analyze::declarations::CONTRACT_NEVER_PANICS
+                        != 0
+                    && self.unsafe_depth == 0
+                    && self.ghost_depth == 0
+                {
+                    self.type_error(
+                        system,
+                        nodes,
+                        report,
+                        b"E005",
+                        node.first,
+                        &[b"function marked :never-panics cannot execute trap"],
+                    )?;
+                }
                 self.type_from(system, nodes, head.next, report)?;
                 return Ok(NEVER);
             }
@@ -1541,6 +1615,22 @@ impl Check {
                 return Ok(UNIT);
             }
             b"throw" | b"rethrow" | b"unwind-resume" | b"panic" | b"longjmp" => {
+                if h == b"panic"
+                    && self.current_contract.flags
+                        & crate::analyze::declarations::CONTRACT_NEVER_PANICS
+                        != 0
+                    && self.unsafe_depth == 0
+                    && self.ghost_depth == 0
+                {
+                    self.type_error(
+                        system,
+                        nodes,
+                        report,
+                        b"E005",
+                        node.first,
+                        &[b"function marked :never-panics cannot execute panic"],
+                    )?;
+                }
                 self.type_from(system, nodes, head.next, report)?;
                 return Ok(NEVER);
             }
@@ -1739,6 +1829,20 @@ impl Check {
                 let mut t = [0u8; NAME_BYTES];
                 let n = text(system, nodes, &name_node, &mut t)?;
                 if let Some((_, f)) = self.types.select(system, record, &t[..n])? {
+                    if f.ghost && self.ghost_depth == 0 && !self.in_contract {
+                        self.type_error(
+                            system,
+                            nodes,
+                            report,
+                            b"E005",
+                            name_index,
+                            &[
+                                b"ghost field `",
+                                &t[..n],
+                                b"` cannot be accessed in runtime code; use inside (ghost ...) or a contract",
+                            ],
+                        )?;
+                    }
                     return Ok(f.ty);
                 }
                 let mut rt = [0u8; 512];
@@ -2291,7 +2395,7 @@ impl Check {
         let mut at = bindings.first;
         while at != NO_NODE {
             let value_at = nodes.get(system, at)?.next;
-            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, at)?;
+            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, at)?;
             let name = nodes.get(system, name_at)?;
             let mut t = [0u8; NAME_BYTES];
             let n = text(system, nodes, &name, &mut t)?;
@@ -2308,7 +2412,13 @@ impl Check {
             if self.is_the(system, nodes, value_at)? {
                 self.atom_place = value_at;
             }
+            if is_ghost {
+                self.ghost_depth += 1;
+            }
             let have = self.type_of(system, nodes, value_at, report)?;
+            if is_ghost {
+                self.ghost_depth -= 1;
+            }
             let ty = if have == INTEGER || have == DECIMAL {
                 self.type_error(
                     system,
@@ -2333,13 +2443,21 @@ impl Check {
                     (v.kind == Kind::Integer || v.kind == Kind::Decimal)
                         && cap_common::lisp::atom::Atom::suffix(&t[..n]).is_some()
                 };
-                if have != UNKNOWN && !typed_literal && !self.is_the(system, nodes, value_at)? {
+                if !is_ghost
+                    && have != UNKNOWN
+                    && !typed_literal
+                    && !self.is_the(system, nodes, value_at)?
+                {
                     self.write_type(system, nodes, at, have)?;
                 }
                 have
             };
             let def = self.fact_def(system, nodes, at, &t[..n], b"local")?;
-            self.typed.bind_def(&t[..n], ty, def);
+            if is_ghost {
+                self.typed.bind_ghost(&t[..n], ty, def);
+            } else {
+                self.typed.bind_def(&t[..n], ty, def);
+            }
             self.leases.note(system, at, ty)?;
             at = crate::shape::shape::next_pair(system, nodes, at)?;
         }
@@ -2574,13 +2692,13 @@ impl Check {
                     while i < info.fields as u64 {
                         let f = self.types.field(system, info.first + i)?;
                         if f.name == self.types.find_word(system, field)? {
-                            found = Some((i, f.ty));
+                            found = Some((i, f.ty, f.ghost));
                             break;
                         }
                         i += 1;
                     }
                     match found {
-                        Some((i, fty)) => {
+                        Some((i, fty, fghost)) => {
                             if i < 1024 {
                                 let (w, b) = ((i / 64) as usize, i % 64);
                                 if given[w] & (1 << b) != 0 {
@@ -2598,7 +2716,13 @@ impl Check {
                             if self.wrapped(system, fty)?.is_some() {
                                 self.atom_place = value;
                             }
+                            if fghost {
+                                self.ghost_depth += 1;
+                            }
                             let have = self.type_of(system, nodes, value, report)?;
+                            if fghost {
+                                self.ghost_depth -= 1;
+                            }
                             self.expect(system, nodes, value, have, fty, report)?;
                         }
                         None => {
@@ -2642,7 +2766,7 @@ impl Check {
                 while i < info.fields as u64 && i < 1024 {
                     if given[(i / 64) as usize] & (1 << (i % 64)) == 0 {
                         let f = self.types.field(system, info.first + i)?;
-                        if self.types.zeroable(system, f.ty)? {
+                        if f.ghost || self.types.zeroable(system, f.ty)? {
                             i += 1;
                             continue;
                         }

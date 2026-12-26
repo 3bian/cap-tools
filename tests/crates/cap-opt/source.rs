@@ -248,3 +248,11 @@ fn tst_004_dce_positive_and_negative_markers() {
         "TST-004: reachable live_marker call was wrongly eliminated:\n{out_neg}"
     );
 }
+
+#[test]
+fn algebraic_identities_fold_div_by_one_and_zero_identities() {
+    let src = "(defn f [x i32] i32 (div.trap (add.wrap (mul.wrap x (the i32 1)) (the i32 0)) (the i32 1)))";
+    let (out, n) = optimise("alg-id", src);
+    assert!(n >= 3, "expected 3 identity folds, got {n}:\n{out}");
+    assert_eq!(out, "(defn f [x i32] i32 x)");
+}

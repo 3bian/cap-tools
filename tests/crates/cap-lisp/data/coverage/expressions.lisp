@@ -99,7 +99,7 @@
 (defn x-tag [s shape] bool (eq (tag s) :one))
 (defn x-? [o (option u32)] (option u32) (make (option u32) (? o)))
 ;; Read from the working directory: cargo runs tests in crates/cap-lisp.
-(defn x-include-bytes [] u8 (index (include-bytes "../../tests/cap-lisp/data/include/table.bin") 1))
+(defn x-include-bytes [] u8 (index (include-bytes "../../tests/crates/cap-lisp/data/include/table.bin") 1))
 (defn x-repeat [a u16] u16 (index (repeat 3 a) 2))
 (defn x-return-address [] (ptr u8) (return-address))
 (defn x-let-pat [a u32] u32 (let-pat a))

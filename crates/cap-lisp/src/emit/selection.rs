@@ -55,6 +55,31 @@ impl Lower {
         Ok(UNKNOWN)
     }
 
+    fn is_literal_one(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<bool, Error> {
+        let n = nodes.get(system, index)?;
+        if n.kind == Kind::Integer {
+            return Ok(!n.negative && n.value == 1);
+        }
+        if n.kind == Kind::List
+            && n.bracket == cap_common::lisp::node::Bracket::Round
+            && n.children == 3
+        {
+            let h = nodes.get(system, n.first)?;
+            if nodes.is(system, &h, b"the")? {
+                let ty_node = h.next;
+                let val_node = nodes.get(system, ty_node)?.next;
+                let v = nodes.get(system, val_node)?;
+                return Ok(v.kind == Kind::Integer && !v.negative && v.value == 1);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn operation(
         &mut self,
         system: &mut System,
@@ -167,6 +192,23 @@ impl Lower {
         }
         if cap_result {
             result = crate::types::types::PTRADDR;
+        }
+        if (op == b"div.trap" || op == b"div.wrap" || op == b"div.sat")
+            && operand != UNKNOWN
+            && !by_address
+        {
+            let info = self.info(system, operand)?;
+            if info.shape == Shape::Signed || info.shape == Shape::Unsigned {
+                let first = nodes.get(system, node.first)?.next;
+                let second = if first != NO_NODE {
+                    nodes.get(system, first)?.next
+                } else {
+                    NO_NODE
+                };
+                if second != NO_NODE && self.is_literal_one(system, nodes, second)? {
+                    return self.expression(system, nodes, out, first, operand, report);
+                }
+            }
         }
         let mut amount = NO_NODE;
         if op.len() > 3 && (&op[..3] == b"shl" || &op[..3] == b"shr" || &op[..3] == b"sar") {

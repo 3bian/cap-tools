@@ -3,6 +3,7 @@
 
 use cap_common::facts::role::Role;
 use cap_common::lisp::error::Error;
+use cap_common::lisp::form_index::{FormIndex, FormKind};
 use cap_common::lisp::forms;
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::limits::Limits;
@@ -16,12 +17,15 @@ use cap_common::text::number::decimal;
 use cap_common::text::words::one_of;
 use cap_common::window::input::Input;
 
+use crate::barriers;
 use crate::fold;
 use crate::rules;
+use crate::scev;
 use crate::trace::Provenance;
 use crate::tree::{self, Short};
 
 const LIBRARY: usize = 64;
+const DONORS: usize = 16;
 const PARAMETERS: usize = 8;
 const BODY: u32 = 32;
 
@@ -85,6 +89,22 @@ struct Entry {
     root: u32,
     parameters: [Short; PARAMETERS],
     count: usize,
+    compartment: Short,
+    has_compartment: bool,
+}
+
+struct Donor {
+    file: File,
+    index: FormIndex,
+    ns: Short,
+    compartment: Short,
+    has_compartment: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Alias {
+    bare: Short,
+    qualified: Short,
 }
 
 pub struct SourceOpt {
@@ -92,10 +112,18 @@ pub struct SourceOpt {
     library: Nodes,
     entries: [Entry; LIBRARY],
     count: usize,
+    donors: [Option<Donor>; DONORS],
+    donor_count: usize,
+    aliases: [Alias; LIBRARY],
+    alias_count: usize,
     fresh: u64,
+    fresh_scanned: bool,
     directory: [u8; 1024],
     directory_length: usize,
     pub fired: u64,
+    pub bisect_limit: Option<u64>,
+    pub compartment: Option<Short>,
+    pub donor_forms_parsed: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -116,12 +144,28 @@ impl SourceOpt {
                 root: 0,
                 parameters: [Short::empty(); PARAMETERS],
                 count: 0,
+                compartment: Short::empty(),
+                has_compartment: false,
             }; LIBRARY],
             count: 0,
+            donors: [
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None,
+            ],
+            donor_count: 0,
+            aliases: [Alias {
+                bare: Short::empty(),
+                qualified: Short::empty(),
+            }; LIBRARY],
+            alias_count: 0,
             fresh: 0,
+            fresh_scanned: false,
             directory: [0; 1024],
             directory_length: 0,
             fired: 0,
+            bisect_limit: None,
+            compartment: None,
+            donor_forms_parsed: 0,
         };
         let n = if directory.len() > 1024 {
             1024
@@ -134,8 +178,23 @@ impl SourceOpt {
     }
 
     pub fn finish(&mut self, system: &mut System) {
+        let mut i = 0;
+        while i < self.donor_count {
+            if let Some(d) = &mut self.donors[i] {
+                d.index.finish(system);
+            }
+            self.donors[i] = None;
+            i += 1;
+        }
         self.functions.finish(system);
         self.library.finish(system);
+    }
+
+    fn can_fire(&self) -> bool {
+        match self.bisect_limit {
+            Some(limit) => self.fired < limit,
+            None => true,
+        }
     }
 
     fn known(&mut self, system: &mut System, word: &[u8]) -> Result<bool, Error> {
@@ -154,8 +213,16 @@ impl SourceOpt {
         if nodes.length() == 0 {
             return Ok(false);
         }
+        self.fresh_scanned = false;
         let h = tree::head(system, nodes, 0)?;
         let h = h.get();
+        if h == b"ns" {
+            let attr = tree::child(system, nodes, 0, 2)?;
+            if let Some(c) = barriers::attr_compartment(system, nodes, attr)? {
+                self.compartment = Some(c);
+            }
+            return Ok(false);
+        }
         if h == b"import" {
             self.import(system, nodes)?;
             return Ok(false);
@@ -178,7 +245,11 @@ impl SourceOpt {
             Some(d) => d,
             None => return Ok(false),
         };
-        self.keep(system, nodes, &d, &name_text)?;
+        let prev_comp = self.compartment;
+        if let Some(fc) = barriers::attr_compartment(system, nodes, d.attributes)? {
+            self.compartment = Some(fc);
+        }
+        self.keep(system, nodes, &d, &name_text, self.compartment)?;
         let before = self.fired;
         let mut at = d.body;
         while at != NO_NODE {
@@ -187,6 +258,22 @@ impl SourceOpt {
             at = following;
         }
         self.body(system, nodes, provenance, 0, d.body)?;
+        // Run CAP LISP Scalar Evolution (SCEV) on counted non-wrapping loops (`OPTC-007`).
+        let mut at = d.body;
+        while at != NO_NODE {
+            let following = tree::next(system, nodes, at)?;
+            let _ = scev::optimize_node(
+                system,
+                nodes,
+                provenance,
+                at,
+                &mut self.fired,
+                self.bisect_limit,
+                0,
+            )?;
+            at = following;
+        }
+        self.compartment = prev_comp;
         Ok(self.fired != before)
     }
 
@@ -220,6 +307,7 @@ impl SourceOpt {
         nodes: &mut Nodes,
         d: &Defun,
         name: &Short,
+        comp: Option<Short>,
     ) -> Result<(), Error> {
         if self.count == LIBRARY || name.length == 0 || d.body == NO_NODE {
             return Ok(());
@@ -227,9 +315,16 @@ impl SourceOpt {
         if tree::next(system, nodes, d.body)? != NO_NODE {
             return Ok(());
         }
-        if d.attributes != NO_NODE && tree::mentions(system, nodes, d.attributes, b":inline")? {
+        if d.attributes != NO_NODE
+            && (tree::mentions(system, nodes, d.attributes, b":inline")?
+                || barriers::is_sealed_attr(system, nodes, d.attributes)?)
+        {
             return Ok(());
         }
+        let fn_comp = match barriers::attr_compartment(system, nodes, d.attributes)? {
+            Some(c) => Some(c),
+            None => comp,
+        };
         let result = tree::text(system, nodes, d.result)?;
         if !fold::is_scalar_type(result.get()) {
             return Ok(());
@@ -239,6 +334,11 @@ impl SourceOpt {
             root: 0,
             parameters: [Short::empty(); PARAMETERS],
             count: 0,
+            compartment: match fn_comp {
+                Some(c) => c,
+                None => Short::empty(),
+            },
+            has_compartment: fn_comp.is_some(),
         };
         let mut at = nodes.get(system, d.parameters)?.first;
         while at != NO_NODE {
@@ -296,47 +396,186 @@ impl SourceOpt {
         Ok(fold::is_scalar_type(t.get()))
     }
 
+    /// Index a donor LISP file using `FormIndex` (`COM-007`) so `--inline-from`
+    /// seeks directly to only the requested `(defn ...)` forms in O(1) pages.
     pub fn library(&mut self, system: &mut System, file: File) -> Result<(), Error> {
+        self.library_with_compartment(system, file, None)
+    }
+
+    pub fn library_with_compartment(
+        &mut self,
+        system: &mut System,
+        file: File,
+        explicit_comp: Option<Short>,
+    ) -> Result<(), Error> {
+        if self.donor_count >= DONORS {
+            return Ok(());
+        }
         let directory = self.directory;
         let d = &directory[..self.directory_length];
-        let input = match Input::new(system, file, None, 2) {
+        let mut input = match Input::new(system, file, None, 4) {
             Ok(i) => i,
             Err(e) => return Err(Error::Window(e)),
         };
-        let mut reader = Reader::new(input, 0, Limits::new());
-        let mut nodes = Nodes::new(system, d, 2)?;
+        let mut fidx = match FormIndex::build_with_pages(system, &mut input, d, 4) {
+            Ok(fi) => fi,
+            Err(e) => {
+                input.finish();
+                return Err(Error::Window(e));
+            }
+        };
         let mut ns = Short::empty();
-        while reader.run(system, &mut nodes)? {
-            let h = tree::head(system, &mut nodes, 0)?;
-            if h.get() == b"ns" {
-                let name = tree::child(system, &mut nodes, 0, 1)?;
-                ns = tree::text(system, &mut nodes, name)?;
-                continue;
+        let mut comp = explicit_comp;
+        // Scan FormIndex entries (compact metadata, zero AST Nodes constructed for defns!).
+        let count = fidx.count();
+        let mut i = 0u64;
+        let mut nbuf = [0u8; 64];
+        while i < count {
+            let entry = fidx.entry(system, i).map_err(window)?;
+            if entry.kind == FormKind::Ns && ns.length == 0 {
+                let nlen = fidx.name_bytes(system, &entry, &mut nbuf).map_err(window)?;
+                let _ = ns.push(&nbuf[..nlen]);
+                // Parse only the tiny `(ns ...)` header to check `:compartment`.
+                let mut reader = Reader::new(input, 0, Limits::new());
+                let mut tmp = Nodes::new(system, d, 2)?;
+                FormIndex::seek_to_form(&mut reader.input, &entry);
+                reader.position.offset = entry.byte_offset;
+                if reader.run(system, &mut tmp)? {
+                    let attr = tree::child(system, &mut tmp, 0, 2)?;
+                    if let Some(c) = barriers::attr_compartment(system, &mut tmp, attr)? {
+                        comp = Some(c);
+                    }
+                }
+                tmp.finish(system);
+                input = reader.input;
+            } else if entry.kind == FormKind::Defn {
+                let nlen = fidx.name_bytes(system, &entry, &mut nbuf).map_err(window)?;
+                if nlen > 0 {
+                    // Register both qualified `ns/name` and bare `name` so `known()` recognizes
+                    // cross-language C/C++/Rust calls without pre-parsing the donor body!
+                    if ns.length > 0 {
+                        let mut qualified = ns;
+                        if qualified.push(b"/") && qualified.push(&nbuf[..nlen]) {
+                            self.functions
+                                .add(system, d, qualified.get())
+                                .map_err(window)?;
+                        }
+                    }
+                    self.functions
+                        .add(system, d, &nbuf[..nlen])
+                        .map_err(window)?;
+                }
             }
-            if h.get() != b"defn" || ns.length == 0 {
-                continue;
-            }
-            let name = tree::child(system, &mut nodes, 0, 1)?;
-            let bare = tree::text(system, &mut nodes, name)?;
-            let mut qualified = ns;
-            if bare.length == 0 || !qualified.push(b"/") || !qualified.push(bare.get()) {
-                continue;
-            }
-            let defun = match self.defun(system, &mut nodes)? {
-                Some(defun) => defun,
-                None => continue,
-            };
-            let before = self.count;
-            self.keep(system, &mut nodes, &defun, &qualified)?;
-            if self.count != before {
-                self.functions
-                    .add(system, d, qualified.get())
-                    .map_err(window)?;
-            }
+            i += 1;
         }
-        nodes.finish(system);
-        reader.input.finish();
+        input.finish();
+        self.donors[self.donor_count] = Some(Donor {
+            file,
+            index: fidx,
+            ns,
+            compartment: match comp {
+                Some(c) => c,
+                None => Short::empty(),
+            },
+            has_compartment: comp.is_some(),
+        });
+        self.donor_count += 1;
         Ok(())
+    }
+
+    /// Seek directly to and parse ONLY the single requested `(defn ...)` from a donor
+    /// library via `FormIndex` in O(1) pages, refusing sealed cross-compartment calls.
+    fn load_from_donors(
+        &mut self,
+        system: &mut System,
+        call_name: &[u8],
+    ) -> Result<Option<usize>, Error> {
+        // Resolve any `(import ns [bare])` alias first.
+        let mut target_name = Short::empty();
+        let _ = target_name.push(call_name);
+        let mut ai = 0;
+        while ai < self.alias_count {
+            if self.aliases[ai].bare.get() == call_name {
+                target_name = self.aliases[ai].qualified;
+                break;
+            }
+            ai += 1;
+        }
+        let target_bytes = target_name.get();
+        let mut slash: Option<usize> = None;
+        let mut s = 0;
+        while s < target_bytes.len() {
+            if target_bytes[s] == b'/' {
+                slash = Some(s);
+                break;
+            }
+            s += 1;
+        }
+
+        let directory = self.directory;
+        let d = &directory[..self.directory_length];
+        let mut di = 0;
+        while di < self.donor_count {
+            let lookup_res = match &mut self.donors[di] {
+                Some(donor) => {
+                    let donor_comp = if donor.has_compartment {
+                        Some(donor.compartment)
+                    } else {
+                        None
+                    };
+                    if !barriers::same_compartment(self.compartment, donor_comp) {
+                        None
+                    } else {
+                        let bare: Option<&[u8]> = match slash {
+                            Some(pos) => {
+                                if donor.ns.get() == &target_bytes[..pos] {
+                                    Some(&target_bytes[pos + 1..])
+                                } else {
+                                    None
+                                }
+                            }
+                            None => Some(target_bytes),
+                        };
+                        match bare {
+                            Some(b) => match donor.index.lookup_kind(system, b, FormKind::Defn) {
+                                Ok(Some(entry)) => Some((donor.file, entry, donor_comp)),
+                                Ok(None) => None,
+                                Err(e) => return Err(Error::Window(e)),
+                            },
+                            None => None,
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some((file, entry, donor_comp)) = lookup_res {
+                let input = match Input::new(system, file, None, 4) {
+                    Ok(i) => i,
+                    Err(e) => return Err(Error::Window(e)),
+                };
+                let mut reader = Reader::new(input, 0, Limits::new());
+                let mut tmp = Nodes::new(system, d, 4)?;
+                FormIndex::seek_to_form(&mut reader.input, &entry);
+                reader.position.offset = entry.byte_offset;
+                let parsed = reader.run(system, &mut tmp)?;
+                self.donor_forms_parsed += 1;
+                let mut added: Option<usize> = None;
+                if parsed && let Some(defun) = self.defun(system, &mut tmp)? {
+                    let mut cached_name = Short::empty();
+                    let _ = cached_name.push(call_name);
+                    let before = self.count;
+                    self.keep(system, &mut tmp, &defun, &cached_name, donor_comp)?;
+                    if self.count != before {
+                        added = Some(before);
+                    }
+                }
+                tmp.finish(system);
+                reader.input.finish();
+                return Ok(added);
+            }
+            di += 1;
+        }
+        Ok(None)
     }
 
     fn import(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
@@ -356,6 +595,13 @@ impl SourceOpt {
             let bare = tree::text(system, nodes, at)?;
             let mut qualified = ns;
             if bare.length > 0 && qualified.push(b"/") && qualified.push(bare.get()) {
+                if self.alias_count < LIBRARY {
+                    self.aliases[self.alias_count] = Alias { bare, qualified };
+                    self.alias_count += 1;
+                }
+                self.functions
+                    .add(system, &directory[..self.directory_length], bare.get())
+                    .map_err(window)?;
                 let mut e = 0;
                 while e < self.count {
                     if self.entries[e].name.get() == qualified.get() && self.count < LIBRARY {
@@ -363,9 +609,6 @@ impl SourceOpt {
                         alias.name = bare;
                         self.entries[self.count] = alias;
                         self.count += 1;
-                        self.functions
-                            .add(system, &directory[..self.directory_length], bare.get())
-                            .map_err(window)?;
                         break;
                     }
                     e += 1;
@@ -448,7 +691,27 @@ impl SourceOpt {
             return Ok(index);
         }
         let h = tree::head(system, nodes, index)?;
-        if h.length == 0 || one_of(h.get(), &SKIP) || !self.known(system, h.get())? {
+        if h.length == 0 || one_of(h.get(), &SKIP) {
+            return Ok(index);
+        }
+        // Treat `(with-region r0 ...)` as a hard lexical lifetime barrier (`OPTC-012`):
+        // optimize expressions strictly inside the region without hoisting or crossing it.
+        if h.get() == b"with-region" {
+            let mut at = tree::child(system, nodes, index, 2)?;
+            while at != NO_NODE {
+                let following = tree::next(system, nodes, at)?;
+                self.expression(system, nodes, provenance, at)?;
+                at = following;
+            }
+            let first = tree::child(system, nodes, index, 2)?;
+            self.body(system, nodes, provenance, index, first)?;
+            return Ok(index);
+        }
+        // Volatile MMIO/scrub stores and DMA fences are non-reorderable, non-eliminable barriers.
+        if barriers::is_volatile_or_fence(h.get()) {
+            return Ok(index);
+        }
+        if !self.known(system, h.get())? {
             return Ok(index);
         }
         let mut at = tree::next(system, nodes, n.first)?;
@@ -474,6 +737,9 @@ impl SourceOpt {
         } else if head == b"if" {
             return self.branch(system, nodes, provenance, index);
         }
+        if !self.can_fire() {
+            return Ok(index);
+        }
         if fold::foldable(head) {
             let r = fold::fold(system, nodes, provenance, index, &h)?;
             if r != index {
@@ -484,9 +750,20 @@ impl SourceOpt {
         let mut e = 0;
         while e < self.count {
             if self.entries[e].name.get() == head {
-                return self.inline(system, nodes, provenance, index, e);
+                let ecomp = if self.entries[e].has_compartment {
+                    Some(self.entries[e].compartment)
+                } else {
+                    None
+                };
+                if barriers::same_compartment(self.compartment, ecomp) {
+                    return self.inline(system, nodes, provenance, index, e);
+                }
+                return Ok(index);
             }
             e += 1;
+        }
+        if let Some(loaded) = self.load_from_donors(system, head)? {
+            return self.inline(system, nodes, provenance, index, loaded);
         }
         Ok(index)
     }
@@ -498,6 +775,9 @@ impl SourceOpt {
         provenance: &mut Provenance,
         index: u32,
     ) -> Result<u32, Error> {
+        if !self.can_fire() {
+            return Ok(index);
+        }
         let n = nodes.get(system, index)?;
         let condition = tree::child(system, nodes, index, 1)?;
         let taken = match fold::constant_condition(system, nodes, condition)? {
@@ -536,7 +816,7 @@ impl SourceOpt {
             if one_of(h.get(), &BARRIERS) {
                 exited = NO_NODE;
             } else if exited != NO_NODE {
-                if h.get() != b"loc" {
+                if h.get() != b"loc" && self.can_fire() {
                     tree::remove(system, nodes, at)?;
                     provenance.link(
                         system,
@@ -551,6 +831,7 @@ impl SourceOpt {
                 }
             } else if (h.get() == b"if" || h.get() == b"while")
                 && following != NO_NODE
+                && self.can_fire()
                 && self.never(system, nodes, at, h.get() == b"if")?
             {
                 tree::remove(system, nodes, at)?;
@@ -586,39 +867,86 @@ impl SourceOpt {
         provenance: &mut Provenance,
         vector: u32,
     ) -> Result<(), Error> {
+        const BATCH: usize = 64;
         let parent = nodes.get(system, vector)?.parent;
-        let mut at = nodes.get(system, vector)?.first;
-        while at != NO_NODE {
-            let value = tree::next(system, nodes, at)?;
-            if value == NO_NODE {
-                break;
+        let mut scan_start = nodes.get(system, vector)?.first;
+        while scan_start != NO_NODE {
+            let mut at_nodes = [NO_NODE; BATCH];
+            let mut val_nodes = [NO_NODE; BATCH];
+            let mut names = [Short::empty(); BATCH];
+            let mut used = [false; BATCH];
+            let mut count = 0usize;
+            let mut bloom = 0u64;
+            let mut at = scan_start;
+            while at != NO_NODE && count < BATCH {
+                let value = tree::next(system, nodes, at)?;
+                if value == NO_NODE {
+                    at = NO_NODE;
+                    break;
+                }
+                let following = tree::next(system, nodes, value)?;
+                let (name_at, _) = cap_common::lisp::shape::binding_name(system, nodes, at)?;
+                let name = tree::text(system, nodes, name_at)?;
+                if name.length > 0 && fold::is_literal(system, nodes, value)? {
+                    at_nodes[count] = at;
+                    val_nodes[count] = value;
+                    names[count] = name;
+                    bloom |= short_bit(&name);
+                    count += 1;
+                }
+                at = following;
             }
-            let following = tree::next(system, nodes, value)?;
-            let (name_at, _) = cap_common::lisp::shape::binding_name(system, nodes, at)?;
-            let name = tree::text(system, nodes, name_at)?;
-            let mut used = false;
-            if name.length == 0 || !fold::is_literal(system, nodes, value)? {
-                used = true;
+            let next_batch = at;
+            if count > 0 {
+                // Single pass over the let vector's binding expressions and body.
+                let mut active = 0usize;
+                let mut cur = scan_start;
+                while cur != NO_NODE {
+                    let value = tree::next(system, nodes, cur)?;
+                    if value == NO_NODE {
+                        break;
+                    }
+                    if active > 0 {
+                        mark_used_in(
+                            system,
+                            nodes,
+                            value,
+                            &names[..active],
+                            &mut used[..active],
+                            bloom,
+                        )?;
+                    }
+                    if active < count && cur == at_nodes[active] {
+                        active += 1;
+                    }
+                    cur = tree::next(system, nodes, value)?;
+                }
+                let mut b = tree::next(system, nodes, vector)?;
+                while b != NO_NODE {
+                    mark_used_in(system, nodes, b, &names[..count], &mut used[..count], bloom)?;
+                    b = tree::next(system, nodes, b)?;
+                }
+                let mut k = 0;
+                while k < count {
+                    if !used[k] && self.can_fire() {
+                        let id = nodes.get(system, at_nodes[k])?.id;
+                        tree::remove(system, nodes, at_nodes[k])?;
+                        tree::remove(system, nodes, val_nodes[k])?;
+                        provenance.link(
+                            system,
+                            nodes,
+                            parent,
+                            rules::DEAD_BINDING,
+                            id,
+                            Role::Merged,
+                        )?;
+                        provenance.fired(system, nodes, parent, rules::DEAD_BINDING)?;
+                        self.fired += 1;
+                    }
+                    k += 1;
+                }
             }
-            let mut later = following;
-            while !used && later != NO_NODE {
-                used = tree::mentions(system, nodes, later, name.get())?;
-                later = tree::next(system, nodes, later)?;
-            }
-            let mut b = tree::next(system, nodes, vector)?;
-            while !used && b != NO_NODE {
-                used = tree::mentions(system, nodes, b, name.get())?;
-                b = tree::next(system, nodes, b)?;
-            }
-            if !used {
-                let id = nodes.get(system, at)?.id;
-                tree::remove(system, nodes, at)?;
-                tree::remove(system, nodes, value)?;
-                provenance.link(system, nodes, parent, rules::DEAD_BINDING, id, Role::Merged)?;
-                provenance.fired(system, nodes, parent, rules::DEAD_BINDING)?;
-                self.fired += 1;
-            }
-            at = following;
+            scan_start = next_batch;
         }
         Ok(())
     }
@@ -629,18 +957,21 @@ impl SourceOpt {
         nodes: &mut Nodes,
         p: &Short,
     ) -> Result<Option<Short>, Error> {
-        loop {
-            self.fresh += 1;
-            let mut s = *p;
-            let mut digits = [0u8; 20];
-            let n = decimal(self.fresh, &mut digits);
-            if !s.push(b"-inline") || !s.push(&digits[..n]) {
-                return Ok(None);
+        if !self.fresh_scanned {
+            let max = max_inline_suffix(system, nodes, 0)?;
+            if max > self.fresh {
+                self.fresh = max;
             }
-            if !tree::mentions(system, nodes, 0, s.get())? {
-                return Ok(Some(s));
-            }
+            self.fresh_scanned = true;
         }
+        self.fresh += 1;
+        let mut s = *p;
+        let mut digits = [0u8; 20];
+        let n = decimal(self.fresh, &mut digits);
+        if !s.push(b"-inline") || !s.push(&digits[..n]) {
+            return Ok(None);
+        }
+        Ok(Some(s))
     }
 
     fn inline(
@@ -749,4 +1080,99 @@ impl SourceOpt {
             body: tree::next(system, l, result)?,
         })
     }
+}
+
+fn short_bit(s: &Short) -> u64 {
+    let bytes = s.get();
+    let mut h: u32 = 2166136261;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    1u64 << (h & 63)
+}
+
+fn mark_used_in(
+    system: &mut System,
+    nodes: &mut Nodes,
+    node: u32,
+    names: &[Short],
+    used: &mut [bool],
+    bloom: u64,
+) -> Result<(), Error> {
+    let n = nodes.get(system, node)?;
+    if n.kind == Kind::Symbol {
+        let t = tree::text(system, nodes, node)?;
+        if (bloom & short_bit(&t)) != 0 {
+            let mut k = 0;
+            while k < names.len() {
+                if !used[k] && names[k].get() == t.get() {
+                    used[k] = true;
+                }
+                k += 1;
+            }
+        }
+        return Ok(());
+    }
+    let mut at = n.first;
+    while at != NO_NODE {
+        mark_used_in(system, nodes, at, names, used, bloom)?;
+        at = nodes.get(system, at)?.next;
+    }
+    Ok(())
+}
+
+fn inline_suffix(bytes: &[u8]) -> Option<u64> {
+    let tag = b"-inline";
+    if bytes.len() <= tag.len() {
+        return None;
+    }
+    let mut i = 0;
+    let mut best: Option<u64> = None;
+    while i + tag.len() < bytes.len() {
+        if &bytes[i..i + tag.len()] == tag {
+            let mut j = i + tag.len();
+            let mut v = 0u64;
+            let mut valid = j < bytes.len();
+            while j < bytes.len() {
+                let c = bytes[j];
+                if !c.is_ascii_digit() {
+                    valid = false;
+                    break;
+                }
+                v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+                j += 1;
+            }
+            if valid {
+                best = Some(v);
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn max_inline_suffix(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<u64, Error> {
+    let n = nodes.get(system, node)?;
+    let mut best = 0u64;
+    if n.kind == Kind::Symbol {
+        let t = tree::text(system, nodes, node)?;
+        if let Some(v) = inline_suffix(t.get())
+            && v > best
+        {
+            best = v;
+        }
+        return Ok(best);
+    }
+    let mut at = n.first;
+    while at != NO_NODE {
+        let sub = max_inline_suffix(system, nodes, at)?;
+        if sub > best {
+            best = sub;
+        }
+        at = nodes.get(system, at)?.next;
+    }
+    Ok(best)
 }

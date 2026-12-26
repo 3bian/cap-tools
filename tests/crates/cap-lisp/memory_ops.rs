@@ -4,7 +4,9 @@
 use crate::{cap_lisp, root};
 
 fn data(name: &str) -> std::path::PathBuf {
-    root().join("tests/cap-lisp/data/memory_ops").join(name)
+    root()
+        .join("tests/crates/cap-lisp/data/memory_ops")
+        .join(name)
 }
 
 fn check(target: &[&str], source: &str) -> crate::Run {
@@ -1123,4 +1125,24 @@ fn variadic_lp64_saves_register_args_and_weak_defalias_emits_weak() {
     assert!(e.contains("(sd a7 "), "{e}");
     assert!(e.contains("(.weak w)"), "{e}");
     assert!(!e.contains("(.globl w)"), "{e}");
+}
+
+#[test]
+fn private_variadic_function_is_never_inlined() {
+    let source = "(ns m {:language :c})\n\
+         (extern c/sink {:abi :c} [fmt (ptr u8), ap (va-list)] unit)\n\
+         (defn msg {:private true, :variadic true} [fmt (ptr u8)] unit\n\
+           (let [^:mut ap (the (va-list) (uninit (va-list)))]\n\
+             (va-start ap fmt)\n\
+             (c/sink fmt ap)\n\
+             (va-end ap)))\n\
+         (defn caller [fmt (ptr u8), a (ptr u8), b (ptr u8)] unit\n\
+           (msg fmt a b))\n";
+    let r = lowered(&["rv64imac"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(function msg ") && r.stdout.contains("(call msg "),
+        "private :variadic function must never be inlined into caller:\n{}",
+        r.stdout
+    );
 }

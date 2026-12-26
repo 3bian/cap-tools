@@ -47,6 +47,7 @@ pub struct Inputs {
     pub sanitize_kcfi: bool,
     pub sanitize_cov_trace_pc: bool,
     pub no_cap_table_relocs: bool,
+    pub save_restore: bool,
     pub only: [u8; 256],
     pub only_length: usize,
 }
@@ -73,6 +74,7 @@ impl Inputs {
             sanitize_kcfi: false,
             sanitize_cov_trace_pc: false,
             no_cap_table_relocs: false,
+            save_restore: false,
             only: [0; 256],
             only_length: 0,
         }

@@ -13,9 +13,16 @@ pub const INLINE: u32 = 5;
 pub const JUMP_TO_NEXT: u32 = 6;
 pub const BRANCH_TO_NEXT: u32 = 7;
 pub const BRANCH_OVER_JUMP: u32 = 8;
+pub const PEEPHOLE: u32 = 9;
+pub const SCEV_ELIDE: u32 = 10;
+pub const SCEV_HOIST: u32 = 11;
+pub const COMPRESS: u32 = 12;
+pub const CONST_MERGE: u32 = 13;
+pub const LTO_DEAD_STRIP: u32 = 14;
+pub const LTO_CONST_PROP: u32 = 15;
 pub const COMBINE: u32 = 64;
 
-pub const OWN: [&[u8]; 9] = [
+pub const OWN: [&[u8]; 16] = [
     b"",
     b"fold-constant",
     b"dead-branch",
@@ -25,6 +32,13 @@ pub const OWN: [&[u8]; 9] = [
     b"jump-to-next",
     b"branch-to-next",
     b"branch-over-jump",
+    b"peephole",
+    b"scev-elide",
+    b"scev-hoist",
+    b"compress",
+    b"const-merge",
+    b"lto-dead-strip",
+    b"lto-const-prop",
 ];
 
 pub struct Names {

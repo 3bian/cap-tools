@@ -28,6 +28,9 @@ impl Lower {
         if attrs_at == NO_NODE {
             return Ok(false);
         }
+        if crate::shape::shape::get(system, nodes, attrs_at, b":variadic")?.is_some() {
+            return Ok(false);
+        }
         let mut t = [0u8; NAME_BYTES];
         match crate::shape::shape::attr_text(system, nodes, attrs_at, b":inline", &mut t)? {
             Some(n) => Ok(&t[..n] == b"always"),
@@ -286,7 +289,7 @@ impl Lower {
         {
             return Ok(());
         }
-        let forbidden: [&[u8]; 9] = [
+        let forbidden: [&[u8]; 10] = [
             b":entry",
             b":libcall",
             b":noinline",
@@ -296,6 +299,7 @@ impl Lower {
             b":cpp/virtual",
             b":export",
             b":alias",
+            b":variadic",
         ];
         let mut fi = 0;
         while fi < forbidden.len() {
@@ -1009,7 +1013,7 @@ impl Lower {
         if !is_priv && !is_in_class && !is_cpp_inline && !is_cpp_template {
             return Ok(0);
         }
-        let forbidden: [&[u8]; 9] = [
+        let forbidden: [&[u8]; 10] = [
             b":entry",
             b":libcall",
             b":noinline",
@@ -1019,6 +1023,7 @@ impl Lower {
             b":cpp/virtual",
             b":export",
             b":alias",
+            b":variadic",
         ];
         let mut fi = 0;
         while fi < forbidden.len() {

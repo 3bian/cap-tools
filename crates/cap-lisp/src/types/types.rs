@@ -904,6 +904,9 @@ impl Types {
             if let Some(ty) = self.user(system, word)? {
                 return Ok(Parsed::Type(ty));
             }
+            if word == b"nil" {
+                return Ok(Parsed::Type(self.nil));
+            }
             if Types::is_built_in(word)
                 && let Some(name) = self.keys.find(system, word).map_err(window)?
             {
@@ -1978,6 +1981,137 @@ impl Types {
         self.intern(system, key.get(), &info)
     }
 
+    pub fn lease_in_region(
+        &mut self,
+        system: &mut System,
+        element: Ty,
+        write: bool,
+        region: &[u8],
+    ) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(if write {
+            b"(lease write"
+        } else {
+            b"(lease read"
+        });
+        self.put_type(system, &mut key, element)?;
+        key.put(b" :region ");
+        key.put(region);
+        key.put(b")");
+        let mut info = self.pointer(Shape::Lease, true);
+        info.element = element;
+        info.mode = if write { WRITE } else { READ };
+        self.intern(system, key.get(), &info)
+    }
+
+    pub fn is_send(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.thread_marker(system, ty, false, 0)
+    }
+
+    pub fn is_sync(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.thread_marker(system, ty, true, 0)
+    }
+
+    fn thread_marker(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        sync: bool,
+        depth: u32,
+    ) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL || ty == UNIT || ty == NEVER || depth > 16
+        {
+            return Ok(true);
+        }
+        let info = self.info(system, ty)?;
+        match info.shape {
+            Shape::Bool
+            | Shape::Signed
+            | Shape::Unsigned
+            | Shape::Char
+            | Shape::Float
+            | Shape::Unit
+            | Shape::Never
+            | Shape::Enum
+            | Shape::Fn => Ok(true),
+            Shape::Ptr => Ok(false),
+            Shape::Cap | Shape::Sealed => Ok(true),
+            Shape::Own => self.thread_marker(system, info.element, sync, depth + 1),
+            Shape::Lease => {
+                if info.mode == READ {
+                    self.thread_marker(system, info.element, true, depth + 1)
+                } else {
+                    self.thread_marker(system, info.element, sync, depth + 1)
+                }
+            }
+            Shape::Interior => {
+                if info.mode == ATOM {
+                    self.thread_marker(system, info.element, false, depth + 1)
+                } else if sync {
+                    Ok(false)
+                } else {
+                    self.thread_marker(system, info.element, false, depth + 1)
+                }
+            }
+            Shape::Array | Shape::Slice | Shape::Option | Shape::Uninit | Shape::Vector => {
+                self.thread_marker(system, info.element, sync, depth + 1)
+            }
+            Shape::Tuple => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.part(system, info.first + i)?;
+                    if !self.thread_marker(system, f.ty, sync, depth + 1)? {
+                        return Ok(false);
+                    }
+                    i += 1;
+                }
+                Ok(true)
+            }
+            Shape::Record | Shape::Union => {
+                let explicit = if sync { info.sync } else { info.send };
+                if explicit == super::info::MARKER_YES {
+                    return Ok(true);
+                }
+                if explicit == super::info::MARKER_NO {
+                    return Ok(false);
+                }
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.field(system, info.first + i)?;
+                    if !f.ghost && !self.thread_marker(system, f.ty, sync, depth + 1)? {
+                        return Ok(false);
+                    }
+                    i += 1;
+                }
+                Ok(true)
+            }
+            Shape::Variant => {
+                let explicit = if sync { info.sync } else { info.send };
+                if explicit == super::info::MARKER_YES {
+                    return Ok(true);
+                }
+                if explicit == super::info::MARKER_NO {
+                    return Ok(false);
+                }
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let m = self.case(system, info.first + i)?;
+                    let mut k = 0;
+                    while k < m.width as u64 {
+                        let f = self.case(system, info.first + i + 1 + k)?;
+                        if !self.thread_marker(system, f.ty, sync, depth + 1)? {
+                            return Ok(false);
+                        }
+                        k += 1;
+                    }
+                    i += 1 + m.width as u64;
+                }
+                Ok(true)
+            }
+            Shape::Opaque | Shape::Label => Ok(false),
+        }
+    }
+
     pub fn capability(
         &mut self,
         system: &mut System,
@@ -2038,7 +2172,7 @@ impl Types {
                     } else {
                         self.field(system, info.first + i)?
                     };
-                    if !f.bitfield && self.holds_tracked(system, f.ty)? {
+                    if !f.bitfield && !f.ghost && self.holds_tracked(system, f.ty)? {
                         return Ok(true);
                     }
                     i += 1;
@@ -2138,7 +2272,7 @@ impl Types {
                     } else {
                         self.part(system, info.first + i)?
                     };
-                    if !f.bitfield && self.owner_walk(system, f.ty, which)? {
+                    if !f.bitfield && !f.ghost && self.owner_walk(system, f.ty, which)? {
                         return Ok(true);
                     }
                     i += 1;
@@ -2269,7 +2403,7 @@ impl Types {
                     } else {
                         self.field(system, info.first + i)?
                     };
-                    if !self.zeroable(system, f.ty)? {
+                    if !f.ghost && !self.zeroable(system, f.ty)? {
                         return Ok(false);
                     }
                     i += 1;

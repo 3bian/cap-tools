@@ -7,7 +7,7 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-use super::info::{Field, Info, Shape, Ty};
+use super::info::{Field, Info, MARKER_AUTO, MARKER_NO, MARKER_YES, Shape, Ty};
 use super::types::{FROM, Parsed, REGIONS, Types, UNIT, bad, label_escapes, tag_bytes, text};
 use crate::macroexpand::macroexpand::Fault;
 use crate::shape::shape::NAME_BYTES;
@@ -16,6 +16,8 @@ use cap_common::text::number::align_up;
 struct Attributes {
     packed: u64,
     align: u64,
+    send: u8,
+    sync: u8,
 }
 
 fn power_of_two(v: u128) -> bool {
@@ -42,13 +44,23 @@ fn repeated(
     field: bool,
     what: &[u8],
 ) -> Result<Option<Fault>, Error> {
-    let n = nodes.get(system, at)?;
+    let (at_inner, _) = if field {
+        crate::shape::shape::binding_ghost(system, nodes, at)?
+    } else {
+        (at, false)
+    };
+    let n = nodes.get(system, at_inner)?;
     let mut t = [0u8; NAME_BYTES];
     let l = text(system, nodes, &n, &mut t)?;
     let mut e = [0u8; NAME_BYTES];
     let mut k = first;
     while k != at && k != NO_NODE {
-        let earlier = nodes.get(system, k)?;
+        let (k_inner, _) = if field {
+            crate::shape::shape::binding_ghost(system, nodes, k)?
+        } else {
+            (k, false)
+        };
+        let earlier = nodes.get(system, k_inner)?;
         if earlier.text_length == n.text_length
             && text(system, nodes, &earlier, &mut e)? == l
             && e[..l] == t[..l]
@@ -277,6 +289,18 @@ impl Types {
                     } else {
                         out.align = value.value as u64;
                     }
+                } else if nodes.is(system, &key, b":send")? {
+                    if nodes.is(system, &value, b"true")? {
+                        out.send = MARKER_YES;
+                    } else if nodes.is(system, &value, b"false")? {
+                        out.send = MARKER_NO;
+                    }
+                } else if nodes.is(system, &key, b":sync")? {
+                    if nodes.is(system, &value, b"true")? {
+                        out.sync = MARKER_YES;
+                    } else if nodes.is(system, &value, b"false")? {
+                        out.sync = MARKER_NO;
+                    }
                 }
             }
             at = crate::shape::shape::next_pair(system, nodes, at)?;
@@ -344,6 +368,8 @@ impl Types {
         let mut a = Attributes {
             packed: 0,
             align: 0,
+            send: MARKER_AUTO,
+            sync: MARKER_AUTO,
         };
         if let Some(f) = self.attributes(system, nodes, attrs, &mut a)? {
             return Ok(Some(f));
@@ -369,8 +395,10 @@ impl Types {
         let listed = nodes.get(system, fields)?.first;
         let mut at = listed;
         while at != NO_NODE {
-            let fname = nodes.get(system, at)?;
-            if let Some(f) = long_field(&fname, at) {
+            let raw_next = nodes.get(system, at)?.next;
+            let (fname_at, meta_ghost) = crate::shape::shape::binding_ghost(system, nodes, at)?;
+            let fname = nodes.get(system, fname_at)?;
+            if let Some(f) = long_field(&fname, fname_at) {
                 return Ok(Some(f));
             }
             if let Some(f) = repeated(system, nodes, listed, at, true, b"field")? {
@@ -378,17 +406,17 @@ impl Types {
             }
             let mut t = [0u8; NAME_BYTES];
             let l = text(system, nodes, &fname, &mut t)?;
-            let field_ty = match self.parse(system, nodes, fname.next)? {
+            let field_ty = match self.parse(system, nodes, raw_next)? {
                 Parsed::Type(t) => t,
                 Parsed::Bad(fault) => return Ok(Some(fault)),
             };
             if self.holds_label(system, field_ty)? {
-                return Ok(fault(label_escapes(fname.next)));
+                return Ok(fault(label_escapes(raw_next)));
             }
             if union && self.holds_tracked(system, field_ty)? {
                 return Ok(Some(lease_fault(
                     b"E005",
-                    fname.next,
+                    raw_next,
                     &[
                         b"union member `",
                         &t[..l],
@@ -402,27 +430,16 @@ impl Types {
                 &declared[..regions],
                 union,
                 &t[..l],
-                fname.next,
+                raw_next,
             )? {
                 return Ok(Some(f));
             }
             let e = self.info(system, field_ty)?;
-            if !e.sized || !e.complete {
-                let what: &[u8] = if field_ty == ty {
-                    b"` holds the record itself; point to it with (ptr T) or (own T)"
-                } else {
-                    b"` has a type of unknown size"
-                };
-                return Ok(fault(bad(
-                    b"E006",
-                    fname.next,
-                    &[b"field `", &t[..l], what],
-                )));
-            }
             let mut width: Option<u64> = None;
             let mut whole = false;
+            let mut is_ghost = meta_ghost;
             let mut field_align = e.align;
-            let type_node = nodes.get(system, fname.next)?;
+            let type_node = nodes.get(system, raw_next)?;
             let field_map = if type_node.next != NO_NODE
                 && crate::shape::shape::is_map(&nodes.get(system, type_node.next)?)
             {
@@ -441,6 +458,11 @@ impl Types {
                     if nodes.is(system, &key, b":no-subobject-bounds")? {
                         let v = nodes.get(system, key.next)?;
                         whole = nodes.is(system, &v, b"true")?;
+                    } else if nodes.is(system, &key, b":ghost")? {
+                        let v = nodes.get(system, key.next)?;
+                        if nodes.is(system, &v, b"true")? {
+                            is_ghost = true;
+                        }
                     }
                     {
                         let value = nodes.get(system, key.next)?;
@@ -500,6 +522,27 @@ impl Types {
                     }
                     k = crate::shape::shape::next_pair(system, nodes, k)?;
                 }
+            }
+            if is_ghost {
+                let mut field = Field::new(self.word(system, &t[..l])?, field_ty);
+                field.ghost = true;
+                field.offset = 0;
+                self.add_field(system, &field)?;
+                count += 1;
+                at = crate::shape::shape::next_field(system, nodes, at)?;
+                continue;
+            }
+            if !e.sized || !e.complete {
+                let what: &[u8] = if field_ty == ty {
+                    b"` holds the record itself; point to it with (ptr T) or (own T)"
+                } else {
+                    b"` has a type of unknown size"
+                };
+                return Ok(fault(bad(
+                    b"E006",
+                    raw_next,
+                    &[b"field `", &t[..l], what],
+                )));
             }
             if a.packed > 0 && field_align > a.packed {
                 field_align = a.packed;
@@ -583,6 +626,8 @@ impl Types {
         info.first = first;
         info.fields = count;
         info.regions = regions as u8;
+        info.send = a.send;
+        info.sync = a.sync;
         self.set_info(system, ty, &info)?;
         Ok(None)
     }
@@ -678,6 +723,8 @@ impl Types {
         let mut a = Attributes {
             packed: 0,
             align: 0,
+            send: MARKER_AUTO,
+            sync: MARKER_AUTO,
         };
         if let Some(f) = self.attributes(system, nodes, attrs, &mut a)? {
             return Ok(Some(f));
@@ -810,6 +857,8 @@ impl Types {
         info.first = entries;
         info.fields = (self.case_count() - entries) as u32;
         info.regions = regions as u8;
+        info.send = a.send;
+        info.sync = a.sync;
         self.set_info(system, ty, &info)?;
         Ok(None)
     }

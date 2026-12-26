@@ -198,7 +198,13 @@ impl Forms {
             }
             i += 1;
         }
-        None
+        match name {
+            b"with-region" | b"region-alloc" => Some(b"region"),
+            b"ghost" | b"old" | b"new" => Some(b"ghost"),
+            b"with-provider" | b"fail" | b"handle" => Some(b"effect"),
+            b"spawn" => Some(b"concurrency"),
+            _ => None,
+        }
     }
 
     pub fn form_count(&self) -> usize {
@@ -499,7 +505,13 @@ impl Forms {
         index: u32,
         what: &[u8],
     ) -> Result<Option<Bad>, Error> {
-        let name = nodes.get(system, index)?;
+        let raw_next = nodes.get(system, index)?.next;
+        let (name_at, _) = if what == b"field" {
+            shape::binding_ghost(system, nodes, index)?
+        } else {
+            (index, false)
+        };
+        let name = nodes.get(system, name_at)?;
         let positional = what == b"field" && name.kind == Kind::Integer;
         if name.kind != Kind::Symbol && !positional {
             return Ok(bad(index, &[b"a ", what, b" name is a symbol"]));
@@ -525,7 +537,7 @@ impl Forms {
                 ));
             }
         }
-        if name.next == NO_NODE {
+        if raw_next == NO_NODE {
             let mut text = [0u8; NAME_BYTES];
             let n = nodes.text(system, &name, &mut text)?;
             let n = if n > NAME_BYTES { NAME_BYTES } else { n };
@@ -541,10 +553,10 @@ impl Forms {
                 ],
             ));
         }
-        let ty = nodes.get(system, name.next)?;
+        let ty = nodes.get(system, raw_next)?;
         if ty.kind != Kind::Symbol && !Forms::round(&ty) {
             return Ok(bad(
-                name.next,
+                raw_next,
                 &[b"a ", what, b" type is a symbol or a list"],
             ));
         }

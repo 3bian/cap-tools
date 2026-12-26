@@ -91,6 +91,16 @@ pub struct Check {
     pub(crate) missing_own_type: bool,
     pub(crate) depth: u32,
     pub(crate) too_deep: bool,
+    pub(crate) ghost_depth: u32,
+    pub(crate) in_contract: bool,
+    pub(crate) active_regions: [u32; 8],
+    pub(crate) active_region_count: usize,
+    pub(crate) current_contract: crate::analyze::declarations::Contract,
+    pub(crate) provided: [(u32, [u8; NAME_BYTES], usize); 16],
+    pub(crate) provided_count: usize,
+    pub(crate) handled_fails: [u32; 16],
+    pub(crate) handled_fails_count: usize,
+    pub(crate) lowering: bool,
 }
 
 fn raw(system: &mut System, out: &mut Output, bytes: &[u8]) -> Result<(), Error> {
@@ -161,6 +171,16 @@ impl Check {
             missing_own_type: false,
             depth: 0,
             too_deep: false,
+            ghost_depth: 0,
+            in_contract: false,
+            active_regions: [0; 8],
+            active_region_count: 0,
+            current_contract: crate::analyze::declarations::Contract::empty(),
+            provided: [(0, [0; NAME_BYTES], 0); 16],
+            provided_count: 0,
+            handled_fails: [0; 16],
+            handled_fails_count: 0,
+            lowering: false,
         };
         let n = if directory.len() > 1024 {
             1024
@@ -718,17 +738,19 @@ impl Check {
             let f = self.types.field(system, info.first + i)?;
             let ty = nodes.get(system, at)?.next;
             let field_attrs = nodes.get(system, ty)?.next;
-            if field_attrs != NO_NODE && shape::is_map(&nodes.get(system, field_attrs)?) {
+            if !f.ghost && field_attrs != NO_NODE && shape::is_map(&nodes.get(system, field_attrs)?)
+            {
                 if f.bitfield {
                     self.add_attribute(system, nodes, field_attrs, b":bit", f.offset)?;
                 } else {
                     self.add_attribute(system, nodes, field_attrs, b":offset", f.offset / 8)?;
                 }
-                at = shape::next_field(system, nodes, at)?;
-            } else {
-                at = shape::next_field(system, nodes, at)?;
             }
+            at = shape::next_field(system, nodes, at)?;
             i += 1;
+        }
+        if self.types.scope == 0 {
+            self.check_record_contracts(system, nodes, ty, attrs, report)?;
         }
         Ok(())
     }
@@ -780,6 +802,7 @@ impl Check {
             b"declare" | b"extern" => {
                 self.declare(system, nodes, name, FUNCTION)?;
                 self.note_requires(system, nodes, name)?;
+                let _ = self.note_contract(system, nodes, name, head == b"extern")?;
                 self.cheriot_attributes(system, nodes, name, report)?;
                 self.signature(system, nodes, name, false, report)?;
             }
@@ -922,6 +945,7 @@ impl Check {
                 let guard_mark = self.guards.mark();
                 let mut feature = [0u8; 32];
                 let fl = self.note_requires(system, nodes, name)?;
+                let fn_contract = self.note_contract(system, nodes, name, false)?;
                 self.cheriot_attributes(system, nodes, name, report)?;
                 let mut fn_name = [0u8; NAME_BYTES];
                 let fn_len = {
@@ -945,6 +969,9 @@ impl Check {
                     self.guards.bind(&feature[..k]);
                 }
                 let attrs = nodes.get(system, name)?.next;
+                let prev_contract = self.current_contract;
+                self.current_contract = fn_contract;
+                let prev_providers = self.push_providers_from_attrs(system, nodes, attrs, None)?;
                 let params = nodes.get(system, attrs)?.next;
                 let mark = self.locals.mark();
                 let list = nodes.get(system, params)?;
@@ -968,6 +995,7 @@ impl Check {
                 let errors = report.errors;
                 self.leases.clear_types();
                 self.result = self.signature(system, nodes, name, true, report)?;
+                self.check_defn_contracts(system, nodes, attrs, report)?;
                 let mut at = nodes.get(system, result)?.next;
                 let mut last = UNIT;
                 let mut last_index = NO_NODE;
@@ -987,6 +1015,8 @@ impl Check {
                     self.expect(system, nodes, last_index, last, want, report)?;
                 }
                 self.typed.leave(typed_mark);
+                self.provided_count = prev_providers;
+                self.current_contract = prev_contract;
                 if report.errors == errors && !self.too_deep {
                     let result_ty = self.result;
                     self.lease_check(system, nodes, index, result_ty, report)?;
@@ -1159,6 +1189,7 @@ impl Check {
                             m.put(b"`").put(h).put(b"` is not a function or macro");
                             self.error(system, nodes, report, b"E003", node.first, &mut m)?;
                         }
+                        None if self.provider_for_name(system, h)?.is_some() => {}
                         None if self.find_method(system, nodes, node.first, h, report)? => {}
                         None => {
                             let mut m = Message::new();
@@ -1242,7 +1273,7 @@ impl Check {
                             break;
                         }
                         self.walk(system, nodes, n.next, report)?;
-                        let (name_at, _) = shape::binding_name(system, nodes, at)?;
+                        let (name_at, _, _) = shape::binding_name_any(system, nodes, at)?;
                         let name = nodes.get(system, name_at)?;
                         let mut t = [0u8; NAME_BYTES];
                         let l = text(system, nodes, &name, &mut t)?;
@@ -1365,6 +1396,66 @@ impl Check {
                 self.guards.leave(mark);
                 let then = nodes.get(system, condition.next)?;
                 self.walk_from(system, nodes, then.next, report)
+            }
+            b"with-region" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let body = nodes.get(system, head.next)?.next;
+                self.walk_from(system, nodes, body, report)
+            }
+            b"region-alloc" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let ty = nodes.get(system, head.next)?.next;
+                if ty == NO_NODE {
+                    return Ok(());
+                }
+                let init = nodes.get(system, ty)?.next;
+                self.walk_from(system, nodes, init, report)
+            }
+            b"ghost" | b"old" | b"new" => self.walk_from(system, nodes, head.next, report),
+            b"with-provider" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let saved = self.push_providers_node(system, nodes, head.next, None)?;
+                let body = nodes.get(system, head.next)?.next;
+                let r = self.walk_from(system, nodes, body, report);
+                self.provided_count = saved;
+                r
+            }
+            b"fail" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let rest = nodes.get(system, head.next)?.next;
+                self.walk_from(system, nodes, rest, report)
+            }
+            b"handle" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let clauses = nodes.get(system, head.next)?;
+                if shape::is_vector(&clauses) || shape::is_map(&clauses) {
+                    let mut at = clauses.first;
+                    while at != NO_NODE {
+                        let handler = nodes.get(system, at)?.next;
+                        if handler != NO_NODE {
+                            self.walk(system, nodes, handler, report)?;
+                        }
+                        at = shape::next_pair(system, nodes, at)?;
+                    }
+                }
+                self.walk_from(system, nodes, clauses.next, report)
+            }
+            b"spawn" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let rest = nodes.get(system, head.next)?.next;
+                self.walk_from(system, nodes, rest, report)
             }
             b"unsafe" => {
                 if head.next == NO_NODE {

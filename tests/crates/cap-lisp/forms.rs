@@ -569,7 +569,7 @@ fn an_unresolved_name_never_passes_in_any_expression() {
 
 #[test]
 fn an_interface_s_values_may_name_what_it_does_not_export() {
-    let interface = root().join("tests/cap-lisp/data/private/p.lisp");
+    let interface = root().join("tests/crates/cap-lisp/data/private/p.lisp");
     let i = interface.to_str().unwrap();
     let r = cap_lisp(
         &["check", "--interface", i],

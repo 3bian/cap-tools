@@ -31,7 +31,7 @@ use crate::facts::Facts;
 use crate::report::Report;
 use crate::types::key::Key;
 
-static FLAGS: [Flag; 20] = [
+static FLAGS: [Flag; 21] = [
     Flag::new(
         b"PASS",
         Takes::Position,
@@ -111,6 +111,12 @@ static FLAGS: [Flag; 20] = [
         Takes::Nothing,
         b"",
         b"emit PC-relative capability loads instead of GOT cap table relocations",
+    ),
+    Flag::new(
+        b"--save-restore",
+        Takes::Nothing,
+        b"",
+        b"outline callee-saved prologue/epilogue via __riscv_save_*/__riscv_restore_* millicode",
     ),
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
@@ -587,6 +593,7 @@ fn run_emit(
             e.emit.sanitize_kcfi = inputs.sanitize_kcfi;
             e.emit.sanitize_cov_trace_pc = inputs.sanitize_cov_trace_pc;
             e.emit.no_cap_table_relocs = inputs.no_cap_table_relocs;
+            e.emit.save_restore = inputs.save_restore;
             e
         }
         Err(_) => {
@@ -788,6 +795,9 @@ pub fn run(system: &mut System) -> i32 {
         } else if arguments.is(b"--no-cap-table-relocs") {
             inputs.no_cap_table_relocs = true;
             true
+        } else if arguments.is(b"--save-restore") {
+            inputs.save_restore = true;
+            true
         } else if arguments.is(b"--unit") {
             match parse_unit(v) {
                 Some(n) => {
@@ -839,7 +849,9 @@ pub fn run(system: &mut System) -> i32 {
         Err(_) => return 2,
     };
     let reporter = Reporter::new(system, File::ERROR, common.format, common.color);
-    let name: &[u8] = if input_length > 0 {
+    let input_is_stdin = input_length == 0 || &input[..input_length] == b"-";
+    let output_is_stdout = output_length == 0 || &output[..output_length] == b"-";
+    let name: &[u8] = if !input_is_stdin {
         &input[..input_length]
     } else {
         b"<stdin>"
@@ -882,7 +894,7 @@ pub fn run(system: &mut System) -> i32 {
         }
         i += 1;
     }
-    let source = if input_length > 0 {
+    let source = if !input_is_stdin {
         match system.open(&input[..input_length], Access::Read) {
             Ok(f) => f,
             Err(_) => {
@@ -893,7 +905,7 @@ pub fn run(system: &mut System) -> i32 {
     } else {
         File::INPUT
     };
-    let sink = if output_length > 0 {
+    let sink = if !output_is_stdout {
         match system.open(&output[..output_length], Access::Write) {
             Ok(f) => f,
             Err(_) => {
@@ -905,6 +917,13 @@ pub fn run(system: &mut System) -> i32 {
         File::OUTPUT
     };
     let spill = match common.spill() {
+        Some(path) if path == b"-" => match system.open(directory, Access::Temporary) {
+            Ok(f) => Some(f),
+            Err(_) => {
+                report.bare(system, b"C006", b"cannot make a temporary file");
+                return 1;
+            }
+        },
         Some(path) => match system.open(path, Access::Both) {
             Ok(f) => Some(f),
             Err(_) => {
@@ -912,7 +931,19 @@ pub fn run(system: &mut System) -> i32 {
                 return 1;
             }
         },
-        None => None,
+        None => {
+            if system.seek(source, 0).is_err() {
+                match system.open(directory, Access::Temporary) {
+                    Ok(f) => Some(f),
+                    Err(_) => {
+                        report.bare(system, b"C006", b"cannot make a temporary file");
+                        return 1;
+                    }
+                }
+            } else {
+                None
+            }
+        }
     };
     let facts_file = if facts_length > 0 {
         match system.open(&facts[..facts_length], Access::Write) {
@@ -935,7 +966,7 @@ pub fn run(system: &mut System) -> i32 {
         },
         None => None,
     };
-    let path: &[u8] = if input_length > 0 {
+    let path: &[u8] = if !input_is_stdin {
         &input[..input_length]
     } else {
         b"<stdin>"

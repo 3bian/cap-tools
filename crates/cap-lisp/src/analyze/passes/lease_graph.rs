@@ -407,6 +407,53 @@ impl Check {
         let n = text(system, nodes, &head, &mut t)?;
         let h = &t[..n];
         match h {
+            b"ghost" | b"old" | b"new" => Ok(NONE),
+            b"with-region" => {
+                if head.next == NO_NODE {
+                    return Ok(NONE);
+                }
+                let body = nodes.get(system, head.next)?.next;
+                self.flow_all(system, nodes, body)
+            }
+            b"region-alloc" => {
+                if head.next == NO_NODE {
+                    return Ok(NONE);
+                }
+                let ty = nodes.get(system, head.next)?.next;
+                if ty != NO_NODE {
+                    let init = nodes.get(system, ty)?.next;
+                    if init != NO_NODE {
+                        self.flow(system, nodes, init)?;
+                    }
+                }
+                Ok(NONE)
+            }
+            b"with-provider" => {
+                if head.next == NO_NODE {
+                    return Ok(NONE);
+                }
+                let body = nodes.get(system, head.next)?.next;
+                self.flow_all(system, nodes, body)
+            }
+            b"fail" => {
+                self.leases.current = NONE;
+                Ok(NONE)
+            }
+            b"handle" => {
+                if head.next == NO_NODE {
+                    return Ok(NONE);
+                }
+                let body = nodes.get(system, head.next)?.next;
+                self.flow_all(system, nodes, body)
+            }
+            b"spawn" => {
+                if head.next == NO_NODE {
+                    return Ok(NONE);
+                }
+                let args = nodes.get(system, head.next)?.next;
+                self.flow_all(system, nodes, args)?;
+                Ok(NONE)
+            }
             b"let" => self.flow_let(system, nodes, index),
             b"begin" => self.flow_all(system, nodes, head.next),
             b"unsafe" => {
@@ -964,6 +1011,11 @@ impl Check {
             NO_NODE
         };
         while at != NO_NODE {
+            let (_, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, at)?;
+            if is_ghost {
+                at = crate::shape::shape::next_pair(system, nodes, at)?;
+                continue;
+            }
             let name = nodes.get(system, at)?;
             let value_at = name.next;
             if value_at != NO_NODE {

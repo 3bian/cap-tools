@@ -28,7 +28,7 @@ fn golden(lowered: &str, target: &[&str], name: &str) -> String {
     args.extend_from_slice(target);
     let r = cap_lisp(&args, &input);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    let path = root().join("tests/cap-lisp/data/emit").join(name);
+    let path = root().join("tests/crates/cap-lisp/data/emit").join(name);
     crate::bless(&path, &r.stdout);
     let expected = std::fs::read_to_string(&path).unwrap();
     assert_eq!(r.stdout, expected, "{} differs", path.display());
@@ -84,63 +84,63 @@ fn goldens() -> Vec<Golden> {
     };
     vec![
         g(
-            "tests/cap-lisp/data/lower/rv64imac.lowered",
+            "tests/crates/cap-lisp/data/lower/rv64imac.lowered",
             &["rv64imac"],
             "rv64imac.emitted",
             RV64,
             false,
         ),
         g(
-            "tests/cap-lisp/data/lower/rv32imac.lowered",
+            "tests/crates/cap-lisp/data/lower/rv32imac.lowered",
             &["rv32imac"],
             "rv32imac.emitted",
             RV32,
             false,
         ),
         g(
-            "tests/cap-lisp/data/select/scalable.rv64gcv.lowered",
+            "tests/crates/cap-lisp/data/select/scalable.rv64gcv.lowered",
             &["rv64gcv"],
             "scalable.rv64gcv.emitted",
             RV64V,
             false,
         ),
         g(
-            "tests/cap-lisp/data/capability/scenarios.rvy.lowered",
+            "tests/crates/cap-lisp/data/capability/scenarios.rvy.lowered",
             &["rv64imacy"],
             "scenarios.rvy.emitted",
             RVY,
             false,
         ),
         g(
-            "tests/cap-lisp/data/capability/scenarios.cheriot.lowered",
+            "tests/crates/cap-lisp/data/capability/scenarios.cheriot.lowered",
             &["rv32emc_xcheriot"],
             "scenarios.cheriot.emitted",
             CHERIOT,
             true,
         ),
         g(
-            "tests/cap-lisp/data/float/float.rv64imafdc.lowered",
+            "tests/crates/cap-lisp/data/float/float.rv64imafdc.lowered",
             &["rv64imafdc"],
             "float.rv64imafdc.emitted",
             RV64FD,
             false,
         ),
         g(
-            "tests/cap-lisp/data/float/float.rv32imafdc.lowered",
+            "tests/crates/cap-lisp/data/float/float.rv32imafdc.lowered",
             &["rv32imafdc"],
             "float.rv32imafdc.emitted",
             RV32FD,
             false,
         ),
         g(
-            "tests/cap-lisp/data/float/float.rv64imafc.lowered",
+            "tests/crates/cap-lisp/data/float/float.rv64imafc.lowered",
             &["rv64imafc"],
             "float.rv64imafc.emitted",
             RV64FD,
             false,
         ),
         g(
-            "tests/cap-lisp/data/capability/owners.cheriot.lowered",
+            "tests/crates/cap-lisp/data/capability/owners.cheriot.lowered",
             &["rv32emc_xcheriot"],
             "owners.cheriot.emitted",
             CHERIOT,
@@ -551,10 +551,13 @@ fn no_pass_name_runs_check_lower_and_emit() {
 
 fn float_lowered(target: &str) -> String {
     let source =
-        std::fs::read_to_string(root().join("tests/cap-lisp/data/float/float.lisp")).unwrap();
+        std::fs::read_to_string(root().join("tests/crates/cap-lisp/data/float/float.lisp"))
+            .unwrap();
     let r = crate::lower::lower_with(&[target], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    let path = root().join(format!("tests/cap-lisp/data/float/float.{target}.lowered"));
+    let path = root().join(format!(
+        "tests/crates/cap-lisp/data/float/float.{target}.lowered"
+    ));
     crate::bless(&path, &r.stdout);
     assert_eq!(
         r.stdout,
@@ -584,9 +587,10 @@ fn hard_float_abis_use_float_registers_and_rows() {
         "{lowered}"
     );
     assert!(lowered.contains("(call take_fi [(int %"), "{lowered}");
-    let text =
-        std::fs::read_to_string(root().join("tests/cap-lisp/data/emit/float.rv64imafdc.emitted"))
-            .unwrap();
+    let text = std::fs::read_to_string(
+        root().join("tests/crates/cap-lisp/data/emit/float.rv64imafdc.emitted"),
+    )
+    .unwrap();
     let f = function(&text, "fadd2");
     assert_eq!(
         f[2..4],

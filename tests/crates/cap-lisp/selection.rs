@@ -4,7 +4,7 @@
 use crate::root;
 
 fn golden(target: &str) -> String {
-    let path = root().join("tests/cap-lisp/data/select/selection.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/select/selection.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     let r = crate::lower::lower_with(&[target], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
@@ -113,7 +113,7 @@ fn vector_operations_without_a_row_are_f004() {
 }
 
 fn scalable(target: &str) -> String {
-    let path = root().join("tests/cap-lisp/data/select/scalable.lisp");
+    let path = root().join("tests/crates/cap-lisp/data/select/scalable.lisp");
     let source = std::fs::read_to_string(&path).unwrap();
     let flags: Vec<&str> = target.split(' ').collect();
     let r = crate::lower::lower_with(&flags, &source);

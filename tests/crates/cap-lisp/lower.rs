@@ -61,7 +61,7 @@ fn has_addr(lines: &[&str], target: &str) -> bool {
 }
 
 fn golden(target: &str) -> String {
-    let path = root().join(format!("tests/cap-lisp/data/lower/{target}.lisp"));
+    let path = root().join(format!("tests/crates/cap-lisp/data/lower/{target}.lisp"));
     let source = std::fs::read_to_string(&path).unwrap();
     let r = lower(target, &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
@@ -613,7 +613,7 @@ fn a_local_name_over_64_bytes_is_r010() {
 
 #[test]
 fn type_forms_with_layout_attributes_lower_cleanly() {
-    let dir = root().join("tests/cap-lisp/data/layout");
+    let dir = root().join("tests/crates/cap-lisp/data/layout");
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("checked") {
@@ -968,7 +968,7 @@ fn c_facing_forms_are_refused_where_wrong() {
 
 #[test]
 fn included_bytes_and_module_interfaces() {
-    let data = root().join("tests/cap-lisp/data/include");
+    let data = root().join("tests/crates/cap-lisp/data/include");
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("include-bytes");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(data.join("table.bin"), dir.join("table.bin")).unwrap();
@@ -1173,7 +1173,7 @@ fn a_leased_subslice_is_passed_and_bound() {
 
 #[test]
 fn interface_types_are_scoped_to_their_module() {
-    let data = root().join("tests/cap-lisp/data/scopes");
+    let data = root().join("tests/crates/cap-lisp/data/scopes");
     let i: Vec<String> = ["window", "store", "lisp"]
         .iter()
         .flat_map(|m| {
@@ -1946,7 +1946,7 @@ fn if_some_leases_the_payload_in_place() {
 
 #[test]
 fn methods_and_functions_are_found_through_the_interfaces() {
-    let data = root().join("tests/cap-lisp/data/methods");
+    let data = root().join("tests/crates/cap-lisp/data/methods");
     let run = |pass: &str, modules: &[&str], text: &str| {
         let mut args = vec![pass.to_string()];
         for m in modules {
@@ -1982,7 +1982,7 @@ fn methods_and_functions_are_found_through_the_interfaces() {
 
 #[test]
 fn aggregate_constants_are_read_only_data() {
-    let interface = root().join("tests/cap-lisp/data/constants/flag.lisp");
+    let interface = root().join("tests/crates/cap-lisp/data/constants/flag.lisp");
     let interface = interface.to_str().unwrap();
     let declaring = "(ns a.flag)\n\
          (record Flag [n u32, k u8])\n\
@@ -2091,7 +2091,7 @@ fn an_enum_s_case_is_a_constant_of_the_enum() {
         "{}",
         r.stderr
     );
-    let interface = root().join("tests/cap-lisp/data/enums/kinds.lisp");
+    let interface = root().join("tests/crates/cap-lisp/data/enums/kinds.lisp");
     let i = interface.to_str().unwrap();
     for (import, name) in [("[K]", "K"), ("[K :as Q]", "Q")] {
         let source = format!(
@@ -2125,7 +2125,7 @@ fn an_enum_s_case_is_a_constant_of_the_enum() {
     let r = cap_lisp(&["lower", "--interface", i], &checked.stdout);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert!(has_li(&function(&r.stdout, "g"), "7"), "{}", r.stdout);
-    let interface = root().join("tests/cap-lisp/data/enums/files.lisp");
+    let interface = root().join("tests/crates/cap-lisp/data/enums/files.lisp");
     let i = interface.to_str().unwrap();
     let source = "(ns m)\n(import files [File])\n\
         (defn f [] u32 (field File.ERROR index))\n(defn g [] u32 File.LIMIT)\n";
@@ -2143,7 +2143,7 @@ fn an_enum_s_case_is_a_constant_of_the_enum() {
 
 #[test]
 fn a_module_alias_names_the_module_s_types_functions_and_values() {
-    let data = root().join("tests/cap-lisp/data/aliases");
+    let data = root().join("tests/crates/cap-lisp/data/aliases");
     let geo = data.join("geo.lisp");
     let i = geo.to_str().unwrap();
     let run = |source: &str| {
@@ -2185,7 +2185,7 @@ fn a_module_alias_names_the_module_s_types_functions_and_values() {
     );
     assert_eq!(codes("(ns m)\n(import geo :as geo [])\n"), ["E002"]);
     assert_eq!(codes("(ns m)\n(import geo :as )\n"), ["E002"]);
-    let files = root().join("tests/cap-lisp/data/enums/files.lisp");
+    let files = root().join("tests/crates/cap-lisp/data/enums/files.lisp");
     let re = data.join("re.lisp");
     let (f, r) = (files.to_str().unwrap(), re.to_str().unwrap());
     let source = "(ns m)\n(import re [File])\n\
@@ -2617,4 +2617,103 @@ fn extended_float_fenv_atomic_order_and_capabilities_lower() {
         "{}",
         r.stdout
     );
+}
+
+#[test]
+fn static_stack_bounds_elision_preserves_escaping_dynamic_and_uninit_locals() {
+    let src = "(ns m)\n\
+        (record Pair [a u32 b u32])\n\
+        (declare sink [p (ptr u32)] u32)\n\
+        (defn elided_struct [x u32] u32\n\
+          (let [p (make Pair {:a x :b 7})]\n\
+            (add.wrap (field p a) (field p b))))\n\
+        (defn escaping_local [x u32] u32\n\
+          (let [^:mut v x]\n\
+            (sink (addr-of v))))\n\
+        (defn dynamic_index_local [i usize] u32\n\
+          (let [a (make (array u32 4) 1 2 3 4)]\n\
+            (index a i)))\n\
+        (defn subobject_field_addr [x u32] u32\n\
+          (let [^:mut p (make Pair {:a x :b 9})]\n\
+            (sink (addr-of (field p b)))))\n\
+        (defn uninit_conditional_local [c bool] u32\n\
+          (let [^:mut p (the Pair (uninit Pair))]\n\
+            (if c (set! (field p a) 5) (set! (field p a) 6))\n\
+            (field p a)))\n";
+    for (target, bound_op) in [("rv64imacy", "ybnds"), ("rv32emc_xcheriot", "csetbounds")] {
+        let r = lower(target, src);
+        assert_eq!(r.status, 0, "{target}: {}", r.stderr);
+        let elided = function(&r.stdout, "elided_struct");
+        assert!(
+            !elided.iter().any(|l| l.contains(bound_op)),
+            "{target} failed to elide bounds on non-escaping entry-init struct:\n{elided:#?}"
+        );
+        for kept in [
+            "escaping_local",
+            "dynamic_index_local",
+            "subobject_field_addr",
+            "uninit_conditional_local",
+        ] {
+            let lines = function(&r.stdout, kept);
+            assert!(
+                lines.iter().any(|l| l.contains(bound_op)),
+                "{target} unsafely elided bounds in {kept}:\n{lines:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cpp_const_pointer_globals_stay_writable_for_cap_relocs_while_scalars_stay_rodata() {
+    let src = "\
+(ns m)\n\
+(def ^{:static true, :private true, :cpp/const [0]} str.1 (array u8 4) (make (array u8 4) 104 105 0 0))\n\
+(def ^{:cpp/const [0]} scalar_const u32 42)\n\
+(def ^{:cpp/const [0]} ptr_table (array (ptr u8) 1) (make (array (ptr u8) 1) (addr-of (index str.1 0))))\n\
+(defn helper [] i32 7)\n\
+(def ^{:cpp/const [0]} fn_const (fn [] i32) helper)\n";
+    for target in ["rv64imacy", "rv32emc_xcheriot"] {
+        let r = lower(target, src);
+        assert_eq!(r.status, 0, "{target}: {}", r.stderr);
+        let str_line = r
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("(global str.1 "))
+            .unwrap_or("");
+        assert!(
+            str_line.contains(":read-only true"),
+            "{target}: string literal must stay read-only:\n{}",
+            r.stdout
+        );
+        let scalar_line = r
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("(global scalar_const "))
+            .unwrap_or("");
+        assert!(
+            scalar_line.contains(":read-only true"),
+            "{target}: scalar :cpp/const global must stay read-only:\n{}",
+            r.stdout
+        );
+        let ptr_line = r
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("(global ptr_table "))
+            .unwrap_or("");
+        assert!(
+            !ptr_line.contains(":read-only true"),
+            "{target}: pointer-bearing :cpp/const global must NOT be read-only (needs __cap_relocs):\n{}",
+            r.stdout
+        );
+        let fn_line = r
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("(global fn_const "))
+            .unwrap_or("");
+        assert!(
+            !fn_line.contains(":read-only true"),
+            "{target}: function-pointer :cpp/const global must NOT be read-only (needs __cap_relocs):\n{}",
+            r.stdout
+        );
+    }
 }

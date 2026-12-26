@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [[test]]
 name = "cap-lisp"
-path = "../../tests/cap-lisp/main.rs"
+path = "../../tests/crates/cap-lisp/main.rs"
 
 [lints]
 workspace = true

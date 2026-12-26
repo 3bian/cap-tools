@@ -120,6 +120,95 @@ impl Lower {
         let hl = text(system, nodes, &head, &mut t)?;
         let h = &t[..hl];
         match h {
+            b"ghost" | b"old" | b"new" => Ok(Value::Unit),
+            b"with-region" => {
+                self.line(system, out, &[b"scope-push"])?;
+                let body = if head.next != NO_NODE {
+                    nodes.get(system, head.next)?.next
+                } else {
+                    NO_NODE
+                };
+                let mark = self.scope.mark();
+                let typed_mark = self.check.typed.mark();
+                self.sret_slot = sret;
+                let v = self.body(system, nodes, out, body, want, report)?;
+                if v != Value::Never && self.scope_owns(system, mark)? {
+                    self.release_scope(system, out, mark)?;
+                }
+                self.scope.leave(mark);
+                self.check.typed.leave(typed_mark);
+                self.line(system, out, &[b"scope-pop"])?;
+                Ok(v)
+            }
+            b"region-alloc" => {
+                let ty_node = if head.next != NO_NODE {
+                    nodes.get(system, head.next)?.next
+                } else {
+                    NO_NODE
+                };
+                if ty_node == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.parse_type(system, nodes, ty_node)?;
+                let info = self.info(system, ty)?;
+                let align = if info.align < 1 { 1 } else { info.align };
+                let size = if info.size < 1 { 1 } else { info.size };
+                let addr = self.temporary_bounded(system, out, size, align)?;
+                let init = nodes.get(system, ty_node)?.next;
+                if init != NO_NODE {
+                    let v = self.expression(system, nodes, out, init, ty, report)?;
+                    if v == Value::Never {
+                        return Ok(Value::Never);
+                    }
+                    if let Value::Reg(_) | Value::Pair(..) | Value::Addr(_) = v {
+                        self.store_place(system, out, Place::new(addr, 0, ty), v)?;
+                    }
+                } else {
+                    self.zero_fill(system, out, addr, info.size, align)?;
+                }
+                if self.soft_pointers() {
+                    let d =
+                        self.soft_root(system, out, addr, size, crate::emit::capabilities::STACK)?;
+                    return Ok(Value::Pair(addr, d));
+                }
+                Ok(Value::Reg(addr))
+            }
+            b"with-provider" => {
+                if head.next == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let saved = self.check.push_providers_node(system, nodes, head.next, None)?;
+                let body = nodes.get(system, head.next)?.next;
+                self.sret_slot = sret;
+                let v = self.body(system, nodes, out, body, want, report)?;
+                self.check.provided_count = saved;
+                Ok(v)
+            }
+            b"fail" => {
+                self.trap_jump(system, out, Trap::T09)?;
+                Ok(Value::Never)
+            }
+            b"handle" => {
+                if head.next == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let body = nodes.get(system, head.next)?.next;
+                self.sret_slot = sret;
+                self.body(system, nodes, out, body, want, report)
+            }
+            b"spawn" => {
+                if head.next != NO_NODE {
+                    let mut arg = nodes.get(system, head.next)?.next;
+                    while arg != NO_NODE {
+                        let v = self.expression(system, nodes, out, arg, UNKNOWN, report)?;
+                        if v == Value::Never {
+                            return Ok(Value::Never);
+                        }
+                        arg = nodes.get(system, arg)?.next;
+                    }
+                }
+                Ok(Value::Unit)
+            }
             b"let" => {
                 self.sret_slot = sret;
                 self.binding(system, nodes, out, index, &node, want, report)
@@ -948,7 +1037,11 @@ impl Lower {
         let mut all_cap_copy = bindings.first != NO_NODE;
         let mut scan = bindings.first;
         while scan != NO_NODE {
-            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, scan)?;
+            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, scan)?;
+            if is_ghost {
+                scan = crate::shape::shape::next_pair(system, nodes, scan)?;
+                continue;
+            }
             let name = nodes.get(system, name_at)?;
             let mut t = [0u8; NAME_BYTES];
             let l = text(system, nodes, &name, &mut t)?;
@@ -977,7 +1070,11 @@ impl Lower {
         while at != NO_NODE {
             let value_at = nodes.get(system, at)?.next;
             let next = crate::shape::shape::next_pair(system, nodes, at)?;
-            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, at)?;
+            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, at)?;
+            if is_ghost {
+                at = next;
+                continue;
+            }
             let name = nodes.get(system, name_at)?;
             let mut t = [0u8; NAME_BYTES];
             let l = text(system, nodes, &name, &mut t)?;

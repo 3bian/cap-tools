@@ -14,7 +14,7 @@ use crate::kind::InputKind;
 use crate::rules::Names;
 use crate::source::SourceOpt;
 use crate::trace::{Provenance, Trace};
-use crate::tree;
+use crate::tree::{self, Short};
 
 pub struct Settings<'a> {
     pub directory: &'a [u8],
@@ -26,6 +26,9 @@ pub struct Settings<'a> {
     pub pages: u32,
     pub path: &'a [u8],
     pub libraries: &'a [File],
+    pub bisect_limit: Option<u64>,
+    pub compress: bool,
+    pub compartment: Option<Short>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,7 +136,10 @@ fn forms(
     let directory = settings.directory;
     let mut provenance = Provenance::new(system, directory).map_err(lisp)?;
     let mut source = if summary.kind == InputKind::Source {
-        Some(SourceOpt::new(system, directory).map_err(lisp)?)
+        let mut so = SourceOpt::new(system, directory).map_err(lisp)?;
+        so.bisect_limit = settings.bisect_limit;
+        so.compartment = settings.compartment;
+        Some(so)
     } else {
         None
     };
@@ -223,6 +229,7 @@ fn assembly(
     }
     names.rules = Some(rules);
     let mut program = Assembly::new(system, directory, settings.pages).map_err(lisp)?;
+    program.bisect_limit = settings.bisect_limit;
     loop {
         if let Some(t) = trace {
             t.input(system, &mut filter.nodes).map_err(lisp)?;
@@ -237,8 +244,14 @@ fn assembly(
         Some(r) => r,
         None => return Err(Failure::Table),
     };
+    program.peephole(system).map_err(lisp)?;
     program.combine(system, r).map_err(lisp)?;
+    program.peephole(system).map_err(lisp)?;
     program.tidy(system).map_err(lisp)?;
+    program.merge_rodata_constants(system, target).map_err(lisp)?;
+    if settings.compress {
+        program.compress(system, target).map_err(lisp)?;
+    }
     program
         .write(
             system,

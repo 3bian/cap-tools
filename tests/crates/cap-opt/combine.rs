@@ -269,3 +269,103 @@ fn preserves_capability_provenance_clen_copies_and_bans_load_widening() {
         );
     }
 }
+
+#[test]
+fn cheriot_peepholes_fold_moves_immediates_branches_and_jumps() {
+    let dir = scratch("cheriot-peephole");
+    let input = "(.section \".compartment_entries\" {:flags \"ax\"})\n\
+        (label strlen)\n\
+        (cmove a1 a0)\n\
+        (cmove a2 a1)\n\
+        (label .L1)\n\
+        (cmove a1 a2)\n\
+        (lbu a3 (mem a1 0))\n\
+        (addi a1 zero 0)\n\
+        (xor a4 a3 a1)\n\
+        (sltu a1 zero a4)\n\
+        (beq a1 zero .L2)\n\
+        (cmove a1 a2)\n\
+        (addi a3 zero 1)\n\
+        (cincaddr a4 a1 a3)\n\
+        (cmove a2 a4)\n\
+        (cjal zero .L1)\n\
+        (label .L2)\n\
+        (cgetaddr a1 a2)\n\
+        (cgetaddr a2 a0)\n\
+        (sub a0 a1 a2)\n\
+        (cjal zero .Lret)\n\
+        (label .Lret)\n\
+        (cjalr zero ra 0)\n";
+    let r = opt(
+        &dir,
+        &["-v", "--target", "rv32emc_xcheriot", "--abi", "ilp32e"],
+        input,
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains(
+            "(lbu a3 (mem a2 0))\n(beq a3 zero .L2)\n(cincaddrimm a2 a2 1)\n(cjal zero .L1)\n"
+        ),
+        "expected tightened CHERIoT strlen loop:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("(cjal zero .Lret)"),
+        "expected cjal zero .Lret before .Lret to be eliminated:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn peephole_preserves_live_registers_across_branch_targets_ecall_and_tag_clear() {
+    let dir = scratch("peephole-soundness");
+    // 1. (addi a5 zero 0) before ecall must survive even if a5 is read once before and overwritten after.
+    let ecall_input = "(.section \".text\" {:flags \"ax\"})\n\
+        (label sys_mmap)\n\
+        (addi a5 zero 0)\n\
+        (add t0 t1 a5)\n\
+        (ecall)\n\
+        (addi a5 zero 1)\n\
+        (ret)\n";
+    let r1 = opt(&dir, &["--target", "rv64imac"], ecall_input);
+    assert_eq!(r1.status, 0, "{}", r1.stderr);
+    assert!(
+        r1.stdout.contains("(addi a5 zero 0)"),
+        "must not delete (addi a5 zero 0) live into ecall:\n{}",
+        r1.stdout
+    );
+
+    // 2. Register live at a branch target must not be deleted even when overwritten on fallthrough.
+    let branch_input = "(.section \".text\" {:flags \"ax\"})\n\
+        (label branch_live)\n\
+        (addi a0 zero 0)\n\
+        (beq a1 zero .Lret)\n\
+        (addi a0 zero 1)\n\
+        (label .Lret)\n\
+        (ret)\n";
+    let r2 = opt(&dir, &["--target", "rv64imac"], branch_input);
+    assert_eq!(r2.status, 0, "{}", r2.stderr);
+    assert!(
+        r2.stdout.contains("(addi a0 zero 0)"),
+        "must not delete a0=0 live at branch target .Lret:\n{}",
+        r2.stdout
+    );
+
+    // 3. (addi r r 0) and (mv r r) clear CHERI tags and must never be eliminated as self-moves.
+    let tag_input = "(.section \".text\" {:flags \"ax\"})\n\
+        (label clear_tag)\n\
+        (addi a0 a0 0)\n\
+        (mv a1 a1)\n\
+        (yret)\n";
+    let r3 = opt(
+        &dir,
+        &["--target", "rv64imafdcy_zicsr_zifencei", "--abi", "lp64d"],
+        tag_input,
+    );
+    assert_eq!(r3.status, 0, "{}", r3.stderr);
+    assert!(
+        r3.stdout.contains("(addi a0 a0 0)") && r3.stdout.contains("(mv a1 a1)"),
+        "must not delete tag-clearing addi/mv self-moves on CHERI:\n{}",
+        r3.stdout
+    );
+}
