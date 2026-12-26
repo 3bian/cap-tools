@@ -26,7 +26,7 @@ fn quote_forms() {
     assert_eq!(one("~x"), "(unquote x)");
     assert_eq!(one("~@x"), "(unquote-splicing x)");
     assert_eq!(one("' x"), "(quote x)");
-    assert_eq!(one("'#;y x"), "(quote x)");
+    assert_eq!(one("'#_y x"), "(quote x)");
     assert_eq!(one("'(a ~b)"), "(quote (a (unquote b)))");
     assert_eq!(one(",x"), "x");
 }
@@ -35,17 +35,16 @@ fn quote_forms() {
 fn files_of_several_forms() {
     assert_eq!(forms(b"a b\n(c)"), vec!["a", "b", "(c)"]);
     assert!(forms(b"").is_empty());
-    assert!(forms(b"  ; only a comment\n#| block |#\n").is_empty());
+    assert!(forms(b"  ; only a comment\n").is_empty());
 }
 
 #[test]
 fn space_and_comments() {
-    assert_eq!(one("#| a #| b |# c |# x"), "x");
-    assert_eq!(one("(a #; (b c) d)"), "(a d)");
-    assert_eq!(one("(a #;#;b c d)"), "(a d)");
+    assert_eq!(one("(a #_ (b c) d)"), "(a d)");
+    assert_eq!(one("(a #_#_b c d)"), "(a d)");
     assert_eq!(one("(a ; comment\n\tb\r\n)"), "(a b)");
-    assert_eq!(one("(#;(byte-array [1]) a)"), "(a)");
-    assert_eq!(one("(a #;\"s\" b)"), "(a b)");
+    assert_eq!(one("(#_(byte-array [1]) a)"), "(a)");
+    assert_eq!(one("(a #_\"s\" b)"), "(a b)");
 }
 
 #[test]
@@ -70,7 +69,7 @@ fn strings() {
 fn byte_arrays() {
     assert_eq!(one("(byte-array [])"), "u8:[]");
     assert_eq!(
-        one("(byte-array [0 255 #xff #b1 ; c\n 7])"),
+        one("(byte-array [0 255 0xff 2r1 ; c\n 7])"),
         "u8:[0, 255, 255, 1, 7]"
     );
     assert_eq!(one("(byte-array [1, 2,3])"), "u8:[1, 2, 3]");
@@ -127,11 +126,11 @@ fn numbers() {
     assert_eq!(one("-7"), "int:-7");
     assert_eq!(one("+7"), "int:7");
     assert_eq!(one("-0"), "int:0");
-    assert_eq!(one("#x1f"), "int:31");
-    assert_eq!(one("#xFF"), "int:255");
-    assert_eq!(one("#b-101"), "int:-5");
-    assert_eq!(one("#o17"), "int:15");
-    assert_eq!(one("#d10"), "int:10");
+    assert_eq!(one("0x1f"), "int:31");
+    assert_eq!(one("0xFF"), "int:255");
+    assert_eq!(one("-2r101"), "int:-5");
+    assert_eq!(one("8r17"), "int:15");
+    assert_eq!(one("10"), "int:10");
     assert_eq!(one("1.5"), "dec:1.5");
     assert_eq!(one("1."), "dec:1.");
     assert_eq!(one("-2.5e-3"), "dec:-2.5e-3");
@@ -179,21 +178,42 @@ fn r7rs_numbers_are_not_symbols() {
 fn booleans_and_characters() {
     assert_eq!(one("true"), "true");
     assert_eq!(one("false"), "false");
-    assert_eq!(one("#\\("), "char:40");
-    assert_eq!(one("#\\a"), "char:97");
-    assert_eq!(one("#\\x"), "char:120");
-    assert_eq!(one("#\\x41"), "char:65");
-    assert_eq!(one("#\\space"), "char:32");
-    assert_eq!(one("#\\newline"), "char:10");
-    assert_eq!(one("#\\tab"), "char:9");
-    assert_eq!(one("#\\null"), "char:0");
-    assert_eq!(one("#\\ "), "char:32");
-    assert_eq!(one("(#\\) a)"), "(char:41 a)");
-    assert_eq!(error(b"#\\alarm"), "R006");
-    assert_eq!(error(b"#\\xd800"), "R006");
-    assert_eq!(error("#\\\u{00e9}".as_bytes()), "R011");
-    assert_eq!(error(b"#\\"), "R006");
+    assert_eq!(one("\\("), "char:40");
+    assert_eq!(one("\\a"), "char:97");
+    assert_eq!(one("\\x"), "char:120");
+    assert_eq!(one("\\u0041"), "char:65");
+    assert_eq!(one("\\space"), "char:32");
+    assert_eq!(one("\\newline"), "char:10");
+    assert_eq!(one("\\tab"), "char:9");
+    assert_eq!(one("\\u0000"), "char:0");
+    assert_eq!(one("\\ "), "char:32");
+    assert_eq!(one("(\\) a)"), "(char:41 a)");
+    assert_eq!(error(b"\\alarm"), "R006");
+    assert_eq!(error(b"\\ud800"), "R006");
+    assert_eq!(error("\\\u{00e9}".as_bytes()), "R011");
+    assert_eq!(error(b"\\"), "R006");
     assert_eq!(error(b"#tru"), "R007");
+}
+
+#[test]
+fn legacy_r7rs_forms_are_rejected() {
+    for bad in [
+        "#b101", "#b-101", "#o17", "#d10", "#x1f", "#xFF", "10u32", "-3i8", "255u8", "2.5f64",
+        "1.5f16", "2.25bf16", "3.14f128",
+    ] {
+        assert_eq!(error(bad.as_bytes()), "R006", "{bad}");
+    }
+    for bad in [
+        "#| block |#",
+        "#| open",
+        "#;(skip)",
+        "#;a",
+        "#\\a",
+        "#\\space",
+        "#\\x41",
+    ] {
+        assert_eq!(error(bad.as_bytes()), "R007", "{bad}");
+    }
 }
 
 #[test]
@@ -232,11 +252,10 @@ fn excluded_features() {
 
 #[test]
 fn every_error_code() {
-    let cases: [(&[u8], &str, bool); 13] = [
+    let cases: [(&[u8], &str, bool); 12] = [
         (b")", "R001", false),
         (b"(a b", "R002", true),
         (b"\"abc", "R003", true),
-        (b"#| a", "R004", true),
         (b"\"\\q\"", "R005", false),
         (b"42u9", "R006", false),
         (b"#(1)", "R007", false),
@@ -253,8 +272,8 @@ fn every_error_code() {
         assert_eq!(o.errors[0].0, code, "{input:?}");
         assert_eq!(o.errors[0].3, incomplete, "{input:?}");
     }
-    assert_eq!(error(b"#;"), "R009");
-    assert_eq!(error(b"(#;)"), "R009");
+    assert_eq!(error(b"#_"), "R009");
+    assert_eq!(error(b"(#_)"), "R009");
     assert_eq!(error(b"'"), "R009");
 }
 
@@ -267,8 +286,7 @@ fn bad_encoding() {
     assert_eq!(error(b"\"\xED\xA0\x80\""), "R011");
     assert_eq!(error(b"\"\xF4\x90\x80\x80\""), "R011");
     assert_eq!(error(b"; \xFF\n"), "R011");
-    assert_eq!(error(b"#| \xE2\x82 |#"), "R011");
-    assert!(forms("; \u{00fc}n\u{00ef}code \u{2713}\n#| \u{2713} |# a".as_bytes()) == vec!["a"]);
+    assert!(forms("; \u{00fc}n\u{00ef}code \u{2713}\na".as_bytes()) == vec!["a"]);
 }
 
 #[test]
@@ -335,7 +353,7 @@ fn node_limit() {
         }
     }
     let o = read_with(
-        b"(a b c d e f g h i) (a b c d e f g h i) (#;(1 2 3 4 5 6 7 8 9) a)",
+        b"(a b c d e f g h i) (a b c d e f g h i) (#_(1 2 3 4 5 6 7 8 9) a)",
         limits,
     );
     assert!(o.errors.is_empty());
@@ -357,7 +375,7 @@ fn limits_defaults_and_minimums() {
 
 #[test]
 fn ids_are_pre_order_across_the_file() {
-    let o = read(b"(a (b c) d) 'e (f #;(skipped x) g)");
+    let o = read(b"(a (b c) d) 'e (f #_(skipped x) g)");
     assert_eq!(
         o.ids,
         vec![vec![0, 1, 2, 3, 4, 5], vec![6, 7, 8], vec![9, 10, 11]]
@@ -374,7 +392,7 @@ fn positions() {
 
 #[test]
 fn trivia_records() {
-    let o = read(b"; c\n(a #| b |# #;x c) ");
+    let o = read(b"; c\n(a #_x c) ");
     let kinds: Vec<(&str, u64, u64)> = o.trivia.iter().map(|t| (t.0.as_str(), t.1, t.2)).collect();
     assert_eq!(
         kinds,
@@ -382,11 +400,9 @@ fn trivia_records() {
             ("line", 0, 3),
             ("space", 3, 1),
             ("space", 6, 1),
-            ("block", 7, 7),
-            ("space", 14, 1),
-            ("skip", 15, 3),
-            ("space", 18, 1),
-            ("space", 21, 1),
+            ("skip", 7, 3),
+            ("space", 10, 1),
+            ("space", 13, 1),
         ]
     );
 }
@@ -400,9 +416,9 @@ fn unedited_round_trip_corners() {
         "(a)",
         "(a)\n",
         "(a)\r\n(b)\r\n",
-        "#| x |#\n(a ; c\n b) ; tail",
-        "'x `(a ~b ~@c) (byte-array [ 1 2 ]) ^:k x \"s\\x41;\" #\\( true 1.5",
-        "[a, b] {:k 1u32 :j -3i8} (f 2.5f64)",
+        "; x\n(a ; c\n b) ; tail",
+        "'x `(a ~b ~@c) (byte-array [ 1 2 ]) ^:k x \"s\\x41;\" \\( true 1.5",
+        "[a, b] {:k #u32 1 :j #i8 -3} (f #f64 2.5)",
     ] {
         let o = read(input.as_bytes());
         assert!(o.errors.is_empty(), "{input:?}");
@@ -412,7 +428,7 @@ fn unedited_round_trip_corners() {
 
 #[test]
 fn printed_trees_read_back_the_same() {
-    let input = "(a (b \"c\\n\\x7f;\" (byte-array [1 2])) 'x `(y ~z ~@w) #\\( #\\space #x1f -2 1.5e3 true [p, q] {:k 7u8})";
+    let input = "(a (b \"c\\n\\x7f;\" (byte-array [1 2])) 'x `(y ~z ~@w) \\( \\space 0x1f -2 1.5e3 true [p, q] {:k #u8 7})";
     let o = read(input.as_bytes());
     assert!(o.errors.is_empty());
     let again = read(&o.printed);
@@ -460,7 +476,11 @@ fn reject_files_give_their_codes() {
         codes.push(code.to_string());
     }
     codes.dedup();
-    assert_eq!(codes.len(), 12, "every reader code has a reject file");
+    assert_eq!(
+        codes.len(),
+        11,
+        "every active reader code has a reject file"
+    );
 }
 
 struct Random(u64);
@@ -482,25 +502,17 @@ const ATOMS: [&str; 16] = [
     ":key",
     "42",
     "-7",
-    "#x1f",
+    "0x1f",
     "1.5e3",
     "true",
     "false",
-    "#\\(",
-    "#\\space",
+    "\\(",
+    "\\space",
     "\"s\\n\\x41;\"",
     "\"\u{03bb}\"",
-    "(byte-array [1 #xff])",
+    "(byte-array [1 0xff])",
 ];
-const SPACE: [&str; 7] = [
-    ", ",
-    "\n",
-    "\t",
-    "\r\n",
-    " ; c \u{2713}\n",
-    " #| b #| n |# |# ",
-    " #;(skip me) ",
-];
+const SPACE: [&str; 6] = [", ", "\n", "\t", "\r\n", " ; c \u{2713}\n", " #_(skip me) "];
 
 fn generate(r: &mut Random, depth: u32, out: &mut String) {
     match r.next(if depth > 4 { 2 } else { 5 }) {
@@ -516,7 +528,7 @@ fn generate(r: &mut Random, depth: u32, out: &mut String) {
             let mut i = 0;
             while i < n {
                 if i > 0 || r.next(3) == 0 {
-                    out.push_str(SPACE[r.next(7) as usize]);
+                    out.push_str(SPACE[r.next(6) as usize]);
                 }
                 generate(r, depth + 1, out);
                 i += 1;
@@ -532,7 +544,7 @@ pub fn fuzz_input(n: u64) -> String {
     let forms = 1 + r.next(4);
     let mut f = 0;
     while f < forms {
-        text.push_str(SPACE[r.next(7) as usize]);
+        text.push_str(SPACE[r.next(6) as usize]);
         generate(&mut r, 0, &mut text);
         f += 1;
     }
@@ -564,7 +576,7 @@ fn fuzz_corpus_round_trips() {
 #[test]
 fn mutated_inputs_never_panic_and_accepted_ones_round_trip() {
     let mut r = Random(12345);
-    let seed = "(a (b \"c\\x41;\" (byte-array [1 2])) 'x `(y ~z ~@w) [v, 1u8] {:k 2} #\\( #| c |# ; l\n #;(s) 1.5 #x1f)\n";
+    let seed = "(a (b \"c\\x41;\" (byte-array [1 2])) 'x `(y ~z ~@w) [v, #u8 1] {:k 2} \\( ; l\n #_(s) 1.5 0x1f)\n";
     let mut case = 0;
     while case < 300 {
         let mut bytes = seed.as_bytes().to_vec();
@@ -598,7 +610,7 @@ fn mutated_inputs_never_panic_and_accepted_ones_round_trip() {
 
 #[test]
 fn ids_of_abbreviations_and_skipped_data() {
-    assert_eq!(read(b"(a 'b #;(c) d)").ids, vec![vec![0, 1, 2, 3, 4, 5]]);
+    assert_eq!(read(b"(a 'b #_(c) d)").ids, vec![vec![0, 1, 2, 3, 4, 5]]);
 }
 
 #[test]
@@ -615,18 +627,18 @@ fn vectors_maps_and_commas_read_as_lists() {
 
 #[test]
 fn typed_numbers_read_as_their_number() {
-    assert_eq!(one("1u32"), "int:1");
-    assert_eq!(one("-3i8"), "int:-3");
-    assert_eq!(one("255u8"), "int:255");
-    assert_eq!(one("2.5f64"), "dec:2.5f64");
-    assert_eq!(one("1f32"), "int:1");
+    assert_eq!(one("#u32 1"), "int:1");
+    assert_eq!(one("#i8 -3"), "int:-3");
+    assert_eq!(one("#u8 255"), "int:255");
+    assert_eq!(one("#f64 2.5"), "dec:#f64 2.5");
+    assert_eq!(one("#f32 1"), "int:1");
     assert_eq!(one("rva23u64"), "rva23u64");
     assert_eq!(one("u32"), "u32");
     assert_eq!(
-        error(b"340282366920938463463374607431768211456u128"),
+        error(b"#u128 340282366920938463463374607431768211456"),
         "R010"
     );
-    for t in ["2.5u32", "1.5i8", "1u33", "#x1fu8"] {
+    for t in ["#u32 2.5", "#i8 1.5", "1u33", "1u32", "#x1fu8"] {
         assert_eq!(error(t.as_bytes()), "R006", "{t}");
     }
 }
@@ -634,7 +646,7 @@ fn typed_numbers_read_as_their_number() {
 #[test]
 fn new_punctuation_prints_back_exactly() {
     for input in [
-        "[a, b] {:k 1u32 :j -3i8} (f 2.5f64)",
+        "[a, b] {:k #u32 1 :j #i8 -3} (f #f64 2.5)",
         "(defmacro tw [] [e] `(add.wrap ~e ~@e))",
         "{}",
         "[]",
@@ -657,7 +669,7 @@ fn new_punctuation_prints_back_exactly() {
 #[test]
 fn extended_float_suffixes_and_complete_type_tables() {
     use cap_common::lisp::forms::{is_built_in_type, is_head, is_type_constructor};
-    for input in ["1.5f16", "2.25bf16", "3.14f128"] {
+    for input in ["#f16 1.5", "#bf16 2.25", "#f128 3.14"] {
         let o = read(input.as_bytes());
         assert!(o.errors.is_empty(), "{input:?}: {:?}", o.errors);
     }

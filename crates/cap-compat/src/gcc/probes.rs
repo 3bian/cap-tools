@@ -85,12 +85,28 @@ impl Probes {
     }
 
     pub fn help(system: &mut System, tool: Tool) {
-        let _ = system.write(File::OUTPUT, b"Usage: ");
-        let _ = system.write(File::OUTPUT, tool.name());
+        Self::help_colored(system, tool, None);
+    }
+
+    pub fn help_colored(system: &mut System, tool: Tool, color: Option<&[u8]>) {
+        let ansi = match color {
+            Some(b"always") => true,
+            Some(b"never") => false,
+            Some(b"auto") => system.is_terminal(File::OUTPUT),
+            _ => false,
+        };
+        if ansi {
+            let _ = system.write(File::OUTPUT, b"\x1b[1;32mUsage:\x1b[0m \x1b[1;36m");
+            let _ = system.write(File::OUTPUT, tool.name());
+            let _ = system.write(File::OUTPUT, b"\x1b[0m [options] file...\n");
+        } else {
+            let _ = system.write(File::OUTPUT, b"Usage: ");
+            let _ = system.write(File::OUTPUT, tool.name());
+            let _ = system.write(File::OUTPUT, b" [options] file...\n");
+        }
         let _ = system.write(
             File::OUTPUT,
-            b" [options] file...\n\
-Cap compatibility driver for C/C++ compilation, assembly, and linking.\n\
+            b"Cap compatibility driver for C/C++ compilation, assembly, and linking.\n\
 Options:\n\
   --help                   Show this usage summary.\n\
   --version                Print compatibility version banner.\n\
@@ -99,6 +115,7 @@ Options:\n\
   -dumpfullversion         Print full compatibility version.\n\
   -dumpmachine             Print target triple.\n\
   -E                       Run the preprocessor only.\n\
+  --emit-lisp              Stop after emitting canonical CAP LISP.\n\
   -S                       Stop after emitting assembly.\n\
   -c                       Compile and assemble into an object file without linking.\n\
   -o <file>                Write output to <file>.\n\
@@ -130,6 +147,7 @@ Options:\n\
   -shared, -pie, -no-pie   Select shared or position-independent link mode.\n\
   -static, -r, -s          Link statically, relocatably, or strip symbol tables.\n\
   -nostdlib, -nostartfiles Omit Cap default runtime libraries or startup code.\n\
+  --color <when>           Colouring: auto, always, never.\n\
   --print                  Show translated Cap commands without executing.\n",
         );
     }

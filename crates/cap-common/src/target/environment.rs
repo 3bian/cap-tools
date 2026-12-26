@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 /// What the code runs on (`--environment`): the `hosted`, `freestanding`
 /// and `kernel` features of draft section 7.2.
 #[derive(Clone, Copy, PartialEq, Eq)]

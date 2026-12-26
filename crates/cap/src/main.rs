@@ -148,15 +148,28 @@ fn top_color(system: &mut System) -> Color {
 
 fn run(system: &mut System) -> i32 {
     let mut first = [0u8; PATH];
-    let n = match system.arguments(1, &mut first) {
-        Some(n) if n <= PATH => n,
-        Some(_) => PATH,
-        None => {
-            help::main(system, File::ERROR, Color::Automatic);
-            return 2;
+    let mut cmd_idx = 1usize;
+    let mut first_len = 0usize;
+    while let Some(n) = system.arguments(cmd_idx, &mut first) {
+        let len = n.min(PATH);
+        let a = &first[..len];
+        if a == b"--color" {
+            cmd_idx += 2;
+            continue;
         }
-    };
-    let word = &first[..n];
+        if a.starts_with(b"--color=") {
+            cmd_idx += 1;
+            continue;
+        }
+        first_len = len;
+        break;
+    }
+    if first_len == 0 {
+        let color = top_color(system);
+        help::main(system, File::ERROR, color);
+        return 2;
+    }
+    let word = &first[..first_len];
     if word == b"--help" || word == b"-h" {
         let color = top_color(system);
         help::main(system, File::OUTPUT, color);
@@ -169,6 +182,11 @@ fn run(system: &mut System) -> i32 {
     if word == b"--version" || word == b"-V" {
         help::version(system);
         return 0;
+    }
+    if cmd_idx > 1 {
+        let common = Common::new();
+        report(system, &common, b"C001", b"--color");
+        return 2;
     }
     let tool = match Tool::find(system) {
         Some(t) => t,

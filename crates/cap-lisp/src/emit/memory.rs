@@ -269,6 +269,8 @@ impl Lower {
             && kind == b"global"
             && !self.place_unbounded
             && let Ok(Some(v)) = self.check.declarations.value(system, name)
+            && (!v.external
+                || self.check.realisation == crate::emit::realisation::Realisation::Cheriot)
         {
             let size = self.info(system, v.ty)?.size;
             if size != 0 && !self.has_fam(system, v.ty)? {

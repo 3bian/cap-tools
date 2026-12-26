@@ -989,6 +989,23 @@ impl Raii {
         if let Some(s) = symbol(system, nodes, place)? {
             if let Some(idx) = self.find_resource(&s) {
                 if let Some((kind, dtor)) = self.is_acquire(system, nodes, module, value)? {
+                    if (state.status[idx] == OWNED || state.status[idx] == MAYBE)
+                        && self.quiet == 0
+                        && !self.resources[idx].flagged
+                    {
+                        self.resources[idx].flagged = true;
+                        let res = self.resources[idx];
+                        let at_span = span(system, nodes, node)?;
+                        self.emit_conditional_leak(
+                            system,
+                            nodes,
+                            function,
+                            &res,
+                            at_span,
+                            node,
+                            state.status[idx] == MAYBE,
+                        )?;
+                    }
                     self.resources[idx].kind = kind;
                     self.resources[idx].destructor = dtor;
                     state.status[idx] = OWNED;

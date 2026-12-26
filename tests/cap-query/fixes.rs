@@ -73,7 +73,6 @@ fn reader_error_fixes_read_cleanly() {
         ("open.lisp", "(a (b '(c d)\n  ; note\n", "R002"),
         ("close.lisp", "(a b))\n(c)\n", "R001"),
         ("string.lisp", "(a \"b c", "R003"),
-        ("block.lisp", "(a) #| open", "R004"),
     ];
     for (name, text, code) in cases {
         let path = write(&dir, name, text);

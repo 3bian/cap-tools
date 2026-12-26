@@ -94,8 +94,10 @@ const PARAM: u8 = 69;
 const MLLVM: u8 = 70;
 const FACTS: u8 = 71;
 const FACTS_DIR: u8 = 72;
+const EMIT_LISP: u8 = 73;
+const COLOR: u8 = 74;
 
-pub static FLAGS: [Flag; 86] = [
+pub static FLAGS: [Flag; 89] = [
     Flag::new(b"-c", Style::Single, COMPILE),
     Flag::new(b"-S", Style::Single, ASSEMBLY),
     Flag::new(b"-E", Style::Single, PREPROCESS),
@@ -146,6 +148,9 @@ pub static FLAGS: [Flag; 86] = [
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
     Flag::new(b"--facts", Style::Separate, FACTS),
     Flag::new(b"--facts-dir", Style::Separate, FACTS_DIR),
+    Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"-nostdinc", Style::Single, NOTHING),
     Flag::new(b"-pipe", Style::Single, NOTHING),
     Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
@@ -192,7 +197,7 @@ static F_PASSED: [&[u8]; 5] = [
     b"short-wchar",
 ];
 
-static F_TRUE: [&[u8]; 47] = [
+static F_TRUE: [&[u8]; 60] = [
     b"no-common",
     b"common",
     b"no-PIE",
@@ -207,6 +212,14 @@ static F_TRUE: [&[u8]; 47] = [
     b"no-zero-initialized-in-bss",
     b"zero-initialized-in-bss",
     b"no-stack-protector",
+    b"stack-protector",
+    b"stack-protector-strong",
+    b"stack-protector-all",
+    b"hardened",
+    b"trivial-auto-var-init=zero",
+    b"trivial-auto-var-init=pattern",
+    b"stack-usage",
+    b"save-optimization-record",
     b"no-asynchronous-unwind-tables",
     b"no-unwind-tables",
     b"no-delete-null-pointer-checks",
@@ -220,6 +233,7 @@ static F_TRUE: [&[u8]; 47] = [
     b"no-tree-loop-im",
     b"no-allow-store-data-races",
     b"no-stack-clash-protection",
+    b"stack-clash-protection",
     b"no-var-tracking-assignments",
     b"no-strict-overflow",
     b"no-defer-pop",
@@ -240,13 +254,26 @@ static F_TRUE: [&[u8]; 47] = [
     b"verbose-asm",
     b"dollars-in-identifiers",
     b"no-dollars-in-identifiers",
+    b"strict-flex-arrays=3",
+    b"spatial-safety=1",
+    b"spatial-safety=2",
+    b"spatial-safety=3",
 ];
 
-static M_TRUE: [&[u8]; 5] = [
+static M_TRUE: [&[u8]; 14] = [
     b"no-save-restore",
     b"no-relax",
     b"relax",
     b"strict-align",
+    b"no-strict-align",
+    b"scalar-strict-align",
+    b"no-scalar-strict-align",
+    b"vector-strict-align",
+    b"no-vector-strict-align",
+    b"zilsd-word-align",
+    b"zilsd-strict-align",
+    b"cf-branch-label-scheme=unlabeled",
+    b"cf-branch-label-scheme=func-sig",
     b"small-data-limit=0",
 ];
 
@@ -257,6 +284,7 @@ static STANDARDS: [&[u8]; 8] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Preprocess,
+    Lisp,
     Assembly,
     Compile,
     Link,
@@ -312,6 +340,7 @@ pub struct Options {
     pub sanitize_kcfi: bool,
     pub sanitize_cov_trace_pc: bool,
     pub no_cap_table_relocs: bool,
+    pub cheri_bounds: Option<Value>,
     pub freestanding: bool,
     pub temp_dir: Option<Value>,
     pub facts: Option<Value>,
@@ -329,6 +358,7 @@ pub struct Options {
     pub probe_search_dirs: bool,
     pub probe_prog_name: Option<Value>,
     pub help: bool,
+    pub color: Option<Value>,
     pub verbose: bool,
     pub dump_macros: bool,
     pub deps_only: bool,
@@ -401,6 +431,7 @@ impl Options {
             sanitize_kcfi: false,
             sanitize_cov_trace_pc: false,
             no_cap_table_relocs: false,
+            cheri_bounds: None,
             freestanding: false,
             temp_dir: None,
             facts: None,
@@ -418,6 +449,7 @@ impl Options {
             probe_search_dirs: false,
             probe_prog_name: None,
             help: false,
+            color: None,
             verbose: false,
             dump_macros: false,
             deps_only: false,
@@ -634,6 +666,12 @@ impl Options {
                 self.cc2(b"-std", v)
             }
             MARCH => {
+                if v == b"native" {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"Cap requires explicit RISC-V -march (no -march=native)",
+                    });
+                }
                 self.target = Some(at);
                 true
             }
@@ -681,6 +719,7 @@ impl Options {
                         reason: b"unknown -cheri-bounds mode",
                     });
                 }
+                self.cheri_bounds = Some(at);
                 true
             }
             PARAM => {
@@ -703,6 +742,12 @@ impl Options {
                 });
             }
             F => {
+                if v == b"fast-math" {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"Cap keeps IEEE floating point (no -ffast-math)",
+                    });
+                }
                 if v == b"no-strict-overflow" {
                     return Ok(self.cc.add(b"-fwrapv"));
                 }
@@ -907,6 +952,22 @@ impl Options {
             }
             FACTS_DIR => {
                 self.facts_dir = Some(at);
+                true
+            }
+            EMIT_LISP => {
+                if self.mode != Mode::Preprocess {
+                    self.mode = Mode::Lisp;
+                }
+                true
+            }
+            COLOR => {
+                if v != b"auto" && v != b"always" && v != b"never" {
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"--color takes auto, always or never",
+                    });
+                }
+                self.color = Some(at);
                 true
             }
             LIBRARY_DIR => self.link.add(b"-L") && self.link.add(v),
@@ -1208,7 +1269,11 @@ pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i
         b"riscv64-unknown-linux-gnu"
     };
     if o.help {
-        Probes::help(system, tool);
+        if let Some(v) = o.color {
+            Probes::help_colored(system, tool, Some(value(line, v)));
+        } else {
+            Probes::help_colored(system, tool, None);
+        }
         return 0;
     }
     if o.probe_version {
@@ -1361,6 +1426,27 @@ pub fn steps(
                 }
                 return;
             }
+            if o.mode == Mode::Lisp {
+                converter(o, line, c, b"import", temp, language, version);
+                if let Some(f) = facts {
+                    c.arg(b"--facts");
+                    c.arg(f);
+                    if unit > 0 {
+                        let mut ub = [0u8; 20];
+                        let un = decimal(unit, &mut ub);
+                        c.arg(b"--unit");
+                        c.arg(&ub[..un]);
+                    }
+                }
+                if !out.is_empty() {
+                    c.arg(b"-o");
+                    c.arg(out);
+                }
+                if input != b"-" {
+                    c.arg(input);
+                }
+                return;
+            }
             converter(o, line, c, b"import", temp, language, version);
             if let Some(f) = facts {
                 c.arg(b"--facts");
@@ -1464,16 +1550,38 @@ pub fn steps(
             if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
                 return;
             }
+            if o.mode == Mode::Lisp {
+                c.add(b"cap-lang-asm");
+                c.arg(b"import");
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, c);
+                if !out.is_empty() {
+                    c.arg(b"-o");
+                    c.arg(out);
+                }
+                if source != b"-" {
+                    c.arg(source);
+                }
+                return;
+            }
+            c.add(b"cap-lang-asm");
+            c.arg(b"import");
+            c.arg(b"--temp-dir");
+            c.arg(temp);
+            target_flags(o, line, c);
+            c.arg(b"-o");
+            c.arg(&low[..lw]);
+            if source != b"-" {
+                c.arg(source);
+            }
             c.add(b"cap-as");
-            c.arg(b"--gnu");
             c.arg(b"--temp-dir");
             c.arg(temp);
             target_flags(o, line, c);
             c.arg(b"-o");
             c.arg(out);
-            if source != b"-" {
-                c.arg(source);
-            }
+            c.arg(&low[..lw]);
         }
         Language::Object | Language::WholeArchive | Language::NoWholeArchive => {}
     }
@@ -1520,6 +1628,7 @@ pub fn all(
             }
             (Some(v), _) => concat(&[value(line, v)], &mut ob).unwrap_or(0),
             (None, Mode::Preprocess) => 0,
+            (None, Mode::Lisp) => replace_suffix(input, b".lisp", &mut ob),
             (None, Mode::Assembly) => replace_suffix(input, b".s", &mut ob),
             (None, Mode::Compile) => replace_suffix(input, b".o", &mut ob),
         };

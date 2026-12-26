@@ -122,7 +122,7 @@ fn wraps_over_long_lines_cleanly_without_breaking_literals_or_comments() {
 (record vtable.Widget [destroy (ptr (fn [this (ptr Widget)] void)), draw (ptr (fn [this (ptr Widget), x i32, y i32] void)), resize (ptr (fn [this (ptr Widget), w i32, h i32] void))])
 (record Meta {:repr :c, :align 8, :size 64, :packed false, :c/typedef true, :namespace \"very.long.namespace.path\", :doc \"keep this string intact even with spaces and, commas\"} [x i32, y i32])
 (defn branch [a i32, b i32, c i32] i32 (if (lt a b) (return (add.trap (add.trap a b) (mul.trap b c))) (return (sub.trap (sub.trap b a) (mul.trap a c)))))
-(def keep_char [a #\\  b #\\( c #\\; d \"string with spaces that must never break at all even past ninety-six columns easily\"]) ;; trailing comment past 96 cols
+(def keep_char [a \\  b \\( c \\; d \"string with spaces that must never break at all even past ninety-six columns easily\"]) ;; trailing comment past 96 cols
 ";
     let once = fmt(&dir, "wrap.lisp", source);
     let out = text(&once);
@@ -143,7 +143,7 @@ fn wraps_over_long_lines_cleanly_without_breaking_literals_or_comments() {
         ),
         "{out}"
     );
-    assert!(out.contains("#\\ "), "{out}");
+    assert!(out.contains("\\ "), "{out}");
     assert!(out.contains(";; trailing comment past 96 cols"), "{out}");
     for line in out.lines() {
         if line.contains("vtable.Widget") || line.contains("destroy") || line.contains("resize") {
@@ -756,12 +756,14 @@ fn clojure_mode_converts_all_lexical_forms_and_combines_with_pretty() {
     assert!(!out.contains("#|"), "{out}");
     assert!(!out.contains("#;"), "{out}");
 
-    assert_eq!(
-        crate::reader::semantic_forms(source).unwrap(),
-        crate::reader::semantic_forms(&once).unwrap()
-    );
+    assert!(crate::reader::semantic_forms(source).is_err());
+    assert!(crate::reader::semantic_forms(&once).is_ok());
     let twice = fmt_clojure(&dir, "clj2.lisp", &once);
     assert_eq!(once, twice, "second --clojure run changed:\n{out}");
+    assert_eq!(
+        crate::reader::semantic_forms(&once).unwrap(),
+        crate::reader::semantic_forms(&twice).unwrap()
+    );
 
     std::fs::write(dir.join("cp.lisp"), source).unwrap();
     let r = cap(&dir, &["fmt", "--clojure", "--pretty", "cp.lisp"]);

@@ -297,7 +297,7 @@ fn gpio_inputs_are_read_then_watched() {
     let slot = gpio_in(&o, &mut messages, 1 << 10, (1 << 1) | (1 << 10));
     assert_eq!(
         line_of(&messages, slot),
-        "(msg nil gpio0 in {:1 #x0, :10 #x1})\n"
+        "(msg nil gpio0 in {:1 0x0, :10 0x1})\n"
     );
     messages.free(slot);
     messages.release();

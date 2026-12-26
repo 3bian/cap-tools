@@ -456,7 +456,7 @@ fn compressed_forms_chosen() {
     assert_eq!(
         words(&text(
             &dir,
-            "(addi a0 a0 0)\n(lui a0 #xfffff)\n(lui a0 1)\n(addi a0 a0 64)\n",
+            "(addi a0 a0 0)\n(lui a0 0xfffff)\n(lui a0 1)\n(addi a0 a0 64)\n",
             &RV64
         )),
         vec![0x852a, 0x757d, 0x6505, 0x04050513]
@@ -547,10 +547,10 @@ fn disassemble(dir: &Path, object: &[u8], args: &[&str]) -> String {
 fn disassembly_prints_aliases() {
     let dir = folder("ret");
     let no_c = ["--target", "rv64ima"];
-    let o = assemble(&dir, "(.word #x00008067)\n", &no_c);
+    let o = assemble(&dir, "(.word 0x00008067)\n", &no_c);
     let lisp = disassemble(&dir, &o, &no_c);
     assert!(lisp.contains("\n(ret)\n"), "{lisp}");
-    let o = assemble(&dir, "(.word #x00008067)\n", &RV64);
+    let o = assemble(&dir, "(.word 0x00008067)\n", &RV64);
     let lisp = disassemble(&dir, &o, &RV64);
     assert!(
         lisp.contains("(.option norvc)\n(ret)\n(.option pop)"),
@@ -634,13 +634,13 @@ fn random_words_round_trip() {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         if seed & 1 == 0 {
-            source.push_str(&format!("(.word #x{:x})\n", (seed >> 16) as u32 | 3));
+            source.push_str(&format!("(.word 0x{:x})\n", (seed >> 16) as u32 | 3));
         } else {
             let mut h = (seed >> 24) as u16;
             if h & 3 == 3 {
                 h &= !1;
             }
-            source.push_str(&format!("(.half #x{h:x})\n"));
+            source.push_str(&format!("(.half 0x{h:x})\n"));
         }
     }
     round_trip(&dir, &source, &["--target", "rv64gcv"]);

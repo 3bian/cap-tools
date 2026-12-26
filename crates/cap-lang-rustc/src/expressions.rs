@@ -8,6 +8,7 @@ use crate::problem::Problem;
 use cap_common::export::lower::{NOTE_LENGTH, origin_meta_at, read_note};
 
 impl Parser {
+    /// `expression = assignment ;`
     pub fn expression(&mut self) -> Result<(), Problem> {
         self.enter()?;
         self.open += 1;
@@ -17,6 +18,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `assignment = range , [ assignment_operator , assignment ] ;`
     pub fn assignment(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.range()?;
@@ -45,6 +47,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `assignment_operator = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;`
     pub fn assignment_operator(&mut self) -> Result<&'static [u8], Problem> {
         let form: &'static [u8] = if self.at(b"=") {
             b""
@@ -75,6 +78,7 @@ impl Parser {
         Ok(form)
     }
 
+    /// `range = ".." , [ logical_or ] | "..=" , logical_or | logical_or , [ ".." , [ logical_or ] | "..=" , logical_or ] ;`
     pub fn range(&mut self) -> Result<(), Problem> {
         if self.at(b"..") {
             self.take()?;
@@ -113,6 +117,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `logical_or = logical_and , { "||" , logical_and } ;`
     pub fn logical_or(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.logical_and()?;
@@ -129,6 +134,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `logical_and = conjunct , { "&&" , conjunct } ;`
     pub fn logical_and(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.conjunct()?;
@@ -145,6 +151,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `comparison = bit_or , [ comparison_operator , bit_or ] ;`
     pub fn comparison(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.bit_or()?;
@@ -158,6 +165,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `comparison_operator = "==" | "!=" | "<" | ">" | "<=" | ">=" ;`
     pub fn comparison_operator(&mut self) -> Result<&'static [u8], Problem> {
         let form: &'static [u8] = if self.at(b"==") {
             b"(eq "
@@ -178,6 +186,7 @@ impl Parser {
         Ok(form)
     }
 
+    /// `bit_or = bit_xor , { "|" , bit_xor } ;`
     pub fn bit_or(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.bit_xor()?;
@@ -191,6 +200,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `bit_xor = bit_and , { "^" , bit_and } ;`
     pub fn bit_xor(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.bit_and()?;
@@ -204,6 +214,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `bit_and = shift , { "&" , shift } ;`
     pub fn bit_and(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.shift()?;
@@ -217,6 +228,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `shift = additive , { ( "<<" | ">>" ) , additive } ;`
     pub fn shift(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.additive()?;
@@ -235,6 +247,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `additive = multiplicative , { ( "+" | "-" ) , multiplicative } ;`
     pub fn additive(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.multiplicative()?;
@@ -253,6 +266,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `multiplicative = cast , { ( "*" | "/" | "%" ) , cast } ;`
     pub fn multiplicative(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.cast()?;
@@ -273,6 +287,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `cast = unary , { "as" , type_expression } ;`
     pub fn cast(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.unary()?;
@@ -288,6 +303,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `unary = ( "-" | "!" | "*" | "&" , [ "mut" | "raw" , ( "const" | "mut" ) ] | "&&" , [ "mut" ] ) , unary | postfix ;`
     pub fn unary(&mut self) -> Result<(), Problem> {
         if self.at(b"-") {
             self.take()?;
@@ -295,8 +311,8 @@ impl Parser {
             self.enter()?;
             self.unary()?;
             self.leave();
-            if self.number_since(mark) {
-                return self.out.insert(mark, b"-");
+            if let Some(off) = self.number_sign_offset(mark) {
+                return self.out.insert(mark + off, b"-");
             }
             self.out.insert(mark, b"(sub.trap 0 ")?;
             self.write(b")")
@@ -352,6 +368,7 @@ impl Parser {
         }
     }
 
+    /// `postfix = primary , { "?" | "." , member | "(" , [ arguments ] , ")" | "[" , expression , "]" } ;`
     pub fn postfix(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.primary()?;
@@ -408,6 +425,7 @@ impl Parser {
         }
     }
 
+    /// `member = identifier , [ "(" , [ arguments ] , ")" ] | integer ;`
     pub fn member(&mut self, mark: u64) -> Result<(), Problem> {
         if self.at(b"await") {
             self.take()?;
@@ -462,6 +480,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `arguments = expression , [ "," , [ arguments ] ] ;`
     pub fn arguments(&mut self) -> Result<(u32, bool), Problem> {
         self.expression()?;
         if self.at(b",") {
@@ -478,6 +497,7 @@ impl Parser {
         Ok((1, false))
     }
 
+    /// `primary = literal | path_expression | "(" , [ arguments ] , ")" | "[" , [ elements ] , "]" | block_expression | "return" , [ expression ] | "break" , [ expression ] | "continue" ;`
     pub fn primary(&mut self) -> Result<(), Problem> {
         let mut meta = [0u8; NOTE_LENGTH];
         let mut n = 0;
@@ -504,6 +524,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `elements = expression , [ ";" , expression | "," , [ arguments ] ] ;`
     pub fn elements(&mut self, mark: u64) -> Result<(), Problem> {
         self.expression()?;
         let mut count = 1;
@@ -532,6 +553,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `literal = integer | string | byte_string | character | byte | "true" | "false" ;`
     pub fn literal(&mut self) -> Result<(), Problem> {
         if self.starts_literal() {
             return self.write_literal();
@@ -539,6 +561,7 @@ impl Parser {
         Err(self.expected(&[b"a literal"]))
     }
 
+    /// `path_expression = "asm" , "!" , asm_arguments | path , [ "!" , "(" , [ arguments ] , ")" | "{" , [ field_values ] , "}" ] ;`
     pub fn path_expression(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.path()?;
@@ -558,6 +581,7 @@ impl Parser {
         }
     }
 
+    /// `asm_arguments = "(" , asm_argument , { "," , asm_argument } , [ "," ] , ")" ;`
     pub fn asm_arguments(&mut self) -> Result<(), Problem> {
         self.expect(b"(")?;
         self.asm_argument()?;
@@ -572,6 +596,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `asm_argument = string | [ identifier , "=" ] , ( identifier | "in" | "const" ) , asm_operand ;`
     pub fn asm_argument(&mut self) -> Result<(), Problem> {
         self.write(b" ")?;
         if self.kind() == Kind::Text {
@@ -604,6 +629,7 @@ impl Parser {
         self.write(if named { b"))" } else { b")" })
     }
 
+    /// `asm_operand = "(" , [ ( identifier | string ) , { "," , ( identifier | string ) } ] , ")" , [ "_" | expression ] , [ "=>" , ( "_" | expression ) ] | expression ;`
     pub fn asm_operand(&mut self) -> Result<(), Problem> {
         self.write(b" ")?;
         if !self.at(b"(") {
@@ -651,6 +677,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `field_values = field_value , [ "," , [ field_values ] ] ;`
     pub fn field_values(&mut self) -> Result<(), Problem> {
         if self.at(b"..") {
             self.take()?;
@@ -670,6 +697,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `field_value = identifier , [ ":" , expression ] ;`
     pub fn field_value(&mut self) -> Result<(), Problem> {
         self.name()?;
         self.write(b":")?;
@@ -683,6 +711,7 @@ impl Parser {
         }
     }
 
+    /// `block_expression = block | if_expression | while_expression | loop_expression | match_expression | unsafe_block ;`
     pub fn block_expression(&mut self) -> Result<(), Problem> {
         self.open += 1;
         if self.at(b"{") {
@@ -710,6 +739,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `if_expression = "if" , condition , block , [ "else" , ( block | if_expression ) ] ;`
     pub fn if_expression(&mut self) -> Result<(), Problem> {
         self.expect(b"if")?;
         self.write(b"(if ")?;
@@ -730,6 +760,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `condition = expression ;`
     pub fn condition(&mut self) -> Result<(), Problem> {
         let no_struct = self.no_struct;
         let in_condition = self.in_condition;
@@ -744,6 +775,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `conjunct = comparison | "let" , pattern , "=" , comparison ;`
     pub fn conjunct(&mut self) -> Result<(), Problem> {
         if self.at(b"let") {
             if !self.in_condition {
@@ -764,6 +796,7 @@ impl Parser {
         }
     }
 
+    /// `while_expression = "while" , condition , block ;`
     pub fn while_expression(&mut self) -> Result<(), Problem> {
         self.expect(b"while")?;
         self.write(b"(while ")?;
@@ -772,6 +805,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `loop_expression = "loop" , block ;`
     pub fn loop_expression(&mut self) -> Result<(), Problem> {
         self.expect(b"loop")?;
         self.write(b"(loop")?;
@@ -779,6 +813,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `match_expression = "match" , expression , "{" , [ match_arms ] , "}" ;`
     pub fn match_expression(&mut self) -> Result<(), Problem> {
         self.expect(b"match")?;
         self.write(b"(match ")?;
@@ -800,6 +835,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `match_arms = pattern , [ "if" , expression ] , "=>" , ( block_expression , [ "," ] , [ match_arms ] | expression , [ "," , [ match_arms ] ] ) ;`
     pub fn match_arms(&mut self) -> Result<(), Problem> {
         self.out.line(self.indent)?;
         self.write(b"[")?;
@@ -837,6 +873,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `unsafe_block = "unsafe" , block ;`
     pub fn unsafe_block(&mut self) -> Result<(), Problem> {
         self.expect(b"unsafe")?;
         self.write(b"(unsafe {:safety \"an unsafe block in the Rust source\"}")?;

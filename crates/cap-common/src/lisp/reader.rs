@@ -680,18 +680,6 @@ impl Reader {
         if hash {
             self.token[0] = b'#';
             n = 1;
-            if self.peek(system)? == Some(b'\\') {
-                self.take(system, nodes)?;
-                self.token[1] = b'\\';
-                match self.take(system, nodes)? {
-                    None => return Err(self.fail(Error::BadToken)),
-                    Some(b) => {
-                        wide = b >= 0x80;
-                        self.token[2] = b;
-                        n = 3;
-                    }
-                }
-            }
         } else if self.peek(system)? == Some(b'\\') {
             self.take(system, nodes)?;
             self.token[0] = b'\\';
@@ -834,8 +822,7 @@ impl Reader {
                     let start = self.position;
                     self.take(system, nodes)?;
                     match self.peek(system)? {
-                        Some(b'|') => self.block(system, nodes, start)?,
-                        Some(b';') | Some(b'_') => self.skip(system, nodes, start)?,
+                        Some(b'_') => self.skip(system, nodes, start)?,
                         _ => {
                             self.hash = Some(start);
                             return Ok(());

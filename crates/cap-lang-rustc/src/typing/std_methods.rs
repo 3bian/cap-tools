@@ -702,6 +702,14 @@ impl Typing {
                 let mut depth = 0;
                 let mut split = 0;
                 let mut i = 0;
+                if inner.first() == Some(&b'#') {
+                    while i < inner.len() && inner[i] != b' ' {
+                        i += 1;
+                    }
+                    if i < inner.len() {
+                        i += 1;
+                    }
+                }
                 while i < inner.len() {
                     match inner[i] {
                         b'(' | b'[' | b'{' => depth += 1,

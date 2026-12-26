@@ -1277,7 +1277,7 @@ fn interface_types_are_scoped_to_their_module() {
 fn repeat_and_named_lengths() {
     let source = "(ns m)\n\
          (def ^:const N usize (add.trap (shl.trap 1 5) 8))\n\
-         (def g (array u16 3) (repeat 3 7u16))\n\
+         (def g (array u16 3) (repeat 3 #u16 7))\n\
          (defn big [x u32] u32 (let [v (repeat N x)] (index v 39)))\n\
          (defn small [x u8] (array u8 3) (repeat 3 x))\n\
          (defn named [] u8 (let [b (make (array u8 N))] (index b 3)))\n\
@@ -1301,7 +1301,7 @@ fn repeat_and_named_lengths() {
     );
     let codes = |text: &str| crate::cap_lisp(&["check"], text).codes();
     assert_eq!(
-        codes("(ns m)\n(defn h [n usize] u32 (index (repeat n 0u32) 0))"),
+        codes("(ns m)\n(defn h [n usize] u32 (index (repeat n #u32 0) 0))"),
         vec!["E005"]
     );
     assert_eq!(
@@ -1322,7 +1322,7 @@ fn a_subslice_of_an_array_and_a_constant_slice_global() {
          (declare sum [s (lease read (slice u8))] u32)\n\
          (declare zero [s (lease write (slice u8))] unit)\n\
          (def TEXT (lease read (slice u8)) (borrow (subslice (byte-array [98 97 115]) 0)))\n\
-         (defn a1 [] u32 (let [a (repeat 4 1u8)] (sum (borrow (subslice a 1)))))\n\
+         (defn a1 [] u32 (let [a (repeat 4 #u8 1)] (sum (borrow (subslice a 1)))))\n\
          (defn a2 [p (lease write (array u8 4))] unit (zero (borrow-mut (subslice p 0 2))))\n\
          (defn a3 [] u32 (sum TEXT))\n";
     let r = crate::lower::lower_with(&["rv64imac"], source);
@@ -1342,15 +1342,15 @@ fn a_subslice_of_an_array_and_a_constant_slice_global() {
     assert_eq!(
         codes(
             "(ns m)\n(declare zero [s (lease write (slice u8))] unit)\n\
-             (defn b [] u32 (let [^:mut a (repeat 4 1u8)] (let [s (borrow-mut (subslice a 0))] \
-             (begin (index a 0) (zero s) 0u32))))"
+             (defn b [] u32 (let [^:mut a (repeat 4 #u8 1)] (let [s (borrow-mut (subslice a 0))] \
+             (begin (index a 0) (zero s) #u32 0))))"
         ),
         vec!["L003"]
     );
     assert_eq!(
         codes(
             "(ns m)\n(declare sum [s (lease read (slice u8))] u32)\n\
-             (defn c [] u32 (let [a (repeat 4 1u8)] (sum (borrow a))))"
+             (defn c [] u32 (let [a (repeat 4 #u8 1)] (sum (borrow a))))"
         ),
         vec!["E005"]
     );
@@ -1702,7 +1702,7 @@ fn addresses_in_globals_are_capabilities_on_capability_hardware() {
             asm.stdout
         );
         let big = "(ns m)\n\
-             (def B (array u8 65536) (repeat 65536 0u8))\n\
+             (def B (array u8 65536) (repeat 65536 #u8 0))\n\
              (def S (lease read (slice u8)) (borrow (subslice B 1 60001)))\n";
         let r = crate::cap_lisp(&a, big);
         assert_eq!(r.codes(), vec!["F004"], "{args:?}: {}", r.stderr);

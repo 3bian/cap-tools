@@ -11,6 +11,7 @@
 (flag "--fatal-warnings" nothing "accepted; cap-as has no warnings")
 (flag "--version" nothing "print the version")
 (flag "--print" nothing "print the Cap command line, run nothing")
+(flag "--emit-lisp" nothing "stop after emitting canonical CAP LISP")
 (flag "--temp-dir" value "DIR" "where intermediate files go")
 (flag "--" nothing "read the input from standard input")
 (flag "-h" nothing "print assembler help")

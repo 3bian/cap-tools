@@ -36,6 +36,7 @@ pub mod raii;
 pub mod reason;
 pub mod related;
 pub mod relations;
+pub mod retrofit;
 pub mod safety;
 pub mod settle;
 pub mod site;

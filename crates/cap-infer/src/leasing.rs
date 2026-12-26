@@ -539,7 +539,20 @@ impl Leasing {
                 e.unread &= !(1 << i);
             }
             let counted_node = if map {
-                lookup(system, nodes, after, b":counted-by")?
+                let mut cn = lookup(system, nodes, after, b":counted-by")?;
+                if cn == NO_NODE {
+                    cn = lookup(system, nodes, after, b":sized-by")?;
+                }
+                if cn == NO_NODE {
+                    cn = lookup(system, nodes, after, b":counted-by-or-null")?;
+                }
+                if cn == NO_NODE {
+                    cn = lookup(system, nodes, after, b":sized-by-or-null")?;
+                }
+                if cn == NO_NODE {
+                    cn = lookup(system, nodes, after, b":ended-by")?;
+                }
+                cn
             } else {
                 NO_NODE
             };

@@ -126,6 +126,19 @@ fn profile_shorthand() {
     let p = ok("rva23u64y");
     assert!(p.has(b"cheri") && p.has(b"rvy") && p.has(b"v") && p.has(b"purecap"));
     assert_eq!(capabilities(&p), "y hardware false");
+    // Pinned RISC-V Y profiles (OPT-017, Evidence Boundary 1)
+    let p64y = ok("rv64y");
+    assert!(p64y.has(b"rv64") && p64y.has(b"cheri") && p64y.has(b"rvy") && p64y.has(b"zba"));
+    let plya = ok("rv64lya");
+    assert!(
+        plya.has(b"rv64")
+            && plya.has(b"cheri")
+            && plya.has(b"rvy")
+            && plya.has(b"zicbom")
+            && plya.has(b"zicboz")
+            && plya.has(b"zkt")
+    );
+    assert_eq!(refused(&[("--target", "rv32y")]).0, "C004");
 }
 
 #[test]

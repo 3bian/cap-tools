@@ -1347,7 +1347,15 @@ fn an_array_length_by_a_relative_path_is_the_constant_s_full_name() {
         r.stdout
             .matches("(array u8 cap_x.pp.includes.PATH)")
             .count(),
-        4,
+        2,
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        r.stdout
+            .matches("(repeat cap_x.pp.includes.PATH #u8 0)")
+            .count(),
+        2,
         "{}",
         r.stdout
     );

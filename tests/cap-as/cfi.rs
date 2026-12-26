@@ -52,14 +52,14 @@ fn cfi_personality_and_lsda_emit_zplr_cie_and_except_table() {
 (.globl throwing)
 (label throwing)
 (.cfi_startproc)
-(.cfi_personality #x1b __cap_eh_personality)
-(.cfi_lsda #x1b .Llsda0)
+(.cfi_personality 0x1b __cap_eh_personality)
+(.cfi_lsda 0x1b .Llsda0)
 (addi a0 zero 0)
 (jalr zero ra 0)
 (.cfi_endproc)
 (.section \".gcc_except_table\" {:flags \"a\"})
 (label .Llsda0)
-(.byte #xff #xff #x01 #x00)
+(.byte 0xff 0xff 0x01 0x00)
 ";
     let obj = assemble(&dir, src, &["--target", "rv64imac"]);
     let elf = Elf::read(obj);

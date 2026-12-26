@@ -352,6 +352,7 @@ fn run_pass(
     }
     if pass == Pass::Emit {
         let status = run_emit(
+            replayable,
             system,
             &mut filter,
             directory,
@@ -564,7 +565,9 @@ fn run_lower(
     (status, Some(lower.check.target))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_emit(
+    replayable: bool,
     system: &mut System,
     filter: &mut Filter,
     directory: &[u8],
@@ -592,6 +595,22 @@ fn run_emit(
             return 1;
         }
     };
+    if replayable && target.capabilities.purecap() && !inputs.no_cap_table_relocs {
+        loop {
+            match filter.next(system) {
+                Ok(true) => {
+                    if emit.scan_no_cap_relocs(system, &mut filter.nodes).is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(_) => break,
+            }
+        }
+        emit.resolve_no_cap_relocs();
+        filter.reader.restart();
+        filter.forms = 0;
+    }
     loop {
         match filter.next(system) {
             Ok(false) => {

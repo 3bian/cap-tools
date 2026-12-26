@@ -437,6 +437,14 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             assembly = lowered;
         }
         if link {
+            if language.is_gnu() {
+                step(o, &mut c, b"cap-lang-asm", temp);
+                c.arg(b"import");
+                c.arg(b"-o");
+                c.arg(lowered);
+                c.arg(assembly);
+                assembly = lowered;
+            }
             if o.release && !language.is_gnu() {
                 step(o, &mut c, b"cap-opt", temp);
                 c.arg(b"-o");
@@ -445,9 +453,6 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
                 assembly = lowered_optimised;
             }
             step(o, &mut c, b"cap-as", temp);
-            if language.is_gnu() {
-                c.arg(b"--gnu");
-            }
             c.arg(b"-o");
             c.arg(object);
             c.arg(assembly);

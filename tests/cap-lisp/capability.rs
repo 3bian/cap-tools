@@ -229,16 +229,16 @@ fn deriving_from_a_root_is_unsafe_and_privileged() {
     for t in [SOFT, RVY, CHERIOT] {
         accepted(
             t,
-            "(defn f [r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r #x1000 64 :privileged)))",
+            "(defn f [r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r 0x1000 64 :privileged)))",
         );
         rejected(
             t,
-            "(defn f [r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r #x1000 64)))",
+            "(defn f [r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r 0x1000 64)))",
             "E002",
         );
         rejected(
             t,
-            "(defn f [r (cap u8)] (cap u8) (cap-derive r #x1000 64 :privileged))",
+            "(defn f [r (cap u8)] (cap u8) (cap-derive r 0x1000 64 :privileged))",
             "E002",
         );
     }
@@ -420,7 +420,7 @@ fn cheriot_attributes_are_checked_and_kept() {
 
 #[test]
 fn devices_and_allocation_lower() {
-    let source = "(ns m)\n(mmio-import uart (ptr u32) {:address #x10000000})\n(defn r [] u32 (deref uart))\n(defn a [] (own u32) (cap-alloc u32))\n(defn f [o (own u32)] unit (cap-free (move o)))\n";
+    let source = "(ns m)\n(mmio-import uart (ptr u32) {:address 0x10000000})\n(defn r [] u32 (deref uart))\n(defn a [] (own u32) (cap-alloc u32))\n(defn f [o (own u32)] unit (cap-free (move o)))\n";
     let r = crate::lower::lower_with(&CHERIOT[1..], source);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert!(r.stdout.contains("(addr a0 (mmio uart))"), "{}", r.stdout);

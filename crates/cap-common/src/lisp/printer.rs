@@ -165,7 +165,7 @@ impl Printer {
     }
 
     fn character(&mut self, system: &mut System, out: &mut Output, c: u32) -> Result<(), Error> {
-        self.put(system, out, b"#\\")?;
+        self.put(system, out, b"\\")?;
         if c == 32 {
             return self.put(system, out, b"space");
         }
@@ -175,14 +175,26 @@ impl Printer {
         if c == 9 {
             return self.put(system, out, b"tab");
         }
-        if c == 0 {
-            return self.put(system, out, b"null");
+        if c == 13 {
+            return self.put(system, out, b"return");
+        }
+        if c == 12 {
+            return self.put(system, out, b"formfeed");
+        }
+        if c == 8 {
+            return self.put(system, out, b"backspace");
         }
         if c > 32 && c < 127 {
             return self.put(system, out, &[c as u8]);
         }
-        self.put(system, out, b"x")?;
-        self.hex(system, out, c)
+        let u = [
+            b'u',
+            HEX[((c >> 12) & 0xf) as usize],
+            HEX[((c >> 8) & 0xf) as usize],
+            HEX[((c >> 4) & 0xf) as usize],
+            HEX[(c & 0xf) as usize],
+        ];
+        self.put(system, out, &u)
     }
 
     fn hex(&mut self, system: &mut System, out: &mut Output, v: u32) -> Result<(), Error> {

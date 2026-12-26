@@ -1004,4 +1004,42 @@ fn cheri_linux_and_cheribsd_flags_and_freebsd_triples() {
 
     let bad_bounds = compat(&dir, "clang", &["-cheri-bounds=bogus-mode", "-c", "x.c"]);
     assert_eq!(bad_bounds.status, 1, "{}", bad_bounds.stdout);
+
+    // OPT-017 / OPT-021: prohibit -march=native, -ffast-math, -Ofast; accept OpenSSF/RISC-V flags.
+    let bad_native = compat(&dir, "gcc", &["-march=native", "-c", "x.c"]);
+    assert_eq!(bad_native.status, 1, "{}", bad_native.stderr);
+    assert!(
+        bad_native.stderr.contains("-march=native"),
+        "{}",
+        bad_native.stderr
+    );
+
+    let bad_fast = compat(&dir, "gcc", &["-ffast-math", "-c", "x.c"]);
+    assert_eq!(bad_fast.status, 1, "{}", bad_fast.stderr);
+    assert!(
+        bad_fast.stderr.contains("-ffast-math"),
+        "{}",
+        bad_fast.stderr
+    );
+
+    let ok_hardening = compat(
+        &dir,
+        "clang",
+        &[
+            "--print",
+            "-O2",
+            "-march=rv64imac_zicsr_zifencei",
+            "-mabi=lp64",
+            "-ftrivial-auto-var-init=zero",
+            "-fstack-protector-strong",
+            "-fstack-clash-protection",
+            "-fstrict-flex-arrays=3",
+            "-fstack-usage",
+            "-fsave-optimization-record",
+            "-mcf-branch-label-scheme=func-sig",
+            "-c",
+            "x.c",
+        ],
+    );
+    assert_eq!(ok_hardening.status, 0, "{}", ok_hardening.stderr);
 }

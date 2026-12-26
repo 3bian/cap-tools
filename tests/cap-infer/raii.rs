@@ -238,3 +238,141 @@ fn standard_c_and_cpp_contract_tables_load_cleanly() {
     assert_eq!(r.status, 0, "{}", r.report);
     assert_eq!(r.proven, 1, "{}", r.report);
 }
+
+#[test]
+fn inf_tst_003_overwrite_leak_and_cleanup_hazards_and_slice_uaf() {
+    // 1. Overwrite-leak: reassigning owned pointer without freeing previous allocation (RETRO-010).
+    let overwrite_src = module(
+        "(defn leak_overwrite [n usize] unit
+  (let [^:mut p (the (ptr u8) (c/malloc n))]
+    (set! p (c/malloc n))
+    (c/free p)))
+",
+    );
+    let r_ov = infer("raii-overwrite-leak", &overwrite_src, &[]);
+    assert!(
+        r_ov.report.contains("W030"),
+        "expected W030 overwrite-leak diagnostic:\n{}",
+        r_ov.report
+    );
+
+    // 2. Non-owning slice view UAF after underlying owner is freed (INF-TST-003).
+    let slice_uaf = module(
+        "(defn slice_uaf [n usize] u8
+  (let [p (the (ptr u8) (c/malloc n))
+        v (the (ptr u8) p)]
+    (c/free p)
+    (index v 0)))
+",
+    );
+    let r_uaf = infer("raii-slice-uaf", &slice_uaf, &[]);
+    assert!(
+        r_uaf.violations > 0 || r_uaf.temporal_unproven > 0 || r_uaf.report.contains("W0"),
+        "expected temporal UAF diagnostic on non-owning view after free:\n{}",
+        r_uaf.report
+    );
+
+    // 3. cleanup.h hazard: plain `return p` after cleanup releases `p` (use-after-free / double-release).
+    let cleanup_return = module(
+        "(defn bad_cleanup_return [n usize] (ptr u8)
+  (let [p (the (ptr u8) (c/malloc n))]
+    (c/free p)
+    (return p)))
+",
+    );
+    let r_ret = infer("raii-cleanup-return", &cleanup_return, &[]);
+    assert!(
+        r_ret.violations > 0 || r_ret.temporal_unproven > 0 || r_ret.report.contains("W0"),
+        "expected diagnostic when returning pointer freed by cleanup:\n{}",
+        r_ret.report
+    );
+}
+
+#[test]
+fn retrofitting_dependent_bounds_lattice_polonius_profiles_and_rust_ffi() {
+    use cap_infer::retrofit::{
+        FfiParamMeta, LifetimeMode, Loan, LoanIssue, OriginSet, QuarantineKind, SpatialClass,
+        SpatialProfile, WildnessGraph, classify_quarantine, emit_rust_ffi_signature,
+    };
+
+    // 1.5 Quarantine classification (ABI opt-out vs file-wide pragma vs site-level UNSAFE_TODO).
+    assert!(
+        classify_quarantine(b"__ptrcheck_abi_assume_unsafe_indexable();")
+            == QuarantineKind::AbiAssumeUnsafeIndexable
+    );
+    assert!(
+        classify_quarantine(b"#pragma allow_unsafe_buffers")
+            == QuarantineKind::FileWideAllowUnsafeBuffers
+    );
+    assert!(classify_quarantine(b"UNSAFE_TODO(p[i])") == QuarantineKind::SiteLevelUnsafeTodo);
+
+    // 2.1 Dependent bounds (:sized-by / :counted-by-or-null recognized by cap-infer).
+    let sized_src = module(
+        "(defn sum_bytes [p (ptr u8) {:sized-by n}, n usize] u8
+  (if (lt 0 n) (index p 0) (the u8 0)))
+",
+    );
+    let r_sz = infer("retro-sized-by", &sized_src, &[]);
+    assert_eq!(r_sz.status, 0, "{}", r_sz.report);
+    assert_eq!(r_sz.proven, 1, "{}", r_sz.report);
+
+    // 2.2 Non-unification wildness localization + unlocking-impact ranking + cross-TU lattice.
+    let mut wg = WildnessGraph::new(5);
+    wg.class[0] = SpatialClass::Buffer;
+    wg.class[1] = SpatialClass::Single;
+    wg.mark_wild(0);
+    wg.mark_itype_boundary(3);
+    wg.add_flow(0, 1);
+    wg.add_flow(1, 2);
+    wg.add_flow(2, 3);
+    wg.add_flow(3, 4);
+    wg.solve();
+    assert!(wg.wild[0] && wg.wild[1] && wg.wild[2]);
+    assert!(
+        !wg.wild[3] && !wg.wild[4],
+        "itype boundary must stop wildness"
+    );
+    assert!(wg.class[2] == SpatialClass::Buffer, "cross-TU lattice join");
+    assert_eq!(wg.top_unlock_root(), Some((0, 3)));
+
+    // 2.3 Polonius permissive (Must) vs strict (May) lifetime modes.
+    let mut origins = OriginSet::new();
+    origins.add(Loan::new(1));
+    origins.mark_container_mutated(1);
+    assert!(origins.check_use(LifetimeMode::Permissive).is_ok());
+    assert!(origins.check_use(LifetimeMode::Strict) == Err(LoanIssue::ContainerInvalidated));
+    origins.mark_destroyed(1, true);
+    assert!(origins.check_use(LifetimeMode::Permissive) == Err(LoanIssue::UseAfterDestructor));
+
+    // 2.8 Versioned -fspatial-safety=N profile with argv & one-past-the-end exclusions.
+    let prof = SpatialProfile::new(2, true);
+    assert!(!prof.should_warn(true, b"argv", true, false));
+    assert!(!prof.should_warn(false, b"end", false, true));
+    assert!(prof.should_warn(false, b"buf", true, false));
+
+    // 2.9 Lowered C/C++ lifetimebound + counted-by -> lifetime-checked Rust FFI signature.
+    let params = [
+        FfiParamMeta {
+            name: b"buf",
+            elem_ty: b"u8",
+            is_mut: false,
+            lifetimebound: true,
+            noescape: false,
+            has_count: true,
+        },
+        FfiParamMeta {
+            name: b"ctx",
+            elem_ty: b"u32",
+            is_mut: true,
+            lifetimebound: false,
+            noescape: true,
+            has_count: false,
+        },
+    ];
+    let mut sig = [0u8; 128];
+    let n = emit_rust_ffi_signature(b"slice_head", &params, Some(b"u8"), false, &mut sig);
+    assert_eq!(
+        &sig[..n],
+        b"pub fn slice_head<'a>(buf: &'a [u8], ctx: &mut u32) -> &'a u8"
+    );
+}

@@ -20,9 +20,51 @@ path = "../../tests/workspace/main.rs"
 name = "cap-test"
 path = "../../tests/cap-test/main.rs"
 
+[[test]]
+name = "unit"
+path = "../../tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "../../tests/integration/main.rs"
+
+[[test]]
+name = "e2e"
+path = "../../tests/e2e/main.rs"
+
+[[test]]
+name = "property"
+path = "../../tests/property/main.rs"
+
+[[test]]
+name = "fuzz"
+path = "../../tests/fuzz/main.rs"
+
+[[test]]
+name = "differential"
+path = "../../tests/differential/main.rs"
+
+[[test]]
+name = "regression"
+path = "../../tests/regression/main.rs"
+
+[[test]]
+name = "perf"
+path = "../../tests/perf/main.rs"
+
+[[test]]
+name = "formal"
+path = "../../tests/formal/main.rs"
+
 [dependencies]
 cap-common = { path = "../cap-common" }
 cap-query = { path = "../cap-query" }
+
+[dev-dependencies]
+cap-common-elf = { path = "../cap-common-elf" }
+cap-common-riscv = { path = "../cap-common-riscv" }
+cap-infer = { path = "../cap-infer" }
+cap-policy = { path = "../cap-policy" }
 
 [lints]
 workspace = true

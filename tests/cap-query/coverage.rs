@@ -114,9 +114,14 @@ fn flags_file_matches_the_program() {
     let r = query(&dir, &["--help-lisp"]);
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cap-query/flags.lisp");
+    let expected: String = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .skip_while(|l| l.is_empty() || l.starts_with(';'))
+        .map(|l| format!("{l}\n"))
+        .collect();
     assert_eq!(
-        r.stdout,
-        std::fs::read_to_string(path).unwrap(),
+        r.stdout, expected,
         "update tests/cap-query/flags.lisp from `cap-query --help-lisp`"
     );
 }

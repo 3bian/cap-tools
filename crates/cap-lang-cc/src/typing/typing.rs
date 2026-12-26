@@ -346,7 +346,33 @@ fn matches_advisory_type_attr(w: &[u8]) -> bool {
         | b"force"
         | b"nocast"
         | b"counted_by"
+        | b"__counted_by__"
         | b"sized_by"
+        | b"__sized_by__"
+        | b"ended_by"
+        | b"__ended_by__"
+        | b"counted_by_or_null"
+        | b"__counted_by_or_null__"
+        | b"sized_by_or_null"
+        | b"__sized_by_or_null__"
+        | b"lifetimebound"
+        | b"__lifetimebound__"
+        | b"lifetime_capture_by"
+        | b"__lifetime_capture_by__"
+        | b"noescape"
+        | b"__noescape__"
+        | b"owner"
+        | b"__owner__"
+        | b"cleanup"
+        | b"__cleanup__"
+        | b"consumable"
+        | b"__consumable__"
+        | b"param_typestate"
+        | b"__param_typestate__"
+        | b"return_typestate"
+        | b"__return_typestate__"
+        | b"callable_when"
+        | b"__callable_when__"
         | b"uninitialized"
         | b"aligned"
         | b"packed"
@@ -2259,6 +2285,7 @@ impl Typing {
             let mut after = next(system, nodes, tn)?;
             let mut bits_width: Option<u64> = None;
             let mut anonymous_field = false;
+            let mut field_aligned = 0u64;
             if is_map(system, nodes, after)? {
                 let bn = lookup(system, nodes, after, b":bits")?;
                 if bn != NO_NODE
@@ -2270,6 +2297,7 @@ impl Typing {
                 if lookup(system, nodes, after, b":anonymous")? != NO_NODE {
                     anonymous_field = true;
                 }
+                field_aligned = self.field_alignment(system, nodes, after)?;
                 after = next(system, nodes, after)?;
             }
             if (anonymous_field || bits_width.is_some()) && fname.get() == b"_" {
@@ -2303,13 +2331,16 @@ impl Typing {
                     f = self.types.get(ft);
                 }
             }
-            let fa = if packed {
+            let mut fa = if packed {
                 1
             } else if pack_align > 0 && pack_align < f.align {
                 pack_align
             } else {
                 f.align
             };
+            if field_aligned > fa {
+                fa = field_aligned;
+            }
             let mut offset = 0;
             if union {
                 if f.size > size {
@@ -2426,7 +2457,10 @@ impl Typing {
                 let mut default_val = NO_NODE;
                 let mut bits_width: Option<u64> = None;
                 let mut anonymous_field = false;
+                let mut field_aligned = 0u64;
+                let mut field_map = NO_NODE;
                 if is_map(system, nodes, after)? {
+                    field_map = after;
                     if self.cpp {
                         let v = lookup(system, nodes, after, b":cpp/capture")?;
                         if v != NO_NODE
@@ -2449,6 +2483,7 @@ impl Typing {
                     if lookup(system, nodes, after, b":anonymous")? != NO_NODE {
                         anonymous_field = true;
                     }
+                    field_aligned = self.field_alignment(system, nodes, after)?;
                     after = next(system, nodes, after)?;
                 }
                 if (anonymous_field || bits_width.is_some()) && fname.get() == b"_" {
@@ -2506,6 +2541,23 @@ impl Typing {
                     let mut d = [0u8; 20];
                     let dn = cap_common::text::number::decimal(bw, &mut d);
                     keys.put(&d[..dn]);
+                }
+                if field_aligned > 0 {
+                    keys.put(b", :align ");
+                    let mut d = [0u8; 20];
+                    let dn = cap_common::text::number::decimal(field_aligned, &mut d);
+                    keys.put(&d[..dn]);
+                }
+                if field_map != NO_NODE {
+                    self.field_safety_attributes(system, nodes, field_map, &mut keys)?;
+                }
+                if let Some(h) = head(system, nodes, tn)?
+                    && h.is(b"attributes")
+                {
+                    let amap = child(system, nodes, tn, 1)?;
+                    if amap != NO_NODE && is_map(system, nodes, amap)? {
+                        self.field_safety_attributes(system, nodes, amap, &mut keys)?;
+                    }
                 }
                 if mask != 0 {
                     keys.put(b", ");
@@ -2586,7 +2638,10 @@ impl Typing {
                     *packed = true;
                 }
             } else if key.is(b":aligned") {
-                *aligned = self.alignment(system, nodes, v)?;
+                let a = self.alignment(system, nodes, v)?;
+                if a > *aligned {
+                    *aligned = a;
+                }
             } else if !key.is(b":may_alias")
                 && !key.is(b":unused")
                 && !key.is(b":designated_init")
@@ -2604,6 +2659,88 @@ impl Typing {
             k = next(system, nodes, v)?;
         }
         Ok(())
+    }
+
+    fn field_safety_attributes(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        map: u32,
+        out: &mut Text,
+    ) -> Result<(), Fault> {
+        let mut k = first(system, nodes, map)?;
+        while k != NO_NODE {
+            let v = next(system, nodes, k)?;
+            if let Some(key) = symbol(system, nodes, k)? {
+                let raw = key.get();
+                let word = if raw.starts_with(b":") {
+                    &raw[1..]
+                } else {
+                    raw
+                };
+                let meta_key: Option<&[u8]> = match word {
+                    b"counted_by" | b"__counted_by__" => Some(b"counted-by"),
+                    b"sized_by" | b"__sized_by__" => Some(b"sized-by"),
+                    b"ended_by" | b"__ended_by__" => Some(b"ended-by"),
+                    b"counted_by_or_null" | b"__counted_by_or_null__" => {
+                        Some(b"counted-by-or-null")
+                    }
+                    b"sized_by_or_null" | b"__sized_by_or_null__" => Some(b"sized-by-or-null"),
+                    b"owner" | b"gsl/owner" => Some(b"owner"),
+                    _ => None,
+                };
+                if let Some(mk) = meta_key {
+                    let mut b = [0u8; 256];
+                    if mk == b"owner" {
+                        out.put(b", :owner true");
+                    } else if let Ok(Some(s)) = symbol(system, nodes, v) {
+                        out.put(b", :");
+                        out.put(mk);
+                        out.put(b" ");
+                        out.put(s.get());
+                    } else if let Ok(Some(n)) = bytes(system, nodes, v, &mut b)
+                        && n > 0
+                    {
+                        out.put(b", :");
+                        out.put(mk);
+                        out.put(b" ");
+                        out.string(&b[..n]);
+                    } else if let Ok(Some(c)) = self.constant_value(system, nodes, v) {
+                        out.put(b", :");
+                        out.put(mk);
+                        out.put(b" ");
+                        out.number(c as i64);
+                    }
+                }
+            }
+            k = next(system, nodes, v)?;
+        }
+        Ok(())
+    }
+
+    fn field_alignment(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        map: u32,
+    ) -> Result<u64, Fault> {
+        let mut aligned = 0u64;
+        let mut k = first(system, nodes, map)?;
+        while k != NO_NODE {
+            let key = match symbol(system, nodes, k)? {
+                Some(s) => s,
+                None => Name::new(),
+            };
+            let v = next(system, nodes, k)?;
+            if key.is(b":aligned") {
+                let a = self.alignment(system, nodes, v)?;
+                if a > aligned {
+                    aligned = a;
+                }
+            }
+            k = next(system, nodes, v)?;
+        }
+        Ok(aligned)
     }
 
     pub fn alignment(
@@ -3124,13 +3261,10 @@ impl Typing {
                 | b"__trivial_abi__"
                 | b"preferred_name"
                 | b"__preferred_name__"
-                | b"lifetimebound"
-                | b"__lifetimebound__"
                 | b"standalone_debug"
                 | b"__standalone_debug__"
                 | b"overloadable"
                 | b"__overloadable__"
-                | b"clang/lifetimebound"
                 | b"clang/trivial_abi"
                 | b"clang/no_destroy"
                 | b"no_destroy"
@@ -3161,13 +3295,110 @@ impl Typing {
                 | b"may_alias"
                 | b"cheri_no_provenance"
                 | b"cheri_subobject_bounds_use_remaining_size"
-                | b"counted_by"
-                | b"sized_by"
                 | b"assume"
                 | b"format_arg"
                 | b"sentinel"
                 | b"artificial"
                 | b"optimize" => {}
+                b"lifetimebound" | b"__lifetimebound__" | b"clang/lifetimebound" => {
+                    if !self.has_key(out, b"lifetimebound") {
+                        out.put(b", :lifetimebound true");
+                    }
+                }
+                b"noescape" | b"__noescape__" | b"clang/noescape" => {
+                    if !self.has_key(out, b"noescape") {
+                        out.put(b", :noescape true");
+                    }
+                }
+                b"gsl/owner" | b"owner" | b"__owner__" => {
+                    if !self.has_key(out, b"owner") {
+                        out.put(b", :owner true");
+                    }
+                }
+                b"counted_by"
+                | b"__counted_by__"
+                | b"clang/counted_by"
+                | b"sized_by"
+                | b"__sized_by__"
+                | b"clang/sized_by"
+                | b"ended_by"
+                | b"__ended_by__"
+                | b"clang/ended_by"
+                | b"counted_by_or_null"
+                | b"__counted_by_or_null__"
+                | b"clang/counted_by_or_null"
+                | b"sized_by_or_null"
+                | b"__sized_by_or_null__"
+                | b"clang/sized_by_or_null"
+                | b"lifetime_capture_by"
+                | b"__lifetime_capture_by__"
+                | b"clang/lifetime_capture_by"
+                | b"consumable"
+                | b"__consumable__"
+                | b"clang/consumable"
+                | b"param_typestate"
+                | b"__param_typestate__"
+                | b"clang/param_typestate"
+                | b"return_typestate"
+                | b"__return_typestate__"
+                | b"clang/return_typestate"
+                | b"callable_when"
+                | b"__callable_when__"
+                | b"clang/callable_when" => {
+                    let meta_key: &[u8] = if word.ends_with(b"counted_by_or_null")
+                        || word.ends_with(b"counted_by_or_null__")
+                    {
+                        b"counted-by-or-null"
+                    } else if word.ends_with(b"sized_by_or_null")
+                        || word.ends_with(b"sized_by_or_null__")
+                    {
+                        b"sized-by-or-null"
+                    } else if word.ends_with(b"counted_by") || word.ends_with(b"counted_by__") {
+                        b"counted-by"
+                    } else if word.ends_with(b"sized_by") || word.ends_with(b"sized_by__") {
+                        b"sized-by"
+                    } else if word.ends_with(b"ended_by") || word.ends_with(b"ended_by__") {
+                        b"ended-by"
+                    } else if word.ends_with(b"lifetime_capture_by")
+                        || word.ends_with(b"lifetime_capture_by__")
+                    {
+                        b"lifetime-capture-by"
+                    } else if word.ends_with(b"param_typestate")
+                        || word.ends_with(b"param_typestate__")
+                    {
+                        b"param-typestate"
+                    } else if word.ends_with(b"return_typestate")
+                        || word.ends_with(b"return_typestate__")
+                    {
+                        b"return-typestate"
+                    } else if word.ends_with(b"callable_when") || word.ends_with(b"callable_when__")
+                    {
+                        b"callable-when"
+                    } else {
+                        b"consumable"
+                    };
+                    if !self.has_key(out, meta_key) {
+                        let mut b = [0u8; 256];
+                        if let Ok(Some(s)) = symbol(system, nodes, v) {
+                            out.put(b", :");
+                            out.put(meta_key);
+                            out.put(b" ");
+                            out.put(s.get());
+                        } else if let Ok(Some(n)) = bytes(system, nodes, v, &mut b)
+                            && n > 0
+                        {
+                            out.put(b", :");
+                            out.put(meta_key);
+                            out.put(b" ");
+                            out.string(&b[..n]);
+                        } else if let Ok(Some(c)) = self.constant_value(system, nodes, v) {
+                            out.put(b", :");
+                            out.put(meta_key);
+                            out.put(b" ");
+                            out.number(c as i64);
+                        }
+                    }
+                }
                 b"no_instrument_function" | b"no_profile_instrument_function" => {
                     if on == b"function" && !self.has_key(out, b"no-instrument") {
                         out.put(b", :no-instrument true");
@@ -3203,8 +3434,15 @@ impl Typing {
                 }
                 b"cheri_no_subobject_bounds" if !self.types.target.cheriot => {}
                 b"access" | b"returns_twice" => {}
-                b"cleanup" => {
-                    return Err(self.uncovered(&[b"the `cleanup` attribute"]));
+                b"cleanup" | b"__cleanup__" => {
+                    if let Ok(Some(s)) = symbol(system, nodes, v)
+                        && !self.has_key(out, b"cleanup")
+                    {
+                        out.put(b", :cleanup ");
+                        out.put(s.get());
+                    } else {
+                        return Err(self.uncovered(&[b"the `cleanup` attribute"]));
+                    }
                 }
                 b"asm" => {
                     let mut b = [0u8; 256];
@@ -5122,6 +5360,13 @@ impl Typing {
             return Ok(match self.constant_value(system, nodes, a)? {
                 Some(0) => self.constant_value(system, nodes, c)?,
                 Some(_) => self.constant_value(system, nodes, b)?,
+                None => None,
+            });
+        }
+        if h.is(b"elvis") {
+            return Ok(match self.constant_value(system, nodes, a)? {
+                Some(0) => self.constant_value(system, nodes, b)?,
+                Some(v) => Some(v),
                 None => None,
             });
         }

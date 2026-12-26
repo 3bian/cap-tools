@@ -16,6 +16,7 @@ const INTEGERS: [&[u8]; 12] = [
 const UNSAFE_ATTRIBUTES: [&[u8]; 3] = [b"no_mangle", b"export_name", b"link_section"];
 
 impl Parser {
+    /// `file = { inner_attribute } , { item } ;`
     pub fn file(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.write(b":edition ")?;
@@ -60,6 +61,7 @@ impl Parser {
         self.written(false)
     }
 
+    /// `inner_attribute = "#!" , "[" , meta , "]" ;`
     pub fn inner_attribute(&mut self, mark: u64) -> Result<(), Problem> {
         self.expect(b"#!")?;
         self.expect(b"[")?;
@@ -68,6 +70,7 @@ impl Parser {
         self.expect(b"]")
     }
 
+    /// `attribute = "#" , "[" , ( "unsafe" , "(" , meta , ")" | meta ) , "]" ;`
     pub fn attribute(&mut self, mark: u64) -> Result<(), Problem> {
         self.expect(b"#")?;
         self.expect(b"[")?;
@@ -117,6 +120,7 @@ impl Parser {
         self.expect(b"]")
     }
 
+    /// `meta = path , [ meta_input ] ;`
     pub fn meta(&mut self, top: bool) -> Result<(), Problem> {
         let mark = self.out.mark();
         let saved = self.in_meta;
@@ -141,6 +145,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `meta_input = "(" , [ meta_list ] , ")" | "=" , literal ;`
     pub fn meta_input(&mut self) -> Result<(), Problem> {
         if self.at(b"(") {
             self.take()?;
@@ -158,6 +163,7 @@ impl Parser {
         }
     }
 
+    /// `meta_list = meta , [ "," , [ meta_list ] ] ;`
     pub fn meta_list(&mut self) -> Result<(), Problem> {
         self.meta(false)?;
         if self.at(b",") {
@@ -172,6 +178,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `item = { attribute } , [ visibility ] , ( use_declaration | module | const_item | static_item | type_alias | struct_item | enum_item | impl_block | unsafe_item | extern_block | function ) ;`
     pub fn item(&mut self) -> Result<(), Problem> {
         let at = self.lexer.token.start;
         let mark = self.out.mark();
@@ -256,6 +263,7 @@ impl Parser {
         }
     }
 
+    /// `visibility = "pub" , [ "(" , ( "crate" | "super" | "self" ) , ")" ] ;`
     pub fn visibility(&mut self, mark: u64) -> Result<bool, Problem> {
         self.expect(b"pub")?;
         if self.at(b"(") {
@@ -272,6 +280,7 @@ impl Parser {
         Ok(true)
     }
 
+    /// `use_declaration = "use" , use_path , ";" ;`
     pub fn use_declaration(&mut self, mark: u64, public: bool) -> Result<(), Problem> {
         self.out.truncate(mark);
         self.expect(b"use")?;
@@ -285,6 +294,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `use_path = path_segment , [ "::" , use_rest | "as" , identifier ] ;`
     pub fn use_path(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.outside_segment();
@@ -313,6 +323,7 @@ impl Parser {
         self.write(b"]")
     }
 
+    /// `use_rest = use_path | "*" | "{" , [ use_names ] , "}" ;`
     pub fn use_rest(&mut self) -> Result<(), Problem> {
         if self.at(b"*") {
             self.take()?;
@@ -333,6 +344,7 @@ impl Parser {
         }
     }
 
+    /// `use_names = use_name , [ "," , [ use_names ] ] ;`
     pub fn use_names(&mut self) -> Result<(), Problem> {
         self.use_name()?;
         if self.at(b",") {
@@ -347,6 +359,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `use_name = path_segment , [ "as" , identifier ] ;`
     pub fn use_name(&mut self) -> Result<(), Problem> {
         self.outside_segment();
         self.path_segment()?;
@@ -359,6 +372,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `module = "mod" , identifier , ( ";" | "{" , { item } , "}" ) ;`
     pub fn module(&mut self, mark: u64) -> Result<(), Problem> {
         let mut path = [0u8; NAME];
         let mut path_length = 0;
@@ -411,6 +425,7 @@ impl Parser {
         self.expect(b"}")
     }
 
+    /// `const_item = "const" , ( "unsafe" , function | function | identifier , ":" , type_expression , "=" , expression , ";" ) ;`
     pub fn const_item(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"const")?;
         if self.at(b"unsafe") {
@@ -438,6 +453,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `static_item = "static" , [ "mut" ] , identifier , ":" , type_expression , "=" , expression , ";" ;`
     pub fn static_item(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"static")?;
         if self.at(b"mut") {
@@ -457,6 +473,7 @@ impl Parser {
         self.written(false)
     }
 
+    /// `type_alias = "type" , identifier , "=" , type_expression , ";" ;`
     pub fn type_alias(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"type")?;
         self.name()?;
@@ -480,6 +497,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `struct_item = "struct" , identifier , [ generics ] , [ where_clause ] , ( "{" , [ fields ] , "}" | "(" , [ tuple_fields ] , ")" , ";" | ";" ) ;`
     pub fn struct_item(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"struct")?;
         self.name()?;
@@ -501,6 +519,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `fields = field , [ "," , [ fields ] ] ;`
     pub fn fields(&mut self) -> Result<(), Problem> {
         self.field()?;
         if self.at(b",") {
@@ -515,6 +534,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `field = { attribute } , [ visibility ] , identifier , ":" , type_expression ;`
     pub fn field(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         while self.at(b"#") {
@@ -542,6 +562,7 @@ impl Parser {
         self.attributes_after(mark, middle)
     }
 
+    /// `tuple_fields = tuple_field , [ "," , [ tuple_fields ] ] ;`
     pub fn tuple_fields(&mut self, index: u32) -> Result<(), Problem> {
         self.tuple_field(index)?;
         if self.at(b",") {
@@ -556,6 +577,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `tuple_field = { attribute } , [ visibility ] , type_expression ;`
     pub fn tuple_field(&mut self, index: u32) -> Result<(), Problem> {
         let mark = self.out.mark();
         while self.at(b"#") {
@@ -576,6 +598,7 @@ impl Parser {
         self.attributes_after(mark, middle)
     }
 
+    /// `enum_item = "enum" , identifier , [ generics ] , [ where_clause ] , "{" , [ variants ] , "}" ;`
     pub fn enum_item(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"enum")?;
         self.name()?;
@@ -657,6 +680,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `variants = variant , [ "," , [ variants ] ] ;`
     pub fn variants(&mut self) -> Result<(), Problem> {
         self.variant()?;
         if self.at(b",") {
@@ -671,6 +695,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `variant = { attribute } , identifier , [ "(" , [ tuple_fields ] , ")" | "{" , [ fields ] , "}" | "=" , discriminant ] ;`
     pub fn variant(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         while self.at(b"#") {
@@ -719,6 +744,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `discriminant = [ "-" ] , integer ;`
     pub fn discriminant(&mut self) -> Result<i128, Problem> {
         let negative = self.at(b"-");
         if negative {
@@ -739,6 +765,7 @@ impl Parser {
         }
     }
 
+    /// `impl_block = "impl" , [ generics ] , identifier , [ generic_arguments ] , [ where_clause ] , "{" , { impl_item } , "}" ;`
     pub fn impl_block(&mut self, mark: u64) -> Result<(), Problem> {
         let at = self.lexer.token.start;
         self.out.truncate(mark);
@@ -841,6 +868,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `impl_item = { attribute } , [ visibility ] , ( const_item | "unsafe" , function | function ) ;`
     pub fn impl_item(&mut self) -> Result<(), Problem> {
         let at = self.lexer.token.start;
         let mark = self.out.mark();
@@ -889,6 +917,7 @@ impl Parser {
         }
     }
 
+    /// `unsafe_item = "unsafe" , ( extern_block | function ) ;`
     pub fn unsafe_item(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"unsafe")?;
         if self.at(b"trait") {
@@ -916,6 +945,7 @@ impl Parser {
         }
     }
 
+    /// `extern_block = "extern" , string , "{" , { extern_function } , "}" ;`
     pub fn extern_block(&mut self, mark: u64, unsafe_: bool) -> Result<(), Problem> {
         let at = self.lexer.token.start;
         self.expect(b"extern")?;
@@ -970,6 +1000,7 @@ impl Parser {
         self.expect(b"}")
     }
 
+    /// `extern_function = { attribute } , [ visibility ] , "fn" , identifier , "(" , [ parameters ] , ")" , [ "->" , type_expression ] , ";" ;`
     pub fn extern_function(&mut self) -> Result<(), Problem> {
         let at = self.lexer.token.start;
         let mark = self.out.mark();
@@ -1012,6 +1043,7 @@ impl Parser {
         self.written(true)
     }
 
+    /// `function = "fn" , identifier , [ generics ] , "(" , [ parameters ] , ")" , [ "->" , type_expression ] , [ where_clause ] , block ;`
     pub fn function(&mut self, mark: u64, at: Position) -> Result<(), Problem> {
         self.expect(b"fn")?;
         self.name()?;
@@ -1131,6 +1163,7 @@ impl Parser {
         self.written(false)
     }
 
+    /// `generics = "<" , [ lifetimes ] , [ type_parameters ] , ">" ;`
     pub fn generics(&mut self) -> Result<(), Problem> {
         if !self.at(b"<") {
             return Err(self.expected(&[b"`<`"]));
@@ -1153,6 +1186,7 @@ impl Parser {
         self.take()
     }
 
+    /// `type_parameters = type_parameter , [ "," , [ type_parameters ] ] ;`
     pub fn type_parameters(&mut self) -> Result<(), Problem> {
         if let Some(p) = self.outside_generics() {
             return Err(p);
@@ -1169,14 +1203,17 @@ impl Parser {
         Ok(())
     }
 
+    /// `type_parameter = identifier , [ ":" , bound , { "+" , bound } ] , [ "=" , type_expression ] ;`
     pub fn type_parameter(&mut self) -> Result<(), Problem> {
         self.keep_type_parameter()
     }
 
+    /// `bound = path , [ "<" , bound_arguments , ">" ] ;`
     pub fn bound(&mut self) -> Result<(), Problem> {
         self.bound_extended()
     }
 
+    /// `bound_arguments = bound_argument , [ "," , [ bound_arguments ] ] ;`
     pub fn bound_arguments(&mut self) -> Result<(), Problem> {
         self.write(b" ")?;
         self.bound_argument()?;
@@ -1195,6 +1232,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `bound_argument = type_expression , [ "=" , type_expression ] ;`
     pub fn bound_argument(&mut self) -> Result<(), Problem> {
         if self.kind() == Kind::Lifetime {
             self.lifetime()?;
@@ -1212,11 +1250,13 @@ impl Parser {
         Ok(())
     }
 
+    /// `where_clause = "where" , where_predicates ;`
     pub fn where_clause(&mut self) -> Result<(), Problem> {
         self.expect(b"where")?;
         self.where_predicates()
     }
 
+    /// `where_predicates = where_predicate , [ "," , [ where_predicates ] ] ;`
     pub fn where_predicates(&mut self) -> Result<(), Problem> {
         self.where_predicate()?;
         if self.at(b",") {
@@ -1230,10 +1270,12 @@ impl Parser {
         Ok(())
     }
 
+    /// `where_predicate = identifier , ":" , bound , { "+" , bound } ;`
     pub fn where_predicate(&mut self) -> Result<(), Problem> {
         self.keep_where_predicate()
     }
 
+    /// `lifetimes = lifetime , [ "," , [ lifetimes ] ] ;`
     pub fn lifetimes(&mut self) -> Result<(), Problem> {
         self.lifetime()?;
         let n = self.saved_length;
@@ -1257,6 +1299,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `parameters = parameter , [ "," , [ parameters ] ] ;`
     pub fn parameters(&mut self) -> Result<(), Problem> {
         self.parameter()?;
         if self.at(b",") {
@@ -1276,6 +1319,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `parameter = self_parameter | "mut" , ( "self" | typed_parameter ) | typed_parameter ;`
     pub fn parameter(&mut self) -> Result<(), Problem> {
         if self.at(b"self") || self.at(b"&") {
             self.self_parameter()
@@ -1298,6 +1342,7 @@ impl Parser {
         }
     }
 
+    /// `self_parameter = "self" | "&" , [ lifetime ] , [ "mut" ] , "self" ;`
     pub fn self_parameter(&mut self) -> Result<(), Problem> {
         if self.at(b"self") {
             self.take()?;
@@ -1327,6 +1372,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `typed_parameter = ( identifier | "_" ) , ":" , type_expression ;`
     pub fn typed_parameter(&mut self, mutable: bool) -> Result<(), Problem> {
         if self.at(b"_") {
             self.take()?;

@@ -88,3 +88,5 @@
 (flag "--emit-relocs" nothing "retain relocations in final output")
 (flag "-q" nothing "the same")
 (flag "--discard-none" nothing "do not discard any local symbols")
+(flag "--icf=" value "MODE" "identical code folding mode (safe or none)")
+(flag "--print-gc-sections" nothing "list sections discarded by --gc-sections")

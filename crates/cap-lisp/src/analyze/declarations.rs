@@ -58,6 +58,7 @@ pub struct Value {
     pub first: u64,
     pub function: bool,
     pub variadic: bool,
+    pub external: bool,
 }
 
 pub const FEATURE: usize = 32;
@@ -258,7 +259,8 @@ impl Declarations {
         b[..4].copy_from_slice(&value.ty.to_le_bytes());
         b[4..8].copy_from_slice(&value.params.to_le_bytes());
         b[8..16].copy_from_slice(&value.first.to_le_bytes());
-        b[16] = value.function as u8 | (value.variadic as u8) << 1;
+        b[16] =
+            value.function as u8 | ((value.variadic as u8) << 1) | ((value.external as u8) << 2);
         self.values.set(system, index, &b)
     }
 
@@ -288,6 +290,7 @@ impl Declarations {
             first: u64::from_le_bytes(d),
             function: b[16] & 1 != 0,
             variadic: b[16] & 2 != 0,
+            external: b[16] & 4 != 0,
         }))
     }
 

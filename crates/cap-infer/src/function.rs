@@ -704,7 +704,19 @@ impl Function {
                     };
                 }
                 if map != NO_NODE {
-                    let c = crate::source::lookup(system, nodes, map, b":counted-by")?;
+                    let mut c = crate::source::lookup(system, nodes, map, b":counted-by")?;
+                    if c == NO_NODE {
+                        c = crate::source::lookup(system, nodes, map, b":sized-by")?;
+                    }
+                    if c == NO_NODE {
+                        c = crate::source::lookup(system, nodes, map, b":counted-by-or-null")?;
+                    }
+                    if c == NO_NODE {
+                        c = crate::source::lookup(system, nodes, map, b":sized-by-or-null")?;
+                    }
+                    if c == NO_NODE {
+                        c = crate::source::lookup(system, nodes, map, b":ended-by")?;
+                    }
                     if let Some(k) = integer(system, nodes, c)? {
                         self.vars[v].counted = true;
                         self.vars[v].counted_constant = k;
@@ -1664,14 +1676,6 @@ impl Function {
         let untyped = v.element.is_empty()
             && (v.element_size == 0 || v.length.is_constant() && v.length.constant == 0);
         if v.element == ty.element || untyped {
-            if untyped
-                && v.element_size == 0
-                && v.from == NONE
-                && v.length.known
-                && !(v.length.is_constant() && v.length.constant == 0)
-            {
-                v.length = Length::unknown(Reason::MissingBound);
-            }
             v.element = ty.element;
             v.element_size = ty.element_size;
             v.element_pointer = ty.element_pointer;

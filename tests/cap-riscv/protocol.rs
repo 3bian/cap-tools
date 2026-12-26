@@ -183,7 +183,7 @@ fn the_line_is_the_documented_form() {
     messages.integer(at, b"value", 255);
     assert_eq!(
         line_of(&messages, at),
-        b"(msg (at 16) gpio0 level {:value #xff})\n"
+        b"(msg (at 16) gpio0 level {:value 0xff})\n"
     );
     let next = plain(&mut messages, Stamp::Next, b"*", b"begin");
     assert_eq!(line_of(&messages, next), b"(msg nil * begin {})\n");
@@ -231,7 +231,7 @@ fn a_stream_decodes_however_it_is_split() {
 fn hand_written_lines_are_read() {
     let mut messages = ring();
     let read = decoded(
-        b"( msg nil uart0 data { :value 10 , :bytes (byte-array [#x68 105]) } ) ; note",
+        b"( msg nil uart0 data { :value 10 , :bytes (byte-array [0x68 105]) } ) ; note",
         &mut messages,
     );
     let expected = plain(&mut messages, Stamp::Next, b"uart0", b"data");
@@ -257,7 +257,7 @@ fn malformed_lines_are_refused() {
         b"(msg nil c k {:a 1 :a 2})",
         b"(msg nil c k {a 1})",
         b"(msg nil c k {:a -1})",
-        b"(msg nil c k {:a #x10000000000000000})",
+        b"(msg nil c k {:a 0x10000000000000000})",
         b"(msg nil c k {:a (byte-array [256])})",
         b"(msg nil c k {:a \"\\q\"})",
         b"(msg nil c k {:a 1.5})",

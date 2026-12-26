@@ -2428,7 +2428,6 @@ impl Gnu {
                 b"gcmode" => Some(b"ymoder"),
                 b"gchi" => Some(b"yhir"),
                 b"gctop" => Some(b"ytopr"),
-                b"acperm" => Some(b"ypermc"),
                 b"scaddr" => Some(b"yaddrw"),
                 b"scbnds" => Some(b"ybndsw"),
                 b"scbndsr" => Some(b"ybndsrw"),
@@ -2453,6 +2452,28 @@ impl Gnu {
             };
             if let Some(m) = mapped {
                 s.set_name(m);
+            } else if s.count >= 2 && is_cap_reg_expr(asm, &s.operands[0].expr) {
+                let cap_mapped: Option<&[u8]> = match s.name() {
+                    b"mv" | b"move" if s.count == 2 => Some(b"ymv"),
+                    b"addi" if s.count == 3 => Some(b"yaddi"),
+                    b"add" if s.count == 3 => {
+                        if s.operands[2].kind == Kind::Expr
+                            && !is_register_expr(asm, &s.operands[2].expr)
+                        {
+                            Some(b"yaddi")
+                        } else {
+                            Some(b"yadd")
+                        }
+                    }
+                    b"sh1add" if s.count == 3 => Some(b"ysh1add"),
+                    b"sh2add" if s.count == 3 => Some(b"ysh2add"),
+                    b"sh3add" if s.count == 3 => Some(b"ysh3add"),
+                    b"sh4add" if s.count == 3 => Some(b"ysh4add"),
+                    _ => None,
+                };
+                if let Some(m) = cap_mapped {
+                    s.set_name(m);
+                }
             }
         }
         let mut nb = [0u8; NAME];
@@ -2658,6 +2679,44 @@ impl Gnu {
             b"cspecialw" if count == 2 => {
                 let cnull = self.reg(asm, b"cnull")?;
                 self.emit_instruction(b"cspecialrw", &[cnull, o[0], o[1]])?;
+                Ok(true)
+            }
+            b"acperm" if asm.y() && count == 3 => {
+                let mut b0 = [0u8; 16];
+                let mut b1 = [0u8; 16];
+                let mut b2 = [0u8; 16];
+                let n0 = asm.text(o[0].expr.plus, &mut b0);
+                let n1 = asm.text(o[1].expr.plus, &mut b1);
+                let n2 = asm.text(o[2].expr.plus, &mut b2);
+                let rd = registers::capability(&b0[..n0]);
+                let rs1 = registers::capability(&b1[..n1]);
+                let rs2 = registers::capability(&b2[..n2]);
+                let neg1 = Operand::expr(Expr::number(-1));
+                match (rd, rs1, rs2) {
+                    (Some(0), _, _) => {
+                        self.emit_instruction(b"ypermc", &[o[0], o[1], o[2]])?;
+                    }
+                    (Some(d), Some(s1), Some(0)) if d != s1 => {
+                        let d_int = self.reg(asm, registers::integer_name(d))?;
+                        let zero = self.reg(asm, b"zero")?;
+                        self.emit_instruction(b"addi", &[d_int, zero, neg1])?;
+                        self.emit_instruction(b"ypermc", &[o[0], o[1], d_int])?;
+                    }
+                    (Some(d), Some(s1), Some(s2)) if d == s2 && d != s1 => {
+                        let s2_int = self.reg(asm, registers::integer_name(s2))?;
+                        self.emit_instruction(b"xori", &[s2_int, s2_int, neg1])?;
+                        self.emit_instruction(b"ypermc", &[o[0], o[1], s2_int])?;
+                    }
+                    (Some(_), _, Some(s2)) if s2 != 0 => {
+                        let s2_int = self.reg(asm, registers::integer_name(s2))?;
+                        self.emit_instruction(b"xori", &[s2_int, s2_int, neg1])?;
+                        self.emit_instruction(b"ypermc", &[o[0], o[1], s2_int])?;
+                        self.emit_instruction(b"xori", &[s2_int, s2_int, neg1])?;
+                    }
+                    _ => {
+                        self.emit_instruction(b"ypermc", &[o[0], o[1], o[2]])?;
+                    }
+                }
                 Ok(true)
             }
             b"jr" if count == 1 && o[0].kind == Kind::Mem => {
@@ -2925,6 +2984,15 @@ fn is_register_expr(asm: &mut Assembler, e: &Expr) -> bool {
     let mut t = [0u8; 16];
     let n = asm.text(e.plus, &mut t);
     n < 16 && is_register(&t[..n])
+}
+
+fn is_cap_reg_expr(asm: &mut Assembler, e: &Expr) -> bool {
+    if !e.is_name() {
+        return false;
+    }
+    let mut t = [0u8; 16];
+    let n = asm.text(e.plus, &mut t);
+    n >= 2 && n < 16 && t[0] == b'c' && registers::capability(&t[..n]).is_some()
 }
 
 fn is_load(name: &[u8]) -> bool {

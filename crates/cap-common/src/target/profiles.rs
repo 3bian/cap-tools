@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! Profile names (`rva23u64`, ...): the built-in `tables/profiles.lisp`.
 
 use super::isa::Isa;

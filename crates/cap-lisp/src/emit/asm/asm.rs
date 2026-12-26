@@ -47,10 +47,119 @@ struct Param {
     fields: Fields,
 }
 
+const NCR_FUNCS: usize = 512;
+const NCR_EDGES: usize = 2048;
+const NCR_NONE: usize = usize::MAX;
+
+fn fnv1a_name(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h
+}
+
+struct NoCapRelocs {
+    hashes: [u64; NCR_FUNCS],
+    private: [bool; NCR_FUNCS],
+    flagged: [bool; NCR_FUNCS],
+    func_count: usize,
+    edge_caller: [u16; NCR_EDGES],
+    edge_callee: [u64; NCR_EDGES],
+    edge_count: usize,
+    current: usize,
+    active: bool,
+}
+
+impl NoCapRelocs {
+    fn new() -> NoCapRelocs {
+        NoCapRelocs {
+            hashes: [0; NCR_FUNCS],
+            private: [false; NCR_FUNCS],
+            flagged: [false; NCR_FUNCS],
+            func_count: 0,
+            edge_caller: [0; NCR_EDGES],
+            edge_callee: [0; NCR_EDGES],
+            edge_count: 0,
+            current: NCR_NONE,
+            active: false,
+        }
+    }
+
+    fn record_func(&mut self, name: &[u8], private: bool, no_cap_relocs: bool) {
+        if self.func_count >= NCR_FUNCS {
+            self.current = NCR_NONE;
+            return;
+        }
+        let idx = self.func_count;
+        self.hashes[idx] = fnv1a_name(name);
+        self.private[idx] = private;
+        self.flagged[idx] = no_cap_relocs;
+        if no_cap_relocs {
+            self.active = true;
+        }
+        self.func_count += 1;
+        self.current = idx;
+    }
+
+    fn record_edge(&mut self, callee: &[u8]) {
+        if self.current != NCR_NONE && self.edge_count < NCR_EDGES {
+            self.edge_caller[self.edge_count] = self.current as u16;
+            self.edge_callee[self.edge_count] = fnv1a_name(callee);
+            self.edge_count += 1;
+        }
+    }
+
+    fn resolve(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut e = 0;
+            while e < self.edge_count {
+                let caller = self.edge_caller[e] as usize;
+                if caller < self.func_count && self.flagged[caller] {
+                    let target = self.edge_callee[e];
+                    let mut f = 0;
+                    while f < self.func_count {
+                        if self.hashes[f] == target && self.private[f] && !self.flagged[f] {
+                            self.flagged[f] = true;
+                            changed = true;
+                        }
+                        f += 1;
+                    }
+                }
+                e += 1;
+            }
+        }
+    }
+
+    fn is_flagged(&self, name: &[u8]) -> bool {
+        if !self.active {
+            return false;
+        }
+        let h = fnv1a_name(name);
+        let mut f = 0;
+        while f < self.func_count {
+            if self.hashes[f] == h && self.flagged[f] {
+                return true;
+            }
+            f += 1;
+        }
+        false
+    }
+}
+
 pub struct Emitting {
     pub emit: Emit,
     line: Line,
     lines: Store,
+    ncr: NoCapRelocs,
 }
 
 pub struct Emit {
@@ -103,7 +212,72 @@ impl Emitting {
             emit: Emit::new(target),
             line: Line::new(),
             lines: Store::new(system, directory, RECORD, 2).map_err(Error::Window)?,
+            ncr: NoCapRelocs::new(),
         })
+    }
+
+    pub fn scan_no_cap_relocs(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+    ) -> Result<(), Error> {
+        let root = nodes.get(system, 0)?;
+        if root.kind != Kind::List || root.first == NO_NODE {
+            return Ok(());
+        }
+        let h = nodes.get(system, root.first)?;
+        if h.kind != Kind::Symbol {
+            return Ok(());
+        }
+        let mut head = [0u8; NAME_BYTES];
+        let hl = nodes.text(system, &h, &mut head)?.min(NAME_BYTES);
+        match &head[..hl] {
+            b"function" => {
+                let name_idx = h.next;
+                if name_idx != NO_NODE {
+                    let nn = nodes.get(system, name_idx)?;
+                    let mut name = [0u8; NAME_BYTES];
+                    let nl = nodes.text(system, &nn, &mut name)?.min(NAME_BYTES);
+                    let linkage = Linkage::read(system, nodes, nn.next)?;
+                    self.ncr
+                        .record_func(&name[..nl], linkage.internal, linkage.no_cap_relocs);
+                }
+            }
+            b"end-function" => {
+                self.ncr.current = NCR_NONE;
+            }
+            b"call" if self.ncr.current != NCR_NONE && h.next != NO_NODE => {
+                let cn = nodes.get(system, h.next)?;
+                if cn.kind == Kind::Symbol {
+                    let mut callee = [0u8; NAME_BYTES];
+                    let cl = nodes.text(system, &cn, &mut callee)?.min(NAME_BYTES);
+                    self.ncr.record_edge(&callee[..cl]);
+                }
+            }
+            b"address" if self.ncr.current != NCR_NONE && h.next != NO_NODE => {
+                let dst = nodes.get(system, h.next)?;
+                if dst.next != NO_NODE {
+                    let place = nodes.get(system, dst.next)?;
+                    if place.kind == Kind::List && place.first != NO_NODE {
+                        let pk = nodes.get(system, place.first)?;
+                        if nodes.is(system, &pk, b"global")? && pk.next != NO_NODE {
+                            let sym = nodes.get(system, pk.next)?;
+                            if sym.kind == Kind::Symbol {
+                                let mut callee = [0u8; NAME_BYTES];
+                                let cl = nodes.text(system, &sym, &mut callee)?.min(NAME_BYTES);
+                                self.ncr.record_edge(&callee[..cl]);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn resolve_no_cap_relocs(&mut self) {
+        self.ncr.resolve();
     }
 
     pub fn finish(&mut self, system: &mut System) {
@@ -189,6 +363,9 @@ impl Emitting {
                 e.name_length = n;
                 e.function = true;
                 e.attrs = Linkage::read(system, nodes, node.next)?;
+                if self.ncr.is_flagged(&e.name[..e.name_length]) {
+                    e.attrs.no_cap_relocs = true;
+                }
                 if e.attrs.is_const {
                     e.attrs.weak = true;
                 }
@@ -618,8 +795,12 @@ impl Emit {
                 at = v.next;
             }
             let is_param = nodes.is(system, &h, b"param")?;
+            let mut slot_align = words[1];
+            if self.purecap && self.cap > 0 && words[0] >= self.cap && slot_align < self.cap {
+                slot_align = self.cap;
+            }
             if !(is_param && words[0] == 0 && words[1] == 0)
-                && (n > SLOT_NAME || !self.frame.add(&name[..n], words[0], words[1]))
+                && (n > SLOT_NAME || !self.frame.add(&name[..n], words[0], slot_align))
             {
                 report.error(
                     system,

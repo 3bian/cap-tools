@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 //! How a target has capabilities (design D23): their format, how they are
 //! checked, and whether pointers are integers with capabilities only where
 //! declared. Worked out from `--target`, never typed.

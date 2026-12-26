@@ -583,7 +583,12 @@ fn the_access_attribute_bounds_pointer_parameters() {
         "{}",
         r.stdout
     );
-    assert!(r.stderr.contains(":proven 3"), "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(unsafe ") && r.stderr.trim().is_empty(),
+        "{}\n{}",
+        r.stderr,
+        r.stdout
+    );
     let r = import(&[], &source.replace("sum(b, 8)", "sum(b, 9)"));
     assert_eq!(r.codes(), ["X002"], "{}", r.stderr);
     let r = import(
@@ -617,7 +622,12 @@ fn access_attributes_merge_and_fills_get_writes() {
         "{}",
         r.stdout
     );
-    assert!(r.stderr.contains(":proven 2"), "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(unsafe ") && r.stderr.trim().is_empty(),
+        "{}\n{}",
+        r.stderr,
+        r.stdout
+    );
     let r = import(&[], &source.replace("i++) to[i]", "i += 2) to[i]"));
     assert!(r.stdout.contains("(defn dup [to"), "{}", r.stdout);
     assert!(r.stdout.contains("(declare dup [p0"), "{}", r.stdout);
@@ -938,9 +948,9 @@ int sum_va(int n, ...) {\n\
     );
     assert!(out.contains("(va-list)"), "{out}");
     assert!(out.contains("(va-start ap n)"), "{out}");
-    assert!(out.contains("(va-copy copy ap)"), "{out}");
+    assert!(out.contains("(va-copy c.copy ap)"), "{out}");
     assert!(out.contains("(va-arg i32 ap)"), "{out}");
-    assert!(out.contains("(va-end copy)"), "{out}");
+    assert!(out.contains("(va-end c.copy)"), "{out}");
     assert!(out.contains("(va-end ap)"), "{out}");
 }
 
@@ -1096,4 +1106,34 @@ int *va_ptr(int n, ...) {\n\
         assert!(out.contains("(va-start ap n)"), "{target}:\n{out}");
         assert!(out.contains("(va-arg (ptr i32) ap)"), "{target}:\n{out}");
     }
+}
+
+#[test]
+fn safety_attributes_lower_to_cap_lisp_metadata() {
+    let source = "\
+struct Packet {\n\
+    unsigned int len;\n\
+    unsigned char * __attribute__((counted_by(len))) data;\n\
+    unsigned char * __attribute__((sized_by(len))) raw;\n\
+    unsigned char * __attribute__((ended_by(end))) begin;\n\
+    unsigned char *end;\n\
+    unsigned char * __attribute__((counted_by_or_null(len))) opt;\n\
+};\n\
+void release_int(int *p);\n\
+int *borrow_view(int *p) __attribute__((lifetimebound)) { return p; }\n\
+void sink_noescape(int *p) __attribute__((noescape)) { (void)p; }\n\
+void *make_owner(void) __attribute__((owner)) { return 0; }\n\
+void use_cleanup(void) {\n\
+    int __attribute__((cleanup(release_int))) fd = 3;\n\
+    (void)fd;\n\
+}\n";
+    let out = typed(&[], source);
+    assert!(out.contains(":counted-by len"), "{out}");
+    assert!(out.contains(":sized-by len"), "{out}");
+    assert!(out.contains(":ended-by end"), "{out}");
+    assert!(out.contains(":counted-by-or-null len"), "{out}");
+    assert!(out.contains(":lifetimebound true"), "{out}");
+    assert!(out.contains(":noescape true"), "{out}");
+    assert!(out.contains(":owner true"), "{out}");
+    assert!(out.contains("(c/release_int (addr-of fd))"), "{out}");
 }

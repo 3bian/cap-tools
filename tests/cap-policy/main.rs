@@ -365,7 +365,7 @@ fn p010_compartment_mmio_and_shared_objects() {
         mmio.join("project.lisp"),
         "(project mmio_demo {})\n\
          (compartment uart_drv\n\
-           {:mmio [{:name uart, :base #x10001000, :size #x1000}]\n\
+           {:mmio [{:name uart, :base 0x10001000, :size 0x1000}]\n\
             :sources [\"uart.lisp\"]})\n",
     )
     .unwrap();
@@ -542,4 +542,370 @@ fn real_cheriot_manifests_run_cleanly() {
         let r = cap(&root, &["policy", manifest]);
         assert_eq!(r.status.code(), Some(0), "{manifest}: {}", combined(&r));
     }
+}
+
+#[test]
+fn cheriot_post_link_audits_and_rust_ffi_unwind_checks() {
+    use cap_policy::cheriot_audit::{
+        AuditViolation, BoardDevice, DynamicCapTrace, MmioGrant, RtosGlobalState, SealedLayout,
+        audit_rtos_invariants, audit_rust_ffi_unwind, audit_sealed_object_abi,
+        audit_shared_library_imports, sha256, structural_export_matches, verify_dynamic_trace,
+        verify_elf_against_facts_digest,
+    };
+
+    let board = [
+        BoardDevice {
+            device: b"revoker",
+            base: 0x1000_0000,
+            size: 0x1000,
+        },
+        BoardDevice {
+            device: b"clint",
+            base: 0x0200_0000,
+            size: 0x10000,
+        },
+        BoardDevice {
+            device: b"uart",
+            base: 0x1000_2000,
+            size: 0x100,
+        },
+    ];
+    let good_grants = [
+        MmioGrant {
+            compartment: b"allocator",
+            device: b"revoker",
+            base: 0x1000_0000,
+            size: 0x1000,
+        },
+        MmioGrant {
+            compartment: b"scheduler",
+            device: b"clint",
+            base: 0x0200_0000,
+            size: 0x10000,
+        },
+    ];
+    let good_state = RtosGlobalState {
+        board_devices: &board,
+        mmio_grants: &good_grants,
+        malloc_quotas: &[4096, 4096],
+        heap_size: 16384,
+        hazard_pointers_size: 64,
+        thread_count: 2,
+        allocator_epoch_size: 4,
+    };
+    assert!(audit_rtos_invariants(&good_state) == Ok(()));
+
+    // QRY-009 / QRY-TST-004: fail-closed non-vacuity on empty grants + unauthorized shared library.
+    let empty_state = RtosGlobalState {
+        mmio_grants: &[],
+        ..good_state
+    };
+    assert!(audit_rtos_invariants(&empty_state) == Err(AuditViolation::EmptyRelationFailClosed));
+    let rogue_grants = [MmioGrant {
+        compartment: b"net",
+        device: b"revoker",
+        base: 0x1000_0000,
+        size: 0x1000,
+    }];
+    assert!(
+        audit_rtos_invariants(&RtosGlobalState {
+            mmio_grants: &rogue_grants,
+            ..good_state
+        }) == Err(AuditViolation::UnauthorizedMmioOwner)
+    );
+    assert!(
+        audit_shared_library_imports(&[(b"untrusted", b"libshared", true)], &[b"net"])
+            == Err(AuditViolation::UnauthorizedSharedLibraryAccess)
+    );
+    assert!(
+        audit_shared_library_imports(&[], &[b"net"])
+            == Err(AuditViolation::EmptyRelationFailClosed)
+    );
+
+    // QRY-008 / QRY-TST-005: structural matching across Itanium C++, Rust, and extern "C".
+    assert!(structural_export_matches(b"do_it", b"do_it"));
+    assert!(structural_export_matches(
+        b"__export_hello_rust__Z5do_iti",
+        b"do_it"
+    ));
+    assert!(structural_export_matches(
+        b"_ZN10hello_rust5do_it17h1234567890abcdefE",
+        b"do_it"
+    ));
+    assert!(structural_export_matches(
+        b"_RNvCs123_10hello_rust5do_it",
+        b"do_it"
+    ));
+    assert!(!structural_export_matches(b"_Z5otherv", b"do_it"));
+
+    // QRY-TST-006: SealedObject ABI drift detection (field reorder / padding shift).
+    let expected = SealedLayout {
+        name: b"SockSeal",
+        size: 24,
+        align: 8,
+        field_offsets: &[0, 8, 16],
+    };
+    let drifted = SealedLayout {
+        name: b"SockSeal",
+        size: 24,
+        align: 8,
+        field_offsets: &[0, 4, 16],
+    };
+    assert!(audit_sealed_object_abi(&expected, &expected) == Ok(()));
+    assert!(
+        audit_sealed_object_abi(&expected, &drifted) == Err(AuditViolation::SealedObjectAbiDrift)
+    );
+
+    // QRY-010 / QRY-TST-007: ELF vs facts SHA-256 cross-check + dynamic otype/register trace.
+    let section_bytes = b"\x13\x00\x00\x00\x67\x80\x00\x00";
+    let digest = sha256(section_bytes);
+    assert!(verify_elf_against_facts_digest(section_bytes, &digest) == Ok(()));
+    let tampered = b"\x13\x00\x00\x00\x00\x00\x00\x00";
+    assert!(
+        verify_elf_against_facts_digest(tampered, &digest)
+            == Err(AuditViolation::ElfFactsDigestMismatch)
+    );
+    let good_trace = DynamicCapTrace {
+        otype: 9,
+        expected_otype: 9,
+        sealed: true,
+        perms: 0x03,
+        forbidden_perms: 0x80,
+        delegated_reg_mask: 0b0011,
+        allowed_reg_mask: 0b0111,
+    };
+    assert!(verify_dynamic_trace(&good_trace) == Ok(()));
+    let bad_trace = DynamicCapTrace {
+        delegated_reg_mask: 0b1001,
+        ..good_trace
+    };
+    assert!(verify_dynamic_trace(&bad_trace).is_err());
+
+    // RUSTC-005 / RETRO-012: post-lift Safe Rust FFI unwind audit.
+    let bad_ffi = b"#[no_mangle] pub extern \"C\" fn f(x: Option<u32>) -> u32 { x.unwrap() }";
+    assert!(audit_rust_ffi_unwind(bad_ffi, false) == Err(AuditViolation::RustFfiUnwindRisk));
+    assert!(audit_rust_ffi_unwind(bad_ffi, true) == Ok(()));
+
+    // Task 2.6: Synthesized permission flags, low 3 sealing header sw-perm bits, MallocKey zeroing.
+    use cap_policy::cheriot_audit::{
+        NetworkStackPolicy, SealedSocketCap, SynthesizedPerms, audit_malloc_key_trailing_zeros,
+        audit_network_stack_valid, audit_sealing_header_type, audit_synthesized_permissions,
+    };
+    let ro_allowed = SynthesizedPerms {
+        permits_load: true,
+        permits_store: false,
+        permits_load_mutable: false,
+        permits_load_store_capabilities: false,
+    };
+    let rw_escalated = SynthesizedPerms {
+        permits_store: true,
+        ..ro_allowed
+    };
+    assert!(audit_synthesized_permissions(ro_allowed, ro_allowed) == Ok(()));
+    assert!(
+        audit_synthesized_permissions(rw_escalated, ro_allowed)
+            == Err(AuditViolation::InvalidSynthesizedPermissions)
+    );
+    assert!(audit_sealing_header_type(0x1001, 0x3) == Ok(()));
+    assert!(
+        audit_sealing_header_type(0x1004, 0x3) == Err(AuditViolation::InvalidSealingHeaderBits)
+    );
+    let mut mkey = [0u8; 20];
+    mkey[0] = 0x10;
+    assert!(audit_malloc_key_trailing_zeros(&mkey) == Ok(()));
+    mkey[12] = 1;
+    assert!(
+        audit_malloc_key_trailing_zeros(&mkey)
+            == Err(AuditViolation::NonZeroMallocKeyTrailingBytes)
+    );
+
+    // Task 2.8: data.network_stack.valid policy parity.
+    let good_socks = [SealedSocketCap {
+        owner_compartment: b"sntp_client",
+        host: b"pool.ntp.org",
+        port: 123,
+        is_tcp: false,
+        sealed: true,
+    }];
+    let good_net = NetworkStackPolicy {
+        tcpip_owner: b"tcpip",
+        firewall_owner: b"firewall",
+        ethernet_mmio_owners: &[b"firewall"],
+        sockets: &good_socks,
+        allowed_ports: &[53, 123, 443],
+    };
+    assert!(audit_network_stack_valid(&good_net) == Ok(()));
+    let rogue_net = NetworkStackPolicy {
+        ethernet_mmio_owners: &[b"untrusted_app"],
+        ..good_net
+    };
+    assert!(
+        audit_network_stack_valid(&rogue_net) == Err(AuditViolation::NetworkStackPolicyViolation)
+    );
+
+    // OPT-017 / OPT-018 / OPT-019 / OPT-020 / OPT-021 / OPTC-005 / LD-005 / Task 2.7
+    use cap_policy::cheriot_audit::{
+        BinaryVendorCompartment, CapOptRewrite, CheriotCompartmentBudget, CheriotLibcallAudit,
+        StackBoundsSite, TargetTier, audit_binary_vendor_compartment_sbom, audit_build_flag_policy,
+        audit_cap_opt_rewrite, audit_cheriot_relaxation_and_libcalls, audit_stack_bounds_elision,
+    };
+
+    // 1. Target-tiered build flag & OpenSSF hardening policy (OPT-017, OPT-020, OPT-021)
+    assert!(
+        audit_build_flag_policy(
+            TargetTier::StandardRiscv,
+            &[
+                b"-O2",
+                b"-ftrivial-auto-var-init=zero",
+                b"-fstack-protector-strong"
+            ],
+            true,
+        ) == Ok(())
+    );
+    assert!(
+        audit_build_flag_policy(
+            TargetTier::RiscvY,
+            &[b"-O2", b"-ftrivial-auto-var-init=zero", b"--icf=safe"],
+            true,
+        ) == Ok(())
+    );
+    assert!(
+        audit_build_flag_policy(
+            TargetTier::Cheriot,
+            &[
+                b"-Oz",
+                b"-ftrivial-auto-var-init=zero",
+                b"-fstack-protector-strong"
+            ],
+            true,
+        ) == Err(AuditViolation::HardeningProfileMismatch)
+    );
+    for bad_flag in [
+        b"-Ofast" as &[u8],
+        b"-ffast-math",
+        b"-march=native",
+        b"--icf=all",
+        b"--crel",
+    ] {
+        assert!(
+            audit_build_flag_policy(TargetTier::StandardRiscv, &[bad_flag], false)
+                == Err(AuditViolation::ProhibitedOptOrBinaryFlag)
+        );
+    }
+    assert!(
+        audit_build_flag_policy(TargetTier::RiscvY, &[b"--bolt"], false)
+            == Err(AuditViolation::ProhibitedOptOrBinaryFlag)
+    );
+    assert!(
+        audit_build_flag_policy(TargetTier::Cheriot, &[b"--propeller"], false)
+            == Err(AuditViolation::ProhibitedOptOrBinaryFlag)
+    );
+
+    // 2. Non-integral capability provenance, CLEN copies, & superopt monotonicity (OPTC-005, OPT-018)
+    let good_rw = CapOptRewrite {
+        synthesizes_inttoptr: false,
+        mixes_allocation_provenance: false,
+        copy_width_bytes: 16,
+        is_capability_copy: true,
+        before_base: 0x1000,
+        before_top: 0x1100,
+        before_perms: 0x0f,
+        after_base: 0x1010,
+        after_top: 0x1080,
+        after_perms: 0x07,
+        after_tag_preserved: true,
+    };
+    assert!(audit_cap_opt_rewrite(TargetTier::RiscvY, &good_rw) == Ok(()));
+    assert!(
+        audit_cap_opt_rewrite(
+            TargetTier::RiscvY,
+            &CapOptRewrite {
+                copy_width_bytes: 8,
+                ..good_rw
+            },
+        ) == Err(AuditViolation::CapabilityProvenanceViolation)
+    );
+    assert!(
+        audit_cap_opt_rewrite(
+            TargetTier::RiscvY,
+            &CapOptRewrite {
+                after_top: 0x1200,
+                ..good_rw
+            },
+        ) == Err(AuditViolation::SuperoptMetadataWeakened)
+    );
+
+    // 3. Static stack-bounds elision & Mon CHERI init-safety guard (OPT-019)
+    assert!(
+        audit_stack_bounds_elision(&StackBoundsSite {
+            escapes: false,
+            dynamic_index: false,
+            subobject_safe_field_addr: false,
+            write_before_read: true,
+            entry_block_dominates_init: true,
+            bounds_elided: true,
+        }) == Ok(())
+    );
+    assert!(
+        audit_stack_bounds_elision(&StackBoundsSite {
+            escapes: false,
+            dynamic_index: false,
+            subobject_safe_field_addr: false,
+            write_before_read: true,
+            entry_block_dominates_init: false,
+            bounds_elided: true,
+        }) == Err(AuditViolation::UnsafeBoundsElision)
+    );
+
+    // 4. CHERIoT <=4 KiB CGP, <=64 KiB export displacement, & libcall purity (LD-005)
+    let good_comps = [CheriotCompartmentBudget {
+        name: b"crypto",
+        mutable_globals_bytes: 2048,
+        cgp_waived: false,
+        max_export_displacement: 4096,
+    }];
+    let good_libs = [CheriotLibcallAudit {
+        name: b"freestanding_memcpy",
+        mutable_globals_bytes: 0,
+        bypasses_switcher: true,
+    }];
+    assert!(audit_cheriot_relaxation_and_libcalls(&good_comps, &good_libs) == Ok(()));
+    let over_cgp = [CheriotCompartmentBudget {
+        mutable_globals_bytes: 4097,
+        ..good_comps[0]
+    }];
+    assert!(
+        audit_cheriot_relaxation_and_libcalls(&over_cgp, &good_libs)
+            == Err(AuditViolation::CheriotBudgetExceeded)
+    );
+    let impure_lib = [CheriotLibcallAudit {
+        mutable_globals_bytes: 8,
+        ..good_libs[0]
+    }];
+    assert!(
+        audit_cheriot_relaxation_and_libcalls(&good_comps, &impure_lib)
+            == Err(AuditViolation::SharedLibMutableGlobalOrSwitcher)
+    );
+
+    // 5. Binary-only third-party vendor compartment ELF SBOM sandboxing (Task 2.7)
+    let vendor_bytes = b"\x7fELFvendor-compartment-binary-only-payload";
+    let sbom_digest = sha256(vendor_bytes);
+    let vendor_ok = BinaryVendorCompartment {
+        name: b"vendor_codec",
+        pre_link_elf_section: vendor_bytes,
+        post_link_elf_section: vendor_bytes,
+        expected_sbom_sha256: sbom_digest,
+        allowed_exports: &[b"decode_frame"],
+        actual_exports: &[b"__export_vendor_codec__Z12decode_framePvh"],
+        mmio_grants: &[],
+    };
+    assert!(audit_binary_vendor_compartment_sbom(&vendor_ok) == Ok(()));
+    let vendor_tampered = BinaryVendorCompartment {
+        post_link_elf_section: b"\x7fELFtampered-binary-payload",
+        ..vendor_ok
+    };
+    assert!(
+        audit_binary_vendor_compartment_sbom(&vendor_tampered)
+            == Err(AuditViolation::BinaryVendorSbomViolation)
+    );
 }

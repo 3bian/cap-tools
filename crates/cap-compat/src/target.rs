@@ -113,6 +113,19 @@ pub fn translate(
         None if pointers == Pointers::Capability => DEFAULT_RV64,
         None => CHERIOT,
     };
+    if isa == b"rv64y" || isa == b"rv64lya" {
+        if cheriot_core || pointers == Pointers::Cheriot {
+            return Err(b"-march=rv64y/rv64lya cannot be combined with CHERIoT");
+        }
+        if pointers == Pointers::Integer {
+            return Err(b"-march=rv64y/rv64lya requires a pure-capability -mabi (l64pc128*)");
+        }
+        t.name[..isa.len()].copy_from_slice(isa);
+        t.length = isa.len();
+        t.abi = psabi;
+        t.allow_draft = Some(Y_DRAFT);
+        return Ok(t);
+    }
     let mut first_end = 0;
     while first_end < isa.len() && isa[first_end] != b'_' {
         first_end += 1;

@@ -952,3 +952,77 @@ fn cap_opt_validate_opt_and_equiv_preserve_traps() {
         let _ = fs::remove_file(f);
     }
 }
+
+#[test]
+fn vacuous_precondition_is_rejected() {
+    let dir = std::env::temp_dir();
+    let src_path = dir.join("cap_prove_vacuous_pre.lisp");
+    fs::write(
+        &src_path,
+        b"(ns vacuous)\n(defn impossible {:pre [(> x 10) (< x 5)], :post [(= result 999)]} [x i32] i32 x)\n",
+    )
+    .unwrap();
+    let out = Command::new(bin("cap-prove"))
+        .arg(&src_path)
+        .output()
+        .expect("run cap-prove on vacuous :pre");
+    let _ = fs::remove_file(&src_path);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "VAC-003: vacuous :pre was falsely accepted:\n{combined}"
+    );
+    assert!(combined.contains("V004"), "{combined}");
+    assert!(combined.contains("vacuous"), "{combined}");
+}
+
+#[test]
+fn validate_opt_rejects_poison_undef_and_cheri_load_widening() {
+    let dir = std::env::temp_dir();
+    let cases: [(&str, &[u8], &[u8]); 4] = [
+        (
+            "undef_to_poison",
+            b"(ns u2p {:stage :checked})\n(defn f [x i32] i32 (undef i32))\n",
+            b"(ns u2p {:stage :checked})\n(defn f [x i32] i32 (poison i32))\n",
+        ),
+        (
+            "undef_add_to_mul2",
+            b"(ns ua2m {:stage :checked})\n(defn f [x i32] i32 (let [y (undef i32)] (add.wrap y y)))\n",
+            b"(ns ua2m {:stage :checked})\n(defn f [x i32] i32 (let [y (undef i32)] (mul.wrap y 2)))\n",
+        ),
+        (
+            "poison_to_trap",
+            b"(ns p2t {:stage :checked})\n(defn f [x i32] i32 (poison i32))\n",
+            b"(ns p2t {:stage :checked})\n(defn f [x i32] i32 (trap))\n",
+        ),
+        (
+            "cheri_load_widening",
+            b"(ns clw {:stage :checked})\n(defn f [p (ptr u8)] u8 (load u8 p))\n",
+            b"(ns clw {:stage :checked})\n(defn f [p (ptr u8)] u8 (cast u8 (load u64 p)))\n",
+        ),
+    ];
+    for (name, before, after) in cases {
+        let bp = dir.join(format!("cap_prove_{name}_before.lisp"));
+        let ap = dir.join(format!("cap_prove_{name}_after.lisp"));
+        fs::write(&bp, before).unwrap();
+        fs::write(&ap, after).unwrap();
+        let out = Command::new(bin("cap-prove"))
+            .args(["validate-opt"])
+            .arg(&bp)
+            .arg(&ap)
+            .output()
+            .expect("run cap-prove validate-opt");
+        let _ = fs::remove_file(&bp);
+        let _ = fs::remove_file(&ap);
+        assert!(
+            !out.status.success(),
+            "validate-opt falsely accepted {name}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

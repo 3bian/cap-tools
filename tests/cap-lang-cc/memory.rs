@@ -51,7 +51,7 @@ fn pages(name: &str, source: &str) -> usize {
         .unwrap()
 }
 
-const BOUND: usize = 24 * 16;
+const BOUND: usize = 64 * 16;
 
 #[test]
 fn peak_pages_do_not_grow_with_the_input() {

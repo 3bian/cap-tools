@@ -1,3 +1,6 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
 /// The calling convention: worked out from the ISA, or the rare `--abi`
 /// override, a standard psABI name (design D23). Capability pointers come
 /// from the target, not from an ABI name.

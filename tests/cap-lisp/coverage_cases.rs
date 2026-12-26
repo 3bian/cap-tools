@@ -119,7 +119,7 @@ const CALLS: [(&str, &str); 40] = [
     ("cap-csp", "[] (ptr u8) (cap-csp)"),
     (
         "cap-derive",
-        "[r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r #x1000 64 :privileged))",
+        "[r (cap u8)] (cap u8) (unsafe {:safety \"boot\"} (cap-derive r 0x1000 64 :privileged))",
     ),
     (
         "container-of",

@@ -6,6 +6,7 @@ use crate::parser::Parser;
 use crate::problem::Problem;
 
 impl Parser {
+    /// `type_expression = path_type | reference_type | pointer_type | array_type | tuple_type | function_type | "!" ;`
     pub fn type_expression(&mut self) -> Result<(), Problem> {
         self.enter()?;
         if self.starts_path() {
@@ -45,6 +46,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `path_type = path , [ generic_arguments ] ;`
     pub fn path_type(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.path()?;
@@ -86,6 +88,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `generic_arguments = "<" , [ generic_list ] , ">" ;`
     pub fn generic_arguments(&mut self) -> Result<(), Problem> {
         if !self.at(b"<") {
             return Err(self.expected(&[b"`<`"]));
@@ -107,6 +110,7 @@ impl Parser {
         self.take()
     }
 
+    /// `generic_list = ( lifetime | type_expression ) , [ "," , [ generic_list ] ] ;`
     pub fn generic_list(&mut self) -> Result<(), Problem> {
         let item_start = self.out.mark();
         if self.kind() == Kind::Lifetime {
@@ -151,6 +155,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `reference_type = ( "&" | "&&" ) , [ lifetime ] , [ "mut" ] , type_expression ;`
     pub fn reference_type(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         let double = self.at(b"&&");
@@ -215,6 +220,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `pointer_type = "*" , ( "const" | "mut" ) , type_expression ;`
     pub fn pointer_type(&mut self) -> Result<(), Problem> {
         self.expect(b"*")?;
         if self.at(b"const") || self.at(b"mut") {
@@ -227,6 +233,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `array_type = "[" , type_expression , [ ";" , expression ] , "]" ;`
     pub fn array_type(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.expect(b"[")?;
@@ -249,6 +256,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `tuple_type = "(" , [ type_list ] , ")" ;`
     pub fn tuple_type(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.expect(b"(")?;
@@ -268,6 +276,7 @@ impl Parser {
         }
     }
 
+    /// `type_list = type_expression , [ "," , [ type_list ] ] ;`
     pub fn type_list(&mut self) -> Result<(u32, bool), Problem> {
         self.type_expression()?;
         if self.at(b",") {
@@ -284,6 +293,7 @@ impl Parser {
         Ok((1, false))
     }
 
+    /// `function_type = "fn" , "(" , [ fn_parameters ] , ")" , [ "->" , type_expression ] ;`
     pub fn function_type(&mut self) -> Result<(), Problem> {
         self.expect(b"fn")?;
         self.write(b"(fn [")?;
@@ -302,6 +312,7 @@ impl Parser {
         self.write(b")")
     }
 
+    /// `fn_parameters = fn_parameter , [ "," , [ fn_parameters ] ] ;`
     pub fn fn_parameters(&mut self) -> Result<(), Problem> {
         self.fn_parameter()?;
         if self.at(b",") {
@@ -316,6 +327,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `fn_parameter = [ ( identifier | "_" ) , ":" ] , type_expression ;`
     pub fn fn_parameter(&mut self) -> Result<(), Problem> {
         if self.at(b"_") {
             self.take()?;
@@ -333,6 +345,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `path = path_segment , { "::" , ( path_segment | generic_arguments ) } ;`
     pub fn path(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         let mut args_end: Option<u64> = None;
@@ -377,6 +390,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `path_segment = identifier | "self" | "super" | "crate" | "Self" ;`
     pub fn path_segment(&mut self) -> Result<(), Problem> {
         if self.raw_segment {
             self.raw_segment = false;

@@ -5,6 +5,7 @@ use crate::parser::Parser;
 use crate::problem::Problem;
 
 impl Parser {
+    /// `block = "{" , [ statements ] , "}" ;`
     pub fn block(&mut self, value: bool) -> Result<(), Problem> {
         self.enter()?;
         self.expect(b"{")?;
@@ -54,6 +55,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `use_statement = "use" , use_path , ";" ;`
     pub fn use_statement(&mut self) -> Result<(), Problem> {
         self.expect(b"use")?;
         let silent = self.out.silent;
@@ -83,6 +85,7 @@ impl Parser {
         Ok(())
     }
 
+    /// `statements = let_statement , [ statements ] | const_statement , [ statements ] | use_statement , [ statements ] | ";" , [ statements ] | block_expression , ( tail , [ ";" , [ statements ] ] | [ statements ] ) | expression , [ ";" , [ statements ] ] ;`
     pub fn statements(&mut self) -> Result<u32, Problem> {
         if self.at(b"let") {
             self.out.line(self.indent)?;
@@ -190,6 +193,7 @@ impl Parser {
         }
     }
 
+    /// `const_statement = "const" , identifier , ":" , type_expression , "=" , expression , ";" ;`
     pub fn const_statement(&mut self) -> Result<(), Problem> {
         self.expect(b"const")?;
         self.name()?;
@@ -205,6 +209,7 @@ impl Parser {
         self.write(b")]")
     }
 
+    /// `tail = ( "?" | "." , member ) , { "?" | "." , member } ;`
     pub fn tail(&mut self, mark: u64) -> Result<(), Problem> {
         loop {
             if self.at(b"?") {
@@ -223,6 +228,7 @@ impl Parser {
         }
     }
 
+    /// `let_statement = "let" , pattern , [ ":" , type_expression ] , "=" , expression , ";" ;`
     pub fn let_statement(&mut self) -> Result<(), Problem> {
         let mark = self.out.mark();
         self.expect(b"let")?;

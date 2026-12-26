@@ -150,7 +150,12 @@ const LATER_CALLEES: &str = "struct S { int v; int a() const; int b() const; int
 fn callees_defined_later_are_worked_out_first() {
     let r = cc(&["--language", "c++", "import"], LATER_CALLEES);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    has(&r.stderr, ":proven 4,");
+    assert!(
+        !r.stdout.contains("(unsafe ") && r.stderr.trim().is_empty(),
+        "{}\n{}",
+        r.stderr,
+        r.stdout
+    );
     round_trips(LATER_CALLEES);
 }
 

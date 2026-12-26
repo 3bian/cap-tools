@@ -370,11 +370,16 @@ fn without_softcaps(out: &mut [u8; crate::debug::elf::TARGET_NAME], length: usiz
 fn printer(system: &System, arguments: &[&[u8]]) -> Status {
     let mut quiet = false;
     let mut verbose = false;
+    let color = cli::scan_color(arguments);
     let mut index = 0;
     while index < arguments.len() {
         let argument = arguments[index];
         if argument == b"--" {
             break;
+        }
+        if argument == b"--color" {
+            index += 2;
+            continue;
         }
         if argument == b"--quiet" {
             quiet = true;
@@ -394,7 +399,7 @@ fn printer(system: &System, arguments: &[&[u8]]) -> Status {
         }
         index += 1;
     }
-    Status::new(system, quiet, verbose)
+    Status::with_color(system, quiet, verbose, color)
 }
 
 fn run_machine(
@@ -411,8 +416,24 @@ fn run_machine(
         Ok(command_line) => command_line,
         Err(error) => return Err((error, true)),
     };
+    let color = match command_line.value(b"color") {
+        Some(v) => match cap_common::report::color::Color::parse(v) {
+            Some(c) => c,
+            None => {
+                return Err((
+                    crate::cli::similarity::refuse_value(
+                        b"color",
+                        v,
+                        &[b"auto", b"always", b"never"],
+                    ),
+                    true,
+                ));
+            }
+        },
+        None => cap_common::report::color::Color::Automatic,
+    };
     if command_line.flag(b"help") {
-        let colored = cli::colored(system.is_terminal(cap_common::system::file::File::OUTPUT));
+        let colored = color.enabled(system, cap_common::system::file::File::OUTPUT);
         let help = CommandLine::help(&MachineStage::describe(MachineChoice::Rv32), colored);
         let _ = system.write(cap_common::system::file::File::OUTPUT, help.bytes());
         return Ok(ExitStatus::Success);
@@ -698,7 +719,12 @@ impl Runtime {
             index += 1;
         }
         if console && !command_line.flag(b"dap-stdio") {
-            self.add(Stage::Device(device(system, b"uart,out=stdio")?))?;
+            let spec: &[u8] = if command_line.flag(b"sbi") {
+                b"uart,io=stdio"
+            } else {
+                b"uart,out=stdio"
+            };
+            self.add(Stage::Device(device(system, spec)?))?;
         }
         if let Some(address) = command_line.value(b"gdb-listen") {
             self.add(Stage::Gdb(GdbStage::build(address, b"uart0")?))?;

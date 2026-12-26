@@ -123,7 +123,7 @@ impl Options {
             checks: Checks::none(),
             enforcement: None,
             format: Format::Human,
-            color: Color::Never,
+            color: Color::Automatic,
             directory: match Path::from(b".") {
                 Some(p) => p,
                 None => Path::new(),

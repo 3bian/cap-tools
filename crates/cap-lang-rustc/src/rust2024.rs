@@ -1118,7 +1118,10 @@ impl Parser {
         }
         if self.at(b"-") {
             self.take()?;
-            self.write(b"-")?;
+            if !self.starts_literal() {
+                return Err(self.expected(&[b"a literal"]));
+            }
+            return self.write_literal_signed(true);
         }
         self.literal()
     }

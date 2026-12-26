@@ -30,7 +30,7 @@ fn folds_typed_arithmetic() {
     let cases = [
         ("(add.wrap (the u8 200) (the u8 100))", "(the u8 44)"),
         ("(sub.wrap (the u16 1) (the u16 2))", "(the u16 65535)"),
-        ("(mul.wrap 5u32 7)", "(the u32 35)"),
+        ("(mul.wrap #u32 5 7)", "(the u32 35)"),
         ("(add.sat (the u8 200) (the u8 100))", "(the u8 255)"),
         ("(add.trap (the i32 -5) (the i32 3))", "(the i32 -2)"),
         ("(xor (the u8 15) (the u8 255))", "(the u8 240)"),
@@ -225,4 +225,26 @@ fn preserves_traps_volatile_and_atomic_observables() {
     );
     assert_eq!(out.matches("(deref (deref v))").count(), 1, "{out}");
     assert_eq!(out.matches("(deref (deref a))").count(), 1, "{out}");
+}
+
+#[test]
+fn tst_004_dce_positive_and_negative_markers() {
+    // Positive DCE marker: dead branch under constant `false` must be eliminated.
+    let dce_pos = "(declare dead_marker [] u32)\n\
+                   (defn f [x u32] u32 (if false (dead_marker) (add.wrap x (the u32 1))))";
+    let (out_pos, fired_pos) = optimise("tst-004-dce-pos", dce_pos);
+    assert!(fired_pos >= 1, "expected DCE to fire:\n{out_pos}");
+    assert!(
+        !out_pos.contains("(dead_marker)"),
+        "TST-004: unreachable dead_marker call survived DCE:\n{out_pos}"
+    );
+
+    // Negative DCE marker: live observable call under runtime condition must survive.
+    let dce_neg = "(declare live_marker [] u32)\n\
+                   (defn f [x u32] u32 (if (gt x (the u32 0)) (live_marker) (the u32 0)))";
+    let (out_neg, _) = optimise("tst-004-dce-neg", dce_neg);
+    assert!(
+        out_neg.contains("(live_marker)"),
+        "TST-004: reachable live_marker call was wrongly eliminated:\n{out_neg}"
+    );
 }

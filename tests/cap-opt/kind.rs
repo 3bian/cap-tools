@@ -61,7 +61,7 @@ fn assembly_gets_only_assembly_transformations() {
 #[test]
 fn unchanged_input_is_copied_byte_for_byte() {
     let dir = scratch("kind-identity");
-    let source = "  ;; leading\n(ns m)\n\n#| block |#\n(declare g [x u32] u32)   ; trailing\n(defn f [x u32] u32 (g x))\n\n;; end\n";
+    let source = "  ;; leading\n(ns m)\n\n; block\n(declare g [x u32] u32)   ; trailing\n(defn f [x u32] u32 (g x))\n\n;; end\n";
     let r = opt(&dir, &[], source);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert_eq!(r.stdout, source);

@@ -21,7 +21,7 @@
       (loc "expressions.rs" 20 5)
       (let [e (sub.trap 0 s)]
         (loc "expressions.rs" 21 5)
-        (let [f -5i32]
+        (let [f #i32 -5]
           (loc "expressions.rs" 22 5)
           (let [^:mut g c]
             (loc "expressions.rs" 23 5)
@@ -87,17 +87,17 @@
     (loc "expressions.rs" 56 5)
     (let [text "tab\there é"]
       (loc "expressions.rs" 57 5)
-      (let [byte 39u8]
+      (let [byte #u8 39]
         (loc "expressions.rs" 58 5)
-        (let [ch #\x]
+        (let [ch \x]
           (loc "expressions.rs" 59 5)
-          (let [hex (add.trap (add.trap (add.trap 255u64 15) 10) 1000)]
+          (let [hex (add.trap (add.trap (add.trap #u64 255 15) 10) 1000)]
             (loc "expressions.rs" 60 5)
             (let [unit unit]
               (loc "expressions.rs" 61 5)
               (let [arr (make (array _ 3) 1 2 3)]
                 (loc "expressions.rs" 62 5)
-                (let [rep (repeat 16 0u8)]
+                (let [rep (repeat 16 #u8 0)]
                   (loc "expressions.rs" 63 5)
                   (let [tup (make (tuple _ _) 1 2)]
                     (loc "expressions.rs" 64 5)
@@ -156,13 +156,13 @@
 (loc "expressions.rs" 107 1)
 (defn patterns [t Token, b u8] u32
   (loc "expressions.rs" 108 5)
-  (let [[x (mut y)] (make (tuple _ _) 1u32 2u32)]
+  (let [[x (mut y)] (make (tuple _ _) #u32 1 #u32 2)]
     (loc "expressions.rs" 109 5)
     (set! y (add.trap y x))
     (loc "expressions.rs" 110 5)
     (let [k (match b
-      [(range-inclusive 97u8 122u8) 1]
-      [(or 48u8 49u8) 2]
+      [(range-inclusive #u8 97 #u8 122) 1]
+      [(or #u8 48 #u8 49) 2]
       [_ 3])]
       (loc "expressions.rs" 115 5)
       (match t

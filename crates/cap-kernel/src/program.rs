@@ -5,6 +5,7 @@ use cap_common::options::arguments::Arguments;
 use cap_common::options::common::VERSION;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
+use cap_common::report::color::{Color, RED, RESET};
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
@@ -79,13 +80,30 @@ static FLAGS: [Flag; 2] = [
     ),
 ];
 
+fn kernel_error(system: &mut System, color: Color, message: &[u8]) {
+    if color.enabled(system, File::ERROR) {
+        let _ = system.write(File::ERROR, RED);
+        let _ = system.write(File::ERROR, b"error[V002]");
+        let _ = system.write(File::ERROR, RESET);
+    } else {
+        let _ = system.write(File::ERROR, b"error[V002]");
+    }
+    let _ = system.write(File::ERROR, b": ");
+    let _ = system.write(File::ERROR, message);
+    let _ = system.write(File::ERROR, b"\n");
+}
+
 pub fn run(system: &mut System) -> i32 {
-    let arguments = Arguments::new(
+    let mut arguments = Arguments::new(
         b"cap-kernel",
         b"Verify proof certificates and RV64I refinement obligations.",
         &FLAGS,
     );
     let mut allow_axioms = false;
+    let mut color = Color::Automatic;
+    let mut want_help = false;
+    let mut want_help_lisp = false;
+    let mut want_version = false;
     let mut path = [0u8; 512];
     let mut path_len = 0usize;
     let mut i = 1usize;
@@ -93,16 +111,47 @@ pub fn run(system: &mut System) -> i32 {
     while let Some(n) = system.arguments(i, &mut arg) {
         let a = &arg[..n];
         if a == b"--help" || a == b"-h" {
-            arguments.help(system, File::OUTPUT);
-            return 0;
+            want_help = true;
         } else if a == b"--help-lisp" {
-            arguments.help_lisp(system, File::OUTPUT);
-            return 0;
+            want_help_lisp = true;
         } else if a == b"--version" || a == b"-V" {
-            let _ = system.write(File::OUTPUT, b"cap-kernel ");
-            let _ = system.write(File::OUTPUT, VERSION);
-            let _ = system.write(File::OUTPUT, b"\n");
-            return 0;
+            want_version = true;
+        } else if a == b"--color" {
+            i += 1;
+            let mut val = [0u8; 64];
+            match system.arguments(i, &mut val) {
+                Some(vn) => match Color::parse(&val[..vn]) {
+                    Some(c) => color = c,
+                    None => {
+                        kernel_error(
+                            system,
+                            color,
+                            b"bad --color value (use auto, always, never)",
+                        );
+                        return 2;
+                    }
+                },
+                None => {
+                    kernel_error(
+                        system,
+                        color,
+                        b"--color requires a value (auto, always, never)",
+                    );
+                    return 2;
+                }
+            }
+        } else if a.starts_with(b"--color=") {
+            match Color::parse(&a[8..]) {
+                Some(c) => color = c,
+                None => {
+                    kernel_error(
+                        system,
+                        color,
+                        b"bad --color value (use auto, always, never)",
+                    );
+                    return 2;
+                }
+            }
         } else if a == b"--allow-axioms" {
             allow_axioms = true;
         } else if !a.is_empty() && a[0] != b'-' && path_len == 0 {
@@ -114,21 +163,37 @@ pub fn run(system: &mut System) -> i32 {
             }
             path_len = take;
         } else {
-            let _ = system.write(File::ERROR, b"error[V002]: unknown or extra argument\n");
+            kernel_error(system, color, b"unknown or extra argument");
             return 2;
         }
         i += 1;
     }
 
+    arguments.set_color(color);
+    if want_help {
+        arguments.help(system, File::OUTPUT);
+        return 0;
+    }
+    if want_help_lisp {
+        arguments.help_lisp(system, File::OUTPUT);
+        return 0;
+    }
+    if want_version {
+        let _ = system.write(File::OUTPUT, b"cap-kernel ");
+        let _ = system.write(File::OUTPUT, VERSION);
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+
     if path_len == 0 {
-        let _ = system.write(File::ERROR, b"error[V002]: missing proof file\n");
+        kernel_error(system, color, b"missing proof file");
         return 2;
     }
 
     let fd = match system.open(&path[..path_len], Access::Read) {
         Ok(f) => f,
         Err(_) => {
-            let _ = system.write(File::ERROR, b"error[V002]: cannot open proof file\n");
+            kernel_error(system, color, b"cannot open proof file");
             return 2;
         }
     };
@@ -137,7 +202,7 @@ pub fn run(system: &mut System) -> i32 {
     loop {
         if total >= buf.len() {
             system.close(fd);
-            let _ = system.write(File::ERROR, b"error[V002]: proof file exceeds limit\n");
+            kernel_error(system, color, b"proof file exceeds limit");
             return 2;
         }
         match system.read(fd, &mut buf[total..]) {
@@ -145,7 +210,7 @@ pub fn run(system: &mut System) -> i32 {
             Ok(n) => total += n,
             Err(_) => {
                 system.close(fd);
-                let _ = system.write(File::ERROR, b"error[V002]: read error\n");
+                kernel_error(system, color, b"read error");
                 return 2;
             }
         }

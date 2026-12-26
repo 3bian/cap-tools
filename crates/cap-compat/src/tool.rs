@@ -64,6 +64,12 @@ impl Tool {
         let base = basename(name);
         let bare = if base.len() > 11 && &base[..11] == b"cap-compat-" {
             &base[11..]
+        } else if base == b"cap-cc" {
+            b"cc"
+        } else if base == b"cap-c++" {
+            b"c++"
+        } else if base == b"cap-rustc" {
+            b"rustc"
         } else {
             base
         };

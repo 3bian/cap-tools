@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::number;
@@ -51,6 +52,7 @@ Options:\n\
       --in PIN=LINE    Host line LINE is the guest's input pin PIN\n\
       --bias BIAS      The input lines' bias: as-is, disabled, pull-up or pull-down [default: as-is]\n\
       --channel NAME   The device's channel (given by cap-riscv)\n\
+      --color WHEN     Coloring: auto, always, never [default: auto]\n\
   -h, --help           Print help\n\
   -V, --version        Print version\n\
 \n\
@@ -62,11 +64,13 @@ const BIASES: &[&[u8]] = &[b"as-is", b"disabled", b"pull-up", b"pull-down"];
 const OPTIONS: &[&[u8]] = &[
     b"--bias",
     b"--channel",
+    b"--color",
     b"--help",
     b"--in",
     b"--out",
     b"--version",
 ];
+const COLORS: &[&[u8]] = &[b"auto", b"always", b"never"];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum BridgeKind {
@@ -119,6 +123,7 @@ pub struct Options {
     pub inputs: [Pin; PINS],
     pub input_count: usize,
     pub bias: &'static [u8],
+    pub color: Color,
     pub help: bool,
     pub version: bool,
 }
@@ -193,6 +198,7 @@ impl Options {
             inputs: [NO_PIN; PINS],
             input_count: 0,
             bias: b"as-is",
+            color: Color::Automatic,
             help: false,
             version: false,
         };
@@ -217,7 +223,11 @@ impl Options {
                     at += 1;
                 }
                 let name = &argument[..at];
-                if name != b"--out" && name != b"--in" && name != b"--bias" && name != b"--channel"
+                if name != b"--out"
+                    && name != b"--in"
+                    && name != b"--bias"
+                    && name != b"--channel"
+                    && name != b"--color"
                 {
                     return Err(unknown_option(name));
                 }
@@ -235,6 +245,11 @@ impl Options {
                 };
                 if name == b"--channel" {
                     channel = Some(value);
+                } else if name == b"--color" {
+                    match Color::parse(value) {
+                        Some(c) => options.color = c,
+                        None => return Err(similarity::refuse_value(b"color", value, COLORS)),
+                    }
                 } else if name == b"--bias" {
                     let mut found: Option<&'static [u8]> = None;
                     let mut choice = 0;
@@ -1159,12 +1174,49 @@ struct Bridge {
     inputs: u32,
 }
 
+fn write_help(system: &mut System, colored: bool) {
+    if !colored {
+        let _ = system.write(File::OUTPUT, HELP);
+        return;
+    }
+    let mut page = cli::Page::new();
+    page.add(b"Connect a cap-riscv device to host GPIO, I2C or SPI\n\n");
+    cli::TerminalStyle::Header.paint(&mut page, b"Usage:", true);
+    page.add(b" ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
+    page.add(
+        b" gpio CHIP [--out PIN=LINE]... [--in PIN=LINE]... [--bias BIAS] --channel NAME\n       ",
+    );
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
+    page.add(b" i2c BUS --channel NAME\n       ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
+    page.add(b" spi DEVICE --channel NAME\n\ncap-riscv starts it from a `program:` transport and adds `--channel NAME`:\n  --device gpio,io=program:cap-riscv-bridge gpio gpiochip0 --out 0=17 --in 1=27\n  --device i2c,target=0x48,io=program:cap-riscv-bridge i2c 1\n  --device spi,chip-select=0,io=program:cap-riscv-bridge spi /dev/spidev0.0\n\n");
+    cli::TerminalStyle::Header.paint(&mut page, b"Options:", true);
+    page.add(b"\n      ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"--out", true);
+    page.add(b" PIN=LINE   The guest's output pin PIN drives host line LINE\n      ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"--in", true);
+    page.add(b" PIN=LINE    Host line LINE is the guest's input pin PIN\n      ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"--bias", true);
+    page.add(b" BIAS      The input lines' bias: as-is, disabled, pull-up or pull-down [default: as-is]\n      ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"--channel", true);
+    page.add(b" NAME   The device's channel (given by cap-riscv)\n      ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"--color", true);
+    page.add(b" WHEN     Coloring: auto, always, never [default: auto]\n  ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"-h, --help", true);
+    page.add(b"           Print help\n  ");
+    cli::TerminalStyle::Literal.paint(&mut page, b"-V, --version", true);
+    page.add(b"        Print version\n\nIt runs gpioset, gpioget and gpiomon (libgpiod v2), i2ctransfer (i2c-tools),\nspi-config and spi-pipe (spi-tools), and stdbuf.\n");
+    let _ = system.write(File::OUTPUT, page.bytes());
+}
+
 pub fn main(system: &mut System) -> i32 {
-    let printer = Status::new(system, false, false);
     let mut store = cli::ArgumentStore::new();
     store.load(system);
     let mut list: [&[u8]; cli::ARGUMENTS] = [b""; cli::ARGUMENTS];
     let count = store.list(&mut list);
+    let color = cli::scan_color(&list[..count]);
+    let printer = Status::with_color(system, false, false, color);
     let options = match Options::parse(&list[..count]) {
         Ok(options) => options,
         Err(error) => {
@@ -1177,7 +1229,7 @@ pub fn main(system: &mut System) -> i32 {
         }
     };
     if options.help {
-        let _ = system.write(File::OUTPUT, HELP);
+        write_help(system, options.color.enabled(system, File::OUTPUT));
         return 0;
     }
     if options.version {
