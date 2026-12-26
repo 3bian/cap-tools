@@ -27,6 +27,28 @@ pub fn packages(root: &Path) -> Vec<String> {
     for e in fs::read_dir(root.join("tests")).unwrap() {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "crates" && p.is_dir() {
+            for c in fs::read_dir(&p).unwrap() {
+                let cp = c.unwrap().path();
+                if !cp.is_dir() {
+                    continue;
+                }
+                let cname = cp.file_name().unwrap().to_string_lossy().into_owned();
+                if cp.join("coverage.lisp").is_file() {
+                    v.push(format!("crates/{cname}"));
+                }
+                for f in fs::read_dir(&cp).unwrap() {
+                    let q = f.unwrap().path();
+                    if q.join("coverage.lisp").is_file() && !q.ends_with("data") {
+                        v.push(format!(
+                            "crates/{cname}/{}",
+                            q.file_name().unwrap().to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
         if p.join("coverage.lisp").is_file() {
             v.push(name.clone());
         }
@@ -152,9 +174,16 @@ fn check_package(root: &Path, package: &str, temp: &Path, problems: &mut Vec<Str
             ));
         }
     }
-    let (runner, part) = match package.split_once('/') {
-        Some((p, part)) => (root.join("tests").join(p), format!("{part}/")),
-        None => (tests.clone(), String::new()),
+    let (runner, part) = if let Some(rest) = package.strip_prefix("crates/") {
+        match rest.split_once('/') {
+            Some((p, part)) => (root.join("tests/crates").join(p), format!("{part}/")),
+            None => (tests.clone(), String::new()),
+        }
+    } else {
+        match package.split_once('/') {
+            Some((p, part)) => (root.join("tests").join(p), format!("{part}/")),
+            None => (tests.clone(), String::new()),
+        }
     };
     let mut texts = Vec::new();
     sources(&runner, &mut texts);

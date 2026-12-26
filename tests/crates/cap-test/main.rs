@@ -1,18 +1,37 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod wave5;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn data() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cap-test/data")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/crates/cap-test/data")
 }
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 fn scratch_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cap-test-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-test", label)
+}
+
+#[test]
+fn passing_test_scratch_is_cleaned_automatically_on_thread_exit() {
+    let created = std::thread::spawn(|| {
+        let dir = scratch_hygiene::managed("cap-test-hygiene", "auto-clean");
+        std::fs::write(dir.join("marker.txt"), b"ok").unwrap();
+        assert!(dir.exists());
+        dir
+    })
+    .join()
+    .unwrap();
+    assert!(
+        !created.exists(),
+        "passing test scratch dir {} was not cleaned up automatically",
+        created.display()
+    );
 }
 
 struct Run {

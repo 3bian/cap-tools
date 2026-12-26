@@ -43,7 +43,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 

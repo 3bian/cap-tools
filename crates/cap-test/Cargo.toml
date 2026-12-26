@@ -18,7 +18,7 @@ path = "../../tests/workspace/main.rs"
 
 [[test]]
 name = "cap-test"
-path = "../../tests/cap-test/main.rs"
+path = "../../tests/crates/cap-test/main.rs"
 
 [[test]]
 name = "unit"

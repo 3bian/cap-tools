@@ -1,2 +1,2 @@
-(module sample {:target "rv64imac"})
+(ns sample {:target "rv64imac"})
 (defn add [a u64 b u64] u64 (add.wrap a b))

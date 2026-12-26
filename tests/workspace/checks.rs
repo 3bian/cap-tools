@@ -486,17 +486,28 @@ pub fn test_folders(root: &Path) -> Vec<String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if entry.path().is_dir()
                 && name != "workspace"
+                && name != "crates"
                 && !TAXONOMY_DIRS.contains(&name.as_str())
-                && !names.contains(&name)
                 && !outside.contains(&name)
             {
-                problems.push(format!("tests/{name}/ matches no package or test category"));
+                problems.push(format!(
+                    "tests/{name}/ matches no top-level test category (crate suites belong under tests/crates/)"
+                ));
+            }
+        }
+    }
+    let crates_tests = root.join("tests").join("crates");
+    if let Ok(entries) = fs::read_dir(&crates_tests) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() && !names.contains(&name) && !outside.contains(&name) {
+                problems.push(format!("tests/crates/{name}/ matches no package"));
             }
         }
     }
     for p in &names {
-        if !root.join("tests").join(p).join("main.rs").is_file() {
-            problems.push(format!("package {p} has no tests/{p}/main.rs"));
+        if !crates_tests.join(p).join("main.rs").is_file() {
+            problems.push(format!("package {p} has no tests/crates/{p}/main.rs"));
         }
     }
     for cat in TAXONOMY_DIRS {
@@ -571,6 +582,91 @@ pub fn cap_kernel_tcb_dependencies(root: &Path) -> Vec<String> {
                 "crates/cap-kernel/Cargo.toml:{}: `{name}` violates cap-kernel TCB allowlist {CAP_KERNEL_TCB_DEPS:?}",
                 n + 1
             ));
+        }
+    }
+    problems
+}
+
+const CAP_THIN_ROUTER_DEPS: &[&str] = &["cap-common"];
+
+pub fn cap_thin_router_dependencies(root: &Path) -> Vec<String> {
+    let manifest = root.join("crates/cap/Cargo.toml");
+    let text = read(&manifest);
+    if text.is_empty() {
+        return vec![String::from("crates/cap/Cargo.toml is missing")];
+    }
+    let mut problems = Vec::new();
+    let mut in_dependencies = false;
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            let header = line.trim_matches(|c| c == '[' || c == ']');
+            in_dependencies = header.ends_with("dependencies");
+            if header.contains("dependencies.") {
+                problems.push(format!(
+                    "crates/cap/Cargo.toml:{}: unexpected dependency table `{line}`",
+                    n + 1
+                ));
+            }
+            continue;
+        }
+        if !in_dependencies || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name = line
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        let expected_path = format!("path = \"../{name}\"");
+        if !CAP_THIN_ROUTER_DEPS.contains(&name) || !line.contains(&expected_path) {
+            problems.push(format!(
+                "crates/cap/Cargo.toml:{}: `{name}` violates cap thin-router allowlist {CAP_THIN_ROUTER_DEPS:?}",
+                n + 1
+            ));
+        }
+    }
+    problems
+}
+
+const CAP_PURE_FRONTEND_ALLOWED_SRC: &[&str] = &[
+    "command.rs",
+    "error.rs",
+    "help.rs",
+    "lib.rs",
+    "main.rs",
+    "tool.rs",
+];
+
+pub fn cap_pure_frontend_modules(root: &Path) -> Vec<String> {
+    let dir = root.join("crates/cap/src");
+    let mut problems = Vec::new();
+    for file in files(&dir, ".rs") {
+        let rel = file
+            .strip_prefix(&dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned();
+        if !CAP_PURE_FRONTEND_ALLOWED_SRC.contains(&rel.as_str()) {
+            problems.push(format!(
+                "crates/cap/src/{rel}: forbidden embedded workflow/utility module; crates/cap/src/ allows only {CAP_PURE_FRONTEND_ALLOWED_SRC:?}"
+            ));
+        }
+    }
+    problems
+}
+
+pub fn no_mod_rs(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    for dir in ["crates", "tests"] {
+        for file in files(&root.join(dir), ".rs") {
+            if file.file_name().is_some_and(|n| n == "mod.rs") {
+                problems.push(format!(
+                    "{}: legacy mod.rs module layout is forbidden; use modern Rust <name>.rs + <name>/ layout",
+                    relative(root, &file)
+                ));
+            }
         }
     }
     problems

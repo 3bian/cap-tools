@@ -20,12 +20,16 @@ use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
+use cap_common::text::number::{decimal, parse_decimal};
 use cap_query::problem::Problem;
 
+use cap_test::cone::{ConeIndex, emit_affected};
 use cap_test::coverage::check;
+use cap_test::diff_fuzz::generate_lisp_program;
 use cap_test::generator::Generator;
+use cap_test::prop::{VerdictKind, replay_property, run_property};
 
-static FLAGS: [Flag; 4] = [
+static FLAGS: [Flag; 9] = [
     Flag::new(
         b"--release",
         Takes::Nothing,
@@ -39,27 +43,64 @@ static FLAGS: [Flag; 4] = [
         b"the directory paths in coverage files are relative to (default .)",
     ),
     Flag::new(
+        b"--list",
+        Takes::Value,
+        b"SYMBOL",
+        b"list tests and proofs transitively reaching SYMBOL across FILE...",
+    ),
+    Flag::new(
+        b"--cache-dir",
+        Takes::Value,
+        b"DIR",
+        b"opt-in content-addressed cone cache directory",
+    ),
+    Flag::new(
+        b"--no-cache",
+        Takes::Nothing,
+        b"",
+        b"ignore cached cone verdicts and recompute fresh",
+    ),
+    Flag::new(
+        b"--seed",
+        Takes::Value,
+        b"N",
+        b"deterministic PRNG seed for prop or diff-fuzz",
+    ),
+    Flag::new(
+        b"--count",
+        Takes::Value,
+        b"K",
+        b"number of generated programs/samples for prop or diff-fuzz",
+    ),
+    Flag::new(
         b"COMMAND",
         Takes::Position,
         b"",
-        b"generate, check, acid, runtime or tables",
+        b"generate, check, acid, runtime, tables, list, prop or diff-fuzz",
     ),
     Flag::new(
         b"ARGUMENTS",
         Takes::Position,
         b"",
-        b"generate: COVERAGE OUT; check: COVERAGE COVERS; acid: MANIFEST OUT; runtime: TABLES; tables: OUT",
+        b"command arguments or FILE... inputs",
     ),
 ];
 
 const PATH: usize = 1024;
-const WORDS: usize = 3;
+const WORDS: usize = 16;
 
 struct Words {
     words: [[u8; PATH]; WORDS],
     lengths: [usize; WORDS],
     count: usize,
     release: bool,
+    list_sym: [u8; 64],
+    list_sym_len: usize,
+    cache_dir: [u8; PATH],
+    cache_dir_len: usize,
+    no_cache: bool,
+    seed: u64,
+    samples: u32,
 }
 
 impl Words {
@@ -141,6 +182,99 @@ fn run_check(
     Ok(if missing > 0 { 1 } else { 0 })
 }
 
+fn demo_prop(t: &mut cap_test::prop::Tape) -> bool {
+    let a = t.draw_u32();
+    let b = t.draw_u32();
+    a.wrapping_add(b) == b.wrapping_add(a)
+}
+
+fn run_list(
+    system: &mut System,
+    _root: &[u8],
+    _directory: &[u8],
+    words: &Words,
+    out: &mut Output,
+) -> Result<u8, Problem> {
+    let mut index = ConeIndex::new();
+    let (sym, start_idx) = if words.list_sym_len > 0 {
+        (&words.list_sym[..words.list_sym_len], 0usize)
+    } else if words.count >= 2 {
+        (words.get(1), 2usize)
+    } else {
+        return Ok(2);
+    };
+    let mut i = start_idx;
+    while i < words.count {
+        let _ = index.index_file(system, words.get(i));
+        i += 1;
+    }
+    let cache = &words.cache_dir[..words.cache_dir_len];
+    let _ = emit_affected(system, &index, sym, cache, words.no_cache, out);
+    Ok(0)
+}
+
+fn run_prop(
+    system: &mut System,
+    _root: &[u8],
+    _directory: &[u8],
+    words: &Words,
+    out: &mut Output,
+) -> Result<u8, Problem> {
+    if words.count >= 2 && words.get(1).starts_with(b"bt1_") {
+        let v = replay_property(words.get(1), demo_prop);
+        let _ = out.write(system, b"(prop-verdict {:verdict :");
+        let _ = out.write(system, v.as_bytes());
+        let _ = out.write(system, b"})\n");
+        return Ok(if v == VerdictKind::Violated { 1 } else { 0 });
+    }
+    let samples = if words.samples == 0 {
+        64
+    } else {
+        words.samples
+    };
+    let outcome = run_property(words.seed, samples, 16, demo_prop);
+    let mut nbuf = [0u8; 20];
+    let nlen = decimal(outcome.samples_run as u64, &mut nbuf);
+    let _ = out.write(system, b"(prop-verdict {:verdict :");
+    let _ = out.write(system, outcome.verdict.as_bytes());
+    let _ = out.write(system, b", :samples ");
+    let _ = out.write(system, &nbuf[..nlen]);
+    if outcome.verdict == VerdictKind::Violated {
+        let _ = out.write(system, b", :replay \"");
+        let _ = out.write(system, outcome.replay_token.slice());
+        let _ = out.write(system, b"\"");
+    }
+    let _ = out.write(system, b"})\n");
+    Ok(if outcome.verdict == VerdictKind::Violated {
+        1
+    } else {
+        0
+    })
+}
+
+fn run_diff_fuzz(
+    system: &mut System,
+    _root: &[u8],
+    _directory: &[u8],
+    words: &Words,
+    out: &mut Output,
+) -> Result<u8, Problem> {
+    let count = if words.samples == 0 { 4 } else { words.samples };
+    let mut i = 0u32;
+    while i < count {
+        let s = words.seed.wrapping_add(i as u64);
+        let prog = generate_lisp_program(s, 2);
+        let _ = out.write(system, b";; diff-fuzz seed ");
+        let mut nbuf = [0u8; 20];
+        let nlen = decimal(s, &mut nbuf);
+        let _ = out.write(system, &nbuf[..nlen]);
+        let _ = out.write(system, b"\n");
+        let _ = out.write(system, prog.slice());
+        i += 1;
+    }
+    Ok(0)
+}
+
 fn main() {
     let mut system = System::new();
     let mut arguments = Arguments::new(
@@ -157,6 +291,13 @@ fn main() {
         lengths: [0; WORDS],
         count: 0,
         release: false,
+        list_sym: [0; 64],
+        list_sym_len: 0,
+        cache_dir: [0; PATH],
+        cache_dir_len: 0,
+        no_cache: false,
+        seed: 1,
+        samples: 0,
     };
     let mut usage: Option<&'static [u8]> = None;
     let mut detail = [0u8; 256];
@@ -188,6 +329,34 @@ fn main() {
             root[..v.len()].copy_from_slice(v);
             root_length = v.len();
             true
+        } else if arguments.is(b"--list") {
+            let take = if v.len() > 64 { 64 } else { v.len() };
+            words.list_sym[..take].copy_from_slice(&v[..take]);
+            words.list_sym_len = take;
+            take > 0
+        } else if arguments.is(b"--cache-dir") {
+            words.cache_dir[..v.len()].copy_from_slice(v);
+            words.cache_dir_len = v.len();
+            !v.is_empty()
+        } else if arguments.is(b"--no-cache") {
+            words.no_cache = true;
+            true
+        } else if arguments.is(b"--seed") {
+            match parse_decimal(v, u64::MAX) {
+                Some(n) => {
+                    words.seed = n;
+                    true
+                }
+                None => false,
+            }
+        } else if arguments.is(b"--count") {
+            match parse_decimal(v, u32::MAX as u64) {
+                Some(n) => {
+                    words.samples = n as u32;
+                    true
+                }
+                None => false,
+            }
         } else if words.count < WORDS {
             words.words[words.count][..v.len()].copy_from_slice(v);
             words.lengths[words.count] = v.len();
@@ -227,16 +396,34 @@ fn main() {
     }
     let mut command: Option<Command> = None;
     if usage.is_none() {
-        let mut i = 0;
-        while i < COMMANDS.len() {
-            if words.count > 0 && words.get(0) == COMMANDS[i].0 {
-                if words.count == COMMANDS[i].1 + 1 {
-                    command = Some(COMMANDS[i].2);
-                } else {
-                    usage = Some(b"C002");
-                }
+        if words.list_sym_len > 0 {
+            if words.count > 0 {
+                command = Some(run_list);
+            } else {
+                usage = Some(b"C002");
             }
-            i += 1;
+        } else if words.count > 0 && words.get(0) == b"list" {
+            if words.count >= 3 {
+                command = Some(run_list);
+            } else {
+                usage = Some(b"C002");
+            }
+        } else if words.count > 0 && words.get(0) == b"prop" {
+            command = Some(run_prop);
+        } else if words.count > 0 && words.get(0) == b"diff-fuzz" {
+            command = Some(run_diff_fuzz);
+        } else {
+            let mut i = 0;
+            while i < COMMANDS.len() {
+                if words.count > 0 && words.get(0) == COMMANDS[i].0 {
+                    if words.count == COMMANDS[i].1 + 1 {
+                        command = Some(COMMANDS[i].2);
+                    } else {
+                        usage = Some(b"C002");
+                    }
+                }
+                i += 1;
+            }
         }
         if command.is_none() && usage.is_none() {
             usage = Some(b"C002");

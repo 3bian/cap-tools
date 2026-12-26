@@ -113,6 +113,22 @@ fn cap_kernel_tcb_dependencies_pass() {
 }
 
 #[test]
+fn cap_thin_router_dependencies_pass() {
+    assert_clean(
+        "cap thin-router dependencies",
+        checks::cap_thin_router_dependencies(&root()),
+    );
+}
+
+#[test]
+fn cap_pure_frontend_modules_pass() {
+    assert_clean(
+        "cap pure-frontend modules",
+        checks::cap_pure_frontend_modules(&root()),
+    );
+}
+
+#[test]
 fn base_rust_passes() {
     assert_clean("base Rust", checks::base_rust(&root()));
 }
@@ -331,6 +347,33 @@ fn cap_kernel_tcb_dependencies_fail_on_planted_dependency() {
 }
 
 #[test]
+fn cap_thin_router_dependencies_fail_on_planted_dependency() {
+    let copy = Copy::new("thin-router-kernel");
+    copy.append(
+        "crates/cap/Cargo.toml",
+        "\n[dev-dependencies]\ncap-kernel = { path = \"../cap-kernel\" }\n",
+    );
+    let problems = checks::cap_thin_router_dependencies(&copy.path);
+    assert!(
+        problems.iter().any(|p| p.contains("cap-kernel")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn cap_pure_frontend_modules_fail_on_planted_module() {
+    for name in ["build.rs", "explain.rs", "install.rs", "cache.rs"] {
+        let copy = Copy::new(&format!("pure-frontend-{name}"));
+        copy.write(&format!("crates/cap/src/{name}"), "pub fn planted() {}\n");
+        let problems = checks::cap_pure_frontend_modules(&copy.path);
+        assert!(
+            problems.iter().any(|p| p.contains(name)),
+            "expected violation for {name}: {problems:?}"
+        );
+    }
+}
+
+#[test]
 fn base_rust_fails_on_planted_vec() {
     let copy = Copy::new("base");
     copy.write(
@@ -354,7 +397,7 @@ fn test_folders_fail_on_planted_folder() {
     copy.write("tests/cap-cxx/main.rs", "");
     assert!(!checks::test_folders(&copy.path).is_empty());
     let copy = Copy::new("folders-missing");
-    fs::remove_file(copy.path.join("tests/cap-lisp/main.rs")).unwrap();
+    fs::remove_file(copy.path.join("tests/crates/cap-lisp/main.rs")).unwrap();
     assert!(!checks::test_folders(&copy.path).is_empty());
     let copy = Copy::new("helpers-planted-test");
     copy.write("tests/helpers/planted.rs", "#[test]\nfn illegal() {}\n");
@@ -690,4 +733,24 @@ fn completeness_every_generator_kind_and_code_letter_is_claimed() {
             "unclaimed generator kind `{kind}` across coverage.lisp files"
         );
     }
+}
+
+#[test]
+fn no_mod_rs_passes() {
+    assert_clean("no legacy mod.rs", checks::no_mod_rs(&root()));
+}
+
+#[test]
+fn no_mod_rs_fails_on_planted_mod_rs() {
+    let c = Copy::new("no-mod-rs");
+    let planted = c.path.join("crates/cap-common/src/planted/mod.rs");
+    fs::create_dir_all(planted.parent().unwrap()).unwrap();
+    fs::write(&planted, "// planted\n").unwrap();
+    let problems = checks::no_mod_rs(&c.path);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("crates/cap-common/src/planted/mod.rs")),
+        "expected planted mod.rs to fail check: {problems:?}"
+    );
 }

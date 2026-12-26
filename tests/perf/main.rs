@@ -81,3 +81,40 @@ fn perf_repeat_trial_compile_latency_and_section_gc_size() {
         "--gc-sections ({size_gc} B) must not exceed un-GC'd size ({size_no_gc} B)"
     );
 }
+
+#[test]
+fn perf_linux_kbuild_scale_12k_and_48k_forms_linear_scaling_and_rss() {
+    let dir = helpers::TempDir::new("perf-kbuild-scale");
+    let run_bench = |pairs: usize, tag: &str| -> u128 {
+        let mut asm = String::with_capacity(pairs * 32);
+        asm.push_str("(.section \".text\" {:flags \"ax\"})\n");
+        for i in 0..pairs {
+            asm.push_str(&format!("(label .Lk{i})\n(addi a0 a0 1)\n"));
+        }
+        asm.push_str("(jalr zero ra 0)\n");
+        let in_p = dir.write(&format!("{tag}.s.lisp"), &asm);
+        let out_p = dir.path.join(format!("{tag}.opt.s.lisp"));
+        let t0 = Instant::now();
+        let (st, _, err) = helpers::run_bin(
+            "cap-opt",
+            &[
+                "--temp-dir",
+                dir.path.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+                in_p.to_str().unwrap(),
+            ],
+        )
+        .expect("cap-opt must be built");
+        assert_eq!(st, 0, "cap-opt failed on {tag}: {err}");
+        t0.elapsed().as_micros()
+    };
+
+    // 12,000 forms vs 48,000 forms (modeled on Linux Kbuild large TUs).
+    let us_12k = run_bench(6_000, "kbuild_12k");
+    let us_48k = run_bench(24_000, "kbuild_48k");
+    assert!(
+        us_48k <= us_12k.saturating_mul(10).saturating_add(500_000),
+        "48k forms ({us_48k} us) regressed superlinearly vs 12k ({us_12k} us)"
+    );
+}

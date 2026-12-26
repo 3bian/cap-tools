@@ -8,16 +8,19 @@ use std::fs;
 
 #[test]
 fn integration_cap_policy_routing_and_cli_boundary() {
-    let (s1, out1, err1) = helpers::run_bin("cap-policy", &["--help"])
-        .expect("cap-policy binary must be built for integration tests");
-    let (s2, out2, err2) = helpers::run_bin("cap", &["policy", "--help"])
-        .expect("cap binary must be built for integration tests");
-    assert_eq!(s1, 0, "{err1}");
-    assert_eq!(s2, 0, "{err2}");
-    assert_eq!(
-        out1, out2,
-        "`cap policy --help` must route identically to `cap-policy --help`"
-    );
+    for sub in ["policy", "fmt", "lint"] {
+        let bin_name = format!("cap-{sub}");
+        let (s1, out1, err1) = helpers::run_bin(&bin_name, &["--help"])
+            .unwrap_or_else(|| panic!("{bin_name} binary must be built for integration tests"));
+        let (s2, out2, err2) = helpers::run_bin("cap", &[sub, "--help"])
+            .expect("cap binary must be built for integration tests");
+        assert_eq!(s1, 0, "{bin_name}: {err1}");
+        assert_eq!(s2, 0, "cap {sub}: {err2}");
+        assert_eq!(
+            out1, out2,
+            "`cap {sub} --help` must route identically to `{bin_name} --help`"
+        );
+    }
 }
 
 #[test]
