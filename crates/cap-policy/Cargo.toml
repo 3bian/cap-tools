@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [[test]]
 name = "cap-policy"
-path = "../../tests/cap-policy/main.rs"
+path = "../../tests/crates/cap-policy/main.rs"
 
 [lints]
 workspace = true

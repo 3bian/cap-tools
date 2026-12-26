@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod wave4;
+
 #[allow(dead_code)]
 #[path = "../cap/reader.rs"]
 mod reader;
@@ -8,11 +10,11 @@ mod reader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 fn scratch(label: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cap-policy-{label}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-policy", label)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -907,5 +909,30 @@ fn cheriot_post_link_audits_and_rust_ffi_unwind_checks() {
     assert!(
         audit_binary_vendor_compartment_sbom(&vendor_tampered)
             == Err(AuditViolation::BinaryVendorSbomViolation)
+    );
+
+    // 6. Four-constraint RetrofitProfile policy check (RETRO-015)
+    use cap_policy::cheriot_audit::{RetrofitPolicyProfile, audit_retrofit_profile};
+    let good_retro = RetrofitPolicyProfile {
+        abi_stable: true,
+        allow_runtime_traps: true,
+        allow_signature_rewrites: false,
+        is_sound_mode: true,
+        assumes_iso_cpp_safety_profiles: false,
+        claims_soundness_from_bug_finder: false,
+    };
+    assert!(audit_retrofit_profile(&good_retro) == Ok(()));
+    assert!(
+        audit_retrofit_profile(&RetrofitPolicyProfile {
+            assumes_iso_cpp_safety_profiles: true,
+            ..good_retro
+        }) == Err(AuditViolation::InvalidRetrofitProfile)
+    );
+    assert!(
+        audit_retrofit_profile(&RetrofitPolicyProfile {
+            is_sound_mode: false,
+            claims_soundness_from_bug_finder: true,
+            ..good_retro
+        }) == Err(AuditViolation::InvalidRetrofitProfile)
     );
 }

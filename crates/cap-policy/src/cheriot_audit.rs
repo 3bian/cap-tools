@@ -32,6 +32,7 @@ pub enum AuditViolation {
     CheriotBudgetExceeded,
     SharedLibMutableGlobalOrSwitcher,
     BinaryVendorSbomViolation,
+    InvalidRetrofitProfile,
 }
 
 #[derive(Clone, Copy)]
@@ -650,7 +651,7 @@ pub fn audit_cap_opt_rewrite(tier: TargetTier, rw: &CapOptRewrite) -> Result<(),
     Ok(())
 }
 
-/// OPT-019 (`SPEC-OPT-03`): Static stack-bounds elision and Mon CHÉRI / PoisonCap
+/// OPT-019 (`SPEC-OPT-03`): Static stack-bounds elision and Mon CHERI / PoisonCap
 /// initialization-safety elision guard.
 #[derive(Clone, Copy)]
 pub struct StackBoundsSite {
@@ -770,6 +771,60 @@ pub fn audit_binary_vendor_compartment_sbom(
         }
         if !ok {
             return Err(AuditViolation::DisallowedExportSymbol);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// RETRO-015 (`expand-lisp-direct-retrofitting` 1.1): Policy audit enforcing explicit
+/// 4-constraint retrofit profile selection without conflating bug-finding with sound
+/// proofs or assuming unimplemented zero-annotation ISO C++ Safety Profiles.
+#[derive(Clone, Copy)]
+pub struct RetrofitPolicyProfile {
+    pub abi_stable: bool,
+    pub allow_runtime_traps: bool,
+    pub allow_signature_rewrites: bool,
+    pub is_sound_mode: bool,
+    pub assumes_iso_cpp_safety_profiles: bool,
+    pub claims_soundness_from_bug_finder: bool,
+}
+
+pub fn audit_retrofit_profile(profile: &RetrofitPolicyProfile) -> Result<(), AuditViolation> {
+    if profile.assumes_iso_cpp_safety_profiles {
+        return Err(AuditViolation::InvalidRetrofitProfile);
+    }
+    if profile.claims_soundness_from_bug_finder && !profile.is_sound_mode {
+        return Err(AuditViolation::InvalidRetrofitProfile);
+    }
+    if profile.abi_stable && profile.allow_signature_rewrites {
+        return Err(AuditViolation::InvalidRetrofitProfile);
+    }
+    Ok(())
+}
+
+/// POL-006: Cross-check declared `:needs` effect rows against a CHERIoT compartment's
+/// granted capability/import list; fails closed on any undeclared host authority.
+pub fn audit_compartment_needs(
+    declared_needs: &[&[u8]],
+    granted_capabilities: &[&[u8]],
+) -> Result<(), AuditViolation> {
+    if !declared_needs.is_empty() && granted_capabilities.is_empty() {
+        return Err(AuditViolation::UnauthorizedMmioOwner);
+    }
+    let mut i = 0;
+    while i < declared_needs.len() {
+        let mut ok = false;
+        let mut j = 0;
+        while j < granted_capabilities.len() {
+            if declared_needs[i] == granted_capabilities[j] {
+                ok = true;
+                break;
+            }
+            j += 1;
+        }
+        if !ok {
+            return Err(AuditViolation::UnauthorizedMmioOwner);
         }
         i += 1;
     }

@@ -282,7 +282,7 @@ fn join_on_facts_written_by_cap_common() {
 fn why_is_a_lease_still_live() {
     let dir = scratch_dir("leases");
     let facts = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/cap-lisp/data/leases/conflict.facts");
+        .join("../../tests/crates/cap-lisp/data/leases/conflict.facts");
     let facts = facts.to_str().unwrap();
     let error = ok(
         &dir,

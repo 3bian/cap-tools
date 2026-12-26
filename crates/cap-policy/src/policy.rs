@@ -2686,8 +2686,31 @@ fn process_input_file(
             state.emit(cfg, 4, loc, b"", msg);
         } else if hs == b"theorem" {
             handle_theorem(system, &mut nodes, 0, file_idx, cfg, state);
-        } else if hs == b"rv64-refines" || hs == b"rv64-equiv" {
+        } else if hs == b"rv64-refines" || hs == b"rv64-equiv" || hs == b"asm-refines" {
             handle_rv64_refines(system, &mut nodes, 0, file_idx, cfg, state);
+        } else if hs == b"asm-fn" {
+            let loc = node_loc(system, &mut nodes, 0, file_idx);
+            let sym_node = nodes.child(system, 0, 1).ok().flatten().unwrap_or(NO_NODE);
+            let mut sbuf = [0u8; MAX_NAME];
+            let slen = if sym_node != NO_NODE {
+                node_text(system, &mut nodes, sym_node, &mut sbuf).unwrap_or(0)
+            } else {
+                0
+            };
+            let sname = &sbuf[..slen];
+            if state.func_count < MAX_FUNCS {
+                let mut f = FuncInfo::empty();
+                f.name = Name::from_slice(sname);
+                f.loc = loc;
+                f.has_asm = true;
+                state.funcs[state.func_count] = f;
+                state.func_count += 1;
+            }
+            let mut msg = MsgBuf::empty();
+            msg.put(b"inline assembly `(asm-fn ");
+            msg.put(sname);
+            msg.put(b" ...)` lacks verified `(asm-refines ...)` certificate");
+            state.emit(cfg, 4, loc, sname, msg);
         } else if hs == b"facts" {
             handle_facts_form(system, &mut nodes, 0, file_idx, cfg, state);
         } else if hs == b"verdict" {
@@ -3096,6 +3119,31 @@ fn cross_link_and_audit(cfg: &Config, state: &mut AuditState) {
         msg.put_u64(state.unsafe_budget);
         state.emit(cfg, 10, state.budget_loc, b"", msg);
     }
+
+    // PRV-008: Suppress P005 inline-assembly warnings for routines covered by a verified
+    // `(asm-refines :symbol NAME ...)` certificate while keeping unrefined `(asm ...)` flagged!
+    let mut keep_n = 0usize;
+    let mut fk = 0usize;
+    while fk < state.finding_count {
+        let f = state.findings[fk];
+        let mut verified_asm = false;
+        if f.code_idx == 4 && f.function.len > 0 {
+            let mut ri = 0;
+            while ri < state.refines_count {
+                if state.refines[ri].slice() == f.function.slice() {
+                    verified_asm = true;
+                    break;
+                }
+                ri += 1;
+            }
+        }
+        if !verified_asm {
+            state.findings[keep_n] = f;
+            keep_n += 1;
+        }
+        fk += 1;
+    }
+    state.finding_count = keep_n;
 
     evaluate_custom_rules(cfg, state);
 }
@@ -3544,6 +3592,22 @@ pub fn run(system: &mut System, o: &Options) -> i32 {
     }
 
     cross_link_and_audit(&cfg, &mut state);
+
+    let mut breport = crate::boundaries::BoundaryReport::new();
+    crate::boundaries::audit_boundaries(system, o, &mut breport);
+    let mut bi = 0;
+    while bi < breport.count {
+        let bf = breport.findings[bi];
+        let loc = Loc {
+            file_idx: bf.file_idx,
+            pos: bf.pos,
+            length: 1,
+        };
+        let mut msg = MsgBuf::empty();
+        msg.put(bf.msg_slice());
+        state.emit(&cfg, bf.code_idx as usize, loc, bf.subject_slice(), msg);
+        bi += 1;
+    }
 
     let temp = o.common.temp_dir(b".");
     let codes = match Codes::new(system, temp) {

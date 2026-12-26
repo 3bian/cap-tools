@@ -18,4 +18,4 @@
   (covers code "Q002" "select.rs" grammar_rejects)
   (covers code "Q003" "edits.rs" derived_relations_are_read_only)
   (covers code "Q004" "edits.rs" an_edit_that_breaks_the_file_is_refused)
-  (flags "tests/cap-query/flags.lisp"))
+  (flags "tests/crates/cap-query/flags.lisp"))

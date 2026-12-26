@@ -54,7 +54,7 @@ impl Words {
     }
 }
 
-pub static FLAGS: [Flag; 8] = [
+pub static FLAGS: [Flag; 11] = [
     Flag::new(
         b"FILES",
         Takes::Position,
@@ -103,6 +103,24 @@ pub static FLAGS: [Flag; 8] = [
         b"",
         b"disable colour in human diagnostics",
     ),
+    Flag::new(
+        b"--specs-dir",
+        Takes::Value,
+        b"DIR",
+        b"directory containing specification modules (forbid imports from proofs)",
+    ),
+    Flag::new(
+        b"--proofs-dir",
+        Takes::Value,
+        b"DIR",
+        b"directory containing proof-internal modules",
+    ),
+    Flag::new(
+        b"--linked",
+        Takes::Value,
+        b"FILE",
+        b"mark FILE as part of the verified linked build; repeatable",
+    ),
 ];
 
 pub struct Usage {
@@ -143,6 +161,11 @@ pub struct Options {
     pub inputs: Words,
     pub facts: [u8; PATH],
     pub facts_length: usize,
+    pub specs_dir: [u8; PATH],
+    pub specs_dir_length: usize,
+    pub proofs_dir: [u8; PATH],
+    pub proofs_dir_length: usize,
+    pub linked_modules: Words,
     pub policy_rules: Words,
     pub policy_allow: Words,
     pub policy_deny: Words,
@@ -165,6 +188,11 @@ impl Options {
             inputs: Words::new(),
             facts: [0; PATH],
             facts_length: 0,
+            specs_dir: [0; PATH],
+            specs_dir_length: 0,
+            proofs_dir: [0; PATH],
+            proofs_dir_length: 0,
+            linked_modules: Words::new(),
             policy_rules: Words::new(),
             policy_allow: Words::new(),
             policy_deny: Words::new(),
@@ -175,6 +203,14 @@ impl Options {
 
     pub fn facts(&self) -> &[u8] {
         &self.facts[..self.facts_length]
+    }
+
+    pub fn specs_dir(&self) -> &[u8] {
+        &self.specs_dir[..self.specs_dir_length]
+    }
+
+    pub fn proofs_dir(&self) -> &[u8] {
+        &self.proofs_dir[..self.proofs_dir_length]
     }
 
     #[allow(clippy::result_large_err)]
@@ -220,6 +256,24 @@ impl Options {
             } else if flag == b"--no-color" {
                 self.common.color = Color::Never;
                 true
+            } else if flag == b"--specs-dir" {
+                match keep(&mut self.specs_dir, v) {
+                    Some(n) => {
+                        self.specs_dir_length = n;
+                        true
+                    }
+                    None => false,
+                }
+            } else if flag == b"--proofs-dir" {
+                match keep(&mut self.proofs_dir, v) {
+                    Some(n) => {
+                        self.proofs_dir_length = n;
+                        true
+                    }
+                    None => false,
+                }
+            } else if flag == b"--linked" {
+                !v.is_empty() && self.linked_modules.add(v)
             } else {
                 false
             };
