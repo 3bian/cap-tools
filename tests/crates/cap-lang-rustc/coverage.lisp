@@ -34,4 +34,4 @@
   (codes "tables/codes.lisp" W
     (except W001 W002 W003 W004 W005 W006 W007 W008 W009 W010 W011 W012 W013 W014 W015 W016 W017 W019 W020 W021 W022 W030 W031 W032 W033 W034 W035 W036))
   (covers code "W018" "export.rs" deduced_literals_member_instances_and_struct_signatures_come_back)
-  (flags "tests/cap-lang-rustc/flags.lisp"))
+  (flags "tests/crates/cap-lang-rustc/flags.lisp"))

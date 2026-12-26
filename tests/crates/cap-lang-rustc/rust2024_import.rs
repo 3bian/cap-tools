@@ -261,7 +261,7 @@ fn return_position_mixed_elided_lifetime_resolves_to_from_self() {
 
 #[test]
 fn rust_stdlib_and_contract_tables_parse_as_lisp() {
-    let root = here().join("../..");
+    let root = here().join("../../..");
     let lib = std::fs::read_to_string(root.join("tables/lib/rust.lisp")).unwrap();
     read_back(&lib);
     assert!(lib.contains("(defn str.starts_with"));

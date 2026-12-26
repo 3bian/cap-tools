@@ -374,7 +374,7 @@ fn calls(text: &str, prefix: &str) -> Vec<(String, usize)> {
 
 #[test]
 fn every_system_call_reaches_its_contract() {
-    let root = here().join("../../crates/cap-common/src");
+    let root = here().join("../../../crates/cap-common/src");
     let mut rust = String::new();
     let mut lisp = String::new();
     let mut stack = vec![root];
@@ -396,7 +396,8 @@ fn every_system_call_reaches_its_contract() {
     let wanted = calls(&rust, "system.");
     assert!(!wanted.is_empty());
     assert_eq!(calls(&lisp, "(rust/System."), wanted);
-    let table = std::fs::read_to_string(here().join("../../tables/contracts/system.lisp")).unwrap();
+    let table =
+        std::fs::read_to_string(here().join("../../../tables/contracts/system.lisp")).unwrap();
     for (name, _) in &wanted {
         let head = format!("(extern rust/System.{name} {{");
         assert!(table.contains(&head), "no contract for System.{name}");

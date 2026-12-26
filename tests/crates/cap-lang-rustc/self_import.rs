@@ -449,7 +449,7 @@ fn untyped(lisp: &str) -> usize {
 #[test]
 #[ignore = "the full self-import: run with --ignored"]
 fn every_crate_imports_with_no_x_diagnostic() {
-    let crates = here().join("../../crates");
+    let crates = here().join("../../../crates");
     let crates = crates.canonicalize().unwrap();
     let files = sources(&crates);
     assert!(files.len() > 300, "{} files", files.len());
@@ -995,7 +995,7 @@ fn every_crate_imports_with_no_x_diagnostic() {
         "rust/slice.slice-u8-:region-static.contains",
     ];
     let library =
-        std::fs::read_to_string(here().join("../../tables/lib/rust.lisp")).unwrap_or_default();
+        std::fs::read_to_string(here().join("../../../tables/lib/rust.lisp")).unwrap_or_default();
     std_methods.sort();
     let missing: Vec<&String> = std_methods
         .iter()
@@ -1013,7 +1013,7 @@ fn the_self_import_cache_reruns_what_reads_a_changed_file() {
     let base = crate::scratch_dir("self-import-cache");
     let kept = base.join("cache");
     let importer = PathBuf::from(env!("CARGO_BIN_EXE_cap-lang-rustc"));
-    let tables = here().join("../../tables");
+    let tables = here().join("../../../tables");
     let import = |c: &Cache, work: &Path| -> (Outcome, Vec<u8>) {
         let (source, out) = (work.join("a.rs"), work.join("a.lisp"));
         let args: Vec<String> = [
@@ -1120,7 +1120,8 @@ pub fn cap_lisp_with_interfaces() -> Option<PathBuf> {
 
 #[test]
 fn system_s_contract_layout_is_the_real_type_s() {
-    let text = std::fs::read_to_string(here().join("../../tables/contracts/system.lisp")).unwrap();
+    let text =
+        std::fs::read_to_string(here().join("../../../tables/contracts/system.lisp")).unwrap();
     let line = text
         .lines()
         .find(|l| l.starts_with("(deftype System (opaque System"))

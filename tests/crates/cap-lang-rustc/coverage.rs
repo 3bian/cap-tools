@@ -130,6 +130,6 @@ fn flags_file_matches_the_program() {
         .collect();
     assert_eq!(
         r.stdout, expected,
-        "update tests/cap-lang-rustc/flags.lisp from `cap-lang-rustc --help-lisp`"
+        "update tests/crates/cap-lang-rustc/flags.lisp from `cap-lang-rustc --help-lisp`"
     );
 }

@@ -1196,7 +1196,7 @@ fn keyed_rows(table: &str, key: &str, lang: &str) -> Vec<String> {
 
 #[test]
 fn each_c_family_row_round_trips_in_rust() {
-    let table = std::fs::read_to_string(here().join("../../tables/lisp/c-family.lisp")).unwrap();
+    let table = std::fs::read_to_string(here().join("../../../tables/lisp/c-family.lisp")).unwrap();
     let mut rows = round_trip_rows(&table, ":rust");
     rows.extend(keyed_rows(&table, ":lowered [", ":rust"));
     let mut cases: Vec<String> = RUST_LAWS.iter().map(|c| c.0.to_string()).collect();

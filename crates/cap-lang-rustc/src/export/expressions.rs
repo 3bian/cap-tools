@@ -62,7 +62,7 @@ impl Typing {
         Ok(&h[..l] == word)
     }
 
-    fn number_rust(&mut self, index: u32) -> Result<(), Problem> {
+    pub(super) fn number_rust(&mut self, index: u32) -> Result<(), Problem> {
         let mut t = [0u8; NAME];
         let l = self.word(index, &mut t)?;
         let raw = &t[..l];
@@ -1036,6 +1036,15 @@ impl Typing {
                     if v == NO_NODE {
                         let e = self.child(t, 1)?;
                         let n = self.next(e)?;
+                        let nn = self.node(n)?;
+                        if nn.kind == Kind::Integer
+                            && self
+                                .nodes
+                                .is(&mut self.system, &nn, b"0")
+                                .map_err(nodes_error)?
+                        {
+                            return self.write(b"[]");
+                        }
                         self.write(b"[0")?;
                         self.copy(e)?;
                         self.write(b"; ")?;

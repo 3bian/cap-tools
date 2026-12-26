@@ -1587,6 +1587,9 @@ impl Typing {
                     return self.write(&buf[..len]);
                 }
             }
+            if n.kind == Kind::Integer || n.kind == Kind::Decimal {
+                return self.number_rust(node);
+            }
             return self.copy(node);
         }
         let mut h = [0u8; NAME];
