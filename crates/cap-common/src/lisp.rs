@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod emitter;
 pub mod error;
 pub mod filter;
+pub mod form_index;
 pub mod forms;
 pub mod kind;
 pub mod limits;
@@ -20,3 +21,5 @@ pub mod repair;
 pub mod shape;
 pub mod span;
 pub mod trivia;
+
+pub use form_index::{FormEntry, FormIndex, FormKind};

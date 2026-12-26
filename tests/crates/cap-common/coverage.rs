@@ -8,7 +8,7 @@ use crate::lisp::read;
 
 pub fn cases(file: &str) -> Vec<(String, String, Vec<u8>)> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/cap-common")
+        .join("../../tests/crates/cap-common")
         .join(file);
     let text = std::fs::read(path).unwrap();
     let mut out = Vec::new();

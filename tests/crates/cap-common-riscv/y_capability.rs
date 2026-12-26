@@ -94,3 +94,21 @@ fn rvy_csr_addresses_match_spec() {
         i += 1;
     }
 }
+
+#[test]
+fn rvy_profile_versioning_round_trip() {
+    use cap_common_riscv::flavour::{EF_RISCV_RVY_V1_0, RvyProfile};
+
+    assert!(RvyProfile::DEFAULT == RvyProfile::V0_9_10);
+    assert_eq!(RvyProfile::V0_9_10.tag(), b"rvy-0.9.10");
+    assert_eq!(RvyProfile::V1_0.tag(), b"rvy-1.0");
+    assert!(RvyProfile::parse(b"rvy-0.9.10") == Some(RvyProfile::V0_9_10));
+    assert!(RvyProfile::parse(b"0.9.10") == Some(RvyProfile::V0_9_10));
+    assert!(RvyProfile::parse(b"rvy-1.0") == Some(RvyProfile::V1_0));
+    assert!(RvyProfile::parse(b"1.0") == Some(RvyProfile::V1_0));
+    assert!(RvyProfile::parse(b"rvy-2.0").is_none());
+    assert_eq!(RvyProfile::V0_9_10.elf_flag(), 0);
+    assert_eq!(RvyProfile::V1_0.elf_flag(), EF_RISCV_RVY_V1_0);
+    assert!(RvyProfile::from_elf_flags(0) == RvyProfile::V0_9_10);
+    assert!(RvyProfile::from_elf_flags(EF_RISCV_RVY_V1_0) == RvyProfile::V1_0);
+}

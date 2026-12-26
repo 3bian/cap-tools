@@ -104,6 +104,12 @@ impl Listener {
     }
 }
 
+struct Scratch {
+    directory: PathBuf,
+    bytes: Vec<u8>,
+    at: u64,
+}
+
 enum Handle {
     Closed,
     Input,
@@ -115,6 +121,7 @@ enum Handle {
     Connected(Stream, Inbound),
     Piped(Child, Option<ChildStdin>, Inbound),
     Memory(usize, u64),
+    Scratch(Scratch),
 }
 
 struct Remembered {
@@ -289,6 +296,8 @@ fn write_waiting(to: &mut dyn Write, mut bytes: &[u8]) -> std::io::Result<()> {
 }
 
 pub const TOOL_STACK: usize = 64 << 20;
+pub const SCRATCH_HANDLE_LIMIT: usize = 256 * 1024;
+pub const SCRATCH_TOTAL_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct System {
     handles: Vec<Handle>,
@@ -332,6 +341,23 @@ impl System {
             input: None,
             memory: Vec::new(),
         }
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        self.handles
+            .iter()
+            .filter_map(|handle| match handle {
+                Handle::Scratch(scratch) => Some(scratch.bytes.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    pub fn is_in_memory(&self, file: File) -> bool {
+        matches!(
+            self.handles.get(file.index as usize),
+            Some(Handle::Scratch(_) | Handle::Memory(..))
+        )
     }
 
     pub fn keep_in_memory(&mut self, path: &[u8]) -> bool {
@@ -566,57 +592,24 @@ impl System {
         File::new(index as u32)
     }
 
-    pub fn open(&mut self, path: &[u8], access: Access) -> Result<File, i32> {
-        if access != Access::Temporary
-            && let Some(m) = self.remembered(path)
-        {
-            return self.open_memory(m, access);
-        }
-        let path = path_of(path)?;
-        let mut options = fs::OpenOptions::new();
-        let (opened, temporary) = match access {
-            Access::Read => (options.read(true).open(&path), None),
-            Access::Write => (
-                options.write(true).create(true).truncate(true).open(&path),
-                None,
-            ),
-            Access::Executable => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o777);
+    fn create_temporary_file(
+        &mut self,
+        directory: &std::path::Path,
+    ) -> Result<(fs::File, Option<PathBuf>), i32> {
+        let mut attempt = 0;
+        let (opened, temporary) = loop {
+            self.made += 1;
+            let name = directory.join(format!("cap-{}-{}.tmp", std::process::id(), self.made));
+            let result = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&name);
+            match result {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
                 }
-                (
-                    options.write(true).create(true).truncate(true).open(&path),
-                    None,
-                )
-            }
-            Access::Both => (
-                options
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path),
-                None,
-            ),
-            Access::Temporary => {
-                let mut attempt = 0;
-                loop {
-                    self.made += 1;
-                    let name = path.join(format!("cap-{}-{}.tmp", std::process::id(), self.made));
-                    let result = fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&name);
-                    match result {
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 100 => {
-                            attempt += 1;
-                        }
-                        other => break (other, Some(name)),
-                    }
-                }
+                other => break (other, Some(name)),
             }
         };
         let file = opened.map_err(number)?;
@@ -633,8 +626,85 @@ impl System {
         {
             list.push(name.clone());
         }
+        Ok((file, temporary))
+    }
+
+    fn spill_scratch(&mut self, index: usize) -> Result<(), i32> {
+        let Handle::Scratch(scratch) = std::mem::replace(&mut self.handles[index], Handle::Closed)
+        else {
+            return Ok(());
+        };
+        let (mut file, temporary) = match self.create_temporary_file(&scratch.directory) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.handles[index] = Handle::Scratch(scratch);
+                return Err(e);
+            }
+        };
+        if let Err(e) = file
+            .write_all(&scratch.bytes)
+            .and_then(|()| file.seek(SeekFrom::Start(scratch.at)))
+        {
+            if let Some(path) = temporary {
+                let _ = fs::remove_file(&path);
+                if let Ok(mut list) = TEMPORARIES.lock() {
+                    list.retain(|p| p != &path);
+                }
+            }
+            self.handles[index] = Handle::Scratch(scratch);
+            return Err(number(e));
+        }
+        self.handles[index] = Handle::Disk(file);
+        self.temporary[index] = temporary;
+        Ok(())
+    }
+
+    pub fn open(&mut self, path: &[u8], access: Access) -> Result<File, i32> {
+        if access != Access::Temporary
+            && let Some(m) = self.remembered(path)
+        {
+            return self.open_memory(m, access);
+        }
+        let path = path_of(path)?;
+        if access == Access::Temporary {
+            let meta = fs::metadata(&path).map_err(number)?;
+            if !meta.is_dir() {
+                return Err(20);
+            }
+            let index = self.free_slot();
+            return Ok(self.place(
+                index,
+                Handle::Scratch(Scratch {
+                    directory: path,
+                    bytes: Vec::new(),
+                    at: 0,
+                }),
+                None,
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        let opened = match access {
+            Access::Read => options.read(true).open(&path),
+            Access::Write => options.write(true).create(true).truncate(true).open(&path),
+            Access::Executable => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o777);
+                }
+                options.write(true).create(true).truncate(true).open(&path)
+            }
+            Access::Both => options
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path),
+            Access::Temporary => unreachable!(),
+        };
+        let file = opened.map_err(number)?;
         let index = self.free_slot();
-        Ok(self.place(index, Handle::Disk(file), temporary))
+        Ok(self.place(index, Handle::Disk(file), None))
     }
 
     fn pump(&mut self, wait: Option<Duration>) -> bool {
@@ -717,7 +787,7 @@ impl System {
         }
         match self.handles.get_mut(i) {
             Some(Handle::Input) => Ok(self.input.as_ref().is_some_and(Inbound::ready)),
-            Some(Handle::Disk(_) | Handle::Memory(..)) => Ok(true),
+            Some(Handle::Disk(_) | Handle::Memory(..) | Handle::Scratch(_)) => Ok(true),
             Some(Handle::Watched(_, inbound) | Handle::Piped(_, _, inbound)) => Ok(inbound.ready()),
             Some(Handle::Connected(stream, inbound)) => {
                 if !inbound.ready() {
@@ -793,6 +863,14 @@ impl System {
                     let n = buffer.len().min(bytes.len() - from);
                     buffer[..n].copy_from_slice(&bytes[from..from + n]);
                     *at += n as u64;
+                    return Ok(n);
+                }
+                Some(Handle::Scratch(scratch)) => {
+                    let bytes = &scratch.bytes;
+                    let from = (scratch.at as usize).min(bytes.len());
+                    let n = buffer.len().min(bytes.len() - from);
+                    buffer[..n].copy_from_slice(&bytes[from..from + n]);
+                    scratch.at += n as u64;
                     return Ok(n);
                 }
                 Some(Handle::Watched(_, inbound) | Handle::Piped(_, _, inbound)) => {
@@ -880,6 +958,10 @@ impl System {
                 *at = position;
                 Ok(())
             }
+            Some(Handle::Scratch(scratch)) => {
+                scratch.at = position;
+                Ok(())
+            }
             _ => Err(-1),
         }
     }
@@ -887,7 +969,7 @@ impl System {
     pub fn sync(&mut self, file: File) -> Result<(), i32> {
         match self.handles.get_mut(file.index as usize) {
             Some(Handle::Disk(f)) => f.sync_all().map_err(number),
-            Some(Handle::Memory(..)) => Ok(()),
+            Some(Handle::Memory(..) | Handle::Scratch(_)) => Ok(()),
             _ => Err(-1),
         }
     }
@@ -919,6 +1001,91 @@ impl System {
         let _ = std::io::stdout().flush();
         let status = command.status().map_err(number)?;
         Ok(status.code().unwrap_or(-1))
+    }
+
+    pub fn spawn_pipeline(
+        &mut self,
+        programs: &[&[u8]],
+        arguments: &[&[u8]],
+        ends: &[usize],
+    ) -> Result<i32, i32> {
+        if programs.is_empty() {
+            return Ok(0);
+        }
+        if programs.len() != ends.len() {
+            return Err(-1);
+        }
+        if programs.len() == 1 {
+            let end = ends[0].min(arguments.len());
+            return self.spawn(programs[0], &arguments[..end]);
+        }
+        self.spill_memory()?;
+        let _ = std::io::stdout().flush();
+        let mut children: Vec<Child> = Vec::with_capacity(programs.len());
+        let mut prev_stdout: Option<std::process::ChildStdout> = None;
+        let last = programs.len() - 1;
+        let mut arg_start = 0usize;
+        for (idx, program) in programs.iter().enumerate() {
+            let arg_end = ends[idx];
+            if arg_end < arg_start || arg_end > arguments.len() {
+                drop(prev_stdout);
+                for mut c in children {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return Err(-1);
+            }
+            let mut command = Command::new(path_of(program)?);
+            for argument in &arguments[arg_start..arg_end] {
+                command.arg(path_of(argument)?);
+            }
+            arg_start = arg_end;
+            if let Some(out) = prev_stdout.take() {
+                command.stdin(Stdio::from(out));
+            } else {
+                command.stdin(Stdio::inherit());
+            }
+            if idx < last {
+                command.stdout(Stdio::piped());
+            } else {
+                command.stdout(Stdio::inherit());
+            }
+            command.stderr(Stdio::inherit());
+            match command.spawn() {
+                Ok(mut child) => {
+                    if idx < last {
+                        prev_stdout = child.stdout.take();
+                    }
+                    children.push(child);
+                }
+                Err(e) => {
+                    drop(prev_stdout);
+                    for mut c in children {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    return Err(number(e));
+                }
+            }
+        }
+        drop(prev_stdout);
+        let mut first_err: Option<i32> = None;
+        for mut child in children {
+            match child.wait() {
+                Ok(status) => {
+                    let code = status.code().unwrap_or(-1);
+                    if code != 0 && first_err.is_none() {
+                        first_err = Some(code);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(number(e));
+                    }
+                }
+            }
+        }
+        Ok(first_err.unwrap_or(0))
     }
 
     pub fn spawn_piped(
@@ -1052,8 +1219,33 @@ impl System {
     }
 
     pub fn write(&mut self, file: File, bytes: &[u8]) -> Result<(), i32> {
-        let result = match self.handles.get_mut(file.index as usize) {
-            Some(Handle::Output) => std::io::stdout().lock().write_all(bytes),
+        let i = file.index as usize;
+        if let Some(Handle::Scratch(scratch)) = self.handles.get(i) {
+            let from = scratch.at as usize;
+            let end = from.checked_add(bytes.len()).ok_or(-1)?;
+            let old_len = scratch.bytes.len();
+            let new_len = old_len.max(end);
+            let added = new_len - old_len;
+            if new_len > SCRATCH_HANDLE_LIMIT
+                || (added > 0 && self.scratch_bytes().saturating_add(added) > SCRATCH_TOTAL_LIMIT)
+            {
+                self.spill_scratch(i)?;
+            } else if let Some(Handle::Scratch(scratch)) = self.handles.get_mut(i) {
+                if old_len < from {
+                    scratch.bytes.resize(from, 0);
+                }
+                let overlap = (scratch.bytes.len() - from).min(bytes.len());
+                scratch.bytes[from..from + overlap].copy_from_slice(&bytes[..overlap]);
+                scratch.bytes.extend_from_slice(&bytes[overlap..]);
+                scratch.at += bytes.len() as u64;
+                return Ok(());
+            }
+        }
+        let result = match self.handles.get_mut(i) {
+            Some(Handle::Output) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(bytes).and_then(|()| out.flush())
+            }
             Some(Handle::Error) => std::io::stderr().lock().write_all(bytes),
             Some(Handle::Disk(f) | Handle::Watched(f, _)) => f.write_all(bytes),
             Some(Handle::Memory(m, at)) => {

@@ -5,6 +5,8 @@ mod child;
 mod coverage;
 mod export;
 mod facts;
+mod form_index;
+mod indexes;
 mod lisp;
 mod nearest;
 mod options;
@@ -19,6 +21,9 @@ mod window;
 
 use std::path::PathBuf;
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch_dir(label: &str) -> PathBuf {
     let test: String = std::thread::current()
         .name()
@@ -26,11 +31,7 @@ pub fn scratch_dir(label: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let dir =
-        std::env::temp_dir().join(format!("cap-common-{label}-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-common", &format!("{label}-{test}"))
 }
 
 pub fn pattern(length: usize) -> Vec<u8> {

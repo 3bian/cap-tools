@@ -172,7 +172,7 @@ fn recompute(line: &str) -> String {
 
 #[test]
 fn capabilities_agree_with_the_simulator() {
-    let path = root().join("tests/cap-common-riscv/data/capabilities.lisp");
+    let path = root().join("tests/crates/cap-common-riscv/data/capabilities.lisp");
     let golden = std::fs::read_to_string(&path).unwrap();
     let mut differences = Vec::new();
     let mut count = 0;

@@ -438,7 +438,7 @@ fn printed_trees_read_back_the_same() {
 
 fn data(folder: &str) -> Vec<std::path::PathBuf> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/cap-common/data/reader")
+        .join("../../tests/crates/cap-common/data/reader")
         .join(folder);
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()

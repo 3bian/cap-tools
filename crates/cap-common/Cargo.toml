@@ -10,7 +10,7 @@ path = "src/lib.rs"
 
 [[test]]
 name = "cap-common"
-path = "../../tests/cap-common/main.rs"
+path = "../../tests/crates/cap-common/main.rs"
 
 [lints]
 workspace = true

@@ -1,0 +1,31 @@
+// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+pub static COMPAT_NAMES: [&[u8]; 26] = [
+    b"ar",
+    b"as",
+    b"c++",
+    b"cargo",
+    b"cc",
+    b"clang",
+    b"clang++",
+    b"g++",
+    b"gcc",
+    b"ld",
+    b"ld.bfd",
+    b"ld.lld",
+    b"llvm-ar",
+    b"llvm-nm",
+    b"llvm-objcopy",
+    b"llvm-objdump",
+    b"llvm-ranlib",
+    b"llvm-readelf",
+    b"llvm-strip",
+    b"nm",
+    b"objcopy",
+    b"objdump",
+    b"ranlib",
+    b"readelf",
+    b"rustc",
+    b"strip",
+];

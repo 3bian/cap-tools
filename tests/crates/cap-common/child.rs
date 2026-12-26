@@ -337,6 +337,10 @@ fn child() {
                 .unwrap();
             system.exit(0)
         }
+        "index-memory" => {
+            crate::indexes::index_memory_child(&mut system, args[1].as_bytes());
+            system.exit(0)
+        }
         other => panic!("unknown child mode {other}"),
     }
 }

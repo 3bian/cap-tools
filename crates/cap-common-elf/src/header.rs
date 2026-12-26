@@ -120,8 +120,11 @@ impl Header {
         if target.isa.embedded {
             flags |= Header::RVE;
         }
-        if target.capabilities.hardware() && target.capabilities.format == Format::Cheriot {
-            flags |= Header::CHERIABI | Header::CAP_MODE | Header::CHERIOT;
+        if target.capabilities.hardware() && target.capabilities.purecap() {
+            flags |= Header::CHERIABI | Header::CAP_MODE;
+            if target.capabilities.format == Format::Cheriot {
+                flags |= Header::CHERIOT;
+            }
         }
         flags
     }
