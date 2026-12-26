@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot a cap-tools-built RV64GC Linux Image with the BusyBox sample rootfs
+# Boot a cap-tools-built purecap RV64Y CHERI-Linux Image with the BusyBox sample rootfs
 # and live VirtIO-net networking in cap-riscv.
 #
 # Usage:
@@ -41,7 +41,7 @@ if [[ "$SELFTEST" -eq 1 ]]; then
   CMDLINE="$CMDLINE cap.selftest=1"
 fi
 
-exec "$TOOLS/cap-riscv" --sbi --target rv64imafdc_zicsr_zifencei --memory 256MiB \
+exec "$TOOLS/cap-riscv" --sbi --target rv64imafdcy_zyhybrid_zicsr_zifencei --memory 256MiB \
   --cmdline "$CMDLINE" \
   --initrd "$ROOTFS" \
   --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 $REPO_ROOT/examples/cap-riscv/net-bridge.py" \

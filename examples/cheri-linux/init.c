@@ -27,6 +27,19 @@ static long linux_syscall3(long nr, long a0, long a1, long a2)
     return x10;
 }
 
+static long linux_write_ptr(int fd, const void *buf, size_t len)
+{
+    register long x10 __asm__("a0") = (long)fd;
+    register const void *x11 __asm__("a1") = buf;
+    register long x12 __asm__("a2") = (long)len;
+    register long x17 __asm__("a7") = SYS_write;
+    __asm__ volatile("ecall"
+                     : "+r"(x10)
+                     : "C"(x11), "r"(x12), "r"(x17)
+                     : "memory");
+    return x10;
+}
+
 static long linux_syscall0(long nr)
 {
     register long x10 __asm__("a0");
@@ -36,12 +49,6 @@ static long linux_syscall0(long nr)
                      : "r"(x17)
                      : "memory");
     return x10;
-}
-
-static long linux_write_ptr(int fd, const void *buf, size_t len)
-{
-    long addr = (long)__builtin_cheri_address_get((void *)buf);
-    return linux_syscall3(SYS_write, (long)fd, addr, (long)len);
 }
 
 static size_t cstr_len(const char *s)
@@ -120,7 +127,7 @@ static int run_cheri_selftest(void)
     return failures;
 }
 
-void _start(void)
+void init_main(void)
 {
     puts_fd1("CAP CHERI-Linux RV64Y purecap /init starting...\n");
     int failures = run_cheri_selftest();

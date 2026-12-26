@@ -1,5 +1,27 @@
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/common_bufsiz.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/common_bufsiz.c
+--- a/libbb/common_bufsiz.c	2023-01-05 15:29:10.000000000 +0000
++++ b/libbb/common_bufsiz.c	2026-12-25 21:42:51.559302442 +0000
+@@ -50,7 +50,7 @@
+ /* We use it for "global" data via *(struct global*)bb_common_bufsiz1.
+  * Since gcc insists on aligning struct global's members, it would be a pity
+  * (and an alignment fault on some CPUs) to mess it up. */
+-char bb_common_bufsiz1[COMMON_BUFSIZE] ALIGNED(sizeof(long long));
++char bb_common_bufsiz1[COMMON_BUFSIZE] ALIGNED(sizeof(void *));
+ 
+ #else
+ 
+@@ -77,7 +77,7 @@
+ # else
+ #  ifndef bb_common_bufsiz1
+    /* bb_common_bufsiz1[] is not aliased to _end[] */
+-char bb_common_bufsiz1[COMMON_BUFSIZE] ALIGNED(sizeof(long long));
++char bb_common_bufsiz1[COMMON_BUFSIZE] ALIGNED(sizeof(void *));
+ #  endif
+ # endif
+ 
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/hash_md5_sha.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/hash_md5_sha.c
 --- a/libbb/hash_md5_sha.c	2024-09-26 14:00:52.000000000 +0000
-+++ b/libbb/hash_md5_sha.c	2026-12-25 12:17:20.673190888 +0000
++++ b/libbb/hash_md5_sha.c	2026-12-25 18:04:56.964458568 +0000
 @@ -1239,7 +1239,7 @@
     (FIPS 180-2:5.3.2)  */
  void FAST_FUNC sha256_begin(sha256_ctx_t *ctx)
@@ -9,8 +31,9 @@
  	/*ctx->total64 = 0; - done by prepending two 32-bit zeros to init256 */
  	ctx->process_block = sha256_process_block64;
  #if ENABLE_SHA256_HWACCEL
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/kernel_version.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/kernel_version.c
 --- a/libbb/kernel_version.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/libbb/kernel_version.c	2026-12-25 12:17:20.669190878 +0000
++++ b/libbb/kernel_version.c	2026-12-25 18:04:56.964458568 +0000
 @@ -22,13 +22,14 @@
  	int r;
  
@@ -28,8 +51,9 @@
  		}
  	} while (r < 0x1000000);
  	return r - 0x1000000;
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/procps.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/procps.c
 --- a/libbb/procps.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/libbb/procps.c	2026-12-25 12:17:20.673190888 +0000
++++ b/libbb/procps.c	2026-12-25 18:04:56.964458568 +0000
 @@ -329,7 +329,7 @@
  		 * "continue": try next /proc/XXX
  		 */
@@ -39,8 +63,9 @@
  
  		sp->pid = pid;
  		if (!(flags & ~PSSCAN_PID))
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/networking/interface.c /tmp/cap-purecap-probe/src/busybox-1.37.0/networking/interface.c
 --- a/networking/interface.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/networking/interface.c	2026-12-25 12:17:20.673190888 +0000
++++ b/networking/interface.c	2026-12-25 18:04:56.964458568 +0000
 @@ -599,7 +599,7 @@
  
  	/* set up default values if ioctl's would fail */
@@ -50,8 +75,9 @@
  		offsetof(struct interface, LAST_TO_ZERO)
  			- offsetof(struct interface, FIRST_TO_ZERO)
  		+ sizeof(ife->LAST_TO_ZERO)
+diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/procps/free.c /tmp/cap-purecap-probe/src/busybox-1.37.0/procps/free.c
 --- a/procps/free.c	2024-04-16 07:23:50.000000000 +0000
-+++ b/procps/free.c	2026-12-25 12:17:20.673190888 +0000
++++ b/procps/free.c	2026-12-25 18:04:56.964458568 +0000
 @@ -52,9 +52,7 @@
  //NB: if we implement -s or -c, need to stop being NOFORK!
  

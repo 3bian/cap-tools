@@ -1,7 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 //
-// Simple mmap-backed allocator for static RV64GC musl + BusyBox builds.
+// Simple mmap-backed allocator for static purecap RV64Y musl + BusyBox builds.
 
 #define _GNU_SOURCE
 #include <errno.h>
