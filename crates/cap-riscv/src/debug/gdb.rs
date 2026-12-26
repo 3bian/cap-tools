@@ -7,6 +7,9 @@ use cap_common::text::number;
 
 use crate::cli::ExitStatus;
 use crate::cli::Status;
+use crate::debug::capability::{
+    CapKind, cap_reg_name, decode_from_message, message_cap_info, parse_cap_reg_name,
+};
 use crate::devices::byte_queue::ByteQueue;
 use crate::devices::stage::AnswerPurpose;
 use crate::error::Error;
@@ -29,6 +32,7 @@ use crate::transport::Outbox;
 const ESCAPE: u8 = 0x7d;
 pub const FIRST_FLOAT_REGISTER: u32 = 33;
 pub const FLOAT_CONTROL_REGISTER: u32 = 68;
+pub const FIRST_CAP_REGISTER: u32 = 4161;
 const FLOAT_REGISTER_NAMES: [&[u8]; 32] = [
     b"ft0", b"ft1", b"ft2", b"ft3", b"ft4", b"ft5", b"ft6", b"ft7", b"fs0", b"fs1", b"fa0", b"fa1",
     b"fa2", b"fa3", b"fa4", b"fa5", b"fa6", b"fa7", b"fs2", b"fs3", b"fs4", b"fs5", b"fs6", b"fs7",
@@ -41,7 +45,7 @@ const REGISTER_NAMES: [&[u8]; 32] = [
     b"s10", b"s11", b"t3", b"t4", b"t5", b"t6",
 ];
 pub const PACKET: usize = 32 * 1024;
-const DESCRIPTION: usize = 8192;
+const DESCRIPTION: usize = 16384;
 const QUEUE: usize = 160;
 const PACKET_MOST: usize = 66;
 const PENDING: usize = QUEUE;
@@ -147,6 +151,16 @@ impl RemotePacket {
         embedded: bool,
         out: &mut Buffer,
     ) {
+        RemotePacket::target_description_with_caps(bits, float_bits, embedded, CapKind::None, out);
+    }
+
+    pub fn target_description_with_caps(
+        bits: u32,
+        float_bits: Option<u32>,
+        embedded: bool,
+        cap_kind: CapKind,
+        out: &mut Buffer,
+    ) {
         out.add(b"<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n<target>\n  <architecture>riscv:rv");
         out.decimal(u64::from(bits));
         out.add(b"</architecture>\n  <feature name=\"org.gnu.gdb.riscv.cpu\">\n");
@@ -193,6 +207,27 @@ impl RemotePacket {
                 b"int",
                 u64::from(FLOAT_CONTROL_REGISTER),
             );
+            out.add(b"  </feature>\n");
+        }
+        if cap_kind != CapKind::None {
+            let cap_bits: u64 = if cap_kind == CapKind::Rv64y { 136 } else { 72 };
+            let cap_count = cap_kind.total_count(embedded);
+            out.add(b"  <feature name=\"org.gnu.gdb.riscv.cheri\">\n");
+            let mut cname = [0u8; 12];
+            let mut idx = 0;
+            while idx < cap_count {
+                let clen = cap_reg_name(cap_kind, embedded, idx, &mut cname);
+                if clen > 0 {
+                    RemotePacket::register_line(
+                        out,
+                        &cname[..clen],
+                        cap_bits,
+                        b"uint128",
+                        u64::from(FIRST_CAP_REGISTER) + idx as u64,
+                    );
+                }
+                idx += 1;
+            }
             out.add(b"  </feature>\n");
         }
         out.add(b"</target>\n");
@@ -488,6 +523,7 @@ impl Outgoing {
 }
 
 pub struct GdbStage {
+    cap_kind: CapKind,
     incoming: ByteQueue,
     console: Name,
     embedded: bool,
@@ -511,6 +547,7 @@ impl GdbStage {
             return Err(Error::refused(b"the `--gdb-listen` address is too long"));
         }
         let mut stage = GdbStage {
+            cap_kind: CapKind::None,
             incoming: ByteQueue::EMPTY,
             console: Name::new(console),
             embedded: false,
@@ -729,6 +766,7 @@ impl GdbStage {
             None => 0,
         };
         let isa = &isa[..length];
+        self.cap_kind = CapKind::from_isa(isa);
         if starts_with(isa, b"rv64") {
             self.width = 8;
         }
@@ -774,6 +812,12 @@ impl GdbStage {
             AnswerPurpose::OneRegister(number) => self.is_float_register(number),
             _ => false,
         };
+        let is_cap = match purpose {
+            AnswerPurpose::OneRegister(number) => self.is_cap_register(number),
+            _ => false,
+        };
+        let cap_kind = self.cap_kind;
+        let embedded = self.embedded;
         let listener = match &mut self.listener {
             Some(listener) => listener,
             None => return,
@@ -804,24 +848,45 @@ impl GdbStage {
             }
             AnswerPurpose::Capabilities => {
                 let mut text = Buffer::new();
-                let mut value = [0u8; 512];
-                let mut index = 0;
-                while index < 34 {
-                    let length = if index < 32 {
-                        register_name(b'c', index, &mut name)
-                    } else {
-                        let given: &[u8] = if index == 32 { b"pcc" } else { b"ddc" };
-                        name[..3].copy_from_slice(given);
-                        3
-                    };
-                    if let Some(count) = outbox.messages.text_of(slot, &name[..length], &mut value)
-                    {
-                        text.add(&name[..length]);
-                        text.byte(b' ');
-                        text.add(&value[..count]);
-                        text.byte(b'\n');
+                let (msg_kind, msg_count) = message_cap_info(&outbox.messages, slot);
+                if msg_kind != CapKind::None && msg_count > 0 {
+                    let mut cname = [0u8; 12];
+                    let mut summary = [0u8; 256];
+                    let mut idx = 0;
+                    while idx < msg_count {
+                        if let Some(decoded) = decode_from_message(&outbox.messages, slot, idx) {
+                            let clen = cap_reg_name(msg_kind, embedded, idx, &mut cname);
+                            if clen > 0 {
+                                let slen = decoded.format_summary(&mut summary);
+                                text.add(&cname[..clen]);
+                                text.byte(b' ');
+                                text.add(&summary[..slen]);
+                                text.byte(b'\n');
+                            }
+                        }
+                        idx += 1;
                     }
-                    index += 1;
+                } else {
+                    let mut value = [0u8; 512];
+                    let mut index = 0;
+                    while index < 34 {
+                        let length = if index < 32 {
+                            register_name(b'c', index, &mut name)
+                        } else {
+                            let given: &[u8] = if index == 32 { b"pcc" } else { b"ddc" };
+                            name[..3].copy_from_slice(given);
+                            3
+                        };
+                        if let Some(count) =
+                            outbox.messages.text_of(slot, &name[..length], &mut value)
+                        {
+                            text.add(&name[..length]);
+                            text.byte(b' ');
+                            text.add(&value[..count]);
+                            text.byte(b'\n');
+                        }
+                        index += 1;
+                    }
                 }
                 if text.len() == 0 {
                     text.add(b"this machine has no capability registers\n");
@@ -830,7 +895,34 @@ impl GdbStage {
                 listener.packet_hex(text.bytes());
                 listener.end_packet();
             }
-            AnswerPurpose::Ignore
+            AnswerPurpose::CapabilityOne(cap_index) => {
+                let mut text = Buffer::new();
+                let (msg_kind, _) = message_cap_info(&outbox.messages, slot);
+                let kind = if msg_kind != CapKind::None {
+                    msg_kind
+                } else {
+                    cap_kind
+                };
+                if let Some(decoded) =
+                    decode_from_message(&outbox.messages, slot, cap_index as usize)
+                {
+                    let mut cname = [0u8; 12];
+                    let clen = cap_reg_name(kind, embedded, cap_index as usize, &mut cname);
+                    let mut summary = [0u8; 256];
+                    let slen = decoded.format_summary(&mut summary);
+                    text.add(&cname[..clen]);
+                    text.byte(b' ');
+                    text.add(&summary[..slen]);
+                    text.byte(b'\n');
+                } else {
+                    text.add(b"capability register unavailable\n");
+                }
+                listener.begin_packet();
+                listener.packet_hex(text.bytes());
+                listener.end_packet();
+            }
+            AnswerPurpose::CapabilityFor(_, _)
+            | AnswerPurpose::Ignore
             | AnswerPurpose::MemoryFor(_)
             | AnswerPurpose::StackFor(_)
             | AnswerPurpose::Stepping
@@ -846,6 +938,19 @@ impl GdbStage {
                 listener.end_packet();
             }
             AnswerPurpose::Okay => listener.packet(b"OK"),
+            AnswerPurpose::OneRegister(number) if is_cap => {
+                let cap_idx = (number - u64::from(FIRST_CAP_REGISTER)) as usize;
+                match decode_from_message(&outbox.messages, slot, cap_idx) {
+                    Some(decoded) => {
+                        let mut raw = [0u8; 17];
+                        let rlen = decoded.encode_gdb_bytes(&mut raw);
+                        listener.begin_packet();
+                        listener.packet_hex(&raw[..rlen]);
+                        listener.end_packet();
+                    }
+                    None => listener.packet(b"E01"),
+                }
+            }
             AnswerPurpose::OneRegister(number) if is_float => {
                 let index = number - u64::from(FIRST_FLOAT_REGISTER);
                 let length = register_name(b'f', index, &mut name);
@@ -964,7 +1069,9 @@ impl GdbStage {
             b'M' => self.write_memory(rest),
             b'p' => match parse_hex(rest) {
                 Some(register)
-                    if register <= self.pc_number() || self.is_float_register(register) =>
+                    if register <= self.pc_number()
+                        || self.is_float_register(register)
+                        || self.is_cap_register(register) =>
                 {
                     self.send(
                         ControlRequest::ReadRegisters,
@@ -1158,6 +1265,12 @@ impl GdbStage {
         self.float_width.is_some() && register >= first && register < first + 32
     }
 
+    fn is_cap_register(&self, register: u64) -> bool {
+        let first = u64::from(FIRST_CAP_REGISTER);
+        let total = self.cap_kind.total_count(self.embedded) as u64;
+        total > 0 && register >= first && register < first + total
+    }
+
     fn pc_number(&self) -> u64 {
         if self.embedded { 16 } else { 32 }
     }
@@ -1168,11 +1281,31 @@ impl GdbStage {
             Some(count) => count,
             None => 0,
         };
-        if cap_common::text::words::trim(&command[..count]) == b"capabilities" {
+        let trimmed = cap_common::text::words::trim(&command[..count]);
+        if trimmed == b"capabilities" {
             self.send(ControlRequest::ReadRegisters, AnswerPurpose::Capabilities);
+        } else if starts_with(trimmed, b"cap ") || starts_with(trimmed, b"capabilities ") {
+            let rest = if starts_with(trimmed, b"cap ") {
+                cap_common::text::words::trim(&trimmed[4..])
+            } else {
+                cap_common::text::words::trim(&trimmed[13..])
+            };
+            match parse_cap_reg_name(self.cap_kind, self.embedded, rest) {
+                Some(idx) => self.send(
+                    ControlRequest::ReadRegisters,
+                    AnswerPurpose::CapabilityOne(idx as u32),
+                ),
+                None => {
+                    if let Some(listener) = &mut self.listener {
+                        listener.begin_packet();
+                        listener.packet_hex(b"unknown capability register\n");
+                        listener.end_packet();
+                    }
+                }
+            }
         } else if let Some(listener) = &mut self.listener {
             listener.begin_packet();
-            listener.packet_hex(b"the one monitor command is `capabilities`\n");
+            listener.packet_hex(b"monitor commands: `capabilities`, `cap <REG>`\n");
             listener.end_packet();
         }
     }
@@ -1188,10 +1321,11 @@ impl GdbStage {
                 Some(width) => Some((width * 8) as u32),
                 None => None,
             };
-            RemotePacket::target_description(
+            RemotePacket::target_description_with_caps(
                 (self.width * 8) as u32,
                 float_bits,
                 self.embedded,
+                self.cap_kind,
                 &mut description,
             );
             let parsed = match position(range, b',') {

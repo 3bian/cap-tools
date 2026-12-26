@@ -21,14 +21,9 @@ path = "src/lib.rs"
 name = "cap-riscv"
 path = "src/main.rs"
 
-# add-cap-follow-ups 4.1: host GPIO, I2C and SPI for `program:`.
-[[bin]]
-name = "cap-riscv-bridge"
-path = "src/bin/bridge.rs"
-
 [[test]]
 name = "cap-riscv"
-path = "../../tests/cap-riscv/main.rs"
+path = "../../tests/crates/cap-riscv/main.rs"
 
 [lints]
 workspace = true

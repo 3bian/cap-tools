@@ -21,7 +21,7 @@ use crate::protocol::stream;
 use crate::protocol::stream::Line;
 use crate::protocol::stream::MessageDecoder;
 
-pub const PROGRAM: &[u8] = b"cap-riscv-bridge";
+pub const PROGRAM: &[u8] = b"cap-riscv bridge";
 
 pub const NAME: usize = 128;
 pub const PINS: usize = 32;
@@ -38,19 +38,20 @@ pub const SET_SCRIPT: &[u8] = b"p=; while read -r v; do if [ -n \"$p\" ]; then k
 
 pub const HELP: &[u8] = b"Connect a cap-riscv device to host GPIO, I2C or SPI\n\
 \n\
-Usage: cap-riscv-bridge gpio CHIP [--out PIN=LINE]... [--in PIN=LINE]... [--bias BIAS] --channel NAME\n\
-       cap-riscv-bridge i2c BUS --channel NAME\n\
-       cap-riscv-bridge spi DEVICE --channel NAME\n\
+Usage: cap-riscv bridge gpio CHIP [--out PIN=LINE]... [--in PIN=LINE]...\n\
+                        [--bias BIAS] --channel NAME\n\
+       cap-riscv bridge i2c BUS --channel NAME\n\
+       cap-riscv bridge spi DEVICE --channel NAME\n\
 \n\
 cap-riscv starts it from a `program:` transport and adds `--channel NAME`:\n\
-  --device gpio,io=program:cap-riscv-bridge gpio gpiochip0 --out 0=17 --in 1=27\n\
-  --device i2c,target=0x48,io=program:cap-riscv-bridge i2c 1\n\
-  --device spi,chip-select=0,io=program:cap-riscv-bridge spi /dev/spidev0.0\n\
+  --device gpio,io=program:cap-riscv bridge gpio gpiochip0 --out 0=17 --in 1=27\n\
+  --device i2c,target=0x48,io=program:cap-riscv bridge i2c 1\n\
+  --device spi,chip-select=0,io=program:cap-riscv bridge spi /dev/spidev0.0\n\
 \n\
 Options:\n\
       --out PIN=LINE   The guest's output pin PIN drives host line LINE\n\
       --in PIN=LINE    Host line LINE is the guest's input pin PIN\n\
-      --bias BIAS      The input lines' bias: as-is, disabled, pull-up or pull-down [default: as-is]\n\
+      --bias BIAS      Input bias: as-is, disabled, pull-up, pull-down\n\
       --channel NAME   The device's channel (given by cap-riscv)\n\
       --color WHEN     Coloring: auto, always, never [default: auto]\n\
   -h, --help           Print help\n\
@@ -1183,14 +1184,14 @@ fn write_help(system: &mut System, colored: bool) {
     page.add(b"Connect a cap-riscv device to host GPIO, I2C or SPI\n\n");
     cli::TerminalStyle::Header.paint(&mut page, b"Usage:", true);
     page.add(b" ");
-    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv bridge", true);
     page.add(
-        b" gpio CHIP [--out PIN=LINE]... [--in PIN=LINE]... [--bias BIAS] --channel NAME\n       ",
+        b" gpio CHIP [--out PIN=LINE]... [--in PIN=LINE]...\n                        [--bias BIAS] --channel NAME\n       ",
     );
-    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv bridge", true);
     page.add(b" i2c BUS --channel NAME\n       ");
-    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv-bridge", true);
-    page.add(b" spi DEVICE --channel NAME\n\ncap-riscv starts it from a `program:` transport and adds `--channel NAME`:\n  --device gpio,io=program:cap-riscv-bridge gpio gpiochip0 --out 0=17 --in 1=27\n  --device i2c,target=0x48,io=program:cap-riscv-bridge i2c 1\n  --device spi,chip-select=0,io=program:cap-riscv-bridge spi /dev/spidev0.0\n\n");
+    cli::TerminalStyle::Literal.paint(&mut page, b"cap-riscv bridge", true);
+    page.add(b" spi DEVICE --channel NAME\n\ncap-riscv starts it from a `program:` transport and adds `--channel NAME`:\n  --device gpio,io=program:cap-riscv bridge gpio gpiochip0 --out 0=17 --in 1=27\n  --device i2c,target=0x48,io=program:cap-riscv bridge i2c 1\n  --device spi,chip-select=0,io=program:cap-riscv bridge spi /dev/spidev0.0\n\n");
     cli::TerminalStyle::Header.paint(&mut page, b"Options:", true);
     page.add(b"\n      ");
     cli::TerminalStyle::Literal.paint(&mut page, b"--out", true);
@@ -1198,7 +1199,7 @@ fn write_help(system: &mut System, colored: bool) {
     cli::TerminalStyle::Literal.paint(&mut page, b"--in", true);
     page.add(b" PIN=LINE    Host line LINE is the guest's input pin PIN\n      ");
     cli::TerminalStyle::Literal.paint(&mut page, b"--bias", true);
-    page.add(b" BIAS      The input lines' bias: as-is, disabled, pull-up or pull-down [default: as-is]\n      ");
+    page.add(b" BIAS      Input bias: as-is, disabled, pull-up, pull-down\n      ");
     cli::TerminalStyle::Literal.paint(&mut page, b"--channel", true);
     page.add(b" NAME   The device's channel (given by cap-riscv)\n      ");
     cli::TerminalStyle::Literal.paint(&mut page, b"--color", true);
@@ -1210,20 +1211,16 @@ fn write_help(system: &mut System, colored: bool) {
     let _ = system.write(File::OUTPUT, page.bytes());
 }
 
-pub fn main(system: &mut System) -> i32 {
-    let mut store = cli::ArgumentStore::new();
-    store.load(system);
-    let mut list: [&[u8]; cli::ARGUMENTS] = [b""; cli::ARGUMENTS];
-    let count = store.list(&mut list);
-    let color = cli::scan_color(&list[..count]);
+pub fn run(system: &mut System, arguments: &[&[u8]]) -> i32 {
+    let color = cli::scan_color(arguments);
     let printer = Status::with_color(system, false, false, color);
-    let options = match Options::parse(&list[..count]) {
+    let options = match Options::parse(arguments) {
         Ok(options) => options,
         Err(error) => {
             printer.usage_error(
                 system,
                 &error,
-                b"Usage: cap-riscv-bridge gpio|i2c|spi HOST [OPTIONS] --channel NAME",
+                b"Usage: cap-riscv bridge gpio|i2c|spi HOST [OPTIONS] --channel NAME",
             );
             return i32::from(error.status.code());
         }
@@ -1244,6 +1241,14 @@ pub fn main(system: &mut System) -> i32 {
             i32::from(error.status.code())
         }
     }
+}
+
+pub fn main(system: &mut System) -> i32 {
+    let mut store = cli::ArgumentStore::new();
+    store.load(system);
+    let mut list: [&[u8]; cli::ARGUMENTS] = [b""; cli::ARGUMENTS];
+    let count = store.list(&mut list);
+    run(system, &list[..count])
 }
 
 fn serve(system: &mut System, printer: &Status, options: Options) -> Result<(), Error> {

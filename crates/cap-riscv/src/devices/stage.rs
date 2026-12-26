@@ -817,6 +817,8 @@ fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
 pub enum AnswerPurpose {
     AllRegisters,
     Capabilities,
+    CapabilityFor(u64, u32),
+    CapabilityOne(u32),
     Ignore,
     Memory,
     MemoryFor(u64),

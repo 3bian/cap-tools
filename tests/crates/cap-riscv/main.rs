@@ -4,6 +4,7 @@
 mod bridge;
 mod capabilities;
 mod cli;
+mod debug_caps;
 mod guard;
 mod help;
 mod isa;

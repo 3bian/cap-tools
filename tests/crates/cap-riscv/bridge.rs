@@ -540,3 +540,47 @@ fn long_bursts_go_in_whole_blocks() {
     let burst = Box::new(SpiBurst::new());
     assert!(!burst.would_overflow(cap_riscv::bridge::SPI_BURST));
 }
+
+#[test]
+fn cap_riscv_bridge_subcommand_cli_and_coloring_work() {
+    use std::process::Command as ProcessCommand;
+
+    let exe = env!("CARGO_BIN_EXE_cap-riscv");
+
+    let help = ProcessCommand::new(exe)
+        .args(["bridge", "--color", "never", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&help.stdout);
+    assert!(out.contains("Usage: cap-riscv bridge"), "{out}");
+    assert!(!out.contains("\x1b["), "{out}");
+
+    let colored = ProcessCommand::new(exe)
+        .args(["bridge", "--color", "always", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(colored.status.code(), Some(0));
+    let cout = String::from_utf8_lossy(&colored.stdout);
+    assert!(cout.contains("\x1b["), "{cout}");
+    assert!(cout.contains("cap-riscv bridge"), "{cout}");
+
+    let ver = ProcessCommand::new(exe)
+        .args(["bridge", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout),
+        "cap-riscv bridge 0.1.0\n"
+    );
+
+    let err = ProcessCommand::new(exe)
+        .args(["bridge", "--color", "always", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(err.status.code(), Some(2));
+    let eout = String::from_utf8_lossy(&err.stderr);
+    assert!(eout.contains("\x1b["), "{eout}");
+    assert!(eout.contains("Usage: cap-riscv bridge"), "{eout}");
+}

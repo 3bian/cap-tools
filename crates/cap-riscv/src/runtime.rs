@@ -258,6 +258,9 @@ pub fn main(system: &mut System) -> i32 {
     }
     let mut list: [&[u8]; cli::ARGUMENTS] = [b""; cli::ARGUMENTS];
     let count = store.list(&mut list);
+    if count > 0 && list[0] == b"bridge" {
+        return crate::bridge::run(system, &list[1..count]);
+    }
     let mut noted = [0u8; crate::debug::elf::TARGET_NAME];
     let noted_length = noted_target(system, &list[..count], &mut noted);
     let mut joined: [&[u8]; cli::ARGUMENTS + 2] = [b""; cli::ARGUMENTS + 2];

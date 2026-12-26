@@ -91,6 +91,9 @@ impl Transport {
         let file = match address.kind {
             AddressKind::Stdio => {
                 if reads {
+                    if io.system.is_terminal(File::INPUT) {
+                        let _ = io.system.terminal_mode(File::INPUT, true);
+                    }
                     io.watch(File::INPUT, false)?;
                 }
                 Some(File::OUTPUT)

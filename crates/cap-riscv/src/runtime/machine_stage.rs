@@ -55,6 +55,7 @@ use crate::transport::Outbox;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common_riscv::capability::Text;
+use cap_common_riscv::capability::cheriot::Capability as CheriotCap;
 use cap_common_riscv::capability::y::Capability as Y128;
 
 pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
@@ -775,17 +776,24 @@ impl MachineStage {
         }
         if target.y {
             let mut text = Text::new();
+            let mut raw = [0u8; crate::debug::capability::MAX_RAW_BYTES];
+            let mut rpos = 0usize;
             index = 0;
             while index < 32 {
+                let tag = target.tags & (1 << index) != 0;
                 let capability = Y128 {
                     address: target.registers[index],
                     metadata: target.metadata[index],
-                    tag: target.tags & (1 << index) != 0,
+                    tag,
                 };
                 text.clear();
                 capability.describe(&mut text);
                 let length = register_name(b'c', index, &mut name);
                 outbox.text(answer, &name[..length], text.bytes());
+                raw[rpos] = u8::from(tag);
+                raw[rpos + 1..rpos + 9].copy_from_slice(&capability.address.to_le_bytes());
+                raw[rpos + 9..rpos + 17].copy_from_slice(&capability.metadata.to_le_bytes());
+                rpos += crate::debug::capability::RVY_ENTRY_BYTES;
                 index += 1;
             }
             let mut pcc = target.y_registers.pcc;
@@ -793,11 +801,62 @@ impl MachineStage {
             text.clear();
             pcc.describe(&mut text);
             outbox.text(answer, b"pcc", text.bytes());
+            raw[rpos] = u8::from(pcc.tag);
+            raw[rpos + 1..rpos + 9].copy_from_slice(&pcc.address.to_le_bytes());
+            raw[rpos + 9..rpos + 17].copy_from_slice(&pcc.metadata.to_le_bytes());
+            rpos += crate::debug::capability::RVY_ENTRY_BYTES;
+            let ddc = target.y_registers.ddc;
             if target.zyhybrid {
                 text.clear();
-                target.y_registers.ddc.describe(&mut text);
+                ddc.describe(&mut text);
                 outbox.text(answer, b"ddc", text.bytes());
             }
+            raw[rpos] = u8::from(ddc.tag);
+            raw[rpos + 1..rpos + 9].copy_from_slice(&ddc.address.to_le_bytes());
+            raw[rpos + 9..rpos + 17].copy_from_slice(&ddc.metadata.to_le_bytes());
+            rpos += crate::debug::capability::RVY_ENTRY_BYTES;
+            outbox.text(answer, b"cap-format", b"rvy");
+            outbox.bytes(answer, b"cap-raw", &raw[..rpos]);
+        } else if target.capabilities {
+            let mut text = Text::new();
+            let mut raw = [0u8; crate::debug::capability::MAX_RAW_BYTES];
+            let mut rpos = 0usize;
+            index = 0;
+            while index < count {
+                let tag = target.tags & (1 << index) != 0;
+                let capability =
+                    CheriotCap::from_parts(tag, target.metadata[index], target.registers[index]);
+                text.clear();
+                capability.describe(&mut text);
+                let length = register_name(b'c', index, &mut name);
+                outbox.text(answer, &name[..length], text.bytes());
+                raw[rpos] = u8::from(capability.tag);
+                raw[rpos + 1..rpos + 9].copy_from_slice(&capability.encode().to_le_bytes());
+                rpos += crate::debug::capability::CHERIOT_ENTRY_BYTES;
+                index += 1;
+            }
+            let mut pcc = target.capability_registers.pcc;
+            pcc.address = target.pc as u32;
+            let specials: [(&[u8], CheriotCap); 5] = [
+                (b"pcc", pcc),
+                (b"mtcc", target.capability_registers.mtcc),
+                (b"mtdc", target.capability_registers.mtdc),
+                (b"mepcc", target.capability_registers.mepcc),
+                (b"mscratchc", target.capability_registers.mscratchc),
+            ];
+            let mut si = 0;
+            while si < specials.len() {
+                let (sname, scap) = specials[si];
+                text.clear();
+                scap.describe(&mut text);
+                outbox.text(answer, sname, text.bytes());
+                raw[rpos] = u8::from(scap.tag);
+                raw[rpos + 1..rpos + 9].copy_from_slice(&scap.encode().to_le_bytes());
+                rpos += crate::debug::capability::CHERIOT_ENTRY_BYTES;
+                si += 1;
+            }
+            outbox.text(answer, b"cap-format", b"cheriot");
+            outbox.bytes(answer, b"cap-raw", &raw[..rpos]);
         }
         if let Some(format) = target.float_format {
             index = 0;

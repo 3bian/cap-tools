@@ -6,6 +6,9 @@ use cap_common::system::system::System;
 use crate::cli::ExitStatus;
 use crate::cli::Status;
 use crate::debug::adapter_frame;
+use crate::debug::capability::{
+    CapKind, cap_reg_name, decode_from_message, message_cap_info, push_hex_u64, push_hex_u128,
+};
 use crate::debug::dwarf::ADDRESSES;
 use crate::debug::dwarf::FILE_NAME;
 use crate::debug::dwarf::SourceStep;
@@ -36,6 +39,8 @@ use crate::transport::base64;
 
 const MAXIMUM_STEPS: u64 = 1_000_000;
 const REGISTERS_REFERENCE: u64 = 1;
+pub const CAP_REFERENCE_BASE: u64 = 1024;
+const CAP_REFERENCE_STRIDE: u64 = 64;
 const PLACED: usize = 64;
 const INSTRUCTION_BREAKPOINTS: usize = 64;
 const SOURCE_BREAKPOINTS: usize = 256;
@@ -46,6 +51,7 @@ const OUTPUT_PIECE: usize = 8 * 1024;
 
 pub struct DapStage {
     began: bool,
+    embedded: bool,
     incoming: ByteQueue,
     console: Name,
     elf: ElfFile,
@@ -83,6 +89,7 @@ impl DapStage {
         let elf = ElfFile::load(&mut system, file, true)?;
         let mut stage = DapStage {
             began: false,
+            embedded: false,
             incoming: ByteQueue::EMPTY,
             console: Name::new(console),
             elf,
@@ -226,6 +233,11 @@ impl DapStage {
             if kind.is(b"hello") {
                 let harts = integer_or(outbox, slot, b"harts", 1);
                 self.harts = if harts == 0 { 1 } else { harts };
+                let mut isa = [0u8; 512];
+                if let Some(len) = outbox.messages.text_of(slot, b"isa", &mut isa) {
+                    let text = &isa[..len];
+                    self.embedded = text.len() > 4 && text[4] == b'e';
+                }
             } else if kind.is(b"begin") {
                 self.began = true;
                 crate::protocol::pipeline::stage(outbox, b"*", b"dap");
@@ -338,6 +350,7 @@ impl DapStage {
             return;
         }
         let (sequence, command): (u64, &[u8]) = match purpose {
+            AnswerPurpose::CapabilityFor(sequence, _) => (sequence, b"variables"),
             AnswerPurpose::MemoryFor(sequence) => (sequence, b"readMemory"),
             AnswerPurpose::StackFor(sequence) => (sequence, b"stackTrace"),
             AnswerPurpose::VariablesFor(sequence) => (sequence, b"variables"),
@@ -408,7 +421,53 @@ impl DapStage {
                 writer.end_array();
                 writer.integer_member(b"totalFrames", 1);
             }
+            AnswerPurpose::CapabilityFor(_, cap_index) => {
+                writer.key(b"variables");
+                writer.begin_array();
+                if let Some(decoded) =
+                    decode_from_message(&outbox.messages, slot, cap_index as usize)
+                {
+                    DapStage::text_variable(
+                        &mut writer,
+                        b"tag",
+                        if decoded.tag { b"1" } else { b"0" },
+                        b"bool",
+                    );
+                    let mut buf = [0u8; 40];
+                    let mut n = 0;
+                    push_hex_u64(&mut buf, &mut n, decoded.addr);
+                    DapStage::text_variable(&mut writer, b"addr", &buf[..n], b"uint64");
+                    n = 0;
+                    push_hex_u64(&mut buf, &mut n, decoded.base);
+                    DapStage::text_variable(&mut writer, b"base", &buf[..n], b"uint64");
+                    n = 0;
+                    push_hex_u128(&mut buf, &mut n, decoded.top);
+                    DapStage::text_variable(&mut writer, b"top", &buf[..n], b"uint128");
+                    n = 0;
+                    push_hex_u128(&mut buf, &mut n, decoded.length);
+                    DapStage::text_variable(&mut writer, b"length", &buf[..n], b"uint128");
+                    DapStage::text_variable(
+                        &mut writer,
+                        b"perms",
+                        decoded.perms_bytes(),
+                        b"string",
+                    );
+                    n = 0;
+                    push_hex_u64(&mut buf, &mut n, u64::from(decoded.otype));
+                    DapStage::text_variable(&mut writer, b"otype", &buf[..n], b"uint32");
+                    DapStage::text_variable(
+                        &mut writer,
+                        b"sealed",
+                        if decoded.sealed { b"true" } else { b"false" },
+                        b"bool",
+                    );
+                    let rlen = decoded.format_raw_hex(&mut buf);
+                    DapStage::text_variable(&mut writer, b"raw", &buf[..rlen], b"hex");
+                }
+                writer.end_array();
+            }
             _ => {
+                let hart_id = integer_or(outbox, slot, b"hart", 0);
                 writer.key(b"variables");
                 writer.begin_array();
                 DapStage::variable(&mut writer, b"pc", integer_or(outbox, slot, b"pc", 0));
@@ -421,30 +480,68 @@ impl DapStage {
                     }
                     index += 1;
                 }
-                let mut text = [0u8; 512];
-                index = 0;
-                while index < 34 {
-                    let length = if index < 32 {
-                        numbered(b'c', index, &mut name)
-                    } else {
-                        let given: &[u8] = if index == 32 { b"pcc" } else { b"ddc" };
-                        name[..3].copy_from_slice(given);
-                        3
-                    };
-                    if let Some(count) = outbox.messages.text_of(slot, &name[..length], &mut text) {
-                        writer.begin_object();
-                        writer.text_member(b"name", &name[..length]);
-                        writer.text_member(b"value", &text[..count]);
-                        writer.integer_member(b"variablesReference", 0);
-                        writer.end_object();
+                let (msg_kind, msg_count) = message_cap_info(&outbox.messages, slot);
+                if msg_kind != CapKind::None && msg_count > 0 {
+                    let mut cname = [0u8; 12];
+                    let mut summary = [0u8; 256];
+                    let mut cidx = 0usize;
+                    while cidx < msg_count {
+                        if let Some(decoded) = decode_from_message(&outbox.messages, slot, cidx) {
+                            let clen = cap_reg_name(msg_kind, self.embedded, cidx, &mut cname);
+                            if clen > 0 {
+                                let slen = decoded.format_summary(&mut summary);
+                                writer.begin_object();
+                                writer.text_member(b"name", &cname[..clen]);
+                                writer.text_member(b"value", &summary[..slen]);
+                                writer.text_member(b"type", msg_kind.type_name());
+                                writer.integer_member(
+                                    b"variablesReference",
+                                    CAP_REFERENCE_BASE
+                                        + hart_id * CAP_REFERENCE_STRIDE
+                                        + cidx as u64,
+                                );
+                                writer.end_object();
+                            }
+                        }
+                        cidx += 1;
                     }
-                    index += 1;
+                } else {
+                    let mut text = [0u8; 512];
+                    index = 0;
+                    while index < 34 {
+                        let length = if index < 32 {
+                            numbered(b'c', index, &mut name)
+                        } else {
+                            let given: &[u8] = if index == 32 { b"pcc" } else { b"ddc" };
+                            name[..3].copy_from_slice(given);
+                            3
+                        };
+                        if let Some(count) =
+                            outbox.messages.text_of(slot, &name[..length], &mut text)
+                        {
+                            writer.begin_object();
+                            writer.text_member(b"name", &name[..length]);
+                            writer.text_member(b"value", &text[..count]);
+                            writer.integer_member(b"variablesReference", 0);
+                            writer.end_object();
+                        }
+                        index += 1;
+                    }
                 }
                 writer.end_array();
             }
         }
         writer.end_object();
         self.message_end(&mut writer);
+    }
+
+    fn text_variable(writer: &mut Writer, name: &[u8], value: &[u8], kind: &[u8]) {
+        writer.begin_object();
+        writer.text_member(b"name", name);
+        writer.text_member(b"value", value);
+        writer.text_member(b"type", kind);
+        writer.integer_member(b"variablesReference", 0);
+        writer.end_object();
     }
 
     fn variable(writer: &mut Writer, name: &[u8], value: u64) {
@@ -788,11 +885,22 @@ impl DapStage {
                 Some(reference) => reference,
                 None => REGISTERS_REFERENCE,
             };
-            self.requests.send(
-                ControlRequest::ReadRegisters,
-                AnswerPurpose::VariablesFor(sequence),
-                reference.saturating_sub(REGISTERS_REFERENCE),
-            );
+            if reference >= CAP_REFERENCE_BASE {
+                let rel = reference - CAP_REFERENCE_BASE;
+                let hart = rel / CAP_REFERENCE_STRIDE;
+                let cap_idx = (rel % CAP_REFERENCE_STRIDE) as u32;
+                self.requests.send(
+                    ControlRequest::ReadRegisters,
+                    AnswerPurpose::CapabilityFor(sequence, cap_idx),
+                    hart,
+                );
+            } else {
+                self.requests.send(
+                    ControlRequest::ReadRegisters,
+                    AnswerPurpose::VariablesFor(sequence),
+                    reference.saturating_sub(REGISTERS_REFERENCE),
+                );
+            }
         } else {
             let failure = Phrase::of(&[b"`", command, b"` is not a request cap-riscv answers"]);
             self.respond_failure(sequence, command, failure.bytes());
