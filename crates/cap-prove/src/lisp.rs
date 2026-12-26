@@ -766,7 +766,7 @@ pub fn analyze_defn(src: &[u8], span: &DefnSpan, out: &mut FuncAnalysis) -> bool
         walker.out.effect_violation = true;
     }
 
-    if (post_count > 0 || inv_count > 0) && final_spec != NO_EXPR {
+    if post_count > 0 || inv_count > 0 {
         let res_var = match out.exprs.var(b"result") {
             Some(v) => v,
             None => return false,
@@ -775,10 +775,14 @@ pub fn analyze_defn(src: &[u8], span: &DefnSpan, out: &mut FuncAnalysis) -> bool
             Some(Expr::Var(id)) => id,
             _ => return false,
         };
-        let use_loop = out.loop_info.active;
-        let eq_res = match out.exprs.add(Expr::Cmp(CmpOp::Eq, res_var, final_spec)) {
-            Some(e) => e,
-            None => return false,
+        let use_loop = out.loop_info.active && final_spec != NO_EXPR;
+        let eq_res = if final_spec != NO_EXPR {
+            match out.exprs.add(Expr::Cmp(CmpOp::Eq, res_var, final_spec)) {
+                Some(e) => Some(e),
+                None => return false,
+            }
+        } else {
+            None
         };
         let mut hyps = [0u16; MAX_HYPS];
         let mut hc = 0usize;
@@ -792,8 +796,10 @@ pub fn analyze_defn(src: &[u8], span: &DefnSpan, out: &mut FuncAnalysis) -> bool
                 hyps[hc] = out.pre_hyps[hc];
                 hc += 1;
             }
-            if hc < MAX_HYPS {
-                hyps[hc] = eq_res;
+            if let Some(eq) = eq_res
+                && hc < MAX_HYPS
+            {
+                hyps[hc] = eq;
                 hc += 1;
             }
         }

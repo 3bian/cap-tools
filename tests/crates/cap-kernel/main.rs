@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod wave4;
+
 use cap_common::system::system::System;
 use cap_common_riscv::encoding::order::{SLOTS, of};
 use cap_common_riscv::encoding::word::place;

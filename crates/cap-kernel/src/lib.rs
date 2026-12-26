@@ -10,5 +10,6 @@
 
 pub mod check;
 pub mod expr;
+pub mod inspect;
 pub mod program;
 pub mod rv64;

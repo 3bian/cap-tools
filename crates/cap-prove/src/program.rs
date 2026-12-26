@@ -1,19 +1,33 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::lisp::form_index::{FormIndex, FormKind};
 use cap_common::options::common::VERSION;
-use cap_common::report::color::{CYAN, Color, GREEN, PLACEHOLDER, RESET};
+use cap_common::report::color::{BOLD, CYAN, Color, GREEN, PLACEHOLDER, RED, RESET};
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::number::decimal;
+use cap_common::window::input::Input;
 use cap_common_riscv::tables::set::Set;
 use cap_kernel::check::{Context, Reject, read_token};
 use cap_kernel::expr::{parse_i128, skip_sexpr, skip_ws, write_bytes};
+use cap_kernel::program::check_script;
 use cap_kernel::rv64::TargetIsa;
 
+use crate::asm_refine::prove_asm_routines;
+use crate::cache::{
+    UnfoldDef, collect_unfold_defs, decl_digest_hex, load_cached_proof, store_cached_proof,
+    unfold_defn_calls,
+};
+use crate::compose::{
+    MAX_COMPOSE_CERTS, MAX_COMPOSE_SYMS, NameBuf, PathItem, run_compose,
+};
+use crate::counterexample::{find_counterexample, find_pre_witness, format_model};
 use crate::lisp::{DefnSpan, FuncAnalysis, MAX_FUNCS, Vc, analyze_defn, scan_defns};
+use crate::rules::validate_combine_rules;
 use crate::solver::{ProofBuf, prove, prove_loop_induct};
+use crate::stdlib::{STDLIB_LEMMAS, verify_stdlib};
 use crate::upgrade::upgrade_bytes_ex;
 use crate::validate::{
     ValidateStatus, init_rv64, validate_equiv_objects, validate_function_isa, validate_opt_source,
@@ -29,6 +43,9 @@ enum Mode {
     ValidateOpt,
     ValidateEquiv,
     Upgrade,
+    Compose,
+    ValidateRules,
+    Stdlib,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,12 +93,16 @@ pub fn run(system: &mut System) -> i32 {
     let mut mode = Mode::Prove;
     let mut allow_axioms = false;
     let mut erase_traps = false;
+    let mut no_cache = false;
+    let mut emit_witness = false;
     let mut isa = TargetIsa::Rv64Imc;
     let mut symbol = [0u8; 128];
     let mut symbol_len = 0usize;
     let mut param_count = 1usize;
     let mut only = [0u8; 128];
     let mut only_len = 0usize;
+    let mut cache_dir = [0u8; 512];
+    let mut cache_dir_len = 0usize;
     let mut proofs_in = [0u8; 512];
     let mut proofs_in_len = 0usize;
     let mut proofs_out = [0u8; 512];
@@ -92,6 +113,10 @@ pub fn run(system: &mut System) -> i32 {
     let mut input_len = 0usize;
     let mut obj_path = [0u8; 512];
     let mut obj_len = 0usize;
+    let mut compose_certs = [PathItem::empty(); MAX_COMPOSE_CERTS];
+    let mut compose_cert_count = 0usize;
+    let mut compose_reqs = [NameBuf::empty(); MAX_COMPOSE_SYMS];
+    let mut compose_req_count = 0usize;
 
     let mut color = Color::Automatic;
     let mut subcommand_given = false;
@@ -106,9 +131,11 @@ pub fn run(system: &mut System) -> i32 {
             {
                 color = c;
             } else {
-                let _ = system.write(
-                    File::ERROR,
-                    b"error[V004]: --color expects auto, always, or never\n",
+                write_error(
+                    system,
+                    color,
+                    b"V004",
+                    b"--color expects auto, always, or never",
                 );
                 return 2;
             }
@@ -118,9 +145,11 @@ pub fn run(system: &mut System) -> i32 {
             if let Some(c) = Color::parse(&a[8..]) {
                 color = c;
             } else {
-                let _ = system.write(
-                    File::ERROR,
-                    b"error[V004]: --color expects auto, always, or never\n",
+                write_error(
+                    system,
+                    color,
+                    b"V004",
+                    b"--color expects auto, always, or never",
                 );
                 return 2;
             }
@@ -160,8 +189,17 @@ pub fn run(system: &mut System) -> i32 {
                 } else if s == b"upgrade" {
                     print_mode_help(system, Mode::Upgrade, color);
                     return 0;
+                } else if s == b"compose" {
+                    print_mode_help(system, Mode::Compose, color);
+                    return 0;
+                } else if s == b"validate-rules" {
+                    print_mode_help(system, Mode::ValidateRules, color);
+                    return 0;
+                } else if s == b"stdlib" {
+                    print_mode_help(system, Mode::Stdlib, color);
+                    return 0;
                 }
-                let _ = system.write(File::ERROR, b"error[V004]: unknown subcommand\n");
+                write_error(system, color, b"V004", b"unknown subcommand");
                 return 2;
             }
             print_help(system, color);
@@ -181,6 +219,15 @@ pub fn run(system: &mut System) -> i32 {
         } else if i == 1 && a == b"upgrade" {
             mode = Mode::Upgrade;
             subcommand_given = true;
+        } else if (i == 1 && a == b"compose") || a == b"--compose" {
+            mode = Mode::Compose;
+            subcommand_given = true;
+        } else if (i == 1 && a == b"validate-rules") || a == b"--validate-rules" {
+            mode = Mode::ValidateRules;
+            subcommand_given = true;
+        } else if i == 1 && a == b"stdlib" {
+            mode = Mode::Stdlib;
+            subcommand_given = true;
         } else if a == b"--isa" {
             i += 1;
             if let Some(vn) = system.arguments(i, &mut arg)
@@ -188,9 +235,11 @@ pub fn run(system: &mut System) -> i32 {
             {
                 isa = parsed;
             } else {
-                let _ = system.write(
-                    File::ERROR,
-                    b"error[V004]: --isa expects rv64imc, rv64imcy, or cheriot\n",
+                write_error(
+                    system,
+                    color,
+                    b"V004",
+                    b"--isa expects rv64imc, rv64imcy, or cheriot",
                 );
                 return 2;
             }
@@ -199,7 +248,7 @@ pub fn run(system: &mut System) -> i32 {
             if let Some(vn) = system.arguments(i, &mut arg) {
                 symbol_len = copy_into(&arg[..vn], &mut symbol);
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: --symbol expects a name\n");
+                write_error(system, color, b"V004", b"--symbol expects a name");
                 return 2;
             }
         } else if a == b"--params" {
@@ -211,19 +260,42 @@ pub fn run(system: &mut System) -> i32 {
             {
                 param_count = n as usize;
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: --params expects 0..8\n");
+                write_error(system, color, b"V004", b"--params expects 0..8");
                 return 2;
             }
         } else if a == b"--allow-axioms" {
             allow_axioms = true;
         } else if a == b"--erase-traps" {
             erase_traps = true;
+        } else if a == b"--no-cache" {
+            no_cache = true;
+        } else if a == b"--witness" {
+            emit_witness = true;
+        } else if a == b"--cache-dir" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg) {
+                cache_dir_len = copy_into(&arg[..vn], &mut cache_dir);
+            } else {
+                write_error(system, color, b"V004", b"--cache-dir expects a directory");
+                return 2;
+            }
+        } else if a == b"--entry" || a == b"--require" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg) {
+                if compose_req_count < MAX_COMPOSE_SYMS {
+                    compose_reqs[compose_req_count] = NameBuf::from_slice(&arg[..vn]);
+                    compose_req_count += 1;
+                }
+            } else {
+                write_error(system, color, b"V004", b"--require expects a symbol name");
+                return 2;
+            }
         } else if a == b"--only" {
             i += 1;
             if let Some(vn) = system.arguments(i, &mut arg) {
                 only_len = copy_into(&arg[..vn], &mut only);
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: --only expects a prefix\n");
+                write_error(system, color, b"V004", b"--only expects a prefix");
                 return 2;
             }
         } else if a == b"--proofs" {
@@ -231,7 +303,7 @@ pub fn run(system: &mut System) -> i32 {
             if let Some(vn) = system.arguments(i, &mut arg) {
                 proofs_in_len = copy_into(&arg[..vn], &mut proofs_in);
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: --proofs expects a file\n");
+                write_error(system, color, b"V004", b"--proofs expects a file");
                 return 2;
             }
         } else if a == b"--emit-proofs" {
@@ -239,7 +311,7 @@ pub fn run(system: &mut System) -> i32 {
             if let Some(vn) = system.arguments(i, &mut arg) {
                 proofs_out_len = copy_into(&arg[..vn], &mut proofs_out);
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: --emit-proofs expects a file\n");
+                write_error(system, color, b"V004", b"--emit-proofs expects a file");
                 return 2;
             }
         } else if a == b"-o" {
@@ -247,11 +319,16 @@ pub fn run(system: &mut System) -> i32 {
             if let Some(vn) = system.arguments(i, &mut arg) {
                 out_path_len = copy_into(&arg[..vn], &mut out_path);
             } else {
-                let _ = system.write(File::ERROR, b"error[V004]: -o expects a file\n");
+                write_error(system, color, b"V004", b"-o expects a file");
                 return 2;
             }
         } else if !a.is_empty() && a[0] != b'-' {
-            if input_len == 0 {
+            if mode == Mode::Compose {
+                if compose_cert_count < MAX_COMPOSE_CERTS {
+                    compose_certs[compose_cert_count] = PathItem::from_slice(a);
+                    compose_cert_count += 1;
+                }
+            } else if input_len == 0 {
                 input_len = copy_into(a, &mut input_path);
             } else if obj_len == 0
                 && (mode == Mode::Validate
@@ -260,41 +337,80 @@ pub fn run(system: &mut System) -> i32 {
             {
                 obj_len = copy_into(a, &mut obj_path);
             } else {
-                let _ = system.write(
-                    File::ERROR,
-                    b"error[V004]: unexpected positional argument\n",
-                );
+                write_error(system, color, b"V004", b"unexpected positional argument");
                 return 2;
             }
         } else {
-            let _ = system.write(File::ERROR, b"error[V004]: unknown option\n");
+            write_error(system, color, b"V004", b"unknown option");
             return 2;
         }
         i += 1;
     }
 
+    if mode == Mode::Stdlib {
+        match verify_stdlib(system) {
+            Ok(checked) => {
+                if proofs_out_len > 0
+                    && !write_file(system, &proofs_out[..proofs_out_len], STDLIB_LEMMAS)
+                {
+                    write_error(system, color, b"V004", b"cannot write --emit-proofs");
+                    return 2;
+                }
+                let mut v = Verdict::new();
+                v.proved = checked;
+                v.compute_tier(false);
+                write_verdict(system, File::OUTPUT, &v);
+                return 0;
+            }
+            Err(_) => {
+                write_error(system, color, b"V002", b"stdlib verification failed");
+                return 1;
+            }
+        }
+    }
+
+    if mode == Mode::Compose {
+        if compose_cert_count == 0 {
+            write_error(system, color, b"V004", b"compose requires at least one .proof.lisp");
+            return 2;
+        }
+        return run_compose(
+            system,
+            &compose_certs[..compose_cert_count],
+            &compose_reqs[..compose_req_count],
+            &out_path[..out_path_len],
+            allow_axioms,
+        );
+    }
+
     if input_len == 0 {
-        let _ = system.write(File::ERROR, b"error[V004]: missing input file\n");
+        write_error(system, color, b"V004", b"missing input file");
         return 2;
     }
     if mode == Mode::Validate && obj_len == 0 {
-        let _ = system.write(
-            File::ERROR,
-            b"error[V003]: validate requires CHECKED.lisp and OBJECT.o\n",
+        write_error(
+            system,
+            color,
+            b"V003",
+            b"validate requires CHECKED.lisp and OBJECT.o",
         );
         return 2;
     }
     if mode == Mode::ValidateOpt && obj_len == 0 {
-        let _ = system.write(
-            File::ERROR,
-            b"error[V003]: validate-opt requires BEFORE.lisp and AFTER.lisp\n",
+        write_error(
+            system,
+            color,
+            b"V003",
+            b"validate-opt requires BEFORE.lisp and AFTER.lisp",
         );
         return 2;
     }
     if mode == Mode::ValidateEquiv && (obj_len == 0 || symbol_len == 0) {
-        let _ = system.write(
-            File::ERROR,
-            b"error[V003]: validate-equiv requires BEFORE.o AFTER.o --symbol NAME\n",
+        write_error(
+            system,
+            color,
+            b"V003",
+            b"validate-equiv requires BEFORE.o AFTER.o --symbol NAME",
         );
         return 2;
     }
@@ -347,14 +463,42 @@ pub fn run(system: &mut System) -> i32 {
     }
 
     let mut src_buf = [0u8; MAX_FILE];
-    let src_len = match read_file(system, &input_path[..input_len], &mut src_buf) {
-        Some(n) => n,
-        None => {
-            let _ = system.write(File::ERROR, b"error[V004]: cannot read input file\n");
-            return 2;
+    // Fast O(1)-page single-form seek via `FormIndex` when `--only <sym>` matches an exact
+    // top-level `defn` in `Prove` mode without `:unfold` cross-references (`COM-007`).
+    let src_len = if mode == Mode::Prove
+        && only_len > 0
+        && let Some(n) = try_read_single_form(system, &input_path[..input_len], &only[..only_len], &mut src_buf)
+    {
+        n
+    } else {
+        match read_file(system, &input_path[..input_len], &mut src_buf) {
+            Some(n) => n,
+            None => {
+                let _ = system.write(File::ERROR, b"error[V004]: cannot read input file\n");
+                return 2;
+            }
         }
     };
     let src = &src_buf[..src_len];
+
+    if mode == Mode::ValidateRules {
+        let mut emit_buf = [0u8; MAX_PROOFS_OUT];
+        let mut emit_len = 0usize;
+        let (proved, failed) = validate_combine_rules(system, src, &mut emit_buf, &mut emit_len);
+        if proofs_out_len > 0
+            && !write_file(system, &proofs_out[..proofs_out_len], &emit_buf[..emit_len])
+        {
+            let _ = system.write(File::ERROR, b"error[V004]: cannot write --emit-proofs\n");
+            return 2;
+        }
+        let mut v = Verdict::new();
+        v.proved = proved;
+        v.validated = proved;
+        v.unproved = failed;
+        v.compute_tier(true);
+        write_verdict(system, File::OUTPUT, &v);
+        return if failed == 0 && proved > 0 { 0 } else { 1 };
+    }
 
     if mode == Mode::ValidateOpt {
         let mut after_buf = [0u8; MAX_FILE];
@@ -435,6 +579,8 @@ pub fn run(system: &mut System) -> i32 {
     let mut verdict = Verdict::new();
     let mut defns = [DefnSpan::empty(); MAX_FUNCS];
     let fn_count = scan_defns(src, &mut defns);
+    let mut unfold_defs = [UnfoldDef::empty(); MAX_FUNCS];
+    let unfold_count = collect_unfold_defs(src, &defns, fn_count, &mut unfold_defs);
     let mut analysis = FuncAnalysis::new();
     let mut proof_buf = ProofBuf::new();
 
@@ -451,6 +597,31 @@ pub fn run(system: &mut System) -> i32 {
         set_loaded = true;
     }
 
+    // Check inline-assembly routines (`(asm-fn ...)` or `(defn {:asm true} ...)`) if present (`PRV-008`).
+    if mode == Mode::Prove
+        && (slice_has_bytes(src, b"(asm-fn ") || slice_has_bytes(src, b":asm true"))
+    {
+        if !set_loaded && init_rv64(system, &mut set) {
+            set_loaded = true;
+        }
+        if set_loaded {
+            let (ap, af) = prove_asm_routines(
+                system,
+                &set,
+                isa,
+                src,
+                &only[..only_len],
+                &mut emit_buf,
+                &mut emit_len,
+            );
+            verdict.proved += ap;
+            verdict.validated += ap;
+            verdict.unproved += af;
+        }
+    }
+
+    let mut unfolded_buf = [0u8; 32_768];
+    let mut cache_buf = [0u8; 32_768];
     let mut d = 0;
     while d < fn_count {
         let span = defns[d];
@@ -458,7 +629,45 @@ pub fn run(system: &mut System) -> i32 {
             d += 1;
             continue;
         }
-        if !analyze_defn(src, &span, &mut analysis) {
+        // Skip inline-asm `defn`s already handled by `prove_asm_routines`.
+        if slice_has_bytes(&src[span.start..span.end], b":asm true") {
+            d += 1;
+            continue;
+        }
+        // Controlled opaque-by-default unfolding (`PRV-007`): unfold ONLY callees marked `:unfold`.
+        let (ulen, did_unfold) =
+            unfold_defn_calls(src, &span, &unfold_defs, unfold_count, &mut unfolded_buf);
+        let (eff_src, eff_span) = if did_unfold {
+            let mut sp = span;
+            sp.start = 0;
+            sp.end = ulen;
+            (&unfolded_buf[..ulen], sp)
+        } else {
+            (src, span)
+        };
+
+        // Digest-keyed declaration-level cache (`PRV-007`, `HYG-012`), bypassed by `--no-cache`.
+        let mut digest_hex = [0u8; 64];
+        let use_cache = cache_dir_len > 0 && !no_cache && mode == Mode::Prove;
+        if cache_dir_len > 0 {
+            decl_digest_hex(&eff_src[eff_span.start..eff_span.end], allow_axioms, &mut digest_hex);
+        }
+        if use_cache
+            && let Some(clen) =
+                load_cached_proof(system, &cache_dir[..cache_dir_len], &digest_hex, &mut cache_buf)
+            && let Ok(stats) = check_script(system, &cache_buf[..clen], allow_axioms)
+            && stats.checked > 0
+        {
+            verdict.proved += stats.checked;
+            verdict.axioms += stats.axioms;
+            if proofs_out_len > 0 {
+                let _ = write_bytes(&cache_buf[..clen], &mut emit_buf, &mut emit_len);
+            }
+            d += 1;
+            continue;
+        }
+
+        if !analyze_defn(eff_src, &eff_span, &mut analysis) {
             if analysis.malformed_contract {
                 verdict.contract_errors += 1;
                 let _ = system.write(File::ERROR, b"error[V004]: malformed contract on `");
@@ -481,24 +690,40 @@ pub fn run(system: &mut System) -> i32 {
             let _ = system.write(File::ERROR, analysis.name_slice());
             let _ = system.write(File::ERROR, b"` (disallowed by `:effects`)\n");
         }
-        if analysis.pre_hyp_count > 0
-            && let Some(false_expr) = analysis.exprs.add(cap_kernel::expr::Expr::Bool(false))
-            && prove(
-                &mut analysis.exprs,
-                &analysis.pre_hyps[..analysis.pre_hyp_count],
-                false_expr,
-                &mut proof_buf,
-            )
-        {
-            verdict.contract_errors += 1;
-            let _ = system.write(File::ERROR, b"error[V004]: vacuous `:pre` contract on `");
-            let _ = system.write(File::ERROR, analysis.name_slice());
-            let _ = system.write(
-                File::ERROR,
-                b"` (precondition hypotheses are unsatisfiable; no witness exists)\n",
-            );
+        if analysis.pre_hyp_count > 0 {
+            if let Some(false_expr) = analysis.exprs.add(cap_kernel::expr::Expr::Bool(false))
+                && prove(
+                    &mut analysis.exprs,
+                    &analysis.pre_hyps[..analysis.pre_hyp_count],
+                    false_expr,
+                    &mut proof_buf,
+                )
+            {
+                verdict.contract_errors += 1;
+                let _ = system.write(File::ERROR, b"error[V004]: vacuous `:pre` contract on `");
+                let _ = system.write(File::ERROR, analysis.name_slice());
+                let _ = system.write(
+                    File::ERROR,
+                    b"` (precondition hypotheses are unsatisfiable; no witness exists)\n",
+                );
+            } else if emit_witness
+                && let Some(wmodel) =
+                    find_pre_witness(&analysis.exprs, &analysis.pre_hyps[..analysis.pre_hyp_count])
+            {
+                let mut wbuf = [0u8; 512];
+                let mut wpos = 0usize;
+                let _ = write_bytes(b"(pre-witness {:fn ", &mut wbuf, &mut wpos);
+                let _ = write_bytes(analysis.name_slice(), &mut wbuf, &mut wpos);
+                let _ = write_bytes(b", :assignment \"", &mut wbuf, &mut wpos);
+                let _ = format_model(&analysis.exprs, &wmodel, &mut wbuf, &mut wpos);
+                let _ = write_bytes(b"\"})\n", &mut wbuf, &mut wpos);
+                let _ = system.write(File::OUTPUT, &wbuf[..wpos]);
+            }
         }
 
+        let mut decl_cert_buf = [0u8; 32_768];
+        let mut decl_cert_len = 0usize;
+        let mut decl_all_ok = true;
         let mut v = 0;
         while v < analysis.vc_count {
             let vc = analysis.vcs[v];
@@ -525,6 +750,15 @@ pub fn run(system: &mut System) -> i32 {
             };
             if proved {
                 verdict.proved += 1;
+                if proofs_out_len > 0 || cache_dir_len > 0 || no_cache {
+                    append_theorem(
+                        &analysis.exprs,
+                        &vc,
+                        proof_buf.slice(),
+                        &mut decl_cert_buf,
+                        &mut decl_cert_len,
+                    );
+                }
                 if proofs_out_len > 0 {
                     append_theorem(
                         &analysis.exprs,
@@ -542,11 +776,21 @@ pub fn run(system: &mut System) -> i32 {
                         verdict.proved += 1;
                         verdict.manual += 1;
                         verdict.axioms += axioms;
+                        if proofs_out_len > 0 || cache_dir_len > 0 || no_cache {
+                            append_theorem(
+                                &analysis.exprs,
+                                &vc,
+                                mp,
+                                &mut decl_cert_buf,
+                                &mut decl_cert_len,
+                            );
+                        }
                         if proofs_out_len > 0 {
                             append_theorem(&analysis.exprs, &vc, mp, &mut emit_buf, &mut emit_len);
                         }
                     }
                     Err(rej) => {
+                        decl_all_ok = false;
                         verdict.kernel_rejected += 1;
                         let _ = system.write(
                             File::ERROR,
@@ -559,10 +803,24 @@ pub fn run(system: &mut System) -> i32 {
                     }
                 }
             } else {
+                decl_all_ok = false;
                 verdict.unproved += 1;
                 emit_open_goal(system, &analysis.exprs, &vc);
             }
             v += 1;
+        }
+        // Under `--no-cache`, ALWAYS re-check freshly emitted certificates via standalone `cap-kernel`!
+        if no_cache && decl_cert_len > 0 && check_script(system, &decl_cert_buf[..decl_cert_len], allow_axioms).is_err() {
+            verdict.kernel_rejected += 1;
+            decl_all_ok = false;
+        }
+        if cache_dir_len > 0 && !no_cache && decl_all_ok && decl_cert_len > 0 {
+            let _ = store_cached_proof(
+                system,
+                &cache_dir[..cache_dir_len],
+                &digest_hex,
+                &decl_cert_buf[..decl_cert_len],
+            );
         }
 
         if mode == Mode::Validate && set_loaded {
@@ -741,6 +999,11 @@ fn emit_open_goal(system: &mut System, exprs: &cap_kernel::expr::Exprs, vc: &Vc)
     let _ = write_bytes(b"] :goal ", &mut buf, &mut pos);
     let _ = exprs.format(vc.goal, &mut buf, &mut pos);
     let _ = write_bytes(b")\n", &mut buf, &mut pos);
+    if let Some(model) = find_counterexample(exprs, &vc.hyps[..vc.hyp_count], vc.goal) {
+        let _ = write_bytes(b"note: counterexample: ", &mut buf, &mut pos);
+        let _ = format_model(exprs, &model, &mut buf, &mut pos);
+        let _ = write_bytes(b"\n", &mut buf, &mut pos);
+    }
     let _ = system.write(File::ERROR, &buf[..pos]);
 }
 
@@ -766,6 +1029,26 @@ fn write_verdict(system: &mut System, fd: File, v: &Verdict) {
     let _ = system.write(fd, b", :axioms ");
     let _ = system.write(fd, &n_ax[..l5]);
     let _ = system.write(fd, b"})\n");
+}
+
+fn write_error(system: &mut System, color: Color, code: &[u8], message: &[u8]) {
+    let colored = color.enabled(system, File::ERROR);
+    if colored {
+        let _ = system.write(File::ERROR, RED);
+    }
+    let _ = system.write(File::ERROR, b"error[");
+    let _ = system.write(File::ERROR, code);
+    let _ = system.write(File::ERROR, b"]");
+    if colored {
+        let _ = system.write(File::ERROR, RESET);
+        let _ = system.write(File::ERROR, BOLD);
+    }
+    let _ = system.write(File::ERROR, b": ");
+    let _ = system.write(File::ERROR, message);
+    if colored {
+        let _ = system.write(File::ERROR, RESET);
+    }
+    let _ = system.write(File::ERROR, b"\n");
 }
 
 fn write_styled(system: &mut System, colored: bool, ansi: &[u8], text: &[u8]) {
@@ -963,6 +1246,30 @@ Options:\n\
   -h, --help            show this help\n\
   -V, --version         print version\n"
         }
+        Mode::Compose => {
+            b"Compose per-function refinement proofs and emit <NAME>.verdict.axioms.\n\
+\n\
+Usage: cap-prove compose [OPTIONS] CERT1 [CERT2...]\n\
+\n\
+Options:\n\
+  --require SYM         require a verified certificate for SYM (repeatable)\n\
+  --entry SYM           alias for --require SYM\n\
+  --allow-axioms        permit disclosed axioms in composed verdict\n\
+  -o FILE               write .verdict.axioms manifest to FILE\n"
+        }
+        Mode::ValidateRules => {
+            b"Verify declarative (combine-rule ...) tables against RISC-V semantics.\n\
+\n\
+Usage: cap-prove validate-rules [OPTIONS] COMBINE.lisp\n\
+\n\
+Options:\n\
+  --emit-proofs FILE    write kernel-checked proof certificates\n"
+        }
+        Mode::Stdlib => {
+            b"Verify and emit CAP standard proof lemma library (:axioms 0).\n\
+\n\
+Usage: cap-prove stdlib [--emit-proofs FILE]\n"
+        }
     };
     write_help_text(system, text, color);
 }
@@ -1006,6 +1313,87 @@ fn copy_into(src: &[u8], dst: &mut [u8]) -> usize {
         i += 1;
     }
     n
+}
+
+fn slice_has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Use `cap_common::lisp::FormIndex` to seek directly to a single exact `defn` matching
+/// `only` in O(1) pages (`COM-007`), falling back to full-file read if `:unfold` or prefix
+/// matching is needed.
+fn try_read_single_form(
+    system: &mut System,
+    path: &[u8],
+    only: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let fd = system.open(path, Access::Read).ok()?;
+    let mut input = match Input::new(system, fd, None, 4) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(fd);
+            return None;
+        }
+    };
+    let mut fidx = match FormIndex::build(system, &mut input, b"/tmp") {
+        Ok(idx) => idx,
+        Err(_) => {
+            input.finish();
+            system.close(fd);
+            return None;
+        }
+    };
+    let entry_opt = match fidx.lookup_kind(system, only, FormKind::Defn) {
+        Ok(e) => e,
+        Err(_) => None,
+    };
+    let mut result: Option<usize> = None;
+    if let Some(entry) = entry_opt {
+        let blen = entry.byte_len as usize;
+        if blen > 0
+            && blen <= out.len()
+            && let Ok(n) = FormIndex::read_form_bytes(system, &mut input, &entry, &mut out[..blen])
+            && n == blen
+            && !slice_has_bytes(&out[..n], b":unfold")
+        {
+            // Verify no other defn shares `only` as a strict prefix.
+            let mut prefix_matches = 0u32;
+            let total = fidx.count();
+            let mut k = 0u64;
+            let mut nbuf = [0u8; 128];
+            while k < total {
+                if let Ok(e) = fidx.entry(system, k)
+                    && e.kind == FormKind::Defn
+                    && let Ok(nl) = fidx.name_bytes(system, &e, &mut nbuf)
+                    && nbuf[..nl].starts_with(only)
+                {
+                    prefix_matches += 1;
+                    if prefix_matches > 1 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            if prefix_matches == 1 {
+                result = Some(n);
+            }
+        }
+    }
+    fidx.finish(system);
+    input.finish();
+    system.close(fd);
+    result
 }
 
 fn read_file(system: &mut System, path: &[u8], buf: &mut [u8]) -> Option<usize> {

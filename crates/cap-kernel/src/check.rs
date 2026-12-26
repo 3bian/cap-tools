@@ -900,6 +900,9 @@ pub fn check_theorem_form(ctx: &mut Context, src: &[u8], pos: &mut usize) -> Res
         } else if key == b":goal" {
             let g = ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?;
             goal = Some(g);
+        } else if key == b":deps" {
+            skip_ws(src, pos);
+            crate::expr::skip_sexpr(src, pos).ok_or(Reject::Syntax)?;
         } else if key == b":proof" {
             skip_ws(src, pos);
             proof_start = *pos;

@@ -13,8 +13,9 @@ use cap_common::text::number::decimal;
 use cap_common_riscv::tables::set::Set;
 
 use crate::check::{Context, Reject, Stats, check_theorem_form, read_token};
-use crate::expr::skip_ws;
-use crate::rv64::{check_rv64_equiv_form, check_rv64_form, load_rv64_set};
+use crate::expr::{skip_sexpr, skip_ws};
+use crate::inspect::{show_symbol, write_hashes};
+use crate::rv64::{check_asm_refines_form, check_rv64_equiv_form, check_rv64_form, load_rv64_set};
 
 const MAX_FILE: usize = 262_144;
 
@@ -58,6 +59,23 @@ pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Resu
             stats.checked += 1;
             stats.rv64_validated += 1;
             stats.axioms += ctx.axioms_used;
+        } else if head == b"asm-refines" {
+            if !set_loaded {
+                load_rv64_set(system, &mut set)?;
+                set_loaded = true;
+            }
+            check_asm_refines_form(system, &set, &mut ctx, src, &mut pos)?;
+            stats.checked += 1;
+            stats.rv64_validated += 1;
+            stats.axioms += ctx.axioms_used;
+        } else if head == b"depends" {
+            let _sym = read_token(src, &mut pos).ok_or(Reject::Syntax)?;
+            skip_sexpr(src, &mut pos).ok_or(Reject::Syntax)?;
+            skip_ws(src, &mut pos);
+            if pos >= src.len() || src[pos] != b')' {
+                return Err(Reject::Syntax);
+            }
+            pos += 1;
         } else {
             return Err(Reject::Syntax);
         }
@@ -65,7 +83,7 @@ pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Resu
     Ok(stats)
 }
 
-static FLAGS: [Flag; 2] = [
+static FLAGS: [Flag; 4] = [
     Flag::new(
         b"FILE",
         Takes::Position,
@@ -77,6 +95,18 @@ static FLAGS: [Flag; 2] = [
         Takes::Nothing,
         b"",
         b"permit explicit (axiom NAME) proof steps",
+    ),
+    Flag::new(
+        b"--show",
+        Takes::Value,
+        b"SYMBOL",
+        b"print elaborated theorem statement, transitive deps, and axioms for SYMBOL",
+    ),
+    Flag::new(
+        b"--hashes",
+        Takes::Nothing,
+        b"",
+        b"emit deterministic SHA-256 content hashes for checked items",
     ),
 ];
 
@@ -100,6 +130,9 @@ pub fn run(system: &mut System) -> i32 {
         &FLAGS,
     );
     let mut allow_axioms = false;
+    let mut show_hashes = false;
+    let mut show_sym = [0u8; 64];
+    let mut show_sym_len = 0usize;
     let mut color = Color::Automatic;
     let mut want_help = false;
     let mut want_help_lisp = false;
@@ -154,6 +187,26 @@ pub fn run(system: &mut System) -> i32 {
             }
         } else if a == b"--allow-axioms" {
             allow_axioms = true;
+        } else if a == b"--hashes" {
+            show_hashes = true;
+        } else if a == b"--show" {
+            i += 1;
+            let mut val = [0u8; 64];
+            match system.arguments(i, &mut val) {
+                Some(vn) if vn > 0 => {
+                    let take = if vn > show_sym.len() {
+                        show_sym.len()
+                    } else {
+                        vn
+                    };
+                    show_sym[..take].copy_from_slice(&val[..take]);
+                    show_sym_len = take;
+                }
+                _ => {
+                    kernel_error(system, color, b"--show requires a symbol name");
+                    return 2;
+                }
+            }
         } else if !a.is_empty() && a[0] != b'-' && path_len == 0 {
             let take = if n > path.len() { path.len() } else { n };
             let mut k = 0;
@@ -217,6 +270,25 @@ pub fn run(system: &mut System) -> i32 {
     }
     system.close(fd);
 
+    if show_sym_len > 0 {
+        // Verify proof steps strictly (permitting axioms only so --show can enumerate them).
+        if let Err(e) = check_script(system, &buf[..total], true) {
+            let _ = system.write(File::ERROR, b"error[V002]: proof certificate rejected: ");
+            let _ = system.write(File::ERROR, e.message());
+            let _ = system.write(File::ERROR, b"\n");
+            return 1;
+        }
+        return match show_symbol(system, &buf[..total], &show_sym[..show_sym_len], show_hashes) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = system.write(File::ERROR, b"error[V002]: symbol inspection failed: ");
+                let _ = system.write(File::ERROR, e.message());
+                let _ = system.write(File::ERROR, b"\n");
+                1
+            }
+        };
+    }
+
     match check_script(system, &buf[..total], allow_axioms) {
         Ok(stats) => {
             let mut n1 = [0u8; 16];
@@ -232,6 +304,9 @@ pub fn run(system: &mut System) -> i32 {
             let _ = system.write(File::OUTPUT, b", :axioms ");
             let _ = system.write(File::OUTPUT, &n3[..l3]);
             let _ = system.write(File::OUTPUT, b"})\n");
+            if show_hashes {
+                let _ = write_hashes(system, &buf[..total]);
+            }
             0
         }
         Err(e) => {

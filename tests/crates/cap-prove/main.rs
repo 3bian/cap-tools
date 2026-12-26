@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 mod demos;
+mod wave4;
 
 use std::fs;
 use std::path::PathBuf;

@@ -2713,6 +2713,9 @@ pub fn check_rv64_equiv_form(
             parse_cuts(&mut ctx.exprs, src, pos, &mut cuts, &mut cut_count)?;
         } else if key == b":callees" {
             parse_callees(&mut ctx.exprs, src, pos, &mut callees, &mut callee_count)?;
+        } else if key == b":deps" {
+            skip_ws(src, pos);
+            skip_sexpr(src, pos).ok_or(Reject::Syntax)?;
         } else if key == b":proofs" {
             skip_ws(src, pos);
             if *pos >= src.len() || src[*pos] != b'[' {
@@ -2972,6 +2975,9 @@ pub fn check_rv64_form(
         } else if key == b":spec" {
             let s = ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?;
             spec_expr = Some(s);
+        } else if key == b":deps" {
+            skip_ws(src, pos);
+            skip_sexpr(src, pos).ok_or(Reject::Syntax)?;
         } else if key == b":proofs" {
             skip_ws(src, pos);
             if *pos >= src.len() || src[*pos] != b'[' {
@@ -3087,4 +3093,208 @@ fn read_string(src: &[u8], pos: &mut usize, out: &mut [u8]) -> Option<usize> {
         *pos += 1;
     }
     None
+}
+
+/// Verify an inline-assembly routine refinement certificate `(asm-refines ...)` directly
+/// against `tables/semantics/riscv.lisp` (`PRV-008`, `:axioms 0`).
+pub fn check_asm_refines_form(
+    system: &mut System,
+    set: &Set,
+    ctx: &mut Context,
+    src: &[u8],
+    pos: &mut usize,
+) -> Result<(), Reject> {
+    ctx.clear();
+    let mut isa = TargetIsa::Rv64Imc;
+    let mut sym_len = 0usize;
+    let mut code = CodeBytes::new();
+    let mut params = [0u16; MAX_PARAMS];
+    let mut param_count = 0usize;
+    let mut init_hyps = [0u16; MAX_HYPS];
+    let mut init_hyp_count = 0usize;
+    let mut spec_expr: Option<u16> = None;
+    let mut proof_spans: [(usize, usize); MAX_PATHS * 2] = [(0, 0); MAX_PATHS * 2];
+    let mut proof_count = 0usize;
+
+    loop {
+        skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(Reject::Syntax);
+        }
+        if src[*pos] == b')' {
+            *pos += 1;
+            break;
+        }
+        let key = read_token(src, pos).ok_or(Reject::Syntax)?;
+        if key == b":isa" {
+            let tok = read_token(src, pos).ok_or(Reject::Syntax)?;
+            isa = TargetIsa::parse(tok).ok_or(Reject::Syntax)?;
+        } else if key == b":symbol" {
+            let tok = read_token(src, pos).ok_or(Reject::Syntax)?;
+            if tok.is_empty() || tok.len() > MAX_NAME {
+                return Err(Reject::Syntax);
+            }
+            sym_len = tok.len();
+        } else if key == b":code" {
+            skip_ws(src, pos);
+            if *pos >= src.len() || src[*pos] != b'[' {
+                return Err(Reject::Syntax);
+            }
+            *pos += 1;
+            loop {
+                skip_ws(src, pos);
+                if *pos >= src.len() {
+                    return Err(Reject::Syntax);
+                }
+                if src[*pos] == b']' {
+                    *pos += 1;
+                    break;
+                }
+                let tok = read_token(src, pos).ok_or(Reject::Syntax)?;
+                let val = crate::expr::parse_i128(tok).ok_or(Reject::Syntax)?;
+                if val < 0 || val > u32::MAX as i128 {
+                    return Err(Reject::Syntax);
+                }
+                let w = val as u32;
+                let width = if (w & 0x3) != 0x3 && w <= u16::MAX as u32 {
+                    2usize
+                } else {
+                    4usize
+                };
+                if code.len + width > MAX_CODE {
+                    return Err(Reject::CapacityExceeded);
+                }
+                code.bytes[code.len] = (w & 0xff) as u8;
+                code.bytes[code.len + 1] = ((w >> 8) & 0xff) as u8;
+                if width == 4 {
+                    code.bytes[code.len + 2] = ((w >> 16) & 0xff) as u8;
+                    code.bytes[code.len + 3] = ((w >> 24) & 0xff) as u8;
+                }
+                code.len += width;
+            }
+        } else if key == b":params" {
+            skip_ws(src, pos);
+            if *pos >= src.len() || src[*pos] != b'[' {
+                return Err(Reject::Syntax);
+            }
+            *pos += 1;
+            loop {
+                skip_ws(src, pos);
+                if *pos >= src.len() {
+                    return Err(Reject::Syntax);
+                }
+                if src[*pos] == b']' {
+                    *pos += 1;
+                    break;
+                }
+                if param_count >= MAX_PARAMS {
+                    return Err(Reject::CapacityExceeded);
+                }
+                params[param_count] = ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?;
+                param_count += 1;
+            }
+        } else if key == b":pre" {
+            skip_ws(src, pos);
+            if *pos >= src.len() || src[*pos] != b'[' {
+                return Err(Reject::Syntax);
+            }
+            *pos += 1;
+            loop {
+                skip_ws(src, pos);
+                if *pos >= src.len() {
+                    return Err(Reject::Syntax);
+                }
+                if src[*pos] == b']' {
+                    *pos += 1;
+                    break;
+                }
+                if init_hyp_count >= MAX_HYPS {
+                    return Err(Reject::CapacityExceeded);
+                }
+                init_hyps[init_hyp_count] = ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?;
+                init_hyp_count += 1;
+            }
+        } else if key == b":spec" {
+            spec_expr = Some(ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?);
+        } else if key == b":deps" {
+            skip_ws(src, pos);
+            skip_sexpr(src, pos).ok_or(Reject::Syntax)?;
+        } else if key == b":proofs" {
+            skip_ws(src, pos);
+            if *pos >= src.len() || src[*pos] != b'[' {
+                return Err(Reject::Syntax);
+            }
+            *pos += 1;
+            loop {
+                skip_ws(src, pos);
+                if *pos >= src.len() {
+                    return Err(Reject::Syntax);
+                }
+                if src[*pos] == b']' {
+                    *pos += 1;
+                    break;
+                }
+                if proof_count >= proof_spans.len() {
+                    return Err(Reject::CapacityExceeded);
+                }
+                let pstart = *pos;
+                skip_sexpr(src, pos).ok_or(Reject::Syntax)?;
+                let pend = *pos;
+                proof_spans[proof_count] = (pstart, pend);
+                proof_count += 1;
+            }
+        } else {
+            return Err(Reject::Syntax);
+        }
+    }
+
+    let spec = spec_expr.ok_or(Reject::Syntax)?;
+    if sym_len == 0 || code.len == 0 {
+        return Err(Reject::Syntax);
+    }
+    let mut exp = Exploration::new();
+    if isa == TargetIsa::Rv64Imc {
+        explore_function_ext(
+            set,
+            isa,
+            &code.bytes[..code.len],
+            &mut ctx.exprs,
+            &params[..param_count],
+            &[],
+            &init_hyps[..init_hyp_count],
+            &[],
+            &[],
+            spec,
+            &mut exp,
+        )?;
+    } else {
+        let mut target_set = Set::new();
+        load_target_set(system, isa, &mut target_set)?;
+        explore_function_ext(
+            &target_set,
+            isa,
+            &code.bytes[..code.len],
+            &mut ctx.exprs,
+            &params[..param_count],
+            &[],
+            &init_hyps[..init_hyp_count],
+            &[],
+            &[],
+            spec,
+            &mut exp,
+        )?;
+    }
+    if proof_count != exp.count {
+        return Err(Reject::Rv64Failed);
+    }
+    let mut k = 0;
+    while k < exp.count {
+        let ob = exp.obligations[k];
+        ctx.hyps = ob.hyps;
+        ctx.hyp_count = ob.hyp_count;
+        let (ps, pe) = proof_spans[k];
+        ctx.verify(ob.goal, &src[ps..pe])?;
+        k += 1;
+    }
+    Ok(())
 }

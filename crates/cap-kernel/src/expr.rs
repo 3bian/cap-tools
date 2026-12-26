@@ -905,7 +905,16 @@ impl Exprs {
         }
     }
 
+pub const MAX_PARSE_DEPTH: usize = 64;
+
     pub fn parse(&mut self, src: &[u8], pos: &mut usize) -> Option<u16> {
+        self.parse_depth(src, pos, 0)
+    }
+
+    fn parse_depth(&mut self, src: &[u8], pos: &mut usize, depth: usize) -> Option<u16> {
+        if depth >= Self::MAX_PARSE_DEPTH {
+            return None;
+        }
         skip_ws(src, pos);
         if *pos >= src.len() {
             return None;
@@ -922,7 +931,7 @@ impl Exprs {
             if op.is_empty() {
                 return None;
             }
-            let res = self.parse_call(op, src, pos)?;
+            let res = self.parse_call(op, src, pos, depth + 1)?;
             skip_ws(src, pos);
             if *pos >= src.len() || src[*pos] != b')' {
                 return None;
@@ -950,71 +959,74 @@ impl Exprs {
         self.var(tok)
     }
 
-    fn parse_call(&mut self, op: &[u8], src: &[u8], pos: &mut usize) -> Option<u16> {
+    fn parse_call(&mut self, op: &[u8], src: &[u8], pos: &mut usize, depth: usize) -> Option<u16> {
+        if depth >= Self::MAX_PARSE_DEPTH {
+            return None;
+        }
         if op == b"the" {
             skip_ws(src, pos);
             skip_sexpr(src, pos)?;
-            return self.parse(src, pos);
+            return self.parse_depth(src, pos, depth);
         }
         if op == b"not" {
-            let a = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Not(a));
         }
         if op == b"neg" || op == b"neg.trap" || op == b"neg.wrap" {
-            let a = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Neg(a));
         }
         if op == b"-" || op == b"sub" || op == b"sub.trap" || op == b"sub.wrap" {
-            let a = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
             skip_ws(src, pos);
             if *pos < src.len() && src[*pos] == b')' {
                 return self.add(Expr::Neg(a));
             }
-            let b = self.parse(src, pos)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Sub(a, b));
         }
         if op == b"+" || op == b"add" || op == b"add.trap" || op == b"add.wrap" {
-            let mut acc = self.parse(src, pos)?;
+            let mut acc = self.parse_depth(src, pos, depth)?;
             loop {
                 skip_ws(src, pos);
                 if *pos >= src.len() || src[*pos] == b')' {
                     break;
                 }
-                let rhs = self.parse(src, pos)?;
+                let rhs = self.parse_depth(src, pos, depth)?;
                 acc = self.add(Expr::Add(acc, rhs))?;
             }
             return Some(acc);
         }
         if op == b"*" || op == b"mul" || op == b"mul.trap" || op == b"mul.wrap" {
-            let mut acc = self.parse(src, pos)?;
+            let mut acc = self.parse_depth(src, pos, depth)?;
             loop {
                 skip_ws(src, pos);
                 if *pos >= src.len() || src[*pos] == b')' {
                     break;
                 }
-                let rhs = self.parse(src, pos)?;
+                let rhs = self.parse_depth(src, pos, depth)?;
                 acc = self.add(Expr::Mul(acc, rhs))?;
             }
             return Some(acc);
         }
         if op == b"band" || op == b"and.bits" || op == b"bitand" {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::BitAnd(a, b));
         }
         if op == b"bor" || op == b"or.bits" || op == b"bitor" {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::BitOr(a, b));
         }
         if op == b"bxor" || op == b"xor" || op == b"bitxor" {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::BitXor(a, b));
         }
         if op == b"shl" || op == b"shl.mask" || op == b"shl.trap" || op == b"shl.wrap" {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Shl(a, b));
         }
         if op == b"shr"
@@ -1023,43 +1035,43 @@ impl Exprs {
             || op == b"shr.wrap"
             || op == b"shr.u"
         {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Shr(a, b));
         }
         if op == b"and" {
-            let mut acc = self.parse(src, pos)?;
+            let mut acc = self.parse_depth(src, pos, depth)?;
             loop {
                 skip_ws(src, pos);
                 if *pos >= src.len() || src[*pos] == b')' {
                     break;
                 }
-                let rhs = self.parse(src, pos)?;
+                let rhs = self.parse_depth(src, pos, depth)?;
                 acc = self.add(Expr::And(acc, rhs))?;
             }
             return Some(acc);
         }
         if op == b"or" {
-            let mut acc = self.parse(src, pos)?;
+            let mut acc = self.parse_depth(src, pos, depth)?;
             loop {
                 skip_ws(src, pos);
                 if *pos >= src.len() || src[*pos] == b')' {
                     break;
                 }
-                let rhs = self.parse(src, pos)?;
+                let rhs = self.parse_depth(src, pos, depth)?;
                 acc = self.add(Expr::Or(acc, rhs))?;
             }
             return Some(acc);
         }
         if op == b"=>" || op == b"implies" {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Implies(a, b));
         }
         if op == b"if" || op == b"ite" {
-            let c = self.parse(src, pos)?;
-            let t = self.parse(src, pos)?;
-            let e = self.parse(src, pos)?;
+            let c = self.parse_depth(src, pos, depth)?;
+            let t = self.parse_depth(src, pos, depth)?;
+            let e = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Ite(c, t, e));
         }
         let cmp = match op {
@@ -1072,8 +1084,8 @@ impl Exprs {
             _ => None,
         };
         if let Some(c) = cmp {
-            let a = self.parse(src, pos)?;
-            let b = self.parse(src, pos)?;
+            let a = self.parse_depth(src, pos, depth)?;
+            let b = self.parse_depth(src, pos, depth)?;
             return self.add(Expr::Cmp(c, a, b));
         }
         None
@@ -1172,6 +1184,13 @@ pub fn is_delim(b: u8) -> bool {
 }
 
 pub fn skip_sexpr(src: &[u8], pos: &mut usize) -> Option<()> {
+    skip_sexpr_depth(src, pos, 0)
+}
+
+fn skip_sexpr_depth(src: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth >= 128 {
+        return None;
+    }
     skip_ws(src, pos);
     if *pos >= src.len() {
         return None;
@@ -1193,7 +1212,7 @@ pub fn skip_sexpr(src: &[u8], pos: &mut usize) -> Option<()> {
                 *pos += 1;
                 return Some(());
             }
-            skip_sexpr(src, pos)?;
+            skip_sexpr_depth(src, pos, depth + 1)?;
         }
     } else if b == b'"' {
         *pos += 1;
