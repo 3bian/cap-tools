@@ -6,18 +6,9 @@ mod build;
 mod commands;
 mod compat;
 mod facts;
-mod fmt;
 mod incremental;
 mod inprocess;
-mod lint;
 mod reader;
-
-#[allow(dead_code)]
-#[path = "../workspace/checks.rs"]
-mod checks;
-#[allow(dead_code)]
-#[path = "../workspace/scan.rs"]
-mod scan;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -30,6 +21,8 @@ pub fn tools() {
         let mut c = Command::new(env!("CARGO"));
         c.args(["build", "-q"]);
         for p in [
+            "cap-fmt",
+            "cap-lint",
             "cap-lisp",
             "cap-infer",
             "cap-lang-asm",

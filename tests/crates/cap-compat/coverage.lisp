@@ -2,13 +2,13 @@
 ;; SPDX-License-Identifier: MIT
 
 (coverage cap-compat
-  (flags "tests/cap-compat/flags/gcc.lisp")
-  (flags "tests/cap-compat/flags/as.lisp")
-  (flags "tests/cap-compat/flags/ld.lisp")
-  (flags "tests/cap-compat/flags/nm.lisp")
-  (flags "tests/cap-compat/flags/objcopy.lisp")
-  (flags "tests/cap-compat/flags/rustc.lisp")
-  (flags "tests/cap-compat/flags/cargo.lisp")
+  (flags "tests/crates/cap-compat/flags/gcc.lisp")
+  (flags "tests/crates/cap-compat/flags/as.lisp")
+  (flags "tests/crates/cap-compat/flags/ld.lisp")
+  (flags "tests/crates/cap-compat/flags/nm.lisp")
+  (flags "tests/crates/cap-compat/flags/objcopy.lisp")
+  (flags "tests/crates/cap-compat/flags/rustc.lisp")
+  (flags "tests/crates/cap-compat/flags/cargo.lisp")
   (list cargo-command (items "build" "check" "test" "run"))
   (covers cargo-command "build" "rust.rs" a_two_crate_path_workspace_builds)
   (covers cargo-command "check" "rust.rs" check_and_test_are_translated)

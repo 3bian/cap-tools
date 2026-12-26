@@ -1,7 +1,7 @@
 ;; Copyright 3bian Limited and Contributors.
 ;; SPDX-License-Identifier: MIT
 
-(coverage cap
+(coverage cap-lint
   (codes "tables/codes.lisp" W
     (except W017 W018 W019 W020 W021 W022 W030 W031 W032 W033 W034 W035 W036))
   (covers code "W001" "lint.rs" every_rule_fires_and_stays_quiet)

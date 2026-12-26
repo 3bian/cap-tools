@@ -238,3 +238,29 @@ fn refuses_unknown_extensions_and_missing_inputs() {
         assert!(e.contains("[C001]") && !e.contains("--target"), "{e}");
     }
 }
+
+#[test]
+fn build_persisted_cap_lisp_reads_back_cleanly() {
+    let dir = scratch("build-clojure");
+    crate::mixed(&dir);
+    let r = cap(
+        &dir,
+        &[
+            "build", "main.c", "util.rs", "--target", "rv64imac", "--abi", "lp64", "-o", "prog",
+        ],
+    );
+    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
+    for name in ["prog.1.cap.lisp", "prog.2.cap.lisp"] {
+        let path = dir.join(".cap-build").join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        let src = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !src.contains("#x") && !src.contains("#b") && !src.contains("#\\"),
+            "{name}"
+        );
+        assert!(
+            crate::reader::forms(&bytes).is_ok(),
+            "{name} must read back cleanly with cap-common"
+        );
+    }
+}

@@ -41,6 +41,8 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     let t = dir.join("tools");
     let mut names = vec![
         "cap",
+        "cap-fmt",
+        "cap-lint",
         "cap-lisp",
         "cap-lang-cc",
         "cap-lang-c++",
@@ -145,6 +147,12 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
                 std::path::Path::new("cap-as")
             );
         }
+        for alias in ["cap-cc", "cap-c++", "cap-rustc"] {
+            assert_eq!(
+                std::fs::read_link(t.join(alias)).unwrap(),
+                std::path::Path::new("cap-compat")
+            );
+        }
         for alias in &compat {
             assert_eq!(
                 std::fs::read_link(t.join(alias)).unwrap(),
@@ -218,6 +226,11 @@ fn every_help_fits_one_screen_and_reads_back() {
         assert!(out.contains("\nUsage: cap"), "{args:?}: {out}");
     }
     let main = text(&cap(&dir, &["--help"]).stdout);
+    assert!(main.contains("Workflow:\n"), "{main}");
+    assert!(main.contains("Tools:"), "{main}");
+    assert!(main.contains("Utilities:\n"), "{main}");
+    let infer_help = text(&cap(&dir, &["help", "infer"]).stdout);
+    assert!(infer_help.contains("cap-infer --help"), "{infer_help}");
     for (e, _) in EXTENSIONS.iter() {
         let e = std::str::from_utf8(e).unwrap();
         assert!(main.contains(&format!(" {e} ")), "{e} in {main}");
@@ -336,12 +349,14 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
         "cap",
         "cap-as",
         "cap-compat",
+        "cap-fmt",
         "cap-infer",
         "cap-kernel",
         "cap-lang-asm",
         "cap-lang-cc",
         "cap-lang-rustc",
         "cap-ld",
+        "cap-lint",
         "cap-lisp",
         "cap-make",
         "cap-opt",
@@ -407,7 +422,9 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
             );
         }
     }
-    for sub in ["opt", "as", "ld", "lisp", "kernel", "compat", "policy"] {
+    for sub in [
+        "opt", "as", "ld", "lisp", "kernel", "compat", "policy", "fmt", "lint",
+    ] {
         let r = cap(&dir, &[sub, "--help"]);
         assert_eq!(
             r.status.code(),

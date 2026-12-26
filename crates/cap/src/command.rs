@@ -158,4 +158,42 @@ impl Command {
         }
         b""
     }
+
+    pub fn tool_bin(self) -> Option<&'static [u8]> {
+        match self {
+            Command::Fmt => Some(b"cap-fmt"),
+            Command::Infer => Some(b"cap-infer"),
+            Command::Lint => Some(b"cap-lint"),
+            Command::Make => Some(b"cap-make"),
+            Command::Policy => Some(b"cap-policy"),
+            Command::Prove => Some(b"cap-prove"),
+            Command::Query => Some(b"cap-query"),
+            Command::Test => Some(b"cap-test"),
+            _ => None,
+        }
+    }
 }
+
+pub static TOOL_NAMES: [&[u8]; 21] = [
+    b"as",
+    b"cc",
+    b"c++",
+    b"compat",
+    b"fmt",
+    b"infer",
+    b"kernel",
+    b"lang-asm",
+    b"lang-cc",
+    b"lang-rustc",
+    b"ld",
+    b"lint",
+    b"lisp",
+    b"make",
+    b"opt",
+    b"policy",
+    b"prove",
+    b"query",
+    b"riscv",
+    b"rustc",
+    b"test",
+];

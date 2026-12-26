@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::Commands;
+use cap_common::command::words::{WORDS, Words};
 use cap_common::report::color::{GREEN, RESET};
 use cap_common::runtime;
 use cap_common::system::access::Access;
@@ -8,8 +10,6 @@ use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::environment::Environment;
 use cap_common::text::path::{basename, dirname};
-use cap_compat::commands::Commands;
-use cap_compat::words::{WORDS, Words};
 
 use crate::cache::{Cache, file_contains};
 use crate::error::{problem, report};
@@ -501,7 +501,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     remove_all(system, &made);
     let mut pi = 0;
     while pi < persisted_lisp.count() {
-        let _ = crate::print::format_file_clojure_in_place(system, persisted_lisp.get(pi));
+        let _ = crate::tool::format_clojure_in_place(system, tool, persisted_lisp.get(pi));
         pi += 1;
     }
     let mut number = [0u8; 20];

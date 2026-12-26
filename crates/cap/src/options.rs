@@ -1,13 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::words::Words;
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::system::system::System;
 use cap_common::target::target::{TARGET_FLAGS, Target};
-use cap_compat::words::Words;
 
 use crate::command::Command;
 use cap_common::language::Language;
@@ -206,55 +206,6 @@ pub static CONVERT_FLAGS: [Flag; 13] = [
     TARGET_FLAGS[4],
 ];
 
-pub static INFER_FLAGS: [Flag; 14] = [
-    Flag::new(
-        b"FILE",
-        Takes::Position,
-        b"",
-        b"a checked Cap LISP file (default standard input)",
-    ),
-    Flag::new(
-        b"-o",
-        Takes::Value,
-        b"FILE",
-        b"write annotated Cap LISP to FILE (default standard output)",
-    ),
-    BUILD_FLAGS[3],
-    BUILD_FLAGS[4],
-    BUILD_FLAGS[5],
-    BUILD_FLAGS[6],
-    BUILD_FLAGS[7],
-    BUILD_FLAGS[8],
-    BUILD_FLAGS[9],
-    TARGET_FLAGS[0],
-    TARGET_FLAGS[1],
-    TARGET_FLAGS[2],
-    TARGET_FLAGS[3],
-    TARGET_FLAGS[4],
-];
-
-pub static FMT_FLAGS: [Flag; 4] = [
-    Flag::new(b"FILE", Takes::Position, b"", b"the LISP file to lay out"),
-    Flag::new(
-        b"-o",
-        Takes::Value,
-        b"FILE",
-        b"write to FILE (default standard output)",
-    ),
-    Flag::new(
-        b"--pretty",
-        Takes::Nothing,
-        b"",
-        b"flatten lets, simplify begins and duplicate locs",
-    ),
-    Flag::new(
-        b"--clojure",
-        Takes::Nothing,
-        b"",
-        b"normalize tokens to Clojure-parseable syntax",
-    ),
-];
-
 pub static EXPLAIN_FLAGS: [Flag; 1] = [Flag::new(
     b"CODE",
     Takes::Position,
@@ -276,27 +227,6 @@ pub static HELP_FLAGS: [Flag; 1] = [Flag::new(
     b"the command to describe",
 )];
 
-pub static LINT_FLAGS: [Flag; 3] = [
-    Flag::new(
-        b"FILES",
-        Takes::Position,
-        b"",
-        b"Cap LISP files (.lisp, .cap); Rust files with --rust",
-    ),
-    Flag::new(
-        b"--lint",
-        Takes::Value,
-        b"RULE=LEVEL",
-        b"set a rule to off, info, warning or error; repeatable",
-    ),
-    Flag::new(
-        b"--rust",
-        Takes::Nothing,
-        b"",
-        b"apply the base-rust rule to Rust sources instead",
-    ),
-];
-
 pub static NO_FLAGS: [Flag; 0] = [];
 
 pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]) {
@@ -317,9 +247,9 @@ pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]
             b"Convert between C, C++, Rust and Cap LISP.",
         ),
         Command::Fmt => (
-            &FMT_FLAGS,
+            &NO_FLAGS,
             b"cap fmt",
-            b"Print a LISP file in canonical layout (design D22).",
+            b"Run cap-fmt: print a LISP file in canonical layout (design D22).",
         ),
         Command::Explain => (
             &EXPLAIN_FLAGS,
@@ -337,9 +267,9 @@ pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]
             b"Describe cap or one of its commands.",
         ),
         Command::Lint => (
-            &LINT_FLAGS,
+            &NO_FLAGS,
             b"cap lint",
-            b"Check Cap LISP against the lint rules of tables/lint (cap explain W001).",
+            b"Run cap-lint: check Cap LISP and Base Rust rules (cap explain W001).",
         ),
         Command::Version => (&NO_FLAGS, b"cap version", b"Print cap's version."),
         Command::Targets => (
@@ -361,7 +291,7 @@ pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]
             b"Run cap-prove: formal verification and RV64I translation validation.",
         ),
         Command::Infer => (
-            &INFER_FLAGS,
+            &NO_FLAGS,
             b"cap infer",
             b"Run cap-infer: RAII, temporal and spatial safety inference on Cap LISP.",
         ),
@@ -420,8 +350,6 @@ pub struct Options {
     pub signatures: [u8; PATH],
     pub signatures_length: usize,
     pub to: Option<Language>,
-    pub lint: Words,
-    pub rust: bool,
     pub crate_type: [u8; 16],
     pub crate_type_length: usize,
     pub crate_name: [u8; 256],
@@ -440,8 +368,6 @@ pub struct Options {
     pub cache_dir: [u8; PATH],
     pub cache_dir_length: usize,
     pub watch: bool,
-    pub pretty: bool,
-    pub clojure: bool,
 }
 
 fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
@@ -474,8 +400,6 @@ impl Options {
             signatures: [0; PATH],
             signatures_length: 0,
             to: None,
-            lint: Words::new(),
-            rust: false,
             crate_type: [0; 16],
             crate_type_length: 0,
             crate_name: [0; 256],
@@ -494,8 +418,6 @@ impl Options {
             cache_dir: [0; PATH],
             cache_dir_length: 0,
             watch: false,
-            pretty: false,
-            clojure: false,
         }
     }
 
@@ -619,11 +541,6 @@ impl Options {
             } else if flag == b"--strict-safety" {
                 self.strict_safety = true;
                 true
-            } else if flag == b"--lint" {
-                self.lint.add(v)
-            } else if flag == b"--rust" {
-                self.rust = true;
-                true
             } else if flag == b"--crate-type" {
                 if v == b"bin" || v == b"lib" || v == b"rlib" {
                     self.crate_type[..v.len()].copy_from_slice(v);
@@ -686,12 +603,6 @@ impl Options {
                 }
             } else if flag == b"--watch" {
                 self.watch = true;
-                true
-            } else if flag == b"--pretty" {
-                self.pretty = true;
-                true
-            } else if flag == b"--clojure" {
-                self.clojure = true;
                 true
             } else if flag == b"--test" {
                 self.test = true;

@@ -7,7 +7,7 @@ use cap_common::report::color::{CYAN, Color, GREEN, PLACEHOLDER, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
-use crate::command::{COMMANDS, Command};
+use crate::command::{COMMANDS, Command, TOOL_NAMES};
 use crate::options::table;
 use cap_common::language::{EXTENSIONS, Language};
 
@@ -110,25 +110,68 @@ pub fn main(system: &mut System, file: File, color: Color) {
     t.put(b" ");
     t.styled(PLACEHOLDER, b"[OPTIONS] <COMMAND>");
     t.put(b"\n\n");
-    t.styled(GREEN, b"Commands:");
+    t.styled(GREEN, b"Workflow:");
     t.put(b"\n");
     let mut i = 0;
     while i < COMMANDS.len() {
-        t.put(b"  ");
-        t.styled(CYAN, COMMANDS[i].name);
-        if !COMMANDS[i].arguments.is_empty() {
-            t.put(b" ");
-            t.styled(PLACEHOLDER, COMMANDS[i].arguments);
+        let c = COMMANDS[i].command;
+        if c == Command::Build || c == Command::Check || c == Command::Convert {
+            t.put(b"  ");
+            t.styled(CYAN, COMMANDS[i].name);
+            if !COMMANDS[i].arguments.is_empty() {
+                t.put(b" ");
+                t.styled(PLACEHOLDER, COMMANDS[i].arguments);
+            }
+            t.pad(COLUMN);
+            t.put(COMMANDS[i].help);
+            t.put(b"\n");
         }
-        t.pad(COLUMN);
-        t.put(COMMANDS[i].help);
-        t.put(b"\n");
         i += 1;
     }
-    t.put(b"  ");
+    t.put(b"\n");
+    t.styled(GREEN, b"Tools:");
+    t.put(b" (dispatched to ");
+    t.styled(CYAN, b"cap-<name>");
+    t.put(b" beside cap)\n ");
+    i = 0;
+    while i < TOOL_NAMES.len() {
+        let mut item = Text::new(colored);
+        item.put(b" ");
+        item.styled(CYAN, TOOL_NAMES[i]);
+        if i + 1 < TOOL_NAMES.len() {
+            item.put(b",");
+        }
+        t.word(item.get(), item.column, 1);
+        i += 1;
+    }
+    t.put(b"\n  ");
     t.styled(PLACEHOLDER, b"NAME ARGUMENTS");
     t.pad(COLUMN);
-    t.put(b"run the program cap-NAME beside cap\n\n");
+    t.put(b"run any cap-NAME program beside cap\n\n");
+    t.styled(GREEN, b"Utilities:");
+    t.put(b"\n");
+    i = 0;
+    while i < COMMANDS.len() {
+        let c = COMMANDS[i].command;
+        if c == Command::Targets
+            || c == Command::Explain
+            || c == Command::Install
+            || c == Command::Help
+            || c == Command::Version
+        {
+            t.put(b"  ");
+            t.styled(CYAN, COMMANDS[i].name);
+            if !COMMANDS[i].arguments.is_empty() {
+                t.put(b" ");
+                t.styled(PLACEHOLDER, COMMANDS[i].arguments);
+            }
+            t.pad(COLUMN);
+            t.put(COMMANDS[i].help);
+            t.put(b"\n");
+        }
+        i += 1;
+    }
+    t.put(b"\n");
     t.styled(GREEN, b"Options:");
     i = 0;
     while i < COMMON.len() {
@@ -213,23 +256,7 @@ pub fn lisp(system: &mut System, file: File) {
 
 pub fn command(system: &mut System, command: Command, color: Color) {
     let (flags, program, summary) = table(command);
-    if command == Command::Query
-        || command == Command::Test
-        || command == Command::Make
-        || command == Command::Infer
-        || command == Command::Prove
-    {
-        let bin: &[u8] = if command == Command::Query {
-            b"cap-query"
-        } else if command == Command::Make {
-            b"cap-make"
-        } else if command == Command::Infer {
-            b"cap-infer"
-        } else if command == Command::Prove {
-            b"cap-prove"
-        } else {
-            b"cap-test"
-        };
+    if let Some(bin) = command.tool_bin() {
         let mut t = Text::new(color.enabled(system, File::OUTPUT));
         t.put(summary);
         t.put(b"\n\n");

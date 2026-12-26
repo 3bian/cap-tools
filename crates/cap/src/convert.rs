@@ -1,9 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::Commands;
 use cap_common::system::system::System;
 use cap_common::text::path::basename;
-use cap_compat::commands::Commands;
 
 use crate::build::converter;
 use crate::error::{problem, report};

@@ -29,7 +29,7 @@ fn keeps_the_tree_and_settles_in_one_run() {
     let dir = scratch("fmt-corpus");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
-    let mut folders = vec![root.join("tables"), root.join("tests/cap-lisp/data")];
+    let mut folders = vec![root.join("tables"), root.join("tests/crates/cap-lisp/data")];
     while let Some(folder) = folders.pop() {
         for e in std::fs::read_dir(&folder).unwrap() {
             let p = e.unwrap().path();
@@ -783,7 +783,7 @@ fn clojure_mode_entire_corpus_is_strict_clojure_idempotent_and_ast_exact() {
     let dir = scratch("fmt-clojure-corpus");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
-    let mut folders = vec![root.join("tables"), root.join("tests/cap-lisp/data")];
+    let mut folders = vec![root.join("tables"), root.join("tests/crates/cap-lisp/data")];
     while let Some(folder) = folders.pop() {
         for e in std::fs::read_dir(&folder).unwrap() {
             let p = e.unwrap().path();
@@ -811,26 +811,4 @@ fn clojure_mode_entire_corpus_is_strict_clojure_idempotent_and_ast_exact() {
         compared += 1;
     }
     assert!(compared > 100, "only {compared} files compared");
-}
-
-#[test]
-fn build_persisted_cap_lisp_passes_strict_clojure_reader() {
-    let dir = scratch("fmt-build-clojure");
-    crate::mixed(&dir);
-    let r = cap(
-        &dir,
-        &[
-            "build", "main.c", "util.rs", "--target", "rv64imac", "--abi", "lp64", "-o", "prog",
-        ],
-    );
-    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
-    for name in ["prog.1.cap.lisp", "prog.2.cap.lisp"] {
-        let path = dir.join(".cap-build").join(name);
-        let bytes = std::fs::read(&path).unwrap();
-        assert_strict_clojure_valid(&bytes, name);
-        assert!(
-            crate::reader::forms(&bytes).is_ok(),
-            "{name} must read back cleanly with cap-common"
-        );
-    }
 }

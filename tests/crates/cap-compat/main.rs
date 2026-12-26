@@ -22,11 +22,17 @@ pub fn tools() {
                 "-p",
                 "cap-lang-cc",
                 "-p",
+                "cap-lang-asm",
+                "-p",
                 "cap-lisp",
+                "-p",
+                "cap-opt",
                 "-p",
                 "cap-as",
                 "-p",
                 "cap-ld",
+                "-p",
+                "cap-riscv",
             ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .status()

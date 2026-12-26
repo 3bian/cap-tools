@@ -1,12 +1,12 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::{Commands, quote};
+use cap_common::command::words::Words;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::target::target::Target;
 use cap_common::window::output::Output;
-use cap_compat::commands::{Commands, quote};
-use cap_compat::words::Words;
 
 use cap_common::facts::writer::Writer;
 

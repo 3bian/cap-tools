@@ -1,9 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::{bin, cap, mixed, run_in, scratch, text};
-use cap_common::system::system::System;
-use cap_common::window::page::Page;
+use crate::{bin, cap, installed, mixed, run_in, scratch, text};
 use std::path::Path;
 
 fn step(dir: &Path, program: &str, args: &[&str]) {
@@ -82,7 +80,7 @@ fn piped(dir: &Path, target: &str, release: bool, out: &str) {
 }
 
 #[test]
-fn in_process_build_equals_the_piped_programs() {
+fn thin_router_build_equals_the_piped_programs() {
     for (label, target, release) in [
         ("plain", "rv64imac", false),
         ("release", "rv64imac_zba_zbb", true),
@@ -106,79 +104,21 @@ fn in_process_build_equals_the_piped_programs() {
 }
 
 #[test]
-fn a_tool_run_in_process_gives_back_its_pages_and_files() {
-    crate::tools();
-    let dir = scratch("inprocess-pages");
-    std::fs::write(
-        dir.join("a.lisp"),
-        "(ns a)\n(defn f [] i32 (if true (return 1) (return 2)))\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("bad.lisp"),
-        "(ns bad)\n(defn f [] i32 (return true))\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("c.c"), "int f(void) { return 3; }\n").unwrap();
-    std::fs::write(dir.join("r.rs"), "pub fn g() -> i32 {\n    4\n}\n").unwrap();
-    let d = dir.to_str().unwrap().to_string();
-    let p = |name: &str| format!("{d}/{name}");
-    let lines: Vec<(Vec<String>, i32)> = vec![
-        (vec!["cap-opt", "-o", &p("o.lisp"), &p("a.lisp")], 0),
-        (vec!["cap-opt", "-o", &p("o.lisp"), &p("missing.lisp")], 1),
-        (
-            vec!["cap-lisp", "-q", "-o", &p("a.s.lisp"), &p("a.lisp")],
-            0,
-        ),
-        (
-            vec!["cap-lisp", "-q", "check", "-o", &p("b.out"), &p("bad.lisp")],
-            1,
-        ),
-        (vec!["cap-as", "-q", "-o", &p("a.o"), &p("a.s.lisp")], 0),
-        (vec!["cap-as", "-q", "-o", &p("b.o"), &p("bad.lisp")], 1),
-        (vec!["cap-ld", "-q", "-r", "-o", &p("ar.o"), &p("a.o")], 0),
-        (vec!["cap-ld", "-q", "-o", &p("x"), &p("none.o")], 1),
-        (
-            vec!["cap-lang-cc", "import", "-q", "-o", &p("c.lisp"), &p("c.c")],
-            0,
-        ),
-        (
-            vec![
-                "cap-lang-rustc",
-                "import",
-                "-q",
-                "-o",
-                &p("r.lisp"),
-                &p("r.rs"),
-            ],
-            0,
-        ),
-        (
-            vec![
-                "cap-lang-rustc",
-                "import",
-                "-q",
-                "-o",
-                &p("q.lisp"),
-                &p("c.c"),
-            ],
-            1,
-        ),
-    ]
-    .into_iter()
-    .map(|(l, s)| (l.into_iter().map(String::from).collect(), s))
-    .collect();
-    let mut system = System::new();
-    let before = Page::in_use();
-    let files = system.open_files();
-    for (line, want) in &lines {
-        let mut words: Vec<&[u8]> = line.iter().map(|w| w.as_bytes()).collect();
-        words.insert(1, d.as_bytes());
-        words.insert(1, b"--temp-dir");
-        let status = cap::tool::call(&mut system, &words).expect("cap links it");
-        assert_eq!(status, *want, "{line:?}");
-        assert_eq!(Page::in_use(), before, "{line:?}: pages kept");
-        assert_eq!(system.open_files(), files, "{line:?}: files left open");
+fn thin_router_spawns_sibling_tools_and_rejects_missing_siblings() {
+    let dir = scratch("thin-router-spawn");
+    let tool = installed(&dir, &["cap-opt"]);
+    let missing = run_in(&tool.cap, &dir, &["opt", "--help"], &[]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text(&missing.stderr));
+    let err = text(&missing.stderr);
+    assert!(err.contains("C002") && err.contains("cap-opt"), "{err}");
+
+    for sub in [
+        "as", "ld", "lisp", "kernel", "policy", "infer", "prove", "fmt", "lint",
+    ] {
+        let direct = run_in(&bin().join(format!("cap-{sub}")), &dir, &["--help"], &[]);
+        let routed = cap(&dir, &[sub, "--help"]);
+        assert_eq!(routed.status.code(), direct.status.code(), "cap {sub}");
+        assert_eq!(routed.stdout, direct.stdout, "cap {sub} stdout mismatch");
+        assert_eq!(routed.stderr, direct.stderr, "cap {sub} stderr mismatch");
     }
-    assert!(std::fs::read(p("o.lisp")).unwrap().starts_with(b"(ns a)"));
 }

@@ -1,13 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::Commands;
+use cap_common::command::words::Words;
 use cap_common::runtime;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::target::environment::Environment;
 use cap_common::text::path::{basename, dirname};
-use cap_compat::commands::Commands;
-use cap_compat::words::Words;
 
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
@@ -1031,7 +1031,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             let mut lisp = [0u8; PATH];
             let ln = unit(build_dir, base, b"m", fm, b".cap.lisp", &mut lisp);
             if ln > 0 {
-                let _ = crate::print::format_file_clojure_in_place(system, &lisp[..ln]);
+                let _ = crate::tool::format_clojure_in_place(system, tool, &lisp[..ln]);
             }
         }
         fm += 1;

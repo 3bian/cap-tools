@@ -1,10 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::words::Words;
 use cap_common::system::system::System;
 use cap_common::text::hash::of_file;
 use cap_common::text::number::decimal;
-use cap_compat::words::Words;
 
 use crate::build::status;
 use crate::cache::Key;

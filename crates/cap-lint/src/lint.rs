@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::Commands;
 use cap_common::lisp::position::Position;
 use cap_common::lisp::span::Span;
 use cap_common::report::codes::Codes;
@@ -13,7 +14,6 @@ use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
-use cap_compat::commands::Commands;
 use cap_query::query::Query;
 
 use crate::error::{problem, report};
@@ -22,7 +22,6 @@ use crate::rows::Rows;
 use crate::rules::{Level, RULES, Rule};
 use crate::rust::{Checker, Finding};
 use crate::shapes;
-use crate::tool::Tool;
 use cap_common::language::Language;
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
@@ -279,7 +278,7 @@ fn levels_from(
     Ok(())
 }
 
-pub fn run(system: &mut System, o: &Options, tool: &Tool) -> i32 {
+pub fn run(system: &mut System, o: &Options, directory: &[u8]) -> i32 {
     let rules = match crate::rules::all() {
         Some(r) => r,
         None => {
@@ -370,7 +369,16 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool) -> i32 {
     }
     k = 0;
     while k < count {
-        let s = lisp(system, o, tool, &rules, &levels, k, &codes, &mut reporter);
+        let s = lisp(
+            system,
+            o,
+            directory,
+            &rules,
+            &levels,
+            k,
+            &codes,
+            &mut reporter,
+        );
         if s > status {
             status = s;
         }
@@ -450,7 +458,7 @@ fn rust(
 fn lisp(
     system: &mut System,
     o: &Options,
-    tool: &Tool,
+    directory: &[u8],
     rules: &[Rule; RULES],
     levels: &[Level; RULES],
     k: usize,
@@ -474,7 +482,7 @@ fn lisp(
     let facts = &fb[..fl];
     let checked = &cb[..cl];
     let mut c = Commands::new();
-    c.runner = b"cap";
+    c.runner = b"cap-lint";
     c.add(b"cap-lisp");
     c.arg(b"check");
     c.arg(b"--temp-dir");
@@ -489,7 +497,7 @@ fn lisp(
     c.arg(b"-o");
     c.arg(checked);
     c.arg(input);
-    let mut status = crate::tool::run_all(system, tool, &c);
+    let mut status = c.run(system, directory);
     if status > 1 {
         let _ = system.remove(facts);
         let _ = system.remove(checked);

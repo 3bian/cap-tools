@@ -19,8 +19,9 @@ fn tables() -> [(&'static str, &'static [Flag]); 7] {
 }
 
 fn listed(tool: &str) -> Vec<String> {
-    let text = std::fs::read_to_string(root().join(format!("tests/cap-compat/flags/{tool}.lisp")))
-        .unwrap();
+    let text =
+        std::fs::read_to_string(root().join(format!("tests/crates/cap-compat/flags/{tool}.lisp")))
+            .unwrap();
     text.lines()
         .filter_map(|l| l.strip_prefix("(flag \""))
         .map(|l| l.split('"').next().unwrap().to_string())
@@ -37,7 +38,7 @@ fn each_flag_list_is_its_programs_table() {
         assert_eq!(
             listed(tool),
             names,
-            "update tests/cap-compat/flags/{tool}.lisp from its FLAGS, then regenerate"
+            "update tests/crates/cap-compat/flags/{tool}.lisp from its FLAGS, then regenerate"
         );
     }
 }
@@ -101,8 +102,8 @@ fn sample(name: &str, dir: &Path) -> String {
 }
 
 fn cases(tool: &str) -> Vec<(String, String, Option<String>)> {
-    let text =
-        std::fs::read_to_string(root().join("tests/cap-compat/generated/flag.lisp")).unwrap();
+    let text = std::fs::read_to_string(root().join("tests/crates/cap-compat/generated/flag.lisp"))
+        .unwrap();
     let prefix = format!("(case flag \"cap-compat-{tool} ");
     let mut out = Vec::new();
     for line in text.lines() {

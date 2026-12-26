@@ -1387,18 +1387,12 @@ pub fn steps(
     input: &[u8],
     language: Language,
     out: &[u8],
-    stem: &[u8],
+    _stem: &[u8],
     temp: &[u8],
     version: &[u8],
     facts: Option<&[u8]>,
     unit: u64,
 ) {
-    let mut lisp = [0u8; PATH];
-    let ln = concat(&[stem, b".cap.lisp"], &mut lisp).unwrap_or(0);
-    let mut low = [0u8; PATH];
-    let lw = concat(&[stem, b".cap.s.lisp"], &mut low).unwrap_or(0);
-    let mut pre = [0u8; PATH];
-    let pn = concat(&[stem, b".cap.s"], &mut pre).unwrap_or(0);
     match language {
         Language::C | Language::Cxx => {
             if o.mode == Mode::Preprocess {
@@ -1438,6 +1432,25 @@ pub fn steps(
                         c.arg(&ub[..un]);
                     }
                 }
+                if o.optimise {
+                    c.arg(b"-o");
+                    c.arg(b"-");
+                    if input != b"-" {
+                        c.arg(input);
+                    }
+                    c.add(b"cap-opt");
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    c.arg(b"--spill");
+                    c.arg(b"-");
+                    target_flags(o, line, c);
+                    if !out.is_empty() {
+                        c.arg(b"-o");
+                        c.arg(out);
+                    }
+                    c.arg(b"-");
+                    return;
+                }
                 if !out.is_empty() {
                     c.arg(b"-o");
                     c.arg(out);
@@ -1459,9 +1472,20 @@ pub fn steps(
                 }
             }
             c.arg(b"-o");
-            c.arg(&lisp[..ln]);
+            c.arg(b"-");
             if input != b"-" {
                 c.arg(input);
+            }
+            if o.optimise {
+                c.add(b"cap-opt");
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                c.arg(b"--spill");
+                c.arg(b"-");
+                target_flags(o, line, c);
+                c.arg(b"-o");
+                c.arg(b"-");
+                c.arg(b"-");
             }
             c.add(b"cap-lisp");
             c.arg(b"--temp-dir");
@@ -1494,8 +1518,19 @@ pub fn steps(
                 c.arg(b"--no-cap-table-relocs");
             }
             c.arg(b"-o");
-            c.arg(&low[..lw]);
-            c.arg(&lisp[..ln]);
+            c.arg(b"-");
+            c.arg(b"-");
+            if o.optimise {
+                c.add(b"cap-opt");
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                c.arg(b"--spill");
+                c.arg(b"-");
+                target_flags(o, line, c);
+                c.arg(b"-o");
+                c.arg(b"-");
+                c.arg(b"-");
+            }
             if o.mode == Mode::Assembly {
                 c.add(b"cap-lang-asm");
                 c.arg(b"export");
@@ -1503,19 +1538,21 @@ pub fn steps(
                 c.arg(temp);
                 c.arg(b"-o");
                 c.arg(out);
-                c.arg(&low[..lw]);
+                c.arg(b"-");
                 return;
             }
             c.add(b"cap-as");
             c.arg(b"--temp-dir");
             c.arg(temp);
+            c.arg(b"--spill");
+            c.arg(b"-");
             target_flags(o, line, c);
             c.arg(b"-o");
             c.arg(out);
-            c.arg(&low[..lw]);
+            c.arg(b"-");
         }
         Language::Assembler | Language::AssemblerCpp => {
-            let mut source = input;
+            let mut piped_source = false;
             if language == Language::AssemblerCpp {
                 converter(o, line, c, b"parse", temp, Language::C, version);
                 c.arg(b"-E");
@@ -1530,7 +1567,7 @@ pub fn steps(
                         c.arg(&ub[..un]);
                     }
                 }
-                if o.mode == Mode::Preprocess {
+                if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
                     if !out.is_empty() {
                         c.arg(b"-o");
                         c.arg(out);
@@ -1541,11 +1578,11 @@ pub fn steps(
                     return;
                 }
                 c.arg(b"-o");
-                c.arg(&pre[..pn]);
+                c.arg(b"-");
                 if input != b"-" {
                     c.arg(input);
                 }
-                source = &pre[..pn];
+                piped_source = true;
             }
             if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
                 return;
@@ -1560,8 +1597,10 @@ pub fn steps(
                     c.arg(b"-o");
                     c.arg(out);
                 }
-                if source != b"-" {
-                    c.arg(source);
+                if piped_source {
+                    c.arg(b"-");
+                } else if input != b"-" {
+                    c.arg(input);
                 }
                 return;
             }
@@ -1571,17 +1610,21 @@ pub fn steps(
             c.arg(temp);
             target_flags(o, line, c);
             c.arg(b"-o");
-            c.arg(&low[..lw]);
-            if source != b"-" {
-                c.arg(source);
+            c.arg(b"-");
+            if piped_source {
+                c.arg(b"-");
+            } else if input != b"-" {
+                c.arg(input);
             }
             c.add(b"cap-as");
             c.arg(b"--temp-dir");
             c.arg(temp);
+            c.arg(b"--spill");
+            c.arg(b"-");
             target_flags(o, line, c);
             c.arg(b"-o");
             c.arg(out);
-            c.arg(&low[..lw]);
+            c.arg(b"-");
         }
         Language::Object | Language::WholeArchive | Language::NoWholeArchive => {}
     }
@@ -1729,7 +1772,11 @@ pub fn all(
         if o.print {
             c.write(system);
         } else {
-            let status = c.run(system, directory);
+            let status = if !o.deps_only && c.count() > 1 {
+                c.run_pipeline(system, directory)
+            } else {
+                c.run(system, directory)
+            };
             if status == 0 && user_facts && fnn > 0 {
                 append_compilation_fact(system, o, line, &facts[..fnn], unit);
             }
@@ -1748,6 +1795,9 @@ pub fn all(
             }
             remove_intermediates(system, stem);
             if status != 0 {
+                if !out.is_empty() && dirname(out) != b"/dev" && o.mode != Mode::Preprocess {
+                    let _ = system.remove(out);
+                }
                 return 1;
             }
         }

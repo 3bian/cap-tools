@@ -1,9 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::compat_names::COMPAT_NAMES;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
-use cap_compat::tool::NAMES;
 
 use crate::build::status;
 use crate::error::report;
@@ -12,8 +12,10 @@ use crate::tool::Tool;
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
 
-pub static PROGRAMS: [(&[u8], &[u8]); 25] = [
+pub static PROGRAMS: [(&[u8], &[u8]); 27] = [
     (b"cap", b"cap"),
+    (b"cap-fmt", b"cap-fmt"),
+    (b"cap-lint", b"cap-lint"),
     (b"cap-lisp", b"cap-lisp"),
     (b"cap-infer", b"cap-infer"),
     (b"cap-kernel", b"cap-kernel"),
@@ -24,9 +26,9 @@ pub static PROGRAMS: [(&[u8], &[u8]); 25] = [
     (b"cap-lang-cc", b"cap-lang-cc"),
     (b"cap-lang-cc", b"cap-lang-c++"),
     (b"cap-lang-rustc", b"cap-lang-rustc"),
-    (b"cap-cc", b"cap-cc"),
+    (b"cap-compat", b"cap-cc"),
     (b"cap-compat", b"cap-c++"),
-    (b"cap-rustc", b"cap-rustc"),
+    (b"cap-compat", b"cap-rustc"),
     (b"cap-as", b"cap-as"),
     (b"cap-as", b"cap-as-riscv"),
     (b"cap-as", b"cap-as-riscv-y"),
@@ -301,9 +303,9 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool) -> i32 {
         i += 1;
     }
     i = 0;
-    while i < NAMES.len() {
+    while i < COMPAT_NAMES.len() {
         let mut nb = [0u8; PATH];
-        let nn = match concat(&[b"cap-compat-", NAMES[i].0], &mut nb) {
+        let nn = match concat(&[b"cap-compat-", COMPAT_NAMES[i]], &mut nb) {
             Some(n) => n,
             None => return 1,
         };

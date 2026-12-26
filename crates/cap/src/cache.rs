@@ -1,11 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::words::Words;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::text::hash::Hash;
 use cap_common::text::path::concat;
-use cap_compat::words::Words;
 
 use crate::options::PATH;
 

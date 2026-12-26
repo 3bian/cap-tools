@@ -1043,3 +1043,743 @@ fn cheri_linux_and_cheribsd_flags_and_freebsd_triples() {
     );
     assert_eq!(ok_hardening.status, 0, "{}", ok_hardening.stderr);
 }
+
+#[test]
+fn piped_compile_matches_emit_lisp_round_trip_and_leaves_no_temp_files() {
+    let dir = project("pipe-parity");
+    std::fs::write(
+        dir.join("unit.c"),
+        "#include \"answer.h\"\n\
+         struct Pair { int a; int b; };\n\
+         int compute(struct Pair *p) { return p->a + p->b + ANSWER; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("unit.cc"),
+        "namespace demo { int add(int x, int y) { return x + y + 1; } }\n\
+         extern \"C\" int entry(int v) { return demo::add(v, 3); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("boot.S"),
+        "#define RET_VAL 7\n\
+         .text\n\
+         .globl boot_entry\n\
+         boot_entry:\n\
+           addi a0, zero, RET_VAL\n\
+           ret\n",
+    )
+    .unwrap();
+
+    // 1. C: piped default vs file-backed --emit-lisp -> cap-lisp -> cap-as (with --facts-dir)
+    let facts_piped = dir.join("facts-piped");
+    let facts_file = dir.join("facts-file");
+    let piped = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "--facts-dir",
+            facts_piped.to_str().unwrap(),
+            "unit.c",
+            "-o",
+            "piped.o",
+        ],
+    );
+    assert_eq!(piped.status, 0, "{}", piped.stderr);
+    assert!(!dir.join("piped.o.cap.lisp").exists());
+    assert!(!dir.join("piped.o.cap.s.lisp").exists());
+
+    let emitted = compat(
+        &dir,
+        "gcc",
+        &[
+            "--emit-lisp",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "--facts-dir",
+            facts_file.to_str().unwrap(),
+            "unit.c",
+            "-o",
+            "unit.lisp",
+        ],
+    );
+    assert_eq!(emitted.status, 0, "{}", emitted.stderr);
+    let lisp_text = std::fs::read_to_string(dir.join("unit.lisp")).unwrap();
+    assert!(lisp_text.contains("(loc \"unit.c\""), "missing (loc ...)");
+
+    let lowered = cap(
+        &dir,
+        "cap-lisp",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "unit.s.lisp",
+            "unit.lisp",
+        ],
+    );
+    assert_eq!(lowered.status, 0, "{}", lowered.stderr);
+    let assembled = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "file.o",
+            "unit.s.lisp",
+        ],
+    );
+    assert_eq!(assembled.status, 0, "{}", assembled.stderr);
+    assert_eq!(
+        std::fs::read(dir.join("piped.o")).unwrap(),
+        std::fs::read(dir.join("file.o")).unwrap(),
+        "C piped .o must match file-backed --emit-lisp round-trip bit-for-bit"
+    );
+    let piped_facts: Vec<_> = std::fs::read_dir(&facts_piped)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(piped_facts.len(), 1, "expected 1 .facts file in piped mode");
+    let piped_facts_text = std::fs::read_to_string(&piped_facts[0]).unwrap();
+    assert!(
+        piped_facts_text.contains("(facts compilation ["),
+        "{piped_facts_text}"
+    );
+    assert!(piped_facts_text.contains("unit.c"), "{piped_facts_text}");
+
+    // 2. Purecap RV64Y C parity (exercises replayable cap-table relocs over pipe)
+    let rvy_piped = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imafdc_zcherihybrid",
+            "-mabi=l64pc128",
+            "unit.c",
+            "-o",
+            "rvy_piped.o",
+        ],
+    );
+    assert_eq!(rvy_piped.status, 0, "{}", rvy_piped.stderr);
+    let rvy_lisp = compat(
+        &dir,
+        "gcc",
+        &[
+            "--emit-lisp",
+            "-march=rv64imafdc_zcherihybrid",
+            "-mabi=l64pc128",
+            "unit.c",
+            "-o",
+            "rvy.lisp",
+        ],
+    );
+    assert_eq!(rvy_lisp.status, 0, "{}", rvy_lisp.stderr);
+    let rvy_low = cap(
+        &dir,
+        "cap-lisp",
+        &[
+            "--target",
+            "rv64imafdcy_zyhybrid",
+            "--abi",
+            "lp64",
+            "--allow-draft",
+            "y=0.9.10",
+            "-o",
+            "rvy.s.lisp",
+            "rvy.lisp",
+        ],
+    );
+    assert_eq!(rvy_low.status, 0, "{}", rvy_low.stderr);
+    let rvy_file = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imafdcy_zyhybrid",
+            "--abi",
+            "lp64",
+            "--allow-draft",
+            "y=0.9.10",
+            "-o",
+            "rvy_file.o",
+            "rvy.s.lisp",
+        ],
+    );
+    assert_eq!(rvy_file.status, 0, "{}", rvy_file.stderr);
+    assert_eq!(
+        std::fs::read(dir.join("rvy_piped.o")).unwrap(),
+        std::fs::read(dir.join("rvy_file.o")).unwrap(),
+        "RV64Y purecap piped .o must match file-backed round-trip bit-for-bit"
+    );
+
+    // 3. C++ parity
+    let cxx_piped = compat(
+        &dir,
+        "g++",
+        &[
+            "-c",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "unit.cc",
+            "-o",
+            "cxx_piped.o",
+        ],
+    );
+    assert_eq!(cxx_piped.status, 0, "{}", cxx_piped.stderr);
+    let cxx_lisp = compat(
+        &dir,
+        "g++",
+        &[
+            "--emit-lisp",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "unit.cc",
+            "-o",
+            "unit.cc.lisp",
+        ],
+    );
+    assert_eq!(cxx_lisp.status, 0, "{}", cxx_lisp.stderr);
+    let cxx_low = cap(
+        &dir,
+        "cap-lisp",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "unit.cc.s.lisp",
+            "unit.cc.lisp",
+        ],
+    );
+    assert_eq!(cxx_low.status, 0, "{}", cxx_low.stderr);
+    let cxx_file = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "cxx_file.o",
+            "unit.cc.s.lisp",
+        ],
+    );
+    assert_eq!(cxx_file.status, 0, "{}", cxx_file.stderr);
+    assert_eq!(
+        std::fs::read(dir.join("cxx_piped.o")).unwrap(),
+        std::fs::read(dir.join("cxx_file.o")).unwrap(),
+        "C++ piped .o must match file-backed round-trip bit-for-bit"
+    );
+
+    // 4. Preprocessed assembly (.S) parity: cap-lang-cc -E | cap-lang-asm import | cap-as
+    let asm_piped = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "boot.S",
+            "-o",
+            "boot_piped.o",
+        ],
+    );
+    assert_eq!(asm_piped.status, 0, "{}", asm_piped.stderr);
+    let asm_lisp = compat(
+        &dir,
+        "gcc",
+        &[
+            "--emit-lisp",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "boot.S",
+            "-o",
+            "boot.s.lisp",
+        ],
+    );
+    assert_eq!(asm_lisp.status, 0, "{}", asm_lisp.stderr);
+    let asm_file = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "boot_file.o",
+            "boot.s.lisp",
+        ],
+    );
+    assert_eq!(asm_file.status, 0, "{}", asm_file.stderr);
+    assert_eq!(
+        std::fs::read(dir.join("boot_piped.o")).unwrap(),
+        std::fs::read(dir.join("boot_file.o")).unwrap(),
+        ".S piped .o must match file-backed round-trip bit-for-bit"
+    );
+}
+
+#[test]
+fn large_pipe_payload_streams_without_deadlock_and_matches_file_backed() {
+    let dir = project("pipe-large");
+    let mut big = String::with_capacity(600_000);
+    for i in 0..400 {
+        big.push_str(&format!(
+            "int fn_{i}(int a, int b) {{\n  int acc = a + {i};\n"
+        ));
+        for j in 0..25 {
+            big.push_str(&format!("  acc = (acc ^ (b + {j})) + ((acc + {i}) * 3);\n"));
+        }
+        big.push_str("  return acc;\n}\n");
+    }
+    std::fs::write(dir.join("big.c"), &big).unwrap();
+
+    // Confirm the emitted LISP payload is genuinely > 1 MiB.
+    let emitted = compat(
+        &dir,
+        "gcc",
+        &[
+            "--emit-lisp",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "big.c",
+            "-o",
+            "big.lisp",
+        ],
+    );
+    assert_eq!(emitted.status, 0, "{}", emitted.stderr);
+    let lisp_len = std::fs::metadata(dir.join("big.lisp")).unwrap().len();
+    assert!(
+        lisp_len > 1_048_576,
+        "expected >1 MiB LISP stream, got {lisp_len} bytes"
+    );
+
+    let temp = dir.join("scratch");
+    std::fs::create_dir_all(&temp).unwrap();
+    let piped = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "big.c",
+            "-o",
+            "big_piped.o",
+        ],
+    );
+    assert_eq!(piped.status, 0, "{}", piped.stderr);
+    assert_eq!(
+        std::fs::read_dir(&temp).unwrap().count(),
+        0,
+        "no leaked temp files in --temp-dir"
+    );
+    assert!(!dir.join("big_piped.o.cap.lisp").exists());
+    assert!(!dir.join("big_piped.o.cap.s.lisp").exists());
+
+    let low = cap(
+        &dir,
+        "cap-lisp",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "big.s.lisp",
+            "big.lisp",
+        ],
+    );
+    assert_eq!(low.status, 0, "{}", low.stderr);
+    let file_o = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imac",
+            "--abi",
+            "lp64",
+            "-o",
+            "big_file.o",
+            "big.s.lisp",
+        ],
+    );
+    assert_eq!(file_o.status, 0, "{}", file_o.stderr);
+    assert_eq!(
+        std::fs::read(dir.join("big_piped.o")).unwrap(),
+        std::fs::read(dir.join("big_file.o")).unwrap(),
+        ">1 MiB piped .o must match file-backed round-trip bit-for-bit"
+    );
+}
+
+#[test]
+fn mid_pipeline_failures_propagate_cleanly_without_partial_output_or_leaks() {
+    let dir = project("pipe-fail");
+    let temp = dir.join("scratch");
+    std::fs::create_dir_all(&temp).unwrap();
+
+    // Stage 1 failure: C syntax error in cap-lang-cc
+    std::fs::write(dir.join("bad_syntax.c"), "int broken(void) { int = ; }\n").unwrap();
+    let r1 = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "bad_syntax.c",
+            "-o",
+            "bad_syntax.o",
+        ],
+    );
+    assert_ne!(r1.status, 0, "syntax error must fail");
+    assert!(!dir.join("bad_syntax.o").exists(), "no partial .o");
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+
+    // Stage 3 failure: bad assembly instruction in cap-as (.S -> cap-lang-asm -> cap-as)
+    std::fs::write(
+        dir.join("bad_asm.S"),
+        ".text\n.globl bad\nbad:\n  not_a_real_insn a0, a1, a2\n",
+    )
+    .unwrap();
+    let r2 = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "bad_asm.S",
+            "-o",
+            "bad_asm.o",
+        ],
+    );
+    assert_ne!(r2.status, 0, "bad asm must fail");
+    assert!(!dir.join("bad_asm.o").exists(), "no partial .o");
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+
+    // Large input with early stage-1 failure + stage-3 failure (inline asm error): zero hang
+    let mut bad_inline = String::from(
+        "int fail_asm(void) { __asm__ volatile (\"bogus_opcode_xyz x0, x1\"); return 0; }\n",
+    );
+    for i in 0..2000 {
+        bad_inline.push_str(&format!("int pad_{i}(int x) {{ return x + {i}; }}\n"));
+    }
+    std::fs::write(dir.join("bad_large.c"), &bad_inline).unwrap();
+    let r3 = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "bad_large.c",
+            "-o",
+            "bad_large.o",
+        ],
+    );
+    assert_ne!(r3.status, 0, "bad inline asm in large TU must fail");
+    assert!(!dir.join("bad_large.o").exists(), "no partial .o");
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+}
+
+#[test]
+fn opt_levels_wire_dual_cap_opt_over_pipes_and_keep_o0_og_direct() {
+    let dir = project("opt-levels");
+    std::fs::write(
+        dir.join("dead.c"),
+        "void poke(unsigned int x);\n\
+         unsigned int keep_val(unsigned int x) { if (1 == 2) { poke(99u); } return x; poke(x); }\n",
+    )
+    .unwrap();
+
+    // No -O, -O0, -Og, and -O2 -O0 (last flag wins) bypass cap-opt (3 stages).
+    for flags in [
+        vec!["--print", "-c", "dead.c"],
+        vec!["--print", "-O0", "-c", "dead.c"],
+        vec!["--print", "-Og", "-c", "dead.c"],
+        vec!["--print", "-O2", "-O0", "-c", "dead.c"],
+    ] {
+        let r = compat(&dir, "gcc", &flags);
+        assert_eq!(r.status, 0, "{flags:?}: {}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "{flags:?}:\n{}", r.stdout);
+        assert!(lines[0].starts_with("cap-lang-cc import "), "{}", r.stdout);
+        assert!(lines[1].starts_with("cap-lisp "), "{}", r.stdout);
+        assert!(lines[2].starts_with("cap-as "), "{}", r.stdout);
+        assert!(!r.stdout.contains("cap-opt"), "{flags:?}:\n{}", r.stdout);
+    }
+
+    // -O, -O1, -O2, -O3, -Os, -Oz, and -O0 -O2 invoke both LISP-level and assembly-level cap-opt (5 stages).
+    for flags in [
+        vec!["--print", "-O", "-c", "dead.c"],
+        vec!["--print", "-O1", "-c", "dead.c"],
+        vec!["--print", "-O2", "-c", "dead.c"],
+        vec!["--print", "-O3", "-c", "dead.c"],
+        vec!["--print", "-Os", "-c", "dead.c"],
+        vec!["--print", "-Oz", "-c", "dead.c"],
+        vec!["--print", "-O0", "-O2", "-c", "dead.c"],
+    ] {
+        let r = compat(&dir, "gcc", &flags);
+        assert_eq!(r.status, 0, "{flags:?}: {}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(lines.len(), 5, "{flags:?}:\n{}", r.stdout);
+        assert!(lines[0].starts_with("cap-lang-cc import "), "{}", r.stdout);
+        assert!(lines[1].starts_with("cap-opt "), "{}", r.stdout);
+        assert!(lines[2].starts_with("cap-lisp "), "{}", r.stdout);
+        assert!(lines[3].starts_with("cap-opt "), "{}", r.stdout);
+        assert!(lines[4].starts_with("cap-as "), "{}", r.stdout);
+    }
+
+    // -S -O2 runs both cap-opt stages before cap-lang-asm export (5 stages).
+    let asm_print = compat(&dir, "gcc", &["--print", "-S", "-O2", "dead.c"]);
+    assert_eq!(asm_print.status, 0, "{}", asm_print.stderr);
+    let asm_lines: Vec<&str> = asm_print.stdout.lines().collect();
+    assert_eq!(asm_lines.len(), 5, "{}", asm_print.stdout);
+    assert!(asm_lines[1].starts_with("cap-opt "));
+    assert!(asm_lines[3].starts_with("cap-opt "));
+    assert!(asm_lines[4].starts_with("cap-lang-asm export "));
+
+    // --emit-lisp at -O0 is 1 stage; --emit-lisp at -O2 runs cap-lang-cc import | cap-opt (2 stages).
+    let lisp_o0_print = compat(&dir, "gcc", &["--print", "--emit-lisp", "-O0", "dead.c"]);
+    assert_eq!(lisp_o0_print.status, 0, "{}", lisp_o0_print.stderr);
+    assert_eq!(
+        lisp_o0_print.stdout.lines().count(),
+        1,
+        "{}",
+        lisp_o0_print.stdout
+    );
+
+    let lisp_o2_print = compat(&dir, "gcc", &["--print", "--emit-lisp", "-O2", "dead.c"]);
+    assert_eq!(lisp_o2_print.status, 0, "{}", lisp_o2_print.stderr);
+    let lisp_o2_lines: Vec<&str> = lisp_o2_print.stdout.lines().collect();
+    assert_eq!(lisp_o2_lines.len(), 2, "{}", lisp_o2_print.stdout);
+    assert!(lisp_o2_lines[0].starts_with("cap-lang-cc import "));
+    assert!(lisp_o2_lines[1].starts_with("cap-opt "));
+
+    // --emit-lisp -O2 actually emits post-cap-opt LISP (pruning dead unreachable while keeping loc).
+    let emit_o0 = compat(
+        &dir,
+        "gcc",
+        &["--emit-lisp", "-O0", "dead.c", "-o", "dead_o0.lisp"],
+    );
+    assert_eq!(emit_o0.status, 0, "{}", emit_o0.stderr);
+    let emit_o2 = compat(
+        &dir,
+        "gcc",
+        &["--emit-lisp", "-O2", "dead.c", "-o", "dead_o2.lisp"],
+    );
+    assert_eq!(emit_o2.status, 0, "{}", emit_o2.stderr);
+    let text_o0 = std::fs::read_to_string(dir.join("dead_o0.lisp")).unwrap();
+    let text_o2 = std::fs::read_to_string(dir.join("dead_o2.lisp")).unwrap();
+    assert!(text_o0.contains("(unreachable)"), "{text_o0}");
+    assert!(!text_o2.contains("(unreachable)"), "{text_o2}");
+    assert!(text_o2.contains("(loc \"dead.c\""), "{text_o2}");
+
+    // -Ofast and -ffast-math remain refused (OPT-017).
+    for banned in ["-Ofast", "-ffast-math"] {
+        let r = compat(&dir, "gcc", &[banned, "-c", "dead.c"]);
+        assert_eq!(r.status, 1, "{banned}: {}", r.stderr);
+    }
+}
+
+#[test]
+fn optimised_compat_builds_match_o0_execution_preserve_facts_and_keep_scrub_stores() {
+    let dir = scratch("opt-exec-parity");
+    let temp = dir.join("scratch");
+    let facts_dir = dir.join("facts");
+    std::fs::create_dir_all(&temp).unwrap();
+
+    std::fs::write(
+        dir.join("link.lds"),
+        "OUTPUT_ARCH(riscv)\n\
+         ENTRY(_start)\n\
+         SECTIONS {\n\
+           . = 0x80000000;\n\
+           .text : { *(.text.start) *(.text .text.*) }\n\
+           .rodata : { *(.rodata .rodata.*) }\n\
+           .data : { *(.data .data.*) }\n\
+           .bss : { *(.bss .bss.*) }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("start.S"),
+        ".section .text.start,\"ax\"\n\
+         .globl _start\n\
+         _start:\n\
+           li sp, 0x80010000\n\
+           call compute\n\
+           slli a0, a0, 16\n\
+           li t1, 0x3333\n\
+           or a0, a0, t1\n\
+           li t0, 0x100000\n\
+           sw a0, 0(t0)\n\
+         1:\n\
+           j 1b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("prog.c"),
+        "void scrub_secret(unsigned char *buf, unsigned long n) {\n\
+           volatile unsigned char *p = buf;\n\
+           for (unsigned long i = 0; i < n; i++) {\n\
+             p[i] = 0;\n\
+           }\n\
+         }\n\
+         int compute(void) {\n\
+           unsigned char secret[8];\n\
+           unsigned int acc = 0;\n\
+           for (unsigned int i = 0; i < 8; i++) {\n\
+             secret[i] = (unsigned char)(i + 1);\n\
+             acc += secret[i];\n\
+           }\n\
+           scrub_secret(secret, 8);\n\
+           return (int)(acc + secret[0] + 6);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let start_o = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "start.S",
+            "-o",
+            "start.o",
+        ],
+    );
+    assert_eq!(start_o.status, 0, "{}", start_o.stderr);
+
+    for opt_flag in ["-O0", "-O2", "-Os"] {
+        let tag = &opt_flag[1..];
+        let obj = format!("prog_{tag}.o");
+        let elf = format!("prog_{tag}.elf");
+        let mut args = vec![
+            "-c",
+            opt_flag,
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "-ffreestanding",
+            "--ignore-spatial",
+            "--ignore-temporal",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "prog.c",
+            "-o",
+            &obj,
+        ];
+        if opt_flag == "-O2" {
+            args.push("--facts-dir");
+            args.push(facts_dir.to_str().unwrap());
+        }
+        let compiled = compat(&dir, "gcc", &args);
+        assert_eq!(compiled.status, 0, "{opt_flag}: {}", compiled.stderr);
+        assert_eq!(
+            std::fs::read_dir(&temp).unwrap().count(),
+            0,
+            "{opt_flag}: leaked temp files"
+        );
+        assert!(!dir.join(format!("{obj}.cap.lisp")).exists());
+        assert!(!dir.join(format!("{obj}.cap.s.lisp")).exists());
+
+        let linked = compat(
+            &dir,
+            "gcc",
+            &[
+                "-nostdlib",
+                "-march=rv64imac",
+                "-mabi=lp64",
+                "-Wl,-T,link.lds",
+                "start.o",
+                &obj,
+                "-o",
+                &elf,
+            ],
+        );
+        assert_eq!(linked.status, 0, "{opt_flag} link: {}", linked.stderr);
+
+        let ran = cap(
+            &dir,
+            "cap-riscv",
+            &["--target", "rv64imac", "--steps", "100000", &elf],
+        );
+        // sum(1..=8) = 36, secret[0] scrubbed to 0, 36 + 0 + 6 = 42.
+        assert_eq!(ran.status, 42, "{opt_flag} exec: {}", ran.stderr);
+    }
+
+    // Facts emitted at -O2 preserve compilation and file metadata.
+    let fact_entries: Vec<_> = std::fs::read_dir(&facts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(fact_entries.len(), 1);
+    let facts_text = std::fs::read_to_string(&fact_entries[0]).unwrap();
+    assert!(facts_text.contains("(facts compilation ["), "{facts_text}");
+    assert!(facts_text.contains("(facts file ["), "{facts_text}");
+    assert!(facts_text.contains("prog.c"), "{facts_text}");
+
+    // OPT-008: volatile buffer-scrubbing byte store survives -O2 on RV64 and purecap RV64Y.
+    let dis_rv64 = cap(&dir, "cap-as", &["--disassemble", "prog_O2.o"]);
+    assert_eq!(dis_rv64.status, 0, "{}", dis_rv64.stderr);
+    assert!(
+        dis_rv64.stdout.contains("(sb "),
+        "volatile scrub store missing at -O2:\n{}",
+        dis_rv64.stdout
+    );
+
+    let rvy_o2 = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-O2",
+            "-march=rv64imafdc_zcherihybrid",
+            "-mabi=l64pc128",
+            "--ignore-spatial",
+            "--ignore-temporal",
+            "--temp-dir",
+            temp.to_str().unwrap(),
+            "prog.c",
+            "-o",
+            "prog_rvy_O2.o",
+        ],
+    );
+    assert_eq!(rvy_o2.status, 0, "{}", rvy_o2.stderr);
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+    let dis_rvy = cap(
+        &dir,
+        "cap-as",
+        &[
+            "--target",
+            "rv64imafdcy_zyhybrid",
+            "--abi",
+            "lp64",
+            "--allow-draft",
+            "y=0.9.10",
+            "--disassemble",
+            "prog_rvy_O2.o",
+        ],
+    );
+    assert_eq!(dis_rvy.status, 0, "{}", dis_rvy.stderr);
+    assert!(
+        dis_rvy.stdout.contains("(sb "),
+        "purecap RV64Y volatile scrub store missing at -O2:\n{}",
+        dis_rvy.stdout
+    );
+}

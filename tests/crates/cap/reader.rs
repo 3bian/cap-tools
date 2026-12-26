@@ -57,6 +57,7 @@ pub fn forms(input: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn semantic_forms(input: &[u8]) -> Result<Vec<String>, String> {
     use cap_common::lisp::atom::Atom;
     use cap_common::lisp::kind::Kind;

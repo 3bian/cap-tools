@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 use cap_common::system::system::System;
-use cap_compat::tool::Tool;
+
+const STACK: usize = 64 << 20;
 
 fn main() {
     let mut system = System::new();
-    let status = cap_compat::program::run_tool(&mut system, Tool::Gcc);
+    let status = system.run_with_stack(STACK, cap_lint::program::run);
     system.exit(status);
 }
