@@ -41,9 +41,7 @@ done
 [[ -n "$OUT" ]] || { echo "Usage: $0 [OPTIONS] <output-busybox-path>" >&2; exit 1; }
 
 if [[ -z "$LINUX_SRC" ]]; then
-  if [[ -f "$HOME/git/linux/Makefile" ]]; then LINUX_SRC="$HOME/git/linux"
-  elif [[ -f "$REPO_ROOT/.misc/git/linux/Makefile" ]]; then LINUX_SRC="$REPO_ROOT/.misc/git/linux"
-  fi
+  LINUX_SRC="$HOME/git/linux"
 fi
 if [[ -z "$TOOLS" ]]; then
   if [[ -x "$HOME/cap-tools/cap-compat-gcc" ]]; then TOOLS="$HOME/cap-tools"
