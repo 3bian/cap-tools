@@ -150,6 +150,8 @@ pub struct Function {
     pub keep_dim: u8,
     pub epoch: u32,
     pub storing: u32,
+    pub call_depth: usize,
+    pub deferred_locals: [u64; 16],
 }
 
 impl Function {
@@ -230,11 +232,14 @@ impl Function {
             keep_dim: NONE,
             epoch: 0,
             storing: NO_NODE,
+            call_depth: 0,
+            deferred_locals: [0; 16],
         }
     }
 
     fn reset(&mut self) {
         self.nesting = 0;
+        self.call_depth = 0;
         self.var_count = 0;
         self.depth = 0;
         self.site_count = 0;
@@ -1198,6 +1203,12 @@ impl Function {
                         return Ok(v);
                     }
                 }
+                if lease
+                    && let Some(name) = symbol(system, nodes, a1)?
+                    && self.find_var(&name).is_some()
+                {
+                    return self.address(system, nodes, module, state, node);
+                }
                 Ok(value)
             }
             b"make" => self.make(system, nodes, module, state, node),
@@ -1776,6 +1787,32 @@ impl Function {
         Ok(v)
     }
 
+    pub fn push_call_temps(&mut self) -> bool {
+        if self.call_depth < self.deferred_locals.len() {
+            self.deferred_locals[self.call_depth] = 0;
+            self.call_depth += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_call_temps(&mut self, state: &mut State, pushed: bool) {
+        if !pushed || self.call_depth == 0 {
+            return;
+        }
+        self.call_depth -= 1;
+        let mask = self.deferred_locals[self.call_depth];
+        self.deferred_locals[self.call_depth] = 0;
+        let mut s = 0;
+        while s < self.site_count {
+            if s < 64 && mask & (1u64 << s) != 0 {
+                state.site[s] = crate::state::FREED;
+            }
+            s += 1;
+        }
+    }
+
     fn end_locals(&mut self, state: &mut State, count: usize) {
         let mut s = 0;
         while s < self.site_count {
@@ -1785,7 +1822,14 @@ impl Function {
                 && var >= count
                 && var < self.var_count
             {
-                state.site[s] = crate::state::FREED;
+                if self.call_depth > 0
+                    && s < 64
+                    && self.sites[s].name.get().starts_with(b"__cap_ref")
+                {
+                    self.deferred_locals[self.call_depth - 1] |= 1u64 << s;
+                } else {
+                    state.site[s] = crate::state::FREED;
+                }
             }
             s += 1;
         }

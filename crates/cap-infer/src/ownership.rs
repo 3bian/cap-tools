@@ -812,19 +812,33 @@ impl Function {
                 false,
             );
         }
+        let pushed_temps = self.push_call_temps();
         while at != NO_NODE {
-            let v = self.expr(system, nodes, module, state, at)?;
+            let v = match self.expr(system, nodes, module, state, at) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.pop_call_temps(state, pushed_temps);
+                    return Err(e);
+                }
+            };
             if count < ARGS {
                 args[count] = v;
                 arg_nodes[count] = at;
                 count += 1;
             }
-            at = next(system, nodes, at)?;
+            at = match next(system, nodes, at) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.pop_call_temps(state, pushed_temps);
+                    return Err(e);
+                }
+            };
         }
         state.zt = [false; crate::aliases::VARS];
         state.zt_src = [NONE; crate::aliases::VARS];
         state.zt_nz = 0;
         if state.dead {
+            self.pop_call_temps(state, pushed_temps);
             return Ok(Value::none());
         }
         let result = match builtin {
@@ -973,6 +987,7 @@ impl Function {
                 system, nodes, module, state, node, name, &args, &arg_nodes, count,
             )?,
         };
+        self.pop_call_temps(state, pushed_temps);
         state.exposure.call();
         self.forget_memory(state);
         if self.try_count > 0 {

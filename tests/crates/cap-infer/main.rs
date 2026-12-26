@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod algorithms;
 mod contracts;
 mod converter;
 mod coverage_cases;
@@ -24,11 +25,11 @@ use cap_common::target::target::Target;
 use cap_infer::options::{Options, Path as OptionPath};
 use cap_infer::pass::Infer;
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cap-infer-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-infer", label)
 }
 
 pub fn write(dir: &Path, name: &str, text: &str) -> PathBuf {

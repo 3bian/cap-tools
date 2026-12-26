@@ -22,14 +22,19 @@ use cap_common::window::arena::Arena;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 
+use crate::concurrency::{ConcurrencyAnalysis, ConcurrencyIssueKind};
+use crate::crown::{CrownAnalysis, CrownVerdict, DEFAULT_CROWN_STEPS};
 use crate::error::{Error, lisp, window};
 use crate::finding::Finding;
 use crate::function::{FINDINGS, Function};
 use crate::gate::{Gate, Region};
 use crate::leasing::{Edits, Leasing};
 use crate::module::Module;
+use crate::octagon::{DEFAULT_OCTAGON_STEPS, OctVerdict, OctagonSpatial};
 use crate::options::Options;
 use crate::raii::Raii;
+use crate::reason::{Reason, Wrong};
+use crate::retrofit::{NllIssueKind, NllLeasePass, WildnessPass};
 use crate::safety::{Enforcement, Safety};
 use crate::settle::Settle;
 use crate::source::{child, get, head, integer, is_map, next};
@@ -57,6 +62,7 @@ pub struct Infer {
     scanning: bool,
     pub writer: Option<Writer>,
     pub settle: Settle,
+    pub concurrency: ConcurrencyAnalysis,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +105,7 @@ impl Infer {
             scanning: false,
             writer: None,
             settle: Settle::new(),
+            concurrency: ConcurrencyAnalysis::new(),
         })
     }
 
@@ -162,6 +169,7 @@ impl Infer {
         }
         self.settle.clear();
         self.raii.clear_module();
+        self.concurrency.clear();
         let directory = options.directory;
         let mut i = 0;
         while i < options.contract_count {
@@ -298,6 +306,7 @@ impl Infer {
             }
         }
         if !report && !self.scanning && result.is_ok() {
+            self.concurrency.finalize();
             result = self.settle_all(system, &mut reader, &mut nodes);
         }
         if let Some(o) = &mut out
@@ -339,6 +348,7 @@ impl Infer {
             self.module.declare(system, nodes)?;
             self.settle.note(system, nodes)?;
             self.raii.note_top_form(system, nodes)?;
+            self.concurrency.note_top_form(system, nodes)?;
         }
         let is_defun = match head(system, nodes, 0)? {
             Some(h) => h.is(b"defn"),
@@ -481,6 +491,72 @@ impl Infer {
                 &region,
                 &self.gate.enforcement,
             )?;
+            let wild = WildnessPass::analyse_function(system, nodes)?;
+            if let Some((root_name, impact, _)) = wild.top_unlock_root_named() {
+                write_wildness_facts(
+                    system,
+                    w,
+                    options.unit,
+                    options.node_base + id,
+                    &name,
+                    &wild,
+                    &root_name,
+                    impact as u64,
+                )?;
+            }
+            let fn_short = name.short_hashed();
+            let mut ci = 0;
+            while ci < self.concurrency.issue_count {
+                let iss = self.concurrency.issues[ci];
+                if iss.function == fn_short {
+                    write_concurrency_fact(
+                        system,
+                        w,
+                        options.unit,
+                        options.node_base + id,
+                        &name,
+                        &iss,
+                    )?;
+                }
+                ci += 1;
+            }
+        }
+        // Emit CLI diagnostics for any concurrency/ISR/unwind-bypass issues targeting this function.
+        let fn_short = name.short_hashed();
+        let mut ci = 0;
+        while ci < self.concurrency.issue_count {
+            let iss = self.concurrency.issues[ci];
+            if iss.function == fn_short {
+                let mut f = match iss.kind {
+                    ConcurrencyIssueKind::UnwindBypass => Finding::unproven(
+                        Safety::Raii,
+                        Reason::LongjmpBypass,
+                        iss.span,
+                        iss.subject.name(),
+                    ),
+                    _ => Finding::unproven(
+                        Safety::Temporal,
+                        Reason::EscapingAlias,
+                        iss.span,
+                        iss.subject.name(),
+                    ),
+                };
+                let mut msg = Text::new();
+                msg.put(iss.kind.name());
+                msg.put(b": `");
+                msg.put(iss.subject.get());
+                msg.put(b"` conflicts with `");
+                msg.put(iss.other.get());
+                msg.put(b"`");
+                f.detail(msg.get());
+                let mut file = [0u8; LOC_FILE];
+                let file_length = input.len().min(LOC_FILE);
+                file[..file_length].copy_from_slice(&input[..file_length]);
+                if let Some(d) = self.gate.run(&self.codes, &f, &file[..file_length], false) {
+                    reporter.report(system, &d, b"");
+                }
+            }
+            ci += 1;
         }
         if let Some(o) = out {
             let insert = self.annotation(system, nodes)?;
@@ -501,6 +577,118 @@ impl Infer {
         self.function.run(system, nodes, &mut self.module)?;
         self.raii
             .analyse_function(system, nodes, &mut self.module, &mut self.function)?;
+        // Two-tier Octagon DBM fallback (`INF-013`): when Polyhedra hit DIMS=10 and left
+        // spatial MissingBound findings, consult the 64-dim Octagon DBM tier.
+        if self.function.dim_count >= crate::relations::DIMS {
+            let mut has_missing = false;
+            let mut fi = 0;
+            while fi < self.function.finding_count {
+                let f = self.function.findings[fi];
+                if f.safety == Safety::Spatial
+                    && f.verdict == Verdict::Unproven
+                    && f.reason == Some(Reason::MissingBound)
+                {
+                    has_missing = true;
+                    break;
+                }
+                fi += 1;
+            }
+            if has_missing {
+                let oct = OctagonSpatial::analyse_function(system, nodes, DEFAULT_OCTAGON_STEPS)?;
+                let mut write_idx = 0usize;
+                let mut read_idx = 0usize;
+                while read_idx < self.function.finding_count {
+                    let mut f = self.function.findings[read_idx];
+                    read_idx += 1;
+                    if f.safety == Safety::Spatial
+                        && f.verdict == Verdict::Unproven
+                        && f.reason == Some(Reason::MissingBound)
+                        && let Some(ov) = oct.lookup_verdict(f.span)
+                    {
+                        if ov == OctVerdict::Proven {
+                            continue;
+                        }
+                        if ov == OctVerdict::OutOfBounds {
+                            f = Finding::violation(
+                                Safety::Spatial,
+                                Wrong::OutOfBounds,
+                                f.span,
+                                f.subject,
+                            );
+                            f.detail(b"index is outside bounds (proven by Octagon DBM)");
+                        }
+                    }
+                    self.function.findings[write_idx] = f;
+                    write_idx += 1;
+                }
+                self.function.finding_count = write_idx;
+            }
+        }
+        // NLL last-use lease shortening & origin-inferred view diagnostics (`INF-009`).
+        let nll = NllLeasePass::analyse_function(system, nodes)?;
+        let mut ni = 0;
+        while ni < nll.issue_count {
+            let iss = nll.issues[ni];
+            ni += 1;
+            let mut f = match iss.kind {
+                NllIssueKind::LocalViewEscape => Finding::violation(
+                    Safety::Temporal,
+                    Wrong::UsedAfterFree,
+                    iss.span,
+                    iss.origin_local,
+                ),
+                NllIssueKind::MutationWhileLeased | NllIssueKind::OriginCeilingMismatch => {
+                    Finding::unproven(
+                        Safety::Temporal,
+                        Reason::EscapingAlias,
+                        iss.span,
+                        iss.origin_local,
+                    )
+                }
+            };
+            let mut msg = Text::new();
+            match iss.kind {
+                NllIssueKind::LocalViewEscape => {
+                    msg.put(b"returned view escapes originating local binding `");
+                    msg.put(iss.origin_local.get());
+                    msg.put(b"`");
+                }
+                NllIssueKind::MutationWhileLeased => {
+                    msg.put(b"mutation while lease `");
+                    msg.put(iss.holder.get());
+                    msg.put(b"` is still live on `");
+                    msg.put(iss.origin_local.get());
+                    msg.put(b"`");
+                }
+                NllIssueKind::OriginCeilingMismatch => {
+                    msg.put(b"returned view origin `");
+                    msg.put(iss.origin_local.get());
+                    msg.put(b"` exceeds declared :from origin ceiling");
+                }
+            }
+            f.detail(msg.get());
+            if self.function.finding_count < FINDINGS {
+                self.function.findings[self.function.finding_count] = f;
+                self.function.finding_count += 1;
+            }
+        }
+        // CROWN cyclic ownership guard (`INF-010`): reject cyclic ownership cleanly.
+        let crown = CrownAnalysis::analyse_function(system, nodes, DEFAULT_CROWN_STEPS)?;
+        if crown.verdict == CrownVerdict::Cyclic && self.function.finding_count < FINDINGS {
+            let mut f = Finding::unproven(
+                Safety::Raii,
+                Reason::EscapingOwner,
+                self.function.start,
+                crown.cycle_var,
+            );
+            let mut msg = Text::new();
+            msg.put(b"cyclic pointer ownership involving `");
+            msg.put(crown.cycle_var.get());
+            msg.put(b"`: use shared or weak handle");
+            f.detail(msg.get());
+            self.function.findings[self.function.finding_count] = f;
+            self.function.finding_count += 1;
+        }
         let name = self.function.name;
         if let Some((index, mut c)) = self.module.contracts.find(system, &name)?
             && c.defined
@@ -1188,6 +1376,129 @@ fn facts(r: Result<(), cap_common::facts::error::Error>) -> Result<(), Error> {
         Ok(()) => Ok(()),
         Err(e) => Err(Error::Facts(e)),
     }
+}
+
+fn ensure_top_unlock_root_relation(w: &mut Writer) {
+    if w.relations.find(b"top_unlock_root").is_none()
+        && let Some(mut r) = Relation::new(b"top_unlock_root")
+    {
+        if let Some(c) = Column::new(b"unit", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"node", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"function", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"root", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"impact", FactKind::U64) {
+            r.add(c);
+        }
+        r.key(b"unit");
+        r.key(b"node");
+        w.relations.add(r);
+    }
+    if w.relations.find(b"pointer_kind").is_none()
+        && let Some(mut r) = Relation::new(b"pointer_kind")
+    {
+        if let Some(c) = Column::new(b"unit", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"node", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"function", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"var", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"kind", FactKind::Sym) {
+            r.add(c);
+        }
+        r.key(b"unit");
+        r.key(b"node");
+        r.key(b"var");
+        w.relations.add(r);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_wildness_facts(
+    system: &mut System,
+    w: &mut Writer,
+    unit: u64,
+    node: u64,
+    function: &Name,
+    wild: &WildnessPass,
+    root_name: &Name,
+    impact: u64,
+) -> Result<(), Error> {
+    ensure_top_unlock_root_relation(w);
+    row(system, w, b"top_unlock_root", unit, node, function)?;
+    facts(w.str(root_name.get()))?;
+    facts(w.u64(impact))?;
+    facts(w.end(system))?;
+    let mut i = 0;
+    while i < wild.count {
+        row(system, w, b"pointer_kind", unit, node, function)?;
+        facts(w.str(wild.names[i].get()))?;
+        facts(w.sym(wild.graph.pointer_kind(i).name()))?;
+        facts(w.end(system))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn ensure_concurrency_relation(w: &mut Writer) {
+    if w.relations.find(b"concurrency_issue").is_some() {
+        return;
+    }
+    if let Some(mut r) = Relation::new(b"concurrency_issue") {
+        if let Some(c) = Column::new(b"unit", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"node", FactKind::U64) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"function", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"kind", FactKind::Sym) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"subject", FactKind::Str) {
+            r.add(c);
+        }
+        if let Some(c) = Column::new(b"other", FactKind::Str) {
+            r.add(c);
+        }
+        r.key(b"unit");
+        r.key(b"node");
+        r.key(b"kind");
+        r.key(b"subject");
+        w.relations.add(r);
+    }
+}
+
+fn write_concurrency_fact(
+    system: &mut System,
+    w: &mut Writer,
+    unit: u64,
+    node: u64,
+    function: &Name,
+    iss: &crate::concurrency::ConcurrencyIssue,
+) -> Result<(), Error> {
+    ensure_concurrency_relation(w);
+    row(system, w, b"concurrency_issue", unit, node, function)?;
+    facts(w.sym(iss.kind.name()))?;
+    facts(w.str(iss.subject.get()))?;
+    facts(w.str(iss.other.get()))?;
+    facts(w.end(system))?;
+    Ok(())
 }
 
 fn close(system: &mut System, options: &Options, file: File) {

@@ -376,3 +376,289 @@ fn retrofitting_dependent_bounds_lattice_polonius_profiles_and_rust_ffi() {
         b"pub fn slice_head<'a>(buf: &'a [u8], ctx: &mut u32) -> &'a u8"
     );
 }
+
+#[test]
+fn lisp_direct_retrofitting_expansion_five_case_suite() {
+    use cap_common::lisp::limits::Limits;
+    use cap_common::lisp::nodes::Nodes;
+    use cap_common::lisp::reader::Reader;
+    use cap_common::system::system::System;
+    use cap_common::window::input::Input;
+    use cap_infer::retrofit::{
+        AllocationSite, AssuranceMode, CrossTuSummary, EdgeCaseDecision, EscapeState,
+        OwnershipTarget, PinningViolation, ReentrancySite, RepairCandidate, RepairOracleKind,
+        RepairRejectReason, RetrofitProfile, RetrofitProfileError, RetrofitStrategy, SpatialClass,
+        SummaryNode, SummaryNodeKind, check_reentrancy_pinning, classify_escape_ownership,
+        evaluate_array_index_edge, evaluate_callback_abi_edge, evaluate_pointer_forging_edge,
+        lisp_record_has_uncounted_member, verify_repair_or_lift_gate,
+    };
+
+    // 1. RETRO-015: 4-constraint RetrofitProfile selection + ISO C++ Safety Profiles caveat
+    let abi_profile = RetrofitProfile {
+        abi_stable: true,
+        allow_runtime_traps: true,
+        allow_signature_rewrites: false,
+        assurance_mode: AssuranceMode::Sound,
+        assumes_iso_cpp_safety_profiles: false,
+        claims_soundness_from_bug_finder: false,
+    };
+    assert!(abi_profile.validate() == Ok(RetrofitStrategy::DependentBoundsAbiStable));
+    let iso_profile = RetrofitProfile {
+        assumes_iso_cpp_safety_profiles: true,
+        ..abi_profile
+    };
+    assert!(
+        iso_profile.validate() == Err(RetrofitProfileError::AssumesUnimplementedIsoCppProfiles)
+    );
+    let conflated = RetrofitProfile {
+        assurance_mode: AssuranceMode::BugFinding,
+        claims_soundness_from_bug_finder: true,
+        ..abi_profile
+    };
+    assert!(conflated.validate() == Err(RetrofitProfileError::ConflatedSoundnessWithBugFinding));
+    let abi_conflict = RetrofitProfile {
+        abi_stable: true,
+        allow_signature_rewrites: true,
+        ..abi_profile
+    };
+    assert!(abi_conflict.validate() == Err(RetrofitProfileError::AbiRewriteConflict));
+
+    // 2. RETRO-016 / INF-008: Cross-TU .facts summary + transitive edge reduction
+    let mut tu_a = CrossTuSummary::new();
+    let mut p0 = SummaryNode::new(SummaryNodeKind::Param, 10);
+    p0.spatial = SpatialClass::Buffer;
+    p0.escape = EscapeState::EscapesToCallee;
+    let a_param = tu_a.add_node(p0).unwrap();
+    let a_local = tu_a
+        .add_node(SummaryNode::new(SummaryNodeKind::Local, 12))
+        .unwrap();
+    let a_ret = tu_a
+        .add_node(SummaryNode::new(SummaryNodeKind::Return, 15))
+        .unwrap();
+    tu_a.add_edge(a_param, a_local);
+    tu_a.add_edge(a_local, a_ret);
+    let red_a = tu_a.reduce_transitive();
+    assert_eq!(red_a.count, 2, "local node eliminated by SSAF reduction");
+    assert_eq!(
+        red_a.edge_count, 1,
+        "transitive param->return edge preserved"
+    );
+    assert!(red_a.nodes[1].spatial == SpatialClass::Buffer);
+    let mut tu_b = CrossTuSummary::new();
+    let b_param = tu_b
+        .add_node(SummaryNode::new(SummaryNodeKind::Param, 40))
+        .unwrap();
+    let mut b_cb = SummaryNode::new(SummaryNodeKind::CallbackArg, 44);
+    b_cb.itype_boundary = true;
+    let b_cb_id = tu_b.add_node(b_cb).unwrap();
+    tu_b.add_edge(b_param, b_cb_id);
+    let linked = CrossTuSummary::link(&red_a, &tu_b, &[(1, 0)]);
+    assert!(linked.nodes[2].spatial == SpatialClass::Buffer);
+    let mut facts_buf = [0u8; 512];
+    let flen = linked.emit_facts(&mut facts_buf);
+    let facts_str = std::str::from_utf8(&facts_buf[..flen]).unwrap();
+    assert!(
+        facts_str.contains(":spatial :buffer") && facts_str.contains(":line 15"),
+        "expected provenance-preserving retrofit facts, got:\n{facts_str}"
+    );
+
+    // 3. INF-TST-004 Cases 1 & 2: libwebp & spanify semantic edge cases
+    assert!(
+        evaluate_callback_abi_edge(true, true, true)
+            == Some(EdgeCaseDecision::PreserveSingleCallbackAbi)
+    );
+    assert!(
+        evaluate_pointer_forging_edge(true) == Some(EdgeCaseDecision::RefactorToExplicitSizeField)
+    );
+    assert!(
+        evaluate_array_index_edge(true, Some(3), 8, false)
+            == EdgeCaseDecision::CastSignedIndexChecked
+    );
+    assert!(
+        evaluate_array_index_edge(false, Some(8), 8, true)
+            == EdgeCaseDecision::LowerToEmptyTailSubspan
+    );
+    assert!(
+        evaluate_array_index_edge(false, Some(8), 8, false) == EdgeCaseDecision::RejectOutOfBounds
+    );
+    assert!(
+        evaluate_array_index_edge(true, Some(-1), 8, true) == EdgeCaseDecision::RejectOutOfBounds
+    );
+
+    // 4. INF-TST-004 Case 3: ptr-tidy escape analysis + template gsl::owner<T> preservation
+    assert!(
+        classify_escape_ownership(&AllocationSite {
+            escapes_function: false,
+            shared_across_owners: false,
+            cyclic_back_edge: false,
+            is_gsl_owner_template_alias: false,
+            is_unverifiable_void_ptr: false,
+            loc_line: 20,
+        }) == OwnershipTarget::OwnUnique
+    );
+    assert!(
+        classify_escape_ownership(&AllocationSite {
+            escapes_function: true,
+            shared_across_owners: false,
+            cyclic_back_edge: false,
+            is_gsl_owner_template_alias: true,
+            is_unverifiable_void_ptr: false,
+            loc_line: 22,
+        }) == OwnershipTarget::OwnUnique
+    );
+    assert!(
+        classify_escape_ownership(&AllocationSite {
+            escapes_function: true,
+            shared_across_owners: true,
+            cyclic_back_edge: true,
+            is_gsl_owner_template_alias: false,
+            is_unverifiable_void_ptr: false,
+            loc_line: 24,
+        }) == OwnershipTarget::BorrowedLease
+    );
+    assert!(
+        classify_escape_ownership(&AllocationSite {
+            escapes_function: true,
+            shared_across_owners: false,
+            cyclic_back_edge: false,
+            is_gsl_owner_template_alias: false,
+            is_unverifiable_void_ptr: true,
+            loc_line: 26,
+        }) == OwnershipTarget::RawQuarantined
+    );
+
+    // 5. INF-TST-004 Case 4 (RETRO-017 / RETRO-008): LISP-direct re-entrancy stack-pinning
+    let unpinned_member = ReentrancySite {
+        has_uncounted_record_member: true,
+        passes_unpinned_raw_arg_across_reentrant_call: false,
+        holds_unpinned_local_across_reentrant_call: false,
+        closure_captures_uncounted_ptr: false,
+        uses_borrowed_slice_view: false,
+        protected_by_cap_lease: false,
+        protected_by_cheri_hardware: false,
+        locally_pinned_with_protect: false,
+    };
+    assert!(check_reentrancy_pinning(&unpinned_member) == Err(PinningViolation::UncountedMember));
+    let unpinned_arg = ReentrancySite {
+        has_uncounted_record_member: false,
+        passes_unpinned_raw_arg_across_reentrant_call: true,
+        ..unpinned_member
+    };
+    assert!(check_reentrancy_pinning(&unpinned_arg) == Err(PinningViolation::UncountedCallArg));
+    let pinned_ok = ReentrancySite {
+        locally_pinned_with_protect: true,
+        uses_borrowed_slice_view: true,
+        protected_by_cap_lease: true,
+        ..unpinned_arg
+    };
+    assert!(check_reentrancy_pinning(&pinned_ok) == Ok(()));
+    let unprotected_span = ReentrancySite {
+        protected_by_cap_lease: false,
+        protected_by_cheri_hardware: false,
+        ..pinned_ok
+    };
+    assert!(
+        check_reentrancy_pinning(&unprotected_span)
+            == Err(PinningViolation::UnprotectedBorrowedView)
+    );
+
+    // Verify LISP-direct Nodes record scanner on real parsed CAP LISP forms:
+    let dir = scratch_dir("retro-reentrancy-nodes");
+    let raw_rec = crate::write(&dir, "raw.lisp", "(record Node [child (ptr u8)])\n");
+    let safe_rec = crate::write(&dir, "safe.lisp", "(record Node [child (own u8)])\n");
+    let mut sys = System::new();
+    let mut nodes_raw = Nodes::new(&mut sys, dir.to_str().unwrap().as_bytes(), 2)
+        .ok()
+        .unwrap();
+    let f_raw = sys
+        .open(
+            raw_rec.to_str().unwrap().as_bytes(),
+            cap_common::system::access::Access::Read,
+        )
+        .ok()
+        .unwrap();
+    let mut r_raw = Reader::new(
+        Input::new(&mut sys, f_raw, None, 2).ok().unwrap(),
+        0,
+        Limits::new(),
+    );
+    assert!(r_raw.run(&mut sys, &mut nodes_raw).ok().unwrap());
+    assert!(
+        lisp_record_has_uncounted_member(&mut sys, &mut nodes_raw, 0)
+            .ok()
+            .unwrap()
+    );
+    r_raw.input.finish();
+    nodes_raw.finish(&mut sys);
+    sys.close(f_raw);
+
+    let mut nodes_safe = Nodes::new(&mut sys, dir.to_str().unwrap().as_bytes(), 2)
+        .ok()
+        .unwrap();
+    let f_safe = sys
+        .open(
+            safe_rec.to_str().unwrap().as_bytes(),
+            cap_common::system::access::Access::Read,
+        )
+        .ok()
+        .unwrap();
+    let mut r_safe = Reader::new(
+        Input::new(&mut sys, f_safe, None, 2).ok().unwrap(),
+        0,
+        Limits::new(),
+    );
+    assert!(r_safe.run(&mut sys, &mut nodes_safe).ok().unwrap());
+    assert!(
+        !lisp_record_has_uncounted_member(&mut sys, &mut nodes_safe, 0)
+            .ok()
+            .unwrap()
+    );
+    r_safe.input.finish();
+    nodes_safe.finish(&mut sys);
+    sys.close(f_safe);
+
+    // 6. INF-TST-004 Case 5 (RETRO-018): Compiler & cap-kernel (:axioms 0) repair/lift gate
+    let sound_repair = RepairCandidate {
+        oracle: RepairOracleKind::SoundAbstractInterp,
+        cap_lisp_check_ok: true,
+        cap_infer_clean: true,
+        cap_kernel_verified: true,
+        kernel_axioms: 0,
+        introduces_double_free: false,
+        introduces_uaf: false,
+        unwinds_panic_across_ffi: false,
+        claims_sound_absence_of_bugs: true,
+    };
+    assert!(verify_repair_or_lift_gate(&sound_repair) == Ok(()));
+    assert!(
+        verify_repair_or_lift_gate(&RepairCandidate {
+            oracle: RepairOracleKind::DynamicTestsOnly,
+            ..sound_repair
+        }) == Err(RepairRejectReason::DynamicTestsOnlyForbidden)
+    );
+    assert!(
+        verify_repair_or_lift_gate(&RepairCandidate {
+            oracle: RepairOracleKind::UnderApproxIsl,
+            claims_sound_absence_of_bugs: true,
+            ..sound_repair
+        }) == Err(RepairRejectReason::UnderApproxClaimedSound)
+    );
+    assert!(
+        verify_repair_or_lift_gate(&RepairCandidate {
+            introduces_double_free: true,
+            ..sound_repair
+        }) == Err(RepairRejectReason::IntroducesDoubleFree)
+    );
+    assert!(
+        verify_repair_or_lift_gate(&RepairCandidate {
+            kernel_axioms: 1,
+            ..sound_repair
+        }) == Err(RepairRejectReason::NonZeroAxioms)
+    );
+    assert!(
+        verify_repair_or_lift_gate(&RepairCandidate {
+            unwinds_panic_across_ffi: true,
+            ..sound_repair
+        }) == Err(RepairRejectReason::CrossFfiPanicUnwind)
+    );
+}
