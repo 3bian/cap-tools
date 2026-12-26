@@ -176,7 +176,7 @@ impl Linker {
                     } else if ifunc {
                         let r = Relocation::new(at, 0, RelocationType::Irelative, s as i64);
                         dynamic.add(self, false, r)?;
-                    } else if pic && !absolute {
+                    } else if pic && !absolute && !slots.capability {
                         let r = Relocation::new(at, 0, RelocationType::Relative, s as i64);
                         dynamic.add(self, false, r)?;
                     }
@@ -460,6 +460,24 @@ impl Linker {
             out[n] = (Tag::JMPREL, rela_plt.address);
             n += 1;
         }
+        if let Ok(Some(ia)) = self.section_names.find(&mut self.system, b".init_array") {
+            let sec = self.section(ia.index)?;
+            if sec.size > 0 {
+                out[n] = (25, sec.address); // DT_INIT_ARRAY
+                n += 1;
+                out[n] = (27, sec.size); // DT_INIT_ARRAYSZ
+                n += 1;
+            }
+        }
+        if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array") {
+            let sec = self.section(fa.index)?;
+            if sec.size > 0 {
+                out[n] = (26, sec.address); // DT_FINI_ARRAY
+                n += 1;
+                out[n] = (28, sec.size); // DT_FINI_ARRAYSZ
+                n += 1;
+            }
+        }
         let shared = self.options.image == Image::Shared;
         let symbolic = shared && self.options.symbolic;
         let pie = self.options.image == Image::Pie;
@@ -495,13 +513,14 @@ impl Linker {
         let part = match g.def {
             crate::symbols::IN_SECTION => {
                 if g.object == NONE {
-                    return Ok(Symbol::ABSOLUTE);
+                    g.section
+                } else {
+                    let o = self.object(g.object)?;
+                    if g.section >= o.section_count {
+                        return Ok(Symbol::ABSOLUTE);
+                    }
+                    o.parts as u32 + g.section
                 }
-                let o = self.object(g.object)?;
-                if g.section >= o.section_count {
-                    return Ok(Symbol::ABSOLUTE);
-                }
-                o.parts as u32 + g.section
             }
             crate::symbols::COMMON => {
                 if self.options.image == Image::Relocatable {

@@ -168,6 +168,33 @@ impl Linker {
                                 .error(b"C006", &[b"internal: the loader metadata changed size"]));
                         }
                         self.emit(sink, &b[..n])?;
+                    } else if crate::millicode::is_millicode_synthetic(p.synthetic) {
+                        let mut b = [0u8; 64];
+                        let n = crate::millicode::stub_bytes(self, p.synthetic, &mut b);
+                        self.emit(sink, &b[..n])?;
+                    } else if p.synthetic == crate::merge::MERGED_RODATA {
+                        let mut chunk = [0u8; 1024];
+                        let mut at = 0u64;
+                        while at < p.size {
+                            let want = if p.size - at > 1024 {
+                                1024
+                            } else {
+                                (p.size - at) as usize
+                            };
+                            let got = match self
+                                .merged
+                                .bytes
+                                .copy(&mut self.system, at, &mut chunk[..want])
+                            {
+                                Ok(n) => n,
+                                Err(_) => return Err(self.window()),
+                            };
+                            if got == 0 {
+                                break;
+                            }
+                            self.emit(sink, &chunk[..got])?;
+                            at += got as u64;
+                        }
                     } else if p.synthetic == COMMONS
                         || p.kind == SectionType::Nobits.number()
                         || p.object == NONE

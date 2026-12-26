@@ -24,7 +24,7 @@ use crate::slots::{Slots, Target};
 use crate::symbols::{IN_SECTION, UNDEFINED};
 
 pub const RECORD: usize = 24;
-const PASSES: u32 = 8;
+const PASSES: u32 = 16;
 
 pub const CALL_JAL: u8 = 1;
 pub const CALL_C: u8 = 2;
@@ -435,6 +435,7 @@ impl Linker {
             self.index_relaxations()?;
         }
         let mut pass = 0;
+        let mut final_passes = 0u32;
         loop {
             let final_pass = pass >= PASSES;
             let changed = self.relax_pass(slots, relocator, next, final_pass)?;
@@ -445,7 +446,11 @@ impl Linker {
                 self.symbol_addresses()?;
             }
             if final_pass {
-                return Ok(());
+                final_passes += 1;
+                if !changed || final_passes >= 4 {
+                    return Ok(());
+                }
+                continue;
             }
             pass = if changed { pass + 1 } else { PASSES };
         }

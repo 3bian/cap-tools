@@ -62,6 +62,7 @@ pub struct Linker {
     pub cheri_length: usize,
     pub errors: u32,
     pub layout: Layout,
+    pub merged: crate::merge::Merged,
     pub encodings: Option<crate::cheriot::Encodings>,
     pub firmware: Option<crate::firmware::Firmware>,
 }
@@ -456,5 +457,6 @@ impl Linker {
         self.texts.finish(&mut self.system);
         self.options.finish_windows(&mut self.system);
         self.layout.finish(&mut self.system);
+        self.merged.finish(&mut self.system);
     }
 }

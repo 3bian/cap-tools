@@ -152,3 +152,57 @@ fn bad_insn_stream_is_c006() {
     );
     assert_eq!(status, 1, "{err}");
 }
+
+#[test]
+fn build_manifest_indexes_entry_and_all_lisp_stages() {
+    let dir = scratch("build-manifest");
+    std::fs::create_dir_all(dir.join("mirror/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let mut o = Obj::new(64);
+    o.text(".text", &nops(2)).global("entry_fn", ".text", 0);
+    o.save(&dir, "sub/a.o");
+    std::fs::write(dir.join("sub/a.lisp"), "(ns a)\n").unwrap();
+    std::fs::write(dir.join("sub/a.s.lisp"), "(section .text)\n").unwrap();
+    std::fs::write(dir.join("sub/a.facts"), "(facts file [1 \"a.c\" 1 0])\n").unwrap();
+    std::fs::write(dir.join("mirror/sub/a.opt.lisp"), "(ns a)\n").unwrap();
+    std::fs::write(dir.join("mirror/sub/a.s.opt.lisp"), "(section .text)\n").unwrap();
+
+    link_ok(
+        &dir,
+        &[
+            "sub/a.o",
+            "-o",
+            "prog.elf",
+            "--entry",
+            "entry_fn",
+            "--lisp-dir",
+            "mirror",
+            "--emit-build-manifest",
+            "prog.elf.build.lisp",
+        ],
+    );
+    let text = std::fs::read_to_string(dir.join("prog.elf.build.lisp")).unwrap();
+    assert!(text.contains("(build-manifest"), "{text}");
+    assert!(text.contains(":output \"prog.elf\""), "{text}");
+    assert!(text.contains(":entry \"entry_fn\""), "{text}");
+    assert!(text.contains(":bits 64"), "{text}");
+    assert!(text.contains(":sha1 \""), "{text}");
+    assert!(text.contains(":object \"sub/a.o\""), "{text}");
+    assert!(text.contains(":source-lisp \"sub/a.lisp\""), "{text}");
+    assert!(text.contains(":opt-lisp \"mirror/sub/a.opt.lisp\""), "{text}");
+    assert!(text.contains(":lowered-lisp \"sub/a.s.lisp\""), "{text}");
+    assert!(text.contains(":asm-opt-lisp \"mirror/sub/a.s.opt.lisp\""), "{text}");
+    assert!(text.contains(":facts \"sub/a.facts\""), "{text}");
+
+    // Default link (zero extra flags) auto-emits <output>.build.lisp when companion LISP exists.
+    link_ok(&dir, &["sub/a.o", "-o", "auto.elf", "--entry", "entry_fn"]);
+    let auto_text = std::fs::read_to_string(dir.join("auto.elf.build.lisp")).unwrap();
+    assert!(auto_text.contains(":source-lisp \"sub/a.lisp\""), "{auto_text}");
+
+    // --no-lisp suppresses automatic manifest emission.
+    link_ok(
+        &dir,
+        &["sub/a.o", "-o", "quiet.elf", "--entry", "entry_fn", "--no-lisp"],
+    );
+    assert!(!dir.join("quiet.elf.build.lisp").exists());
+}

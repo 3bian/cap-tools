@@ -337,3 +337,174 @@ fn guard_page_inserts_4kib_gap_below_thread_stack_and_preserves_unguarded_layout
     assert!(g1.address >= s0.address + s0.size);
     assert_eq!(g1.address + 0x1000, s1.address);
 }
+
+#[test]
+fn mixed_compiler_cheriot_llvm_and_cap_compartments_link_to_firmware() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let llvm_dir = match std::env::var("CAP_CHERIOT_LLVM_DIR") {
+        Ok(v) if !v.is_empty() => PathBuf::from(v),
+        _ => {
+            eprintln!("SKIP LD-006 mixed-compiler CHERIoT test: CAP_CHERIOT_LLVM_DIR is not set");
+            return;
+        }
+    };
+    let clang = llvm_dir.join("bin").join("clang");
+    if !clang.is_file() {
+        eprintln!(
+            "SKIP LD-006 mixed-compiler CHERIoT test: {} not found",
+            clang.display()
+        );
+        return;
+    }
+
+    let dir = scratch("firmware-mixed-cheriot-llvm");
+    let cheriot_flags =
+        Header::RVC | Header::RVE | Header::CHERIABI | Header::CAP_MODE | Header::CHERIOT;
+    let part_rve = |name: &str, library: bool, build: &dyn Fn(&mut Obj)| {
+        let mut o = Obj::new(32);
+        o.cheri = Some("cheriot");
+        o.flags = cheriot_flags;
+        build(&mut o);
+        let input = format!("{name}.in.o");
+        o.save(&dir, &input);
+        let out = format!(
+            "{name}.{}.o",
+            if library { "library" } else { "compartment" }
+        );
+        link_ok(&dir, &["--compartment", &input, "-o", &out]);
+    };
+    part_rve("scheduler", false, &ordinary);
+    part_rve("allocator", false, &ordinary);
+    part_rve("hello", false, &|o: &mut Obj| {
+        ordinary(o);
+        o.global("__export_hello__Z9say_hellov", ".compartment_exports", 0);
+    });
+    part_rve("token_library", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0])
+            .section(".compartment_exports", ALLOC, 4, &[0; 4]);
+    });
+    part_rve("switcher", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0, 0x13, 0, 0, 0])
+            .section(".cheriot_compartment_header", ALLOC, 1, &[0; 24])
+            .section(".cheriot_export_table", ALLOC, 8, &[0; 20])
+            .absolute("__cheriot_switcher_trusted_stack_base_size", BASE)
+            .absolute("__cheriot_switcher_trusted_stack_frame_size", FRAME);
+    });
+    part_rve("loader", true, &|o: &mut Obj| {
+        o.section(".loader_start", ALLOC | EXEC, 4, &[0x13, 0, 0, 0])
+            .text(".text", &[0x13, 0, 0, 0]);
+    });
+    let resolved_init = ";; The resolved project (cap-make configuration).\n\
+(chosen {:board sail, :firmware fw, :mode :debug})\n\
+(board sail {:revoker :hardware,\n\
+             :devices {:uart {:address 268435456, :size 256}},\n\
+             :memory {:ram {:origin 2147483648, :size 262144}}})\n\
+(compartment scheduler {:role :scheduler})\n\
+(compartment allocator {:role :allocator})\n\
+(library token_library {:role :token-library})\n\
+(library switcher {:role :switcher})\n\
+(library loader {:role :loader})\n\
+(compartment hello {})\n\
+(compartment llvm_comp {})\n\
+(firmware fw {:compartments [hello llvm_comp],\n\
+              :threads [{:name hello, :compartment hello, :entry say_hello,\n\
+                         :priority 1, :stack-size 512, :trusted-stack-frames 2}]})\n\
+(member hello {:kind :compartment})\n\
+(member llvm_comp {:kind :compartment})\n\
+(member scheduler {:kind :compartment})\n\
+(member allocator {:kind :compartment})\n\
+(member token_library {:kind :library})\n\
+(member switcher {:kind :library})\n\
+(member loader {:kind :library})\n";
+    std::fs::write(dir.join("resolved.lisp"), resolved_init).unwrap();
+    let mut objects: Vec<String> = [
+        "scheduler.compartment.o",
+        "allocator.compartment.o",
+        "token_library.library.o",
+        "switcher.library.o",
+        "loader.library.o",
+        "hello.compartment.o",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let llvm_src = dir.join("llvm_comp.c");
+    std::fs::write(
+        &llvm_src,
+        "__attribute__((cheri_compartment(\"llvm_comp\")))\n\
+         int llvm_entry(int x) {\n\
+             return x * 3 + 9;\n\
+         }\n",
+    )
+    .unwrap();
+    let llvm_obj = dir.join("llvm_comp.in.o");
+    let cc = Command::new(&clang)
+        .args([
+            "-target",
+            "riscv32-unknown-cheriotrtos",
+            "-mcpu=cheriot",
+            "-mabi=cheriot",
+            "-mxcheri-rvc",
+            "-cheri-compartment=llvm_comp",
+            "-Oz",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-c",
+            llvm_src.to_str().unwrap(),
+            "-o",
+            llvm_obj.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "cheriot-llvm clang failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    link_ok(
+        &dir,
+        &[
+            "--compartment",
+            "llvm_comp.in.o",
+            "-o",
+            "llvm_comp.compartment.o",
+        ],
+    );
+    let llvm_comp = Elf::read(&dir.join("llvm_comp.compartment.o"));
+    assert!(
+        llvm_comp.contents(".compartment_export_table").len() >= 24,
+        "expected non-empty .compartment_export_table from cheriot-llvm object"
+    );
+    assert!(
+        llvm_comp
+            .symbols(".symtab")
+            .iter()
+            .any(|s| s.name.contains("__export_llvm_comp_")),
+        "expected __export_llvm_comp_* symbol in llvm_comp.compartment.o"
+    );
+
+    objects.push("llvm_comp.compartment.o".to_string());
+
+    let (status, err) = firmware(&dir, &objects, "mixed_fw.elf");
+    assert_eq!(status, 0, "mixed firmware link failed:\n{err}");
+    let elf = Elf::read(&dir.join("mixed_fw.elf"));
+    let sec_names: Vec<&str> = elf.sections.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        sec_names.iter().any(|n| n.contains("llvm_comp")),
+        "expected llvm_comp section in mixed firmware ELF, got: {sec_names:?}"
+    );
+    assert!(
+        sec_names.iter().any(|n| n.contains("hello")),
+        "expected CAP hello compartment section in mixed firmware ELF, got: {sec_names:?}"
+    );
+    assert!(
+        elf.symbols(".symtab")
+            .iter()
+            .any(|s| s.name.contains("llvm_entry")),
+        "expected llvm_entry symbol in mixed firmware ELF"
+    );
+}

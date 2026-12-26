@@ -12,6 +12,7 @@ mod relax;
 mod relocations;
 mod runtime;
 mod runtime_sources;
+mod step2;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,11 +27,11 @@ use cap_common_elf::section::Section;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cap-ld-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-ld", label)
 }
 
 pub fn link(dir: &Path, args: &[&str]) -> (i32, String) {
@@ -721,7 +722,7 @@ pub fn word(bytes: &[u8], width: usize) -> u64 {
 
 pub fn golden(name: &str, actual: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/cap-ld/data")
+        .join("../../tests/crates/cap-ld/data")
         .join(name);
     if std::env::var("CAP_BLESS").is_ok() {
         std::fs::write(&path, actual).unwrap();

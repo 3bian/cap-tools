@@ -76,6 +76,9 @@ fn link_all(linker: &mut Linker, output: &[u8]) -> i32 {
     if linker.load().is_err() || linker.errors > 0 {
         return 1;
     }
+    if linker.options.lto && (linker.run_lto(output).is_err() || linker.errors > 0) {
+        return 1;
+    }
     let mut slots = match Slots::new(linker) {
         Ok(s) => s,
         Err(_) => return 1,
@@ -103,6 +106,9 @@ fn place_and_write(
         && linker.compartment_tables().is_ok()
         && linker.firmware_layout().is_ok()
         && linker.group_sections().is_ok()
+        && linker.synthesize_millicode().is_ok()
+        && linker.merge_rodata().is_ok()
+        && linker.locality_order_text().is_ok()
         && linker.define().is_ok()
         && linker.scan(slots).is_ok()
         && linker.make_sections(slots).is_ok()
@@ -158,6 +164,18 @@ fn place_and_write(
         status = 1;
     }
     if status == 0 && linker.errors == 0 && linker.write_facts().is_err() {
+        status = 1;
+    }
+    if status == 0
+        && linker.errors == 0
+        && crate::manifest::write_build_manifest(linker, output).is_err()
+    {
+        status = 1;
+    }
+    if status == 0
+        && linker.errors == 0
+        && crate::verdict::write_verdict_axioms(linker, output).is_err()
+    {
         status = 1;
     }
     if status != 0 || linker.errors > 0 {
@@ -281,6 +299,13 @@ pub fn run(system: &mut System) -> i32 {
                 return 1;
             }
         };
+    let merged = match crate::merge::Merged::new(system, d, pages) {
+        Some(m) => m,
+        None => {
+            reporter.bare(system, &codes, b"C006", b"a table window failed");
+            return 1;
+        }
+    };
     let mut linker = Linker {
         system: system.take(),
         reporter,
@@ -309,6 +334,7 @@ pub fn run(system: &mut System) -> i32 {
         cheri_length: 0,
         errors: 0,
         layout,
+        merged,
         encodings: None,
         firmware: None,
     };

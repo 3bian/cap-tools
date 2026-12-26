@@ -17,8 +17,12 @@ use crate::symbols::{ABSOLUTE, COMMON, Global, IN_SECTION, STRONG_REF, UNDEFINED
 
 pub const OBJECT: usize = 96;
 
-const ABI_FLAGS: u32 =
-    Header::FLOAT_QUAD | Header::RVE | Header::CHERIABI | Header::CAP_MODE | Header::CHERIOT;
+const ABI_FLAGS: u32 = Header::FLOAT_QUAD
+    | Header::RVE
+    | Header::CHERIABI
+    | Header::CAP_MODE
+    | Header::CHERIOT
+    | cap_common_riscv::flavour::EF_RISCV_RVY_V1_0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Object {
@@ -40,6 +44,7 @@ pub struct Object {
     pub name_length: u32,
     pub out_first: u32,
     pub out_count: u32,
+    pub archive_file: u32,
 }
 
 impl Object {
@@ -63,6 +68,7 @@ impl Object {
             name: Field::get(b, 72, 8),
             out_first: Field::get(b, 80, 4) as u32,
             out_count: Field::get(b, 84, 4) as u32,
+            archive_file: Field::get(b, 88, 4) as u32,
         }
     }
 
@@ -87,7 +93,8 @@ impl Object {
         Field::set(b, 72, 8, self.name);
         Field::set(b, 80, 4, self.out_first as u64);
         Field::set(b, 84, 4, self.out_count as u64);
-        Field::set(b, 88, 8, 0);
+        Field::set(b, 88, 4, self.archive_file as u64);
+        Field::set(b, 92, 4, 0);
     }
 
     pub fn new(file: u32, base: u64, header: u64) -> Object {
@@ -110,8 +117,26 @@ impl Object {
             name_length: 0,
             out_first: 0,
             out_count: 0,
+            archive_file: NONE,
         }
     }
+}
+
+fn default_flavour(flags: u32, out: &mut [u8; CAPABILITIES]) -> usize {
+    let text: &[u8] = if flags & Header::CHERIOT != 0 {
+        b":format :cheriot :checked :hardware :hybrid false"
+    } else if flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
+    {
+        if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
+            b":format :y :checked :hardware :hybrid false :rvy-profile :rvy-1.0"
+        } else {
+            b":format :y :checked :hardware :hybrid false"
+        }
+    } else {
+        b":format :none :checked :erased :hybrid false"
+    };
+    out[..text.len()].copy_from_slice(text);
+    text.len()
 }
 
 fn flavour(description: &[u8], out: &mut [u8; CAPABILITIES]) -> usize {
@@ -135,9 +160,9 @@ fn flavour(description: &[u8], out: &mut [u8; CAPABILITIES]) -> usize {
     none.len()
 }
 
-pub const CAPABILITIES: usize = 64;
+pub const CAPABILITIES: usize = 96;
 
-fn describe(bits: u32, flags: u32, cheri: &[u8], out: &mut [u8; 128]) -> usize {
+fn describe(bits: u32, flags: u32, cheri: &[u8], out: &mut [u8; 160]) -> usize {
     let mut n = append(out, 0, if bits == 64 { b"rv64" } else { b"rv32" });
     if flags & Header::RVE != 0 {
         n = append(out, n, b"e");
@@ -152,6 +177,13 @@ fn describe(bits: u32, flags: u32, cheri: &[u8], out: &mut [u8; 128]) -> usize {
             _ => b" float-abi soft",
         },
     );
+    if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
+        n = append(out, n, b" rvy-1.0");
+    } else if flags & Header::CHERIOT == 0
+        && flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
+    {
+        n = append(out, n, b" rvy-0.9.10");
+    }
     n = append(out, n, b" capabilities {");
     n = append(out, n, cheri);
     append(out, n, b"}")
@@ -198,7 +230,7 @@ impl Linker {
         o.parts = self.parts.length();
         let index = self.objects.length() as u32;
         let mut note = [0u8; CAPABILITIES];
-        let mut note_length = flavour(b"", &mut note);
+        let mut note_length = default_flavour(o.flags, &mut note);
         let mut i = 0;
         while i < o.section_count {
             let s = self.elf_section(&o, &reader, i)?;
@@ -266,10 +298,10 @@ impl Linker {
             let first = self.object(self.first)?;
             let mut first_name = [0u8; NAME];
             let first_length = self.object_name(&first, &mut first_name);
-            let mut a = [0u8; 128];
+            let mut a = [0u8; 160];
             let cheri = self.cheri;
             let a_length = describe(self.bits, self.flags, &cheri[..self.cheri_length], &mut a);
-            let mut b = [0u8; 128];
+            let mut b = [0u8; 160];
             let b_length = describe(o.bits, o.flags, &note[..note_length], &mut b);
             return Err(self.error(
                 b"K004",

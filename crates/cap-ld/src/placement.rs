@@ -360,6 +360,10 @@ impl Linker {
                 }
             }
         }
+        if self.options.image != Image::Relocatable {
+            self.group_sorted(order, Some(b".init_array.*"), true)?;
+            self.group_sorted(order, Some(b".fini_array.*"), true)?;
+        }
         if !self.options.compartment && self.listed_any(crate::options::GROUP)? {
             self.group_explicit(order)?;
         }
@@ -367,7 +371,7 @@ impl Linker {
         if !self.listed_any(crate::options::SORT)? {
             return Ok(());
         }
-        self.group_sorted(order, None)
+        self.group_sorted(order, None, false)
     }
 
     fn group_one(&mut self, part_index: u32, name: &[u8]) -> Result<(), Stop> {
@@ -509,7 +513,12 @@ impl Linker {
         Ok(())
     }
 
-    fn group_sorted(&mut self, order: &mut Store, pat: Option<&[u8]>) -> Result<(), Stop> {
+    fn group_sorted(
+        &mut self,
+        order: &mut Store,
+        pat: Option<&[u8]>,
+        force: bool,
+    ) -> Result<(), Stop> {
         let mut items = match Store::new(
             &mut self.system,
             &self.directory[..self.directory_length],
@@ -594,12 +603,16 @@ impl Linker {
                 {
                     continue;
                 }
-                let is_sort = match self.listed(crate::options::SORT, &name[..n]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        items.finish(&mut self.system);
-                        names_buf.finish(&mut self.system);
-                        return Err(e);
+                let is_sort = if force {
+                    true
+                } else {
+                    match self.listed(crate::options::SORT, &name[..n]) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            items.finish(&mut self.system);
+                            names_buf.finish(&mut self.system);
+                            return Err(e);
+                        }
                     }
                 };
                 if !is_sort {
@@ -880,7 +893,7 @@ impl Linker {
             if !self.listed_any(crate::options::SORT)? {
                 continue;
             }
-            self.group_sorted(order, Some(&pat[..pl]))?;
+            self.group_sorted(order, Some(&pat[..pl]), false)?;
         }
         Ok(())
     }
@@ -1825,12 +1838,21 @@ impl Linker {
             self.push_segment(&it)?;
         }
         if tls_seen {
+            let min_tls_align = if self.capabilities() {
+                (self.bits as u64 / 8) * 2
+            } else {
+                1
+            };
             let mut t = Segment::new(Segment::TLS, Segment::READ);
             t.address = self.layout.tls_start;
             t.physical = t.address;
             t.memory_size = self.layout.tls_end - t.address;
             t.file_size = tls_file_end.saturating_sub(t.address);
-            t.align = tls_align;
+            t.align = if tls_align < min_tls_align {
+                min_tls_align
+            } else {
+                tls_align
+            };
             let first_tls = self.first_with(Flags::TLS)?;
             t.offset = match first_tls {
                 Some(s) => s.offset,
@@ -1953,6 +1975,12 @@ impl Linker {
             return Ok(0);
         }
         let part = o.parts as u32 + s.section;
+        if let Some((new_part, new_off)) =
+            self.merged
+                .lookup_offset(&mut self.system, part, s.value)
+        {
+            return Ok(self.part_address(new_part)?.wrapping_add(new_off));
+        }
         let base = self.part_address(part)?;
         let shift = self.shift(part, s.value)?;
         Ok(base.wrapping_add(s.value).wrapping_sub(shift))
@@ -1972,8 +2000,14 @@ impl Linker {
             return self.local_address(o, s);
         }
         let part = o.parts as u32 + s.section;
-        let base = self.part_address(part)?;
         let at = s.value.wrapping_add(addend);
+        if let Some((new_part, new_off)) = self.merged.lookup_offset(&mut self.system, part, at) {
+            return Ok(self
+                .part_address(new_part)?
+                .wrapping_add(new_off)
+                .wrapping_sub(addend));
+        }
+        let base = self.part_address(part)?;
         let shift = self.shift(part, at)?;
         Ok(base
             .wrapping_add(at)
@@ -1996,7 +2030,11 @@ impl Linker {
                 g.address = match g.def {
                     IN_SECTION => {
                         if g.object == NONE {
-                            0
+                            if g.section != NONE && (g.section as u64) < self.parts.length() {
+                                self.part_address(g.section)?.wrapping_add(g.value)
+                            } else {
+                                0
+                            }
                         } else {
                             let o = self.object(g.object)?;
                             if g.section < o.section_count {
@@ -2201,6 +2239,16 @@ impl Linker {
             let mut entries = self.layout.needed_count as u32 + 8 + 2 + 1;
             if self.layout.plt != NONE {
                 entries += 4;
+            }
+            if let Ok(Some(ia)) = self.section_names.find(&mut self.system, b".init_array")
+                && self.section(ia.index)?.size > 0
+            {
+                entries += 2;
+            }
+            if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array")
+                && self.section(fa.index)?.size > 0
+            {
+                entries += 2;
             }
             if image == Image::Shared {
                 entries += 1;

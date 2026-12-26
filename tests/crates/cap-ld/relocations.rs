@@ -443,8 +443,8 @@ fn the_table_reads() {
 }
 
 fn cases() -> Vec<(String, String)> {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cap-ld/generated/relocation.lisp");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/crates/cap-ld/generated/relocation.lisp");
     let text = std::fs::read_to_string(path).unwrap();
     text.lines()
         .filter_map(|l| l.strip_prefix("(case relocation \""))

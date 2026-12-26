@@ -118,7 +118,12 @@ impl Archive {
             Some(f) => f,
             None => return Err(linker.window()),
         };
-        linker.read_object(file, 0, 0, b"")?;
+        let obj_idx = linker.read_object(file, 0, 0, b"")?;
+        if obj_idx != crate::linker::NONE {
+            let mut obj = linker.object(obj_idx)?;
+            obj.archive_file = self.file;
+            linker.set_object(obj_idx, &obj)?;
+        }
         Ok(())
     }
 

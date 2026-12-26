@@ -11,7 +11,7 @@ use cap_common_elf::field::Field;
 
 use crate::image::Image;
 
-pub static FLAGS: [Flag; 34] = [
+pub static FLAGS: [Flag; 40] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
@@ -206,6 +206,42 @@ pub static FLAGS: [Flag; 34] = [
         b"",
         b"place all allocated sections into a single RX PT_LOAD segment starting with ELF headers",
     ),
+    Flag::new(
+        b"--emit-build-manifest",
+        Takes::Value,
+        b"FILE",
+        b"write an entry-point LISP build manifest to FILE",
+    ),
+    Flag::new(
+        b"--lisp-dir",
+        Takes::Value,
+        b"DIR",
+        b"search DIR for mirrored .lisp/.opt.lisp/.s.lisp/.s.opt.lisp files",
+    ),
+    Flag::new(
+        b"--no-lisp",
+        Takes::Nothing,
+        b"",
+        b"do not emit automatic <output>.build.lisp manifest",
+    ),
+    Flag::new(
+        b"--lto",
+        Takes::Nothing,
+        b"",
+        b"run strictly intra-compartment LISP LTO over linked units",
+    ),
+    Flag::new(
+        b"-flto",
+        Takes::Nothing,
+        b"",
+        b"alias for --lto",
+    ),
+    Flag::new(
+        b"--emit-verdict-axioms",
+        Takes::Value,
+        b"FILE",
+        b"write compositional .verdict.axioms manifest to FILE",
+    ),
 ];
 
 const WHOLE: u64 = 1 << 31;
@@ -317,6 +353,14 @@ pub struct Options {
     pub firmware_length: usize,
     pub dynamic_linker: [u8; PATH],
     pub dynamic_linker_length: usize,
+    pub build_manifest: [u8; PATH],
+    pub build_manifest_length: usize,
+    pub lisp_dir: [u8; PATH],
+    pub lisp_dir_length: usize,
+    pub no_lisp: bool,
+    pub lto: bool,
+    pub verdict_axioms: [u8; PATH],
+    pub verdict_axioms_length: usize,
     pub inputs: Store,
     pub list: Store,
     pub texts: Bytes,
@@ -392,6 +436,14 @@ impl Options {
             firmware_length: 0,
             dynamic_linker: [0; PATH],
             dynamic_linker_length: 0,
+            build_manifest: [0; PATH],
+            build_manifest_length: 0,
+            lisp_dir: [0; PATH],
+            lisp_dir_length: 0,
+            no_lisp: false,
+            lto: false,
+            verdict_axioms: [0; PATH],
+            verdict_axioms_length: 0,
             inputs,
             list,
             texts,
@@ -518,6 +570,28 @@ impl Options {
             }
         } else if arguments.is(b"--single-load") {
             self.single_load = true;
+        } else if arguments.is(b"--emit-build-manifest") {
+            if v.is_empty() || v.len() > PATH {
+                return Err(Usage::new(b"C002", v));
+            }
+            self.build_manifest[..v.len()].copy_from_slice(v);
+            self.build_manifest_length = v.len();
+        } else if arguments.is(b"--lisp-dir") {
+            if v.is_empty() || v.len() > PATH {
+                return Err(Usage::new(b"C002", v));
+            }
+            self.lisp_dir[..v.len()].copy_from_slice(v);
+            self.lisp_dir_length = v.len();
+        } else if arguments.is(b"--no-lisp") {
+            self.no_lisp = true;
+        } else if arguments.is(b"--lto") || arguments.is(b"-flto") {
+            self.lto = true;
+        } else if arguments.is(b"--emit-verdict-axioms") {
+            if v.is_empty() || v.len() > PATH {
+                return Err(Usage::new(b"C002", v));
+            }
+            self.verdict_axioms[..v.len()].copy_from_slice(v);
+            self.verdict_axioms_length = v.len();
         } else if arguments.is(b"--order") {
             let mut start = 0;
             let mut i = 0;

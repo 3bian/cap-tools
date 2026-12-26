@@ -738,12 +738,15 @@ impl Linker {
                 b": not this target's capability relocation (193 on Y, 67 or 68 on CHERIoT)",
             ));
         }
-        if image.dynamic() || image == Image::Raw {
+        if image == Image::Raw
+            || (image.dynamic()
+                && self.capability_format() != Some(cap_common_riscv::capability::Format::Y))
+        {
             return Err(self.refuse(
                 slots,
                 o,
                 number,
-                b": capability relocations need a static executable's start-up code",
+                b": capability relocations need a static executable's start-up code (or purecap RV64Y dynamic image)",
             ));
         }
         slots.capabilities += 1;
@@ -811,7 +814,7 @@ impl Linker {
         let dynamic = self.has_dynamic();
         match kind {
             ADDRESS => {
-                if (pic && !absolute) || (dynamic && (imported || ifunc)) {
+                if (pic && !absolute && !slots.capability) || (dynamic && (imported || ifunc)) {
                     slots.dynamic += 1;
                 }
             }
