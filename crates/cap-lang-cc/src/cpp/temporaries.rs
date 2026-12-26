@@ -1549,6 +1549,60 @@ impl Parser {
         Ok(())
     }
 
+    pub(crate) fn cpp_copy_argument_span(
+        &mut self,
+        system: &mut System,
+        start: u64,
+        end: u64,
+        c: usize,
+    ) -> Result<(), Error> {
+        let mut ti = 0usize;
+        while ti < self.cpp.temp_count {
+            let t = self.cpp.temps[ti];
+            if !t.copy && t.at == start && t.end == end {
+                self.out.insert(system, end, b")")?;
+                self.out.insert(system, start, b"(borrow-mut ")?;
+                return Ok(());
+            }
+            ti += 1;
+        }
+        self.temporary_allowed()?;
+        let mut text = Line::new();
+        self.cpp_copy(system, start, end, &mut text)?;
+        if text.overflow {
+            return Err(self.cpp_long());
+        }
+        let t = text.get();
+        let open: &[u8] = b"(borrow-mut ";
+        let source = if t.starts_with(open) && t.ends_with(b")") && t.len() > open.len() + 1 {
+            &t[open.len()..t.len() - 1]
+        } else {
+            t
+        };
+        self.cpp.temporaries += 1;
+        let number = self.cpp.temporaries;
+        let mut name = Line::new();
+        name.put(COPY);
+        name.number(number);
+        let mut line = Line::new();
+        line.put(b"(borrow-mut (deref (begin (call ");
+        self.copy_name(system, c, false, &mut line)?;
+        line.put(b" (addr-of ");
+        line.put(name.get());
+        line.put(b") (borrow ");
+        line.put(source);
+        line.put(b")) (addr-of ");
+        line.put(name.get());
+        line.put(b"))))");
+        if line.overflow {
+            return Err(self.cpp_long());
+        }
+        self.out.remove(system, start, end)?;
+        self.out.insert(system, start, line.get())?;
+        self.bind_temporary(number, true, c, start);
+        Ok(())
+    }
+
     pub(crate) fn cpp_made_assignment(
         &mut self,
         system: &mut System,

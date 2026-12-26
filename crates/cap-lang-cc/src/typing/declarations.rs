@@ -295,6 +295,48 @@ impl Declarations {
         Ok(None)
     }
 
+    pub fn field_count(&self) -> u64 {
+        self.fields.length()
+    }
+
+    pub fn field_edge(&mut self, system: &mut System, idx: u64) -> Result<(u32, u32), Fault> {
+        let mut b = [0u8; FIELD_WIDTH];
+        if let Err(e) = self.fields.get(system, idx, &mut b) {
+            return Err(window(e));
+        }
+        let record = cap_common::text::field::Field::get32(&b, 0);
+        let ty = cap_common::text::field::Field::get32(&b, 4 + NAME_WIDTH);
+        Ok((record, ty))
+    }
+
+    pub fn record_field_types(
+        &mut self,
+        system: &mut System,
+        record: u32,
+        cursor: &mut u32,
+        out: &mut [u32],
+    ) -> Result<usize, Fault> {
+        let mut idx = if *cursor == u32::MAX - 1 {
+            self.field_heads[hash_record(record)]
+        } else {
+            *cursor
+        };
+        let mut b = [0u8; FIELD_WIDTH];
+        let mut n = 0usize;
+        while idx != NO_LINK && n < out.len() {
+            if let Err(e) = self.fields.get(system, idx as u64, &mut b) {
+                return Err(window(e));
+            }
+            if cap_common::text::field::Field::get32(&b, 0) == record {
+                out[n] = cap_common::text::field::Field::get32(&b, 4 + NAME_WIDTH);
+                n += 1;
+            }
+            idx = cap_common::text::field::Field::get32(&b, 12 + NAME_WIDTH);
+        }
+        *cursor = idx;
+        Ok(n)
+    }
+
     pub fn has_fields(&mut self, system: &mut System, record: u32) -> Result<bool, Fault> {
         let h = hash_record(record);
         let mut idx = self.field_heads[h];

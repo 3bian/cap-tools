@@ -1619,21 +1619,27 @@ impl Export {
             return self.raw(system, nodes, index);
         };
         let tok = &buf[..sl];
-        let suffixes: [&[u8]; 10] = [
-            b"usize", b"isize", b"u64", b"i64", b"u32", b"i32", b"u16", b"i16", b"u8", b"i8",
-        ];
-        let mut tw: &[u8] = b"";
-        let mut si = 0;
-        while si < suffixes.len() {
-            let sf = suffixes[si];
-            if tok.len() > sf.len() && &tok[tok.len() - sf.len()..] == sf {
-                tw = sf;
-                break;
-            }
-            si += 1;
-        }
+        let tw: &[u8] = cap_common::lisp::atom::Atom::suffix(tok).unwrap_or(b"");
         if tw.is_empty() {
-            return self.raw(system, nodes, index);
+            let needs_rewrite = (!tok.is_empty() && tok[tok.len() - 1] == b'N')
+                || tok.starts_with(b"2r")
+                || tok.starts_with(b"8r")
+                || tok.starts_with(b"16r")
+                || tok.starts_with(b"-2r")
+                || tok.starts_with(b"-8r")
+                || tok.starts_with(b"-16r");
+            if !needs_rewrite {
+                return self.raw(system, nodes, index);
+            }
+            let x = match literal(system, nodes, index)? {
+                Some(v) => v,
+                None => return Err(self.uncovered(&[b"an integer too large"])),
+            };
+            self.number(system, x)?;
+            if x > i64::MAX as i128 {
+                return self.w(system, if self.long == 8 { b"UL" } else { b"ULL" });
+            }
+            return Ok(());
         }
         let x = match literal(system, nodes, index)? {
             Some(v) => v,
@@ -1693,6 +1699,22 @@ impl Export {
         match n.kind {
             Atom::Integer if n.text_length > 0 => {
                 return self.typed_integer_literal(system, nodes, index, &n);
+            }
+            Atom::Decimal if n.text_length > 0 => {
+                let mut buf = [0u8; 64];
+                if (n.text_length as usize) <= buf.len() {
+                    let sl = nodes.text(system, &n, &mut buf).map_err(lisp)?;
+                    let tok = &buf[..sl];
+                    if let Some(sf) = cap_common::lisp::atom::Atom::suffix(tok) {
+                        let num = cap_common::lisp::atom::Atom::number_part(tok);
+                        self.w(system, num)?;
+                        if sf == b"f32" {
+                            self.w(system, b"f")?;
+                        }
+                        return Ok(());
+                    }
+                }
+                return self.raw(system, nodes, index);
             }
             Atom::Integer | Atom::Decimal => return self.raw(system, nodes, index),
             Atom::Boolean => {

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn data(name: &str) -> PathBuf {
-    root().join("tests/cap-lang-cc/data/cpp").join(name)
+    root().join("tests/crates/cap-lang-cc/data/cpp").join(name)
 }
 
 fn golden(name: &str) -> String {
@@ -21,7 +21,7 @@ fn golden(name: &str) -> String {
     let expected = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
         r.stdout, expected,
-        "tests/cap-lang-cc/data/cpp/{name}.lisp differs"
+        "tests/crates/cap-lang-cc/data/cpp/{name}.lisp differs"
     );
     r.stdout
 }
@@ -508,8 +508,9 @@ fn every_cxx_production_is_a_function_and_every_function_a_production() {
 }
 
 fn grammar_cases() -> Vec<(String, bool, String)> {
-    let text = std::fs::read_to_string(root().join("tests/cap-lang-cc/cpp/generated/grammar.lisp"))
-        .unwrap();
+    let text =
+        std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/cpp/generated/grammar.lisp"))
+            .unwrap();
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("(case grammar \"") else {
@@ -675,7 +676,7 @@ fn typed(name: &str) -> String {
     let expected = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
         r.stdout, expected,
-        "tests/cap-lang-cc/data/cpp/typed/{name}.lisp differs"
+        "tests/crates/cap-lang-cc/data/cpp/typed/{name}.lisp differs"
     );
     r.stdout
 }

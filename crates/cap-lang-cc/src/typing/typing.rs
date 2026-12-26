@@ -6,7 +6,9 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::lisp::quote::Quote;
 use cap_common::system::system::System;
+use cap_common::window::hash_index::{HashIndex, hash_bytes};
 use cap_common::window::output::Output;
+use cap_common::window::worklist::Worklist;
 use cap_infer::text::{Name, ShortName, Text};
 
 use crate::typing::cpp::{OWN, READ, WRITE};
@@ -18,11 +20,16 @@ pub const CALLEE_NAME: usize = 256;
 pub const CALLEE_ATTRS: usize = 384;
 pub const LEFT_OUT: usize = 512;
 pub const NOTES: usize = 64;
-pub const REACH: usize = 16384;
-pub const REACH_BUCKETS: usize = 32768;
-pub const REACH_USES: usize = 65536;
+pub const REACH: usize = 32768;
+pub const REACH_BUCKETS: usize = 65536;
+pub const REACH_USES: usize = 131072;
+pub const REACH_TYPE_USES: usize = 131072;
 pub const REACH_DTORS: usize = 1024;
 pub const NO_BODY: u16 = u16::MAX;
+const TYPE_USED: u8 = 1;
+const TYPE_HEADER: u8 = 2;
+const TYPE_MAIN: u8 = 4;
+const TYPE_FIELDS_DONE: u8 = 8;
 
 fn reach_hash(name: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -174,6 +181,7 @@ impl InlineSpec {
 pub struct Flags {
     pub wrapv: bool,
     pub strict_aliasing: bool,
+    pub prune_headers: bool,
 }
 
 pub const ACCESSES: usize = 8;
@@ -184,6 +192,9 @@ pub struct Typing {
     pub decls: Declarations,
     pub flags: Flags,
     out: Output,
+    record_index: HashIndex,
+    record_indexed_count: u32,
+    named_record_index: HashIndex,
     pub pending: [u8; PENDING],
     pub pending_length: usize,
     pub deferred: u32,
@@ -208,12 +219,17 @@ pub struct Typing {
     pub reach_hashes: [u64; REACH],
     pub reach_buckets: [u16; REACH_BUCKETS],
     pub reach_seen: [u16; REACH],
+    pub reach_type_seen: [u16; crate::typing::types::TYPES],
     pub reach_epoch: u16,
     pub reach_static: [bool; REACH],
+    pub reach_root: [bool; REACH],
     pub reach_used: [bool; REACH],
     pub reach_count: usize,
     pub reach_uses: [(u16, u16); REACH_USES],
     pub reach_use_count: usize,
+    pub reach_type_uses: [(u16, u16); REACH_TYPE_USES],
+    pub reach_type_use_count: usize,
+    pub type_flags: [u8; crate::typing::types::TYPES],
     pub reach_dtor_rec: [u64; REACH_DTORS],
     pub reach_dtor_fn: [u64; REACH_DTORS],
     pub reach_dtor_count: usize,
@@ -260,6 +276,10 @@ pub struct Typing {
     pub file_length: usize,
     pub line: u32,
     pub column: u32,
+    pub loc_pending: bool,
+    pub in_comment: bool,
+    pub pending_loc: [u8; 1200],
+    pub pending_loc_len: usize,
     pub cpp: bool,
     pub cpp_consts: [(Name, [u8; CONST_SLOTS]); 8192],
     pub cpp_const_heads: [u16; 4096],
@@ -382,12 +402,22 @@ fn matches_advisory_type_attr(w: &[u8]) -> bool {
 }
 
 impl Typing {
-    pub fn new(decls: Declarations, out: Output, target: Target, flags: Flags) -> Typing {
+    pub fn new(
+        decls: Declarations,
+        out: Output,
+        record_index: HashIndex,
+        named_record_index: HashIndex,
+        target: Target,
+        flags: Flags,
+    ) -> Typing {
         Typing {
             types: Types::blank(target),
             decls,
             flags,
             out,
+            record_index,
+            record_indexed_count: 0,
+            named_record_index,
             pending: [0; PENDING],
             pending_length: 0,
             deferred: 0,
@@ -412,12 +442,17 @@ impl Typing {
             reach_hashes: [0; REACH],
             reach_buckets: [NO_BODY; REACH_BUCKETS],
             reach_seen: [0; REACH],
+            reach_type_seen: [0; crate::typing::types::TYPES],
             reach_epoch: 0,
             reach_static: [false; REACH],
+            reach_root: [false; REACH],
             reach_used: [false; REACH],
             reach_count: 0,
             reach_uses: [(0, 0); REACH_USES],
             reach_use_count: 0,
+            reach_type_uses: [(0, 0); REACH_TYPE_USES],
+            reach_type_use_count: 0,
+            type_flags: [0; crate::typing::types::TYPES],
             reach_dtor_rec: [0; REACH_DTORS],
             reach_dtor_fn: [0; REACH_DTORS],
             reach_dtor_count: 0,
@@ -471,6 +506,10 @@ impl Typing {
             file_length: 0,
             line: 0,
             column: 0,
+            loc_pending: false,
+            in_comment: false,
+            pending_loc: [0; 1200],
+            pending_loc_len: 0,
             cpp: false,
             cpp_consts: [(Name::new(), [0; CONST_SLOTS]); 8192],
             cpp_const_heads: [u16::MAX; 4096],
@@ -499,10 +538,181 @@ impl Typing {
     }
 
     pub fn finish(&mut self, system: &mut System) -> Result<(), Fault> {
+        self.record_index.finish(system);
+        self.named_record_index.finish(system);
         self.decls.finish(system);
         match self.out.finish(system) {
             Ok(_) => Ok(()),
             Err(e) => Err(Fault::window(e)),
+        }
+    }
+
+    pub fn build_record_index(&mut self, system: &mut System) -> Result<(), Fault> {
+        if let Err(e) = self.record_index.clear(system) {
+            return Err(Fault::window(e));
+        }
+        self.record_indexed_count = 0;
+        self.sync_record_index(system)
+    }
+
+    fn sync_record_index(&mut self, system: &mut System) -> Result<(), Fault> {
+        let mut t = self.record_indexed_count;
+        let total = self.types.count();
+        while t < total {
+            let e = self.types.get(t);
+            if e.kind == Kind::Record && !e.volatile && !e.atomic {
+                let mut rname = Text::new();
+                self.types.record_name(t, &mut rname);
+                let nb = rname.get();
+                if !nb.is_empty() {
+                    let h = hash_bytes(nb);
+                    let mut exists = false;
+                    let mut probe = self.record_index.probe(h);
+                    loop {
+                        match self.record_index.probe_next(system, h, &mut probe) {
+                            Ok(Some((_, val))) => {
+                                let mut other = Text::new();
+                                self.types.record_name(val as u32, &mut other);
+                                if other.get() == nb {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => return Err(Fault::window(err)),
+                        }
+                    }
+                    if !exists && let Err(err) = self.record_index.insert(system, h, t as u64, t as u64) {
+                        return Err(Fault::window(err));
+                    }
+                }
+            }
+            t += 1;
+        }
+        self.record_indexed_count = total;
+        Ok(())
+    }
+
+    pub fn find_record_by_name(
+        &mut self,
+        system: &mut System,
+        want: &[u8],
+    ) -> Result<Option<u32>, Fault> {
+        self.sync_record_index(system)?;
+        let h = hash_bytes(want);
+        let mut probe = self.record_index.probe(h);
+        loop {
+            match self.record_index.probe_next(system, h, &mut probe) {
+                Ok(Some((_, val))) => {
+                    let t = val as u32;
+                    let mut rname = Text::new();
+                    self.types.record_name(t, &mut rname);
+                    if rname.get() == want {
+                        return Ok(Some(t));
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(Fault::window(err)),
+            }
+        }
+    }
+
+    pub fn name_record(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+        t: u32,
+    ) -> Result<bool, Fault> {
+        let k = self.types.get(t).kind;
+        if k != Kind::Record && k != Kind::Union {
+            return Ok(false);
+        }
+        if self.find_named_record(system, name)? == Some(t) {
+            return Ok(true);
+        }
+        let idx = match self.types.add_record_name(name, t)? {
+            Some(i) => i,
+            None => return Ok(false),
+        };
+        let h = hash_bytes(name);
+        if let Err(err) = self
+            .named_record_index
+            .insert(system, h, idx as u64, t as u64)
+        {
+            return Err(Fault::window(err));
+        }
+        Ok(true)
+    }
+
+    pub fn find_named_record(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+    ) -> Result<Option<u32>, Fault> {
+        let h = hash_bytes(name);
+        let mut probe = self.named_record_index.probe(h);
+        let mut best_idx = usize::MAX;
+        let mut best_ty: Option<u32> = None;
+        loop {
+            match self.named_record_index.probe_next(system, h, &mut probe) {
+                Ok(Some((tag, val))) => {
+                    let idx = tag as usize;
+                    if self.types.record_name_at(idx) == name && idx < best_idx {
+                        best_idx = idx;
+                        best_ty = Some(val as u32);
+                    }
+                }
+                Ok(None) => return Ok(best_ty),
+                Err(err) => return Err(Fault::window(err)),
+            }
+        }
+    }
+
+    pub fn find_spelled_record(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+    ) -> Result<Option<u32>, Fault> {
+        let h = hash_bytes(name);
+        let mut probe = self.named_record_index.probe(h);
+        let mut best_idx = usize::MAX;
+        let mut best_ty: Option<u32> = None;
+        loop {
+            match self.named_record_index.probe_next(system, h, &mut probe) {
+                Ok(Some((tag, val))) => {
+                    let idx = tag as usize;
+                    if self.types.record_name_at(idx) == name
+                        && self.types.record_name_is_written(idx)
+                        && idx < best_idx
+                    {
+                        best_idx = idx;
+                        best_ty = Some(val as u32);
+                    }
+                }
+                Ok(None) => return Ok(best_ty),
+                Err(err) => return Err(Fault::window(err)),
+            }
+        }
+    }
+
+    pub fn mark_record_name_written(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+    ) -> Result<(), Fault> {
+        let h = hash_bytes(name);
+        let mut probe = self.named_record_index.probe(h);
+        loop {
+            match self.named_record_index.probe_next(system, h, &mut probe) {
+                Ok(Some((tag, _))) => {
+                    let idx = tag as usize;
+                    if self.types.record_name_at(idx) == name {
+                        self.types.set_record_name_written(idx);
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(Fault::window(err)),
+            }
         }
     }
 
@@ -513,6 +723,41 @@ impl Typing {
             line: self.line,
             column: self.column,
         }
+    }
+
+    fn save_pending_loc(&mut self) {
+        let mut n = 0usize;
+        let prefix = b"(loc \"";
+        self.pending_loc[..prefix.len()].copy_from_slice(prefix);
+        n += prefix.len();
+        let mut i = 0;
+        while i < self.file_length && n + 2 < 1100 {
+            let b = self.file[i];
+            if b == b'"' || b == b'\\' {
+                self.pending_loc[n] = b'\\';
+                n += 1;
+            }
+            self.pending_loc[n] = b;
+            n += 1;
+            i += 1;
+        }
+        self.pending_loc[n] = b'"';
+        self.pending_loc[n + 1] = b' ';
+        n += 2;
+        let mut d = [0u8; 20];
+        let ln = cap_common::text::number::decimal(self.line as u64, &mut d);
+        self.pending_loc[n..n + ln].copy_from_slice(&d[..ln]);
+        n += ln;
+        self.pending_loc[n] = b' ';
+        n += 1;
+        let cn = cap_common::text::number::decimal(self.column as u64, &mut d);
+        self.pending_loc[n..n + cn].copy_from_slice(&d[..cn]);
+        n += cn;
+        self.pending_loc[n] = b')';
+        self.pending_loc[n + 1] = b'\n';
+        n += 2;
+        self.pending_loc_len = n;
+        self.loc_pending = true;
     }
 
     pub fn w(&mut self, system: &mut System, bytes: &[u8]) -> Result<(), Fault> {
@@ -545,6 +790,21 @@ impl Typing {
                 .copy_from_slice(bytes);
             self.nested_length += bytes.len();
             return Ok(());
+        }
+        if !self.in_comment && bytes.starts_with(b";;") {
+            self.in_comment = !bytes.ends_with(b"\n");
+        } else if self.in_comment {
+            if bytes.ends_with(b"\n") {
+                self.in_comment = false;
+            }
+        } else if self.loc_pending && !bytes.is_empty() {
+            self.loc_pending = false;
+            if let Err(e) = self
+                .out
+                .write(system, &self.pending_loc[..self.pending_loc_len])
+            {
+                return Err(Fault::window(e));
+            }
         }
         match self.out.write(system, bytes) {
             Ok(()) => Ok(()),
@@ -915,6 +1175,137 @@ impl Typing {
         ShortName::new()
     }
 
+    fn has_pinned_attr(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        map: u32,
+        ignore_section: bool,
+    ) -> Result<bool, Fault> {
+        if map == NO_NODE || !is_map(system, nodes, map)? {
+            return Ok(false);
+        }
+        let mut k = first(system, nodes, map)?;
+        while k != NO_NODE {
+            let v = next(system, nodes, k)?;
+            if let Some(key) = symbol(system, nodes, k)? {
+                let w = key.get();
+                if w == b":used"
+                    || (!ignore_section && w == b":section")
+                    || w == b":constructor"
+                    || w == b":destructor"
+                    || w == b":compartment"
+                    || w == b":cheri_compartment"
+                    || w == b":cheriot_compartment"
+                    || w == b":entry"
+                    || w == b":libcall"
+                    || w == b":cheri_libcall"
+                    || w == b":cheriot_libcall"
+                    || w == b":alias"
+                    || w == b":weak"
+                    || w.starts_with(b":cap/")
+                {
+                    return Ok(true);
+                }
+            }
+            k = if v == NO_NODE {
+                NO_NODE
+            } else {
+                next(system, nodes, v)?
+            };
+        }
+        Ok(false)
+    }
+
+    fn mark_reach_root(&mut self, name: &[u8]) -> u16 {
+        let i = self.reach_index(name);
+        if i != NO_BODY {
+            self.reach_root[i as usize] = true;
+            self.reach_static[i as usize] = false;
+        }
+        i
+    }
+
+    fn mark_reach_prunable(&mut self, name: &[u8]) -> u16 {
+        let i = self.reach_index(name);
+        if i != NO_BODY && !self.reach_root[i as usize] {
+            self.reach_static[i as usize] = true;
+        }
+        i
+    }
+
+    pub fn mark_type_header(&mut self, t: u32) {
+        let i = t as usize;
+        if i < crate::typing::types::TYPES {
+            self.type_flags[i] |= TYPE_HEADER;
+        }
+    }
+
+    pub fn mark_type_main(&mut self, t: u32) {
+        let i = t as usize;
+        if i < crate::typing::types::TYPES {
+            self.type_flags[i] |= TYPE_MAIN | TYPE_USED;
+        }
+    }
+
+    fn mark_type_used(&mut self, t: u32) -> bool {
+        let i = t as usize;
+        if i < crate::typing::types::TYPES && (self.type_flags[i] & TYPE_USED) == 0 {
+            self.type_flags[i] |= TYPE_USED;
+            return true;
+        }
+        false
+    }
+
+    pub fn reach_use_type(&mut self, t: u32) {
+        if !self.quiet {
+            return;
+        }
+        self.reach_use_type_from(self.reach_body, t);
+    }
+
+    fn reach_use_type_from(&mut self, from: u16, t: u32) {
+        if !self.quiet {
+            return;
+        }
+        if from == NO_BODY {
+            self.mark_type_used(t);
+            return;
+        }
+        if (t as usize) >= crate::typing::types::TYPES {
+            return;
+        }
+        if from == self.reach_body && self.reach_epoch != 0 {
+            if self.reach_type_seen[t as usize] == self.reach_epoch {
+                return;
+            }
+            self.reach_type_seen[t as usize] = self.reach_epoch;
+        }
+        if self.reach_type_use_count == REACH_TYPE_USES {
+            self.reach_full = true;
+            return;
+        }
+        self.reach_type_uses[self.reach_type_use_count] = (from, t as u16);
+        self.reach_type_use_count += 1;
+    }
+
+    pub fn type_is_used(&self, t: u32) -> bool {
+        let i = t as usize;
+        i < crate::typing::types::TYPES && (self.type_flags[i] & (TYPE_USED | TYPE_MAIN)) != 0
+    }
+
+    pub fn should_prune_type(&self, t: u32) -> bool {
+        if !self.flags.prune_headers || self.reach_full || self.main_length == 0 {
+            return false;
+        }
+        let i = t as usize;
+        if i >= crate::typing::types::TYPES {
+            return false;
+        }
+        (self.type_flags[i] & TYPE_HEADER) != 0
+            && (self.type_flags[i] & (TYPE_USED | TYPE_MAIN)) == 0
+    }
+
     pub fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Fault> {
         self.reach_body = NO_BODY;
         let is_defn = is_head(system, nodes, 0, b"defn")?;
@@ -925,25 +1316,27 @@ impl Typing {
         if is_defn {
             let name = self.name_at(system, nodes, 0, 1)?;
             let i = self.reach_index(name.get());
-            if self.quiet && i != NO_BODY && self.in_header() {
+            if self.quiet && i != NO_BODY {
                 let part = child(system, nodes, 0, 2)?;
                 let has_map = is_map(system, nodes, part)?;
-                if !self.cpp {
-                    self.reach_static[i as usize] = has_map
-                        && lookup(system, nodes, part, b":static")? != NO_NODE
-                        && lookup(system, nodes, part, b":used")? == NO_NODE;
+                let is_static_inline = has_map
+                    && lookup(system, nodes, part, b":static")? != NO_NODE
+                    && lookup(system, nodes, part, b":inline")? != NO_NODE;
+                let pinned =
+                    has_map && self.has_pinned_attr(system, nodes, part, is_static_inline)?;
+                if !self.in_header() || pinned {
+                    self.reach_root[i as usize] = true;
+                    self.reach_static[i as usize] = false;
+                } else if !self.cpp {
+                    if has_map && lookup(system, nodes, part, b":static")? != NO_NODE {
+                        if !self.reach_root[i as usize] {
+                            self.reach_static[i as usize] = true;
+                        }
+                    } else {
+                        self.reach_root[i as usize] = true;
+                        self.reach_static[i as usize] = false;
+                    }
                 } else {
-                    let pinned = has_map
-                        && (lookup(system, nodes, part, b":used")? != NO_NODE
-                            || lookup(system, nodes, part, b":compartment")? != NO_NODE
-                            || lookup(system, nodes, part, b":cheri_compartment")? != NO_NODE
-                            || lookup(system, nodes, part, b":cheriot_compartment")? != NO_NODE
-                            || lookup(system, nodes, part, b":entry")? != NO_NODE
-                            || lookup(system, nodes, part, b":libcall")? != NO_NODE
-                            || lookup(system, nodes, part, b":cheri_libcall")? != NO_NODE
-                            || lookup(system, nodes, part, b":cheriot_libcall")? != NO_NODE
-                            || lookup(system, nodes, part, b":section")? != NO_NODE
-                            || lookup(system, nodes, part, b":constructor")? != NO_NODE);
                     let header_inline = (has_map
                         && (lookup(system, nodes, part, b":static")? != NO_NODE
                             || lookup(system, nodes, part, b":private")? != NO_NODE
@@ -960,12 +1353,48 @@ impl Typing {
                         || name.get().ends_with(b"C1Ev")
                         || name.get().ends_with(b"D1Ev")
                         || name.get().ends_with(b"D0Ev");
-                    if !pinned && header_inline {
-                        self.reach_static[i as usize] = true;
+                    if header_inline {
+                        if !self.reach_root[i as usize] {
+                            self.reach_static[i as usize] = true;
+                        }
+                    } else {
+                        self.reach_root[i as usize] = true;
+                        self.reach_static[i as usize] = false;
                     }
                 }
             }
             self.reach_body = i;
+        } else if is_def && self.quiet {
+            let at = child(system, nodes, 0, 1)?;
+            let (at, _) = const_name(system, nodes, at)?;
+            if let Some(name) = symbol(system, nodes, at)? {
+                let mut part = child(system, nodes, 0, 2)?;
+                let has_map = is_map(system, nodes, part)?;
+                let map = if has_map {
+                    let m = part;
+                    part = next(system, nodes, part)?;
+                    m
+                } else {
+                    NO_NODE
+                };
+                let init = next(system, nodes, part)?;
+                let pinned = has_map && self.has_pinned_attr(system, nodes, map, false)?;
+                let is_ext = has_map && lookup(system, nodes, map, b":extern")? != NO_NODE;
+                let is_stat = has_map && lookup(system, nodes, map, b":static")? != NO_NODE;
+                let dyn_cpp_init = self.cpp
+                    && init != NO_NODE
+                    && !(has_map && lookup(system, nodes, map, b":cpp/constexpr")? != NO_NODE)
+                    && !self.pure_initializer(system, nodes, init)?;
+                if self.in_header()
+                    && !pinned
+                    && ((is_ext && init == NO_NODE) || (is_stat && !dyn_cpp_init))
+                {
+                    self.reach_body = self.mark_reach_prunable(name.get());
+                } else {
+                    self.mark_reach_root(name.get());
+                    self.reach_body = NO_BODY;
+                }
+            }
         } else if is_rec && self.quiet && self.cpp {
             let rname = self.name_at(system, nodes, 0, 1)?;
             let part = child(system, nodes, 0, 2)?;
@@ -993,8 +1422,7 @@ impl Typing {
                 }
             }
         }
-        let r = self.form_body(system, nodes);
-        if r.is_ok() && self.quiet && (self.reach_body != NO_BODY || is_def) {
+        if self.quiet && (self.reach_body != NO_BODY || is_def) {
             self.reach_epoch = self.reach_epoch.wrapping_add(1);
             if self.reach_epoch == 0 {
                 let mut si = 0;
@@ -1002,8 +1430,16 @@ impl Typing {
                     self.reach_seen[si] = 0;
                     si += 1;
                 }
+                let mut ti = 0;
+                while ti < crate::typing::types::TYPES {
+                    self.reach_type_seen[ti] = 0;
+                    ti += 1;
+                }
                 self.reach_epoch = 1;
             }
+        }
+        let r = self.form_body(system, nodes);
+        if r.is_ok() && self.quiet && (self.reach_body != NO_BODY || is_def) {
             let mut c = child(system, nodes, 0, 2)?;
             while c != NO_NODE {
                 self.reach_walk(system, nodes, c, 0)?;
@@ -1090,16 +1526,36 @@ impl Typing {
             if let Some(s) = symbol(system, nodes, index)? {
                 let sb = s.get();
                 if !self.cpp && sb.len() > 7 && &sb[..7] == b"struct." {
-                    let _ = self.types.tagged(Kind::Record, &s);
-                } else if !self.cpp && sb.len() > 6 && &sb[..6] == b"union." {
-                    let _ = self.types.tagged(Kind::Union, &s);
+                    if let Ok(t) = self.types.tagged(Kind::Record, &s) {
+                        self.reach_use_type(t);
+                    }
+                } else if !self.cpp
+                    && sb.len() > 6
+                    && &sb[..6] == b"union."
+                    && let Ok(t) = self.types.tagged(Kind::Union, &s)
+                {
+                    self.reach_use_type(t);
                 }
                 if self.cpp && sb.starts_with(b"cxx/") {
                     self.reach_use(sb);
-                } else if let Some(e) = self.decls.find(system, &s)?
-                    && e.meaning == Meaning::Function
-                {
-                    self.reach_use(sb);
+                }
+                if let Some(e) = self.decls.find(system, &s)? {
+                    self.reach_use_type(e.ty);
+                    match e.meaning {
+                        Meaning::Function
+                        | Meaning::Global
+                        | Meaning::ConstGlobal
+                        | Meaning::Constant => self.reach_use(sb),
+                        Meaning::Typedef => {}
+                    }
+                }
+                if self.cpp {
+                    if let Some(t) = self.types.find_tagged(Kind::Record, &s) {
+                        self.reach_use_type(t);
+                    }
+                    if let Some(t) = self.types.find_tagged(Kind::Union, &s) {
+                        self.reach_use_type(t);
+                    }
                 }
                 if self.cpp && self.reach_dtor_count > 0 {
                     let sh = reach_hash(sb);
@@ -1125,7 +1581,109 @@ impl Typing {
         Ok(())
     }
 
-    pub fn settle_reach(&mut self) {
+    fn enqueue_type_used(
+        &mut self,
+        system: &mut System,
+        wl: &mut Worklist,
+        t: u32,
+    ) -> Result<(), Fault> {
+        self.mark_type_used(t);
+        if let Err(e) = wl.push_if_new(system, t) {
+            return Err(Fault::window(e));
+        }
+        Ok(())
+    }
+
+    fn settle_reach_types(
+        &mut self,
+        system: &mut System,
+        wl: &mut Worklist,
+    ) -> Result<(), Fault> {
+        let mut t = 0u32;
+        while t < self.types.count() {
+            if self.type_is_used(t) {
+                self.enqueue_type_used(system, wl, t)?;
+            }
+            t += 1;
+        }
+        let mut tu = 0;
+        while tu < self.reach_type_use_count {
+            let (from, ty) = self.reach_type_uses[tu];
+            if from == NO_BODY || self.reach_used[from as usize] {
+                self.enqueue_type_used(system, wl, ty as u32)?;
+            }
+            tu += 1;
+        }
+        loop {
+            let t = match wl.pop(system) {
+                Ok(Some(id)) => id,
+                Ok(None) => break,
+                Err(e) => return Err(Fault::window(e)),
+            };
+            let e = self.types.get(t);
+            if e.alias != 0 {
+                self.enqueue_type_used(system, wl, e.alias - 1)?;
+            }
+            match e.kind {
+                Kind::Pointer
+                | Kind::Array
+                | Kind::Fam
+                | Kind::Vla
+                | Kind::Complex
+                | Kind::Imaginary => {
+                    self.enqueue_type_used(system, wl, e.inner)?;
+                }
+                Kind::Function => {
+                    self.enqueue_type_used(system, wl, e.inner)?;
+                    let mut p = 0u32;
+                    while p < e.count {
+                        let param = self.types.param(t, p);
+                        self.enqueue_type_used(system, wl, param)?;
+                        p += 1;
+                    }
+                }
+                Kind::Record | Kind::Union => {
+                    if (e.volatile || e.atomic)
+                        && let Some(base) = self.types.find_tagged(e.kind, &e.name)
+                    {
+                        self.enqueue_type_used(system, wl, base)?;
+                    }
+                    let ti = t as usize;
+                    if ti < crate::typing::types::TYPES
+                        && (self.type_flags[ti] & TYPE_FIELDS_DONE) == 0
+                    {
+                        self.type_flags[ti] |= TYPE_FIELDS_DONE;
+                        let mut cursor = u32::MAX - 1;
+                        let mut batch = [0u32; 64];
+                        while let Ok(count) = self.decls.record_field_types(
+                            system,
+                            t,
+                            &mut cursor,
+                            &mut batch,
+                        ) {
+                            let mut bi = 0;
+                            while bi < count {
+                                self.enqueue_type_used(system, wl, batch[bi])?;
+                                bi += 1;
+                            }
+                            if cursor == u32::MAX {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn settle_reach(
+        &mut self,
+        system: &mut System,
+        directory: &[u8],
+        pages: u32,
+    ) -> Result<(), Fault> {
         let mut k = 0;
         while k < self.reach_count {
             self.reach_used[k] = !self.reach_static[k];
@@ -1148,10 +1706,22 @@ impl Typing {
                 break;
             }
         }
+        let wl_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+            cap_common::window::hash_index::DEFAULT_INDEX_PAGES
+        } else {
+            pages
+        };
+        let mut wl = match Worklist::new(system, directory, wl_pages) {
+            Ok(w) => w,
+            Err(e) => return Err(Fault::window(e)),
+        };
+        let r = self.settle_reach_types(system, &mut wl);
+        wl.finish(system);
+        r
     }
 
     pub fn unreached(&self, name: &[u8]) -> bool {
-        if self.reach_full {
+        if !self.flags.prune_headers || self.reach_full {
             return false;
         }
         let h = reach_hash(name);
@@ -1184,30 +1754,33 @@ impl Typing {
             self.aliases(system)
         } else if h.is(b"loc") {
             self.loc(system, nodes, 0)?;
-            self.raw(system, nodes, 0)?;
-            self.w(system, b"\n")
+            if !self.quiet && self.flags.prune_headers && self.in_header() {
+                self.save_pending_loc();
+                Ok(())
+            } else {
+                self.loc_pending = false;
+                self.raw(system, nodes, 0)?;
+                self.w(system, b"\n")
+            }
         } else if self.cpp && crate::typing::cpp::is_cpp_marker(&h) {
             self.raw(system, nodes, 0)?;
             self.w(system, b"\n")
         } else if h.is(b"declare-record") && self.cpp {
+            if self.quiet {
+                return Ok(());
+            }
             let mut already = false;
+            let mut pruned = false;
             let c1 = child(system, nodes, 0, 1)?;
-            if let Some(want) = symbol(system, nodes, c1)? {
-                let mut t = 0;
-                while t < self.types.count() {
-                    let e = self.types.get(t);
-                    if e.kind == Kind::Record && !e.volatile && !e.atomic {
-                        let mut rname = Text::new();
-                        self.types.record_name(t, &mut rname);
-                        if rname.get() == want.get() {
-                            already = true;
-                            break;
-                        }
-                    }
-                    t += 1;
+            if let Some(want) = symbol(system, nodes, c1)?
+                && let Some(t) = self.find_record_by_name(system, want.get())?
+            {
+                already = true;
+                if self.should_prune_type(t) {
+                    pruned = true;
                 }
             }
-            if already {
+            if already || pruned {
                 return Ok(());
             }
             self.raw(system, nodes, 0)?;
@@ -1916,6 +2489,7 @@ impl Typing {
                     && !e.volatile
                     && !e.atomic
                     && !self.types.declared_before(t)
+                    && !self.should_prune_type(t)
                 {
                     let mut name = Text::new();
                     self.types.record_name(t, &mut name);
@@ -1969,6 +2543,7 @@ impl Typing {
                     && !e.volatile
                     && !e.atomic
                     && !self.types.declared_before(t)
+                    && !self.should_prune_type(t)
                 {
                     let mut name = Text::new();
                     self.types.record_name(t, &mut name);
@@ -1991,6 +2566,7 @@ impl Typing {
                 && !e.volatile
                 && !e.atomic
                 && !self.types.declared_before(t)
+                && !self.should_prune_type(t)
             {
                 let mut name = Text::new();
                 self.types.record_name(t, &mut name);
@@ -2106,11 +2682,19 @@ impl Typing {
             && at == 0
             && let Some(a) = self.types.alias(name.get(), ty)?
         {
-            self.w(system, b"(deftype ")?;
-            self.w(system, name.get())?;
-            self.w(system, b" ")?;
-            self.spell(system, ty)?;
-            self.w(system, b")\n")?;
+            if self.quiet {
+                if self.in_header() {
+                    self.mark_type_header(a);
+                } else {
+                    self.mark_type_main(a);
+                }
+            } else if !self.should_prune_type(a) {
+                self.w(system, b"(deftype ")?;
+                self.w(system, name.get())?;
+                self.w(system, b" ")?;
+                self.spell(system, ty)?;
+                self.w(system, b")\n")?;
+            }
             ty = a;
         } else if value == 0 && at == 0 {
             let tag = self.types.get(ty).name;
@@ -2126,16 +2710,22 @@ impl Typing {
             self.types.spell(ty, &mut spelled);
             if own != name.get()
                 && spelled.get() != name.get()
-                && self.types.name_record(name.get(), ty)?
+                && self.name_record(system, name.get(), ty)?
                 && !self.types.get(ty).complete
             {
-                self.w(system, b"(deftype ")?;
-                self.w(system, name.get())?;
-                self.w(system, b" ")?;
-                self.spell(system, ty)?;
-                self.w(system, b")\n")?;
-                if !self.quiet {
-                    self.types.record_name_written(name.get());
+                if self.quiet {
+                    if self.in_header() {
+                        self.mark_type_header(ty);
+                    } else {
+                        self.mark_type_main(ty);
+                    }
+                } else if !self.should_prune_type(ty) {
+                    self.w(system, b"(deftype ")?;
+                    self.w(system, name.get())?;
+                    self.w(system, b" ")?;
+                    self.spell(system, ty)?;
+                    self.w(system, b")\n")?;
+                    self.mark_record_name_written(system, name.get())?;
                 }
             }
         }
@@ -2233,6 +2823,13 @@ impl Typing {
         let name = self.name_at(system, nodes, at, 1)?;
         let kind = if union { Kind::Union } else { Kind::Record };
         let t = self.types.tagged(kind, &name)?;
+        if self.quiet && at == 0 {
+            if self.in_header() {
+                self.mark_type_header(t);
+            } else {
+                self.mark_type_main(t);
+            }
+        }
         let mut part = child(system, nodes, at, 2)?;
         let mut packed = false;
         let mut pack_align = 0u64;
@@ -2409,7 +3006,8 @@ impl Typing {
         }
         let writing = !(self.quiet
             || (self.ahead == 1 && self.deferred == 0)
-            || (self.ahead == 2 && self.deferred > 0));
+            || (self.ahead == 2 && self.deferred > 0)
+            || (at == 0 && self.should_prune_type(t)));
         if writing {
             self.w(system, if union { b"(union " } else { b"(record " })?;
             let mut written = Text::new();
@@ -2581,7 +3179,7 @@ impl Typing {
             self.types.mark_emitted(t);
         }
         self.current_record = saved_record;
-        if self.cpp {
+        if writing && self.cpp {
             let rmap = child(system, nodes, at, 2)?;
             if rmap != NO_NODE && is_map(system, nodes, rmap)? {
                 let dv = lookup(system, nodes, rmap, b":destructor")?;
@@ -2594,10 +3192,10 @@ impl Typing {
                 }
             }
         }
-        let mut names = Text::new();
-        self.types.record_typedefs(t, &mut names, !self.quiet);
-        self.w(system, names.get())?;
         if writing {
+            let mut names = Text::new();
+            self.types.record_typedefs(t, &mut names, !self.quiet);
+            self.w(system, names.get())?;
             self.flush_deferred_externs(system)?;
         }
         Ok(())
@@ -2819,6 +3417,9 @@ impl Typing {
             None => (i64::MIN as i128, u64::MAX as i128),
         };
         let named_cpp_enum = self.cpp && !name.get().starts_with(b"enum.anonymous-");
+        let mut enum_consts = [NO_BODY; 256];
+        let mut enum_const_count = 0usize;
+        let mut enum_const_overflow = false;
         let mut value: i128 = 0;
         let mut negative = false;
         let mut min_val: i128 = 0;
@@ -2877,19 +3478,40 @@ impl Typing {
                     } else {
                         (U64, b" u64 ")
                     };
+                let cap_cname = cap_name(&cname);
                 self.decls.add(
                     system,
                     &Entry {
                         name: cname,
-                        cap: cname,
+                        cap: cap_cname,
                         meaning: Meaning::Constant,
                         ty: cty,
                         value: value as i64,
                     },
                 )?;
-                if !named_cpp_enum {
+                if self.quiet && at == 0 {
+                    let ci = if self.in_header() {
+                        self.mark_reach_prunable(cname.get())
+                    } else {
+                        self.mark_reach_root(cname.get())
+                    };
+                    if named_cpp_enum {
+                        if enum_const_count < enum_consts.len() {
+                            enum_consts[enum_const_count] = ci;
+                            enum_const_count += 1;
+                        } else {
+                            enum_const_overflow = true;
+                        }
+                    }
+                }
+                if !named_cpp_enum
+                    && !(at == 0
+                        && self.flags.prune_headers
+                        && self.in_header()
+                        && self.unreached(cname.get()))
+                {
                     self.w(system, b"(def ^:const ")?;
-                    self.w(system, cname.get())?;
+                    self.w(system, cap_cname.get())?;
                     self.w(system, cspell)?;
                     if cty == I32 {
                         self.number(system, value as i32 as i128)?;
@@ -2947,7 +3569,21 @@ impl Typing {
         };
         let ty = if named_cpp_enum {
             let ty = self.enum_type(&name, repr)?;
-            self.enum_form(system, nodes, &name, map, ty, part)?;
+            if self.quiet && at == 0 {
+                if self.in_header() && !enum_const_overflow {
+                    self.mark_type_header(ty);
+                    let mut ei = 0;
+                    while ei < enum_const_count {
+                        self.reach_use_type_from(enum_consts[ei], ty);
+                        ei += 1;
+                    }
+                } else {
+                    self.mark_type_main(ty);
+                }
+            }
+            if !self.quiet && !(at == 0 && self.should_prune_type(ty)) {
+                self.enum_form(system, nodes, &name, map, ty, part)?;
+            }
             ty
         } else {
             repr
@@ -3782,6 +4418,13 @@ impl Typing {
         if mask != 0 && !constant {
             attrs.put(b", ");
             crate::typing::cpp::put_const_levels(&mut attrs, key, mask);
+        } else if !self.cpp
+            && !constant
+            && init != NO_NODE
+            && self.types.get(ty).kind != Kind::Function
+            && self.type_const_levels(system, nodes, part)? & 1 != 0
+        {
+            attrs.put(b", :cpp/const [0]");
         }
         if self.types.get(ty).kind != Kind::Function {
             self.cpp_fn_consts(system, nodes, part, false, &mut attrs)?;
@@ -3793,6 +4436,9 @@ impl Typing {
         };
         if self.types.get(ty).kind == Kind::Function {
             return self.function_declaration(system, nodes, name, ty, attrs);
+        }
+        if self.quiet {
+            self.reach_use_type(ty);
         }
         if is_restrict(system, nodes, part)? {
             attrs.put(b", :restrict true");
@@ -3913,6 +4559,9 @@ impl Typing {
             if self.decls.marked(system, &name, true)? {
                 return Ok(());
             }
+            if self.flags.prune_headers && self.in_header() && self.unreached(name.get()) {
+                return Ok(());
+            }
             let (emit_cap, mut emit_ty) = match self.decls.find(system, &name)? {
                 Some(e) => {
                     let t = if self.types.get(ty).complete {
@@ -4011,6 +4660,15 @@ impl Typing {
                 },
             },
         )?;
+        if !self.quiet
+            && self.flags.prune_headers
+            && self.in_header()
+            && map != NO_NODE
+            && lookup(system, nodes, map, b":static")? != NO_NODE
+            && self.unreached(name.get())
+        {
+            return Ok(());
+        }
         if !self.types.get(ty).complete {
             let ee = self.types.get(ty);
             if init == NO_NODE && ee.kind == Kind::Array && self.types.get(ee.inner).complete {
@@ -4037,8 +4695,9 @@ impl Typing {
         if init != NO_NODE && self.types.is_integer(ty) && only_constexpr(attrs.get()) {
             let n = get(system, nodes, init)?;
             if n.kind == Atom::Integer || n.kind == Atom::Boolean {
+                let cap_nm = cap_name(&name);
                 self.w(system, b"(def ^:const ")?;
-                self.w(system, name.get())?;
+                self.w(system, cap_nm.get())?;
                 self.w(system, b" ")?;
                 self.spell(system, ty)?;
                 self.w(system, b" ")?;
@@ -4998,10 +5657,26 @@ impl Typing {
             _ => {
                 let w = s.get();
                 if w.len() > 7 && &w[..7] == b"struct." {
-                    return self.types.tagged(Kind::Record, s);
+                    let t = self.types.tagged(Kind::Record, s)?;
+                    if self.quiet {
+                        if self.in_header() {
+                            self.mark_type_header(t);
+                        } else {
+                            self.mark_type_main(t);
+                        }
+                    }
+                    return Ok(t);
                 }
                 if w.len() > 6 && &w[..6] == b"union." {
-                    return self.types.tagged(Kind::Union, s);
+                    let t = self.types.tagged(Kind::Union, s)?;
+                    if self.quiet {
+                        if self.in_header() {
+                            self.mark_type_header(t);
+                        } else {
+                            self.mark_type_main(t);
+                        }
+                    }
+                    return Ok(t);
                 }
                 match self.decls.find(system, s)? {
                     Some(e) if e.meaning == Meaning::Typedef => e.ty,
@@ -5010,7 +5685,15 @@ impl Typing {
                         if let Some(u) = self.types.find_tagged(Kind::Union, s) {
                             return Ok(u);
                         }
-                        return self.types.tagged(Kind::Record, s);
+                        let t = self.types.tagged(Kind::Record, s)?;
+                        if self.quiet {
+                            if self.in_header() {
+                                self.mark_type_header(t);
+                            } else {
+                                self.mark_type_main(t);
+                            }
+                        }
+                        return Ok(t);
                     }
                     _ => return Err(self.uncovered(&[b"type `", w, b"`"])),
                 }
@@ -5849,8 +6532,20 @@ fn fnv1a_name(s: &[u8]) -> u64 {
 
 pub fn cap_name(name: &Name) -> Name {
     let w = name.get();
-    let renamed =
-        w == b"defun" || w == b"module" || w == b"defconst" || w == b"defglobal" || w == b"let-mut";
+    let renamed = w == b"defun"
+        || w == b"module"
+        || w == b"defconst"
+        || w == b"defglobal"
+        || w == b"let-mut"
+        || w == b"with-region"
+        || w == b"region-alloc"
+        || w == b"ghost"
+        || w == b"old"
+        || w == b"new"
+        || w == b"with-provider"
+        || w == b"fail"
+        || w == b"handle"
+        || w == b"spawn";
     if !renamed && !cap_common::lisp::forms::is_head(w) {
         return *name;
     }

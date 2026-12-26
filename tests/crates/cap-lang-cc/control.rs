@@ -6,15 +6,19 @@ use crate::typing::{typed, typed_run};
 
 #[test]
 fn duffs_device_as_a_golden() {
-    let source = std::fs::read_to_string(root().join("tests/cap-lang-cc/data/duff.c")).unwrap();
-    let golden_path = root().join("tests/cap-lang-cc/data/duff.lisp");
+    let source =
+        std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/data/duff.c")).unwrap();
+    let golden_path = root().join("tests/crates/cap-lang-cc/data/duff.lisp");
     let r = typed_run(&[], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
     if std::env::var("CAP_BLESS").is_ok() {
         std::fs::write(&golden_path, &r.stdout).unwrap();
     }
     let golden = std::fs::read_to_string(&golden_path).unwrap();
-    assert_eq!(r.stdout, golden, "tests/cap-lang-cc/data/duff.lisp differs");
+    assert_eq!(
+        r.stdout, golden,
+        "tests/crates/cap-lang-cc/data/duff.lisp differs"
+    );
     assert!(golden.contains("(tagbody"), "{golden}");
     assert!(golden.contains("\n(case 7 (go sw.1.c2))\n"), "{golden}");
     assert!(golden.contains("\nsw.1.c2\n"), "{golden}");

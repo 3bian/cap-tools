@@ -8,6 +8,7 @@ use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::abi::Abi;
+use cap_common::window::hash_index::{DEFAULT_INDEX_PAGES, HashIndex};
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 
@@ -79,15 +80,40 @@ pub fn run(
     main: &[u8],
     notes: &mut [crate::typing::typing::Note; crate::typing::typing::NOTES],
 ) -> (Result<(), Error>, Option<Place>, usize) {
-    let out = match Output::new(system, sink, pages) {
+    let mut out = match Output::new(system, sink, pages) {
         Ok(o) => o,
         Err(e) => return (Err(Error::window(e)), None, 0),
     };
-    let decls = match crate::typing::declarations::Declarations::new(system, directory, pages) {
+    let mut decls = match crate::typing::declarations::Declarations::new(system, directory, pages) {
         Ok(d) => d,
-        Err(f) => return (Err(Error::new(f.code, &[f.detail])), None, 0),
+        Err(f) => {
+            let _ = out.finish(system);
+            return (Err(Error::new(f.code, &[f.detail])), None, 0);
+        }
     };
-    let mut typing = Typing::new(decls, out, target, flags);
+    let index_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+        DEFAULT_INDEX_PAGES
+    } else {
+        pages
+    };
+    let mut record_index = match HashIndex::new(system, directory, index_pages) {
+        Ok(i) => i,
+        Err(e) => {
+            decls.finish(system);
+            let _ = out.finish(system);
+            return (Err(Error::window(e)), None, 0);
+        }
+    };
+    let named_record_index = match HashIndex::new(system, directory, index_pages) {
+        Ok(i) => i,
+        Err(e) => {
+            record_index.finish(system);
+            decls.finish(system);
+            let _ = out.finish(system);
+            return (Err(Error::window(e)), None, 0);
+        }
+    };
+    let mut typing = Typing::new(decls, out, record_index, named_record_index, target, flags);
     typing.types.init(target);
     if main.len() <= typing.main_file.len() {
         typing.main_file[..main.len()].copy_from_slice(main);
@@ -98,7 +124,12 @@ pub fn run(
         r = typing.settle_tags(system);
     }
     if r.is_ok() {
-        typing.settle_reach();
+        r = typing.settle_reach(system, directory, pages);
+    }
+    if r.is_ok() {
+        r = typing.build_record_index(system);
+    }
+    if r.is_ok() {
         typing.quiet = false;
         typing.strings = 0;
         r = reading(system, &mut typing, directory, pages, source);

@@ -144,6 +144,7 @@ impl Parser {
         }
         self.advance(system)?;
         let mut tparam_scope = false;
+        let mut tparams = [0u32; PARAMETERS];
         let mut tparam_count = 0usize;
         if self.is(b"<") {
             self.advance(system)?;
@@ -158,9 +159,16 @@ impl Parser {
                 }
                 if self.is_name() {
                     let (tw, tn) = self.cpp_word();
-                    let tname = self.t.name;
+                    let tname = if self.t.name != crate::lex::token::NO_NAME {
+                        self.t.name
+                    } else {
+                        self.pp.intern(system, &tw[..tn])?
+                    };
                     self.declare(system, &tw[..tn], tname, true)?;
-                    tparam_count += 1;
+                    if tparam_count < PARAMETERS {
+                        tparams[tparam_count] = tname;
+                        tparam_count += 1;
+                    }
                     self.advance(system)?;
                 }
                 if self.is(b"=") {
@@ -229,7 +237,6 @@ impl Parser {
         if tparam_scope {
             self.scope.leave(system)?;
         }
-        let _ = tparam_count;
         self.write(system, b")")?;
         let mut signature = Line::new();
         let s1 = self.mark();
@@ -353,7 +360,14 @@ impl Parser {
             signature.length -= b"void)".len();
             signature.put(b"__auto_type)");
         }
-        let c = self.closure_class(system, &caps, &signature, (start, end), mutable)?;
+        let c = self.closure_class(
+            system,
+            &caps,
+            &signature,
+            (start, end),
+            mutable,
+            &tparams[..tparam_count],
+        )?;
         if !self.cpp.dependent {
             self.write_closure(system, c, NONE)?;
         }
@@ -552,6 +566,7 @@ impl Parser {
         signature: &Line,
         body: (u64, u64),
         mutable: bool,
+        tparams: &[u32],
     ) -> Result<usize, Error> {
         if self.cpp.class_count == CLASSES {
             return Err(Error::at(b"R010", &self.t, &[b"too many classes"]));
@@ -681,20 +696,26 @@ impl Parser {
         if generic.overflow {
             return Err(self.cpp_long());
         }
-        if autos == 0 {
+        let is_template = autos != 0 || !tparams.is_empty();
+        if !is_template {
             call.signature = self.cpp_put(system, signature.get())?;
             self.mangle_member(system, c, &mut call, b"operator()", &at)?;
         } else {
+            let base_sig = if autos != 0 {
+                generic.get()
+            } else {
+                signature.get()
+            };
             let mut marked = Line::new();
-            if !mark_autos(generic.get(), forwards, &mut marked) || marked.overflow {
+            if !mark_autos(base_sig, forwards, &mut marked) || marked.overflow {
                 return Err(self.cpp_long());
             }
             call.signature = self.cpp_put(system, marked.get())?;
-            call.template = self.auto_template(system, c, autos, &at)?;
+            call.template = self.auto_template(system, c, tparams, autos, &at)?;
         }
         let call_name = named(at, b"operator()");
         self.add_member(c, call, &call_name)?;
-        if autos != 0 {
+        if is_template {
             let last = self.cpp.member_count - 1;
             let t = self.cpp.member_at(last).template;
             let mut tp = self.cpp.template_at(t);
@@ -708,30 +729,37 @@ impl Parser {
         &mut self,
         system: &mut System,
         c: usize,
+        tparams: &[u32],
         autos: usize,
         at: &crate::lex::token::Token,
     ) -> Result<usize, Error> {
         if self.cpp.template_count == TEMPLATES {
             return Err(Error::at(b"R010", at, &[b"too many templates (TEMPLATES)"]));
         }
-        if autos > PARAMETERS {
+        let total = tparams.len() + autos;
+        if total > PARAMETERS {
             return Err(Error::at(
                 b"R010",
                 at,
-                &[b"a generic lambda has too many `auto` parameters (PARAMETERS)"],
+                &[b"a generic lambda has too many template/`auto` parameters (PARAMETERS)"],
             ));
         }
         let mut tp = Template::new(*at, self.cpp.class_at(c).namespace);
         keep(&mut tp.name, &mut tp.length, b"operator()");
         let mut i = 0;
-        while i < autos {
-            let mut name = Line::new();
-            name.put(AUTO);
-            name.number((i + 1) as u64);
-            tp.parameters[i] = self.pp.intern(system, name.get())?;
+        while i < tparams.len() {
+            tp.parameters[i] = tparams[i];
             i += 1;
         }
-        tp.count = autos;
+        let mut j = 0;
+        while j < autos {
+            let mut name = Line::new();
+            name.put(AUTO);
+            name.number((j + 1) as u64);
+            tp.parameters[tparams.len() + j] = self.pp.intern(system, name.get())?;
+            j += 1;
+        }
+        tp.count = total;
         tp.defined = true;
         let t = match self.cpp.push_template(&tp) {
             Some(idx) => idx,
@@ -772,11 +800,20 @@ impl Parser {
         let saved_eval_last_struct = self.cpp.evaluation.last_struct;
         let saved_eval_specifier = self.cpp.evaluation.specifier;
         let saved_eval_array_len = self.cpp.evaluation.last_array_len;
+        let saved_full_count = self.cpp.full_count;
+        let saved_temp_count = self.cpp.temp_count;
+        let saved_conditional = self.cpp.conditional;
+        let saved_block_count = self.cpp.block_count;
+        let saved_copying = self.cpp.copying;
         let cls_row = self.cpp.class_at(c);
         self.cpp.namespace = cls_row.namespace;
         self.cpp.class = NONE;
         self.cpp.method = NONE;
         self.cpp.instance = NONE;
+        self.cpp.direct = false;
+        self.cpp.direct_full = false;
+        self.cpp.conditional = 0;
+        self.cpp.copying = false;
         self.cpp.variable_floor = variables;
         self.cpp.typedef_floor = self.cpp.typedef_count;
         let mut uti = 0;
@@ -821,6 +858,11 @@ impl Parser {
         self.cpp.evaluation.last_struct = saved_eval_last_struct;
         self.cpp.evaluation.specifier = saved_eval_specifier;
         self.cpp.evaluation.last_array_len = saved_eval_array_len;
+        self.cpp.full_count = saved_full_count;
+        self.cpp.temp_count = saved_temp_count;
+        self.cpp.conditional = saved_conditional;
+        self.cpp.block_count = saved_block_count;
+        self.cpp.copying = saved_copying;
         self.cpp.namespace = ns;
         self.cpp.class = class;
         self.cpp.method = method;
@@ -1128,12 +1170,43 @@ impl Parser {
             self.write_closure(system, member.class, k2)?;
         }
         let instance = self.cpp.member_at(k2);
-        let (refs, reads) = if instance.explicit_this {
-            (instance.references >> 1, instance.reads >> 1)
+        let (refs, reads, mut arg_classes) = if instance.explicit_this {
+            let mut shifted = [super::state::NO_PARAM; super::state::PARAMS];
+            let mut ci = 0;
+            while ci + 1 < super::state::PARAMS {
+                shifted[ci] = instance.classes[ci + 1];
+                ci += 1;
+            }
+            (instance.references >> 1, instance.reads >> 1, shifted)
         } else {
-            (instance.references, instance.reads)
+            (instance.references, instance.reads, instance.classes)
         };
-        self.cpp_lease_arguments(system, &args, refs, reads)?;
+        let mut ai = args.count;
+        while ai > 0 {
+            ai -= 1;
+            let cls = if ai < super::state::PARAMS {
+                arg_classes[ai]
+            } else {
+                super::state::NO_PARAM
+            };
+            if cls != super::state::NO_PARAM && (cls >> 24) == super::state::BY_COPY {
+                self.cpp_copy_argument_span(
+                    system,
+                    args.starts[ai],
+                    args.ends[ai],
+                    (cls & 0x00ff_ffff) as usize,
+                )?;
+            } else if ai < 32 && refs & (1 << ai) != 0 {
+                self.out.insert(system, args.ends[ai], b")")?;
+                let head: &[u8] = if reads & (1 << ai) != 0 {
+                    b"(borrow "
+                } else {
+                    b"(borrow-mut "
+                };
+                self.out.insert(system, args.starts[ai], head)?;
+            }
+        }
+        let _ = &mut arg_classes;
         let mut head = Line::new();
         head.put(b"(call ");
         head.put(instance.mangled());

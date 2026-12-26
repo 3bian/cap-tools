@@ -489,6 +489,24 @@ impl Parser {
         if self.t.kind != Kind::Identifier && self.t.kind != Kind::TypedefName {
             return Ok(false);
         }
+        if self.text().starts_with(b"cxx/") {
+            let mut mw = [0u8; super::state::MANGLED];
+            let mn = self.text().len().min(super::state::MANGLED);
+            mw[..mn].copy_from_slice(&self.text()[..mn]);
+            let full = &mw[..mn];
+            if self.cpp.instance_by_mangled(full) != NONE {
+                self.write(system, full)?;
+                self.advance(system)?;
+                return Ok(true);
+            }
+            let fi = self.cpp.function_by_mangled(full);
+            if fi != NONE {
+                let mut cands = super::state::Candidates::new();
+                cands.add(fi);
+                self.cpp_function_use(system, m, full, cands, false)?;
+                return Ok(true);
+            }
+        }
         let (w, n) = self.cpp_word();
         let word = &w[..n];
         if word == b"__cheriot_minimum_stack__" {
@@ -674,6 +692,7 @@ impl Parser {
                 };
             if v != NONE && !spaced && !shadowed_by_member {
                 let var = self.cpp.variables[v];
+                let mut class = var.class;
                 let mut reach = var.reach;
                 if var.static_symbol.1 > var.static_symbol.0 {
                     let mut sym = Line::new();
@@ -691,9 +710,12 @@ impl Parser {
                                 if tl.is(root, b"lease") && tl.nth(root, 2) != super::lisp::NIL {
                                     root = tl.nth(root, 2);
                                 }
-                                let (_, ar) = self.cpp_reach(&tl, root);
+                                let (ac, ar) = self.cpp_reach(&tl, root);
                                 if ar == Reach::Array || ar == Reach::Pointer {
                                     reach = ar;
+                                    if class == NONE && ac != NONE {
+                                        class = ac;
+                                    }
                                 }
                             }
                         }
@@ -728,7 +750,7 @@ impl Parser {
                     }
                 }
                 self.advance(system)?;
-                self.operand(m, var.class, reach);
+                self.operand(m, class, reach);
                 return Ok(true);
             }
             if v == NONE && self.cpp.variable_floor > 0 {
@@ -939,7 +961,19 @@ impl Parser {
             }
         }
         if self.cpp.class != NONE {
-            let esm = self.cpp.enclosing_static_member(self.cpp.class, word);
+            let mut esm = NONE;
+            if self.cpp.method == NONE {
+                let (k, _) = self.cpp.member(self.cpp.class, word);
+                if k != NONE
+                    && self.cpp.member_at(k).static_
+                    && self.cpp.member_at(k).template == NONE
+                {
+                    esm = k;
+                }
+            }
+            if esm == NONE {
+                esm = self.cpp.enclosing_static_member(self.cpp.class, word);
+            }
             if esm != NONE {
                 self.advance(system)?;
                 if self.is(b"(") {
@@ -1074,6 +1108,20 @@ impl Parser {
             if t != NONE {
                 self.cpp_poisoned(word)?;
                 self.template_call(system, t)?;
+                return Ok(true);
+            }
+        }
+        if word.starts_with(b"cxx/") {
+            if self.cpp.instance_by_mangled(word) != NONE {
+                self.write(system, word)?;
+                self.advance(system)?;
+                return Ok(true);
+            }
+            let fi = self.cpp.function_by_mangled(word);
+            if fi != NONE {
+                let mut cands = super::state::Candidates::new();
+                cands.add(fi);
+                self.cpp_function_use(system, m, word, cands, false)?;
                 return Ok(true);
             }
         }

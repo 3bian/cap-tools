@@ -11,7 +11,7 @@ use cap_common::target::target::{TARGET_FLAGS, Target};
 pub const PATH: usize = 1024;
 pub const DEFINES: usize = 16384;
 
-pub static FLAGS: [Flag; 33] = [
+pub static FLAGS: [Flag; 35] = [
     Flag::new(
         b"PASS",
         Takes::Position,
@@ -86,6 +86,12 @@ pub static FLAGS: [Flag; 33] = [
         b"FILE",
         b"write the origins of macros and includes to FILE",
     ),
+    Flag::new(
+        b"--deps-out",
+        Takes::Value,
+        b"FILE",
+        b"write only unique included file paths to FILE (lightweight -MMD support)",
+    ),
     UNIT_FLAG,
     Flag::new(
         b"--gcc-version",
@@ -141,6 +147,12 @@ pub static FLAGS: [Flag; 33] = [
         b"",
         b"wchar_t is unsigned short (2 bytes) in the predefined macros",
     ),
+    Flag::new(
+        b"--no-prune-headers",
+        Takes::Nothing,
+        b"",
+        b"keep unreachable declarations and types from included headers",
+    ),
     cap_infer::options::FLAGS[0],
     cap_infer::options::FLAGS[1],
     cap_infer::options::FLAGS[2],
@@ -164,6 +176,8 @@ pub struct Options {
     pub output_length: usize,
     pub facts: [u8; PATH],
     pub facts_length: usize,
+    pub deps_out: [u8; PATH],
+    pub deps_out_length: usize,
     pub unit: u64,
     pub dialect: &'static Dialect,
     pub preprocess_only: bool,
@@ -188,6 +202,7 @@ pub struct Options {
     pub strict_aliasing: bool,
     pub signed_char: bool,
     pub short_wchar: bool,
+    pub prune_headers: bool,
     pub infer: cap_infer::options::Options,
     pub language: Option<bool>,
     pub std_given: bool,
@@ -212,6 +227,8 @@ impl Options {
             output_length: 0,
             facts: [0; PATH],
             facts_length: 0,
+            deps_out: [0; PATH],
+            deps_out_length: 0,
             unit: 0,
             dialect: &DIALECTS[DEFAULT],
             preprocess_only: false,
@@ -236,6 +253,7 @@ impl Options {
             strict_aliasing: true,
             signed_char: false,
             short_wchar: false,
+            prune_headers: true,
             infer: cap_infer::options::Options::new(),
             language: None,
             std_given: false,
@@ -281,6 +299,8 @@ impl Options {
             keep(&mut self.output, &mut self.output_length, v)
         } else if arguments.is(b"--facts") {
             keep(&mut self.facts, &mut self.facts_length, v)
+        } else if arguments.is(b"--deps-out") {
+            keep(&mut self.deps_out, &mut self.deps_out_length, v)
         } else if arguments.is(b"--unit") {
             match parse_unit(v) {
                 Some(n) => {
@@ -389,6 +409,9 @@ impl Options {
             true
         } else if arguments.is(b"-fshort-wchar") {
             self.short_wchar = true;
+            true
+        } else if arguments.is(b"--no-prune-headers") {
+            self.prune_headers = false;
             true
         } else if arguments.is(b"-funsigned-char") || arguments.is(b"-fsigned-char") {
             self.signed_char = arguments.is(b"-fsigned-char");

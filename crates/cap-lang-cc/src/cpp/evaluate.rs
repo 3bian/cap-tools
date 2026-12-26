@@ -7452,7 +7452,7 @@ impl Parser {
                     }
             }
             b"__is_trivially_constructible" if count == 1 => trivial,
-            b"__is_trivially_constructible" | b"__is_trivially_assignable" if count == 2 => {
+            b"__is_trivially_constructible" if count == 2 => {
                 let copy_trivial = match k {
                     Some(cl) => {
                         let mut ok = !cl.polymorphic && !cl.destructor;
@@ -7476,6 +7476,69 @@ impl Parser {
                     None => trivial,
                 };
                 !void && !function && copy_trivial
+            }
+            b"__is_trivially_assignable" if count == 2 => {
+                let b_raw = b.get();
+                if b_raw == b"void" || raw.get().starts_with(b"(lease read ") {
+                    false
+                } else {
+                    let (target_ok, target_cls) =
+                        if raw.get().starts_with(b"(lease write ") && raw.get().ends_with(b")") {
+                            let inner = &raw.get()[13..raw.get().len() - 1];
+                            if inner.starts_with(b"(const ") {
+                                (false, NONE)
+                            } else {
+                                let mut il = Lisp::new();
+                                if let Some(inode) = self.cpp_type_node(inner, &mut il) {
+                                    let iatom = il.shape(inode) == Shape::Atom;
+                                    let it: &[u8] = if iatom { il.bytes(inode) } else { b"" };
+                                    let iscalar = (iatom
+                                        && (self.scalar_kind(it).is_some()
+                                            || is_floating(it)
+                                            || it.starts_with(b"enum.")
+                                            || self.cpp_is_enum_lisp(it)))
+                                        || il.is(inode, b"ptr")
+                                        || il.is(inode, b"own");
+                                    let icls = if iatom {
+                                        self.cpp.class(it)
+                                    } else {
+                                        NONE
+                                    };
+                                    (iscalar, icls)
+                                } else {
+                                    (false, NONE)
+                                }
+                            }
+                        } else if c != NONE && !constant {
+                            (false, c)
+                        } else {
+                            (false, NONE)
+                        };
+                    if target_ok {
+                        true
+                    } else if target_cls != NONE {
+                        let cl = self.cpp.class_at(target_cls);
+                        let mut ok = !cl.polymorphic && !cl.destructor;
+                        if ok {
+                            let mut mi = 0;
+                            while mi < self.cpp.member_count {
+                                let m = self.cpp.member_at(mi);
+                                if m.class == target_cls
+                                    && m.role == super::state::Role::Method
+                                    && m.name() == b"operator="
+                                    && !m.defaulted
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                mi += 1;
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    }
+                }
             }
             b"__is_constructible" | b"__is_nothrow_constructible" if count == 2 => {
                 let mut same_class_copy = false;

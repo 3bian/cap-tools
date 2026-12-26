@@ -1976,6 +1976,11 @@ impl Parser {
             ai += 1;
             acur = al.next(acur);
         }
+        let row_copies = if row < super::state::HASH_CAP {
+            self.cpp.instance_copies[row]
+        } else {
+            0
+        };
         let mut idx = args.count;
         while idx > 0 {
             idx -= 1;
@@ -2021,7 +2026,21 @@ impl Parser {
                 }
                 end_at += self.mark() - mark_before;
             }
-            if idx < 32 && tp.references & (1 << idx) != 0 {
+            if idx < 32 && row_copies & (1 << idx) != 0 {
+                let mut pc = NONE;
+                if idx < super::state::PARAMS
+                    && ptypes[idx] != NIL
+                    && sl.is(ptypes[idx], b"lease")
+                {
+                    let inner = sl.nth(ptypes[idx], 2);
+                    if inner != NIL && sl.shape(inner) == Shape::Atom {
+                        pc = self.cpp.class(sl.bytes(inner));
+                    }
+                }
+                if pc != NONE {
+                    self.cpp_copy_argument_span(system, args.starts[idx], end_at, pc)?;
+                }
+            } else if idx < 32 && tp.references & (1 << idx) != 0 {
                 self.out.insert(system, end_at, b")")?;
                 let head: &[u8] = if tp.reads & (1 << idx) != 0 {
                     b"(borrow "

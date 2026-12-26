@@ -106,6 +106,7 @@ fn module_name(path: &[u8], out: &mut [u8; 128]) -> usize {
     n
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     system: &mut System,
     options: &Options,
@@ -114,6 +115,7 @@ pub fn run(
     source: File,
     sink: File,
     facts: Option<File>,
+    deps_out: Option<File>,
 ) -> Outcome {
     let mut outcome = Outcome::new();
     let mut pp: Option<Preprocessor> = None;
@@ -125,6 +127,7 @@ pub fn run(
         source,
         sink,
         facts,
+        deps_out,
         &mut pp,
         &mut outcome,
     );
@@ -181,6 +184,7 @@ fn run_pass(
     source: File,
     sink: File,
     facts: Option<File>,
+    deps_out: Option<File>,
     slot: &mut Option<Preprocessor>,
     outcome: &mut Outcome,
 ) -> Result<(), Error> {
@@ -197,7 +201,14 @@ fn run_pass(
         }
         None => None,
     };
-    let origins = Origins::new(system, directory, pages, writer, options.unit)?;
+    let deps = match deps_out {
+        Some(f) => match Output::new(system, f, pages) {
+            Ok(o) => Some(o),
+            Err(e) => return Err(Error::window(e)),
+        },
+        None => None,
+    };
+    let origins = Origins::new(system, directory, pages, writer, deps, options.unit)?;
     *slot = Some(Preprocessor::new(
         system,
         directory,

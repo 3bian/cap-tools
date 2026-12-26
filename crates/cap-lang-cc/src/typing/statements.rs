@@ -115,6 +115,9 @@ impl Typing {
         }
         let result = next(system, nodes, params)?;
         let mut ty = self.signature(system, nodes, params, result, unprototyped)?;
+        if self.quiet {
+            self.reach_use_type(ty);
+        }
         if self.cpp_consts_of(&name, 0) == 0 && self.cpp_const_levels(system, nodes, result)? != 0 {
             self.cpp_note_consts(system, nodes, &name, params, result)?;
         }
@@ -161,6 +164,7 @@ impl Typing {
                 self.result = saved_res;
                 if ok && got != VOID {
                     ty = self.types.with_result(ty, got)?;
+                    self.reach_use_type(ty);
                     self.decls.add(
                         system,
                         &Entry {
@@ -1153,7 +1157,7 @@ impl Typing {
     ) -> Result<(), Fault> {
         if w != NO_NODE {
             if let Some(s) = symbol(system, nodes, w)?
-                && self.types.spelled_record(s.get()) == Some(t)
+                && self.find_spelled_record(system, s.get())? == Some(t)
                 && !s.get().contains(&b'<')
                 && !has_angle(&self.types, t)
             {

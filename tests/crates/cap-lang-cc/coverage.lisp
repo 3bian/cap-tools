@@ -107,4 +107,4 @@
     (except W001 W002 W003 W004 W005 W006 W007 W008 W009 W010 W011 W012 W013 W014 W015 W016 W018 W020 W021 W022 W030 W031 W032 W033 W034 W035 W036))
   (covers code "W017" "rtos.rs" a_headers_uncovered_global_is_left_out)
   (covers code "W019" "round22.rs" callees_defined_later_are_worked_out_first)
-  (flags "tests/cap-lang-cc/flags.lisp"))
+  (flags "tests/crates/cap-lang-cc/flags.lisp"))

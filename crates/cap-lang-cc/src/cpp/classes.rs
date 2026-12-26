@@ -248,6 +248,11 @@ impl Parser {
                     self.initializer(system)?;
                     self.cpp_copy(system, im, self.mark(), &mut init)?;
                     self.out.truncate(im);
+                } else if self.is(b"{") {
+                    let im = self.mark();
+                    self.initializer(system)?;
+                    self.cpp_copy(system, im, self.mark(), &mut init)?;
+                    self.out.truncate(im);
                 }
                 let mut def = Line::new();
                 if self.scope.depth > 0 {
@@ -1574,9 +1579,10 @@ impl Parser {
             self.advance(system)?;
             let first = self.cpp.last;
             let starts_brace = self.is(b"{");
+            let starts_string = self.t.kind == Kind::StringLiteral;
             self.cpp_skip_until(system, b";", b",")?;
             let r = self.cpp_range(start);
-            if !starts_brace {
+            if !starts_brace && !starts_string {
                 let eval0 = self.mark();
                 self.cpp.evaluation.last_struct = None;
                 value = self.cpp_evaluate(
@@ -1595,7 +1601,7 @@ impl Parser {
                     struct_val = Some(cs);
                 }
             }
-            if starts_brace || value.is_none() {
+            if starts_brace || starts_string || value.is_none() {
                 let depth = self.cpp_replay(system, r.start, r.end, NONE)?;
                 self.advance(system)?;
                 let e0 = self.mark();

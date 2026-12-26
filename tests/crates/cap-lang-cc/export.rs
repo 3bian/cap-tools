@@ -111,13 +111,13 @@ fn round_trip(name: &str, c: &str) -> String {
 }
 
 fn sample(name: &str) -> String {
-    std::fs::read_to_string(root().join("tests/cap-lang-cc/data").join(name)).unwrap()
+    std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/data").join(name)).unwrap()
 }
 
 #[test]
 fn the_round_trip_law_holds_for_the_samples() {
     let mut count = 0;
-    let dir = root().join("tests/cap-lang-cc/data/roundtrip");
+    let dir = root().join("tests/crates/cap-lang-cc/data/roundtrip");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -160,7 +160,8 @@ fn the_round_trip_law_holds_for_small_programs() {
 fn computed_goto_and_asm_goto_export_as_gnu_c() {
     let c = round_trip(
         "gnu.c",
-        &std::fs::read_to_string(root().join("tests/cap-lang-cc/data/roundtrip/gnu.c")).unwrap(),
+        &std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/data/roundtrip/gnu.c"))
+            .unwrap(),
     );
     assert!(
         c.contains("void * table[3] = { &&zero, &&one, &&two };"),
@@ -257,12 +258,12 @@ fn export_names_what_it_does_not_cover() {
 
 #[test]
 fn passes_as_processes_equal_import_for_the_samples() {
-    let dir = root().join("tests/cap-lang-cc/data/roundtrip");
+    let dir = root().join("tests/crates/cap-lang-cc/data/roundtrip");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    files.push(root().join("tests/cap-lang-cc/data/duff.c"));
+    files.push(root().join("tests/crates/cap-lang-cc/data/duff.c"));
     files.sort();
     for f in files {
         let c = std::fs::read_to_string(&f).unwrap();

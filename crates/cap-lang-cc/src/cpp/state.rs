@@ -906,6 +906,7 @@ pub struct Cpp {
     pub member_pending: [bool; HASH_CAP],
     pub instance_done: [bool; HASH_CAP],
     pub instance_class: [u16; HASH_CAP],
+    pub instance_copies: [u32; HASH_CAP],
     pub function_hashes: [u16; HASH_CAP],
     pub typedef_hashes: [u16; HASH_CAP],
     pub typedef_full_hashes: [u16; HASH_CAP],
@@ -1168,6 +1169,7 @@ impl Cpp {
             member_pending: [false; HASH_CAP],
             instance_done: [true; HASH_CAP],
             instance_class: [NO_U16; HASH_CAP],
+            instance_copies: [0; HASH_CAP],
             function_hashes: [0; HASH_CAP],
             typedef_hashes: [0; HASH_CAP],
             typedef_full_hashes: [0; HASH_CAP],
@@ -1565,6 +1567,9 @@ impl Cpp {
     pub fn push_instance(&mut self, inst: &Instance) -> Option<usize> {
         let i = self.instance_count;
         if self.set_instance(i, inst) {
+            if i < HASH_CAP {
+                self.instance_copies[i] = 0;
+            }
             self.instance_count += 1;
             Some(i)
         } else {
@@ -2627,6 +2632,30 @@ impl Cpp {
             }
             let f = self.function_at(i);
             if f.name() == name {
+                return i;
+            }
+            i += 1;
+        }
+        NONE
+    }
+
+    pub fn function_by_mangled(&self, mangled: &[u8]) -> usize {
+        let mut i = 0;
+        while i < self.function_count {
+            let f = self.function_at(i);
+            if f.mangled() == mangled {
+                return i;
+            }
+            i += 1;
+        }
+        NONE
+    }
+
+    pub fn instance_by_mangled(&self, mangled: &[u8]) -> usize {
+        let mut i = 0;
+        while i < self.instance_count {
+            let it = self.instance_at(i);
+            if it.class == NONE && it.mangled() == mangled {
                 return i;
             }
             i += 1;

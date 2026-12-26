@@ -20,8 +20,8 @@ fn sample(name: &str, dir: &std::path::Path) -> String {
 }
 
 fn cases() -> Vec<(String, String, String, Option<String>)> {
-    let text =
-        std::fs::read_to_string(root().join("tests/cap-lang-cc/generated/flag.lisp")).unwrap();
+    let text = std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/generated/flag.lisp"))
+        .unwrap();
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("(case flag \"") else {
@@ -71,7 +71,7 @@ fn flag_cases() {
 #[test]
 fn flags_file_matches_the_program() {
     let r = cc(&["--help-lisp"], "");
-    let raw = std::fs::read_to_string(root().join("tests/cap-lang-cc/flags.lisp")).unwrap();
+    let raw = std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/flags.lisp")).unwrap();
     let expected: String = raw
         .lines()
         .skip_while(|l| l.is_empty() || l.starts_with(';'))
@@ -80,6 +80,6 @@ fn flags_file_matches_the_program() {
         + "\n";
     assert_eq!(
         r.stdout, expected,
-        "update tests/cap-lang-cc/flags.lisp from `cap-lang-cc --help-lisp`"
+        "update tests/crates/cap-lang-cc/flags.lisp from `cap-lang-cc --help-lisp`"
     );
 }

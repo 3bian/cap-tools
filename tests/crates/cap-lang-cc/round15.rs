@@ -40,7 +40,12 @@ fn round_trips(source: &str) -> String {
 }
 
 fn data(name: &str) -> String {
-    std::fs::read_to_string(crate::root().join("tests/cap-lang-cc/data/cpp").join(name)).unwrap()
+    std::fs::read_to_string(
+        crate::root()
+            .join("tests/crates/cap-lang-cc/data/cpp")
+            .join(name),
+    )
+    .unwrap()
 }
 
 #[test]

@@ -1438,6 +1438,29 @@ impl Parser {
                 return Ok(());
             }
         }
+        if !self.cpp.dependent
+            && !self.cpp.generic
+            && let Some(sym) = self.cpp_fn_template_nttp(system, r, row)?
+        {
+            let mut ty = Line::new();
+            let mut args = Line::new();
+            args.put(types.get());
+            self.cpp_value_type(system, t, i, args.get(), &mut ty)?;
+            if ty.get() == b"auto"
+                || ty.get().starts_with(b"(ptr ")
+                || ty.get().starts_with(b"(fn ")
+            {
+                if types.length > 0 {
+                    types.put(b" ");
+                }
+                types.put(b"(the ");
+                types.put(ty.get());
+                types.put(b" ");
+                types.put(sym.get());
+                types.put(b")");
+                return Ok(());
+            }
+        }
         let v = match self.cpp_evaluate_in(system, r, row)? {
             Some(v) => v,
             None if (self.cpp.dependent || self.cpp.generic)
@@ -1573,6 +1596,62 @@ impl Parser {
         if !ok {
             return Ok(None);
         }
+        if out.overflow {
+            return Err(self.cpp_long());
+        }
+        Ok(Some(out))
+    }
+
+    fn cpp_fn_template_nttp(
+        &mut self,
+        system: &mut System,
+        r: Range,
+        row: usize,
+    ) -> Result<Option<Line>, Error> {
+        if r.start >= r.end {
+            return Ok(None);
+        }
+        let saved = self.cpp_keep_spelling();
+        let mut at = r.start;
+        let (mut t0, mut next0) = self.cpp_load(system, at)?;
+        if t0.kind == Kind::Punctuator && &self.pp.text[..t0.length] == b"&" && next0 < r.end {
+            at = next0;
+            let (t1, next1) = self.cpp_load(system, at)?;
+            t0 = t1;
+            next0 = next1;
+        }
+        let mut fname = [0u8; NAME];
+        let mut flen = 0usize;
+        let mut has_angle = false;
+        if t0.kind == Kind::Identifier && t0.length <= NAME && next0 < r.end {
+            flen = t0.length;
+            fname[..flen].copy_from_slice(&self.pp.text[..flen]);
+            let (t1, _) = self.cpp_load(system, next0)?;
+            if t1.kind == Kind::Punctuator && &self.pp.text[..t1.length] == b"<" {
+                has_angle = true;
+            }
+        }
+        self.cpp_restore_spelling(&saved);
+        if !has_angle || flen == 0 {
+            return Ok(None);
+        }
+        let ft = self.cpp.template(&fname[..flen]);
+        if ft == NONE {
+            return Ok(None);
+        }
+        let floor = self.cpp_bounded(system, r, row)?;
+        if self.is(b"&") {
+            self.advance(system)?;
+        }
+        let use_tok = self.t;
+        self.advance(system)?;
+        let res = self.function_instance(system, ft, &use_tok, true);
+        let end_ok = res.is_ok() && self.t.kind == Kind::End;
+        let end_res = self.cpp_bounded_end(system, floor, end_ok, b"a function template argument");
+        let (row_idx, _) = res?;
+        end_res?;
+        let mut out = Line::new();
+        out.put(self.cpp.instance_at(row_idx).mangled());
         if out.overflow {
             return Err(self.cpp_long());
         }
@@ -2658,6 +2737,26 @@ impl Parser {
         if signature.overflow || declare.overflow {
             return Err(self.cpp_long());
         }
+        let mut copies = 0u32;
+        let mut dl = Lisp::new();
+        if let Some(dform) = dl.read(declare.get()) {
+            let dparams = super::choose::first_vector(&dl, dform);
+            let mut lease = Line::new();
+            copies = self.by_value_leases(&dl, dparams, &mut lease);
+            if lease.overflow {
+                return Err(self.cpp_long());
+            }
+            if copies != 0 {
+                declare.clear();
+                declare.put(lease.get());
+                if !declare.get().ends_with(b"\n") {
+                    declare.put(b"\n");
+                }
+            }
+        }
+        if row < super::state::HASH_CAP {
+            self.cpp.instance_copies[row] = copies;
+        }
         self.hoisted.add(system, declare.get())?;
         let result = self.cpp_keep_result(system, declare.get())?;
         let sig_kept = self.cpp_put(system, declare.get())?;
@@ -2692,6 +2791,7 @@ impl Parser {
         let item = self.cpp.item;
         let arguments = self.cpp.arguments;
         let direct = self.cpp.direct;
+        let direct_full = self.cpp.direct_full;
         let initialized = self.cpp.initialized;
         let declared_read = self.cpp.declared_read;
         let instance = self.cpp.instance;
@@ -2720,6 +2820,8 @@ impl Parser {
         self.scope.depth = 0;
         self.cpp.plain = true;
         self.cpp.evaluation.specifier = 0;
+        self.cpp.direct = false;
+        self.cpp.direct_full = false;
         self.cpp.conditional = 0;
         self.cpp.copying = false;
         self.cpp.c_linkage = false;
@@ -2763,6 +2865,7 @@ impl Parser {
         self.cpp.item = item;
         self.cpp.arguments = arguments;
         self.cpp.direct = direct;
+        self.cpp.direct_full = direct_full;
         self.cpp.initialized = initialized;
         self.cpp.declared_read = declared_read;
         self.cpp.instance = instance;
@@ -3110,15 +3213,25 @@ impl Parser {
         m.template = NONE;
         m.instance = row;
         keep(&mut m.mangled, &mut m.mangled_length, g.out.get());
-        m.signature = self.cpp_put(system, signature.get())?;
         let mut ls = Lisp::new();
         if let Some(f) = ls.read(signature.get()) {
             let p = super::classes::fn_parameters(&ls, f);
             let (r, w) = references(&ls, p);
+            let mut lease = Line::new();
+            let copies = self.by_value_leases(&ls, p, &mut lease);
+            if lease.overflow {
+                return Err(self.cpp_long());
+            }
             m.references = r;
             m.reads = w;
             m.classes = self.parameter_classes(&ls, p);
+            super::temporaries::mark_copies(&mut m.classes, copies);
+            if copies != 0 {
+                signature.clear();
+                signature.put(lease.get());
+            }
         }
+        m.signature = self.cpp_put(system, signature.get())?;
         if m.body.1 <= m.body.0 {
             let class_tpl = self.cpp.class_at(member.class).template;
             if class_tpl != NONE {
@@ -5531,6 +5644,7 @@ impl Parser {
         let item = self.cpp.item;
         let arguments = self.cpp.arguments;
         let direct = self.cpp.direct;
+        let direct_full = self.cpp.direct_full;
         let initialized = self.cpp.initialized;
         let declared_read = self.cpp.declared_read;
         let namespace = self.cpp.namespace;
@@ -5548,10 +5662,19 @@ impl Parser {
         let saved_typedef_floor = self.cpp.typedef_floor;
         let saved_using_floor = self.cpp.using_floor;
         let saved_c_linkage = self.cpp.c_linkage;
+        let saved_full_count = self.cpp.full_count;
+        let saved_temp_count = self.cpp.temp_count;
+        let saved_conditional = self.cpp.conditional;
+        let saved_block_count = self.cpp.block_count;
+        let saved_copying = self.cpp.copying;
         self.cpp.variable_floor = saved_variables;
         self.cpp.typedef_floor = self.cpp.typedef_count;
         self.cpp.using_floor = self.cpp.using_count;
         self.cpp.c_linkage = false;
+        self.cpp.direct = false;
+        self.cpp.direct_full = false;
+        self.cpp.conditional = 0;
+        self.cpp.copying = false;
         self.scope.depth = 0;
         self.cpp.evaluation.active = false;
         self.cpp.evaluation.specifier = 0;
@@ -5582,6 +5705,11 @@ impl Parser {
         self.cpp.typedef_floor = saved_typedef_floor;
         self.cpp.using_floor = saved_using_floor;
         self.cpp.c_linkage = saved_c_linkage;
+        self.cpp.full_count = saved_full_count;
+        self.cpp.temp_count = saved_temp_count;
+        self.cpp.conditional = saved_conditional;
+        self.cpp.block_count = saved_block_count;
+        self.cpp.copying = saved_copying;
         let _ = self
             .scope
             .restore_marks(system, &saved_marks, saved_scope_depth, saved_undo);
@@ -5598,6 +5726,7 @@ impl Parser {
         self.cpp.item = item;
         self.cpp.arguments = arguments;
         self.cpp.direct = direct;
+        self.cpp.direct_full = direct_full;
         self.cpp.initialized = initialized;
         self.cpp.declared_read = declared_read;
         self.cpp.namespace = namespace;

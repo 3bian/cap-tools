@@ -34,14 +34,15 @@ pub fn read_back(text: &str) -> Result<u64, String> {
 #[test]
 fn every_construct_as_a_golden() {
     let source =
-        std::fs::read_to_string(root().join("tests/cap-lang-cc/data/constructs.c")).unwrap();
+        std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/data/constructs.c")).unwrap();
     let golden =
-        std::fs::read_to_string(root().join("tests/cap-lang-cc/data/constructs.lisp")).unwrap();
+        std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/data/constructs.lisp"))
+            .unwrap();
     let r = cc(&[], &source);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert_eq!(
         r.stdout, golden,
-        "tests/cap-lang-cc/data/constructs.lisp differs"
+        "tests/crates/cap-lang-cc/data/constructs.lisp differs"
     );
     let forms = read_back(&r.stdout).unwrap();
     assert!(forms > 40, "{forms}");

@@ -534,7 +534,8 @@ impl Mangler {
             let mut bi = 0usize;
             while bi < v.len() {
                 let ch = v[bi];
-                if ch == b' ' || ch == b'(' || ch == b')' || ch == b'[' || ch == b']' {
+                if ch == b' ' || ch == b'(' || ch == b')' || ch == b'[' || ch == b']' || ch == b'/'
+                {
                     has_bad = true;
                     break;
                 }

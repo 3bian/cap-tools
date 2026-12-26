@@ -89,7 +89,8 @@ fn every_preprocessing_production_is_a_function() {
 
 fn cases() -> Vec<(String, bool, String)> {
     let text =
-        std::fs::read_to_string(root().join("tests/cap-lang-cc/generated/grammar.lisp")).unwrap();
+        std::fs::read_to_string(root().join("tests/crates/cap-lang-cc/generated/grammar.lisp"))
+            .unwrap();
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("(case grammar \"") else {

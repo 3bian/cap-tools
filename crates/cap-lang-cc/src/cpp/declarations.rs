@@ -1777,8 +1777,12 @@ impl Parser {
                 if let Some(root) = l.read(d.get()) {
                     let (ac, ar) = self.cpp_reach(&l, root);
                     if ac != NONE {
-                        self.cpp.variables[vi].class = ac;
-                        if self.cpp.variables[vi].reach != Reach::Reference {
+                        if self.cpp.variables[vi].reach == Reach::Reference {
+                            if ar == Reach::Value || ar == Reach::Reference {
+                                self.cpp.variables[vi].class = ac;
+                            }
+                        } else {
+                            self.cpp.variables[vi].class = ac;
                             self.cpp.variables[vi].reach = ar;
                         }
                     }
@@ -2016,6 +2020,26 @@ impl Parser {
             self.cpp.mark_member_used(chosen_k2);
             k = chosen_k2;
             instantiated_ctor = true;
+        } else if !copying
+            && (!direct || self.cpp.argument_count == 0)
+            && (k == NONE || self.cpp.member_at(k).template != NONE)
+            && self.cpp_chosen_constructor(system, k, false)?.is_none()
+        {
+            let saved_argc = self.cpp.argument_count;
+            let mut saved_types = Line::new();
+            saved_types.put(self.cpp.argument_types.get());
+            self.cpp.argument_count = 0;
+            self.cpp.argument_types.clear();
+            let inst_res =
+                self.cpp_instantiate_constructor(system, var.class, &name.token, false)?;
+            self.cpp.argument_count = saved_argc;
+            self.cpp.argument_types.clear();
+            self.cpp.argument_types.put(saved_types.get());
+            if let Some(chosen_k2) = inst_res {
+                self.cpp.mark_member_used(chosen_k2);
+                k = chosen_k2;
+                instantiated_ctor = true;
+            }
         }
         if direct
             && !copying
@@ -2893,6 +2917,22 @@ impl Parser {
         if self.cpp.instance != NONE && self.scope.depth == 0 {
             let i = self.cpp.instance;
             mangled.put(self.cpp.instance_at(i).mangled());
+            line.clear();
+            let end = self.mark();
+            self.cpp_copy(system, c, end, &mut line)?;
+            let mut l = Lisp::new();
+            if let Some(form) = l.read(line.get()) {
+                let params = parameters_of(&l, form);
+                let mut lease = Line::new();
+                let copies = self.by_value_leases(&l, params, &mut lease);
+                if lease.overflow {
+                    return Err(self.cpp_long());
+                }
+                if copies != 0 {
+                    self.out.truncate(c);
+                    self.write(system, lease.get())?;
+                }
+            }
         } else if self.cpp.c_linkage
             || spelled == b"main"
             || (self.cpp.namespace == super::state::GLOBAL

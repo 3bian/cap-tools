@@ -617,6 +617,15 @@ impl Typing {
                 if self.types.is_pointer(y) {
                     return Ok(y);
                 }
+                if self.cpp
+                    && ex.kind == Kind::Record
+                    && ey.kind == Kind::Record
+                    && (ex.name.get() == b"std.__1.nullopt_t"
+                        || ex.name.get() == b"std.nullopt_t"
+                        || ex.name.get().ends_with(b".nullopt_t"))
+                {
+                    return Ok(y);
+                }
                 Ok(x)
             }
             b"begin" => {
@@ -1370,6 +1379,16 @@ impl Typing {
                 && let Some(vf) = self.decls.field(system, uf.ty, &val_name)?
             {
                 let want_from = self.types.unqualified(from)?;
+                let fentry = self.types.get(want_from);
+                let fname = fentry.name.get();
+                if fentry.kind == Kind::Record
+                    && (fname == b"std.__1.nullopt_t"
+                        || fname == b"std.nullopt_t"
+                        || fname.ends_with(b".nullopt_t"))
+                {
+                    self.zero(system, to)?;
+                    return Ok(true);
+                }
                 let want_val = self.types.unqualified(vf.ty)?;
                 if want_from == want_val || self.rank(from, vf.ty).is_some() {
                     union_fld_name = uf.name;
@@ -2426,7 +2445,7 @@ impl Typing {
             Some(n) => n,
             None => return Ok(None),
         };
-        let mut rec_ty = self.types.named_record(cls_name.get());
+        let mut rec_ty = self.find_named_record(system, cls_name.get())?;
         if rec_ty.is_none() {
             rec_ty = self.types.find_tagged(Kind::Record, &cls_name);
         }

@@ -1351,7 +1351,10 @@ impl Parser {
             }
             if (i as usize) < PARAMS {
                 let o = self.cpp.operand;
-                if o.at == start && o.end == self.mark() {
+                if o.at == start
+                    && o.end == self.mark()
+                    && (o.reach == Reach::Value || o.reach == Reach::Reference)
+                {
                     seen[i as usize] = o.class;
                 }
                 let class = classes[i as usize];

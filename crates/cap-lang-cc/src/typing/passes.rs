@@ -82,6 +82,7 @@ pub fn typing(
     let flags = Flags {
         wrapv: c.options.wrapv,
         strict_aliasing: c.options.strict_aliasing,
+        prune_headers: c.options.prune_headers,
     };
     let t = target(
         &c.options.target,

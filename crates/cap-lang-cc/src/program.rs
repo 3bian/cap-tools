@@ -156,7 +156,11 @@ pub fn run(system: &mut System) -> i32 {
         reporter.bare(system, &codes, p.code, p.text());
         return 2;
     }
-    let source = if options.input_length > 0 {
+    let input_is_stdin =
+        options.input_length == 0 || &options.input[..options.input_length] == b"-";
+    let output_is_stdout =
+        options.output_length == 0 || &options.output[..options.output_length] == b"-";
+    let source = if !input_is_stdin {
         match system.open(&options.input[..options.input_length], Access::Read) {
             Ok(f) => f,
             Err(_) => {
@@ -172,7 +176,7 @@ pub fn run(system: &mut System) -> i32 {
     } else {
         File::INPUT
     };
-    let sink = if options.output_length > 0 {
+    let sink = if !output_is_stdout {
         match system.open(&options.output[..options.output_length], Access::Write) {
             Ok(f) => f,
             Err(_) => {
@@ -204,6 +208,22 @@ pub fn run(system: &mut System) -> i32 {
     } else {
         None
     };
+    let deps_out = if options.deps_out_length > 0 {
+        match system.open(&options.deps_out[..options.deps_out_length], Access::Write) {
+            Ok(f) => Some(f),
+            Err(_) => {
+                reporter.bare(
+                    system,
+                    &codes,
+                    b"C006",
+                    &options.deps_out[..options.deps_out_length],
+                );
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     Page::reset_peak();
     let context = Context {
         options: &options,
@@ -222,7 +242,7 @@ pub fn run(system: &mut System) -> i32 {
         return status;
     }
     if options.pass == Pass::Type || options.pass == Pass::Infer {
-        let name: &[u8] = if options.input_length > 0 {
+        let name: &[u8] = if !input_is_stdin {
             &options.input[..options.input_length]
         } else {
             b"<stdin>"
@@ -256,6 +276,7 @@ pub fn run(system: &mut System) -> i32 {
         source,
         parsed,
         facts,
+        deps_out,
     );
     let mut status = 0;
     if let Some(e) = outcome.error {

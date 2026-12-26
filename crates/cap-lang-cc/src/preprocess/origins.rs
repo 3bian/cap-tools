@@ -9,6 +9,7 @@ use cap_common::facts::source::Source;
 use cap_common::facts::writer::Writer;
 use cap_common::system::system::System;
 use cap_common::text::names::Names;
+use cap_common::window::output::Output;
 use cap_common::window::store::Store;
 
 pub const STAGE: u64 = cap_common::facts::stage::PREPROCESS << cap_common::facts::stage::SHIFT;
@@ -16,6 +17,7 @@ const WIDTH: usize = 24;
 
 pub struct Origins {
     pub writer: Option<Writer>,
+    deps: Option<Output>,
     pub unit: u64,
     kept: Store,
     written: Store,
@@ -47,6 +49,7 @@ impl Origins {
         directory: &[u8],
         pages: u32,
         writer: Option<Writer>,
+        deps: Option<Output>,
         unit: u64,
     ) -> Result<Origins, Error> {
         let kept = match Store::new(system, directory, WIDTH, pages) {
@@ -63,6 +66,7 @@ impl Origins {
         }
         Ok(Origins {
             writer,
+            deps,
             unit,
             kept,
             written,
@@ -89,7 +93,7 @@ impl Origins {
     }
 
     pub fn file(&mut self, system: &mut System, names: &mut Names, file: u32) -> Result<(), Error> {
-        if self.writer.is_none() || file == 0 {
+        if (self.writer.is_none() && self.deps.is_none()) || file == 0 {
             return Ok(());
         }
         let at = (file - 1) as u64;
@@ -117,15 +121,28 @@ impl Origins {
             Ok(n) => n,
             Err(e) => return Err(Error::window(e)),
         };
-        let (length, hash) = match cap_common::text::hash::of_file(system, &path[..n]) {
-            Some(r) => r,
-            None => (0, 0),
-        };
-        let id = self.file_id(file);
-        if let Some(w) = &mut self.writer
-            && let Err(e) = w.file(system, id, &path[..n], length, hash)
+        if let Some(d) = &mut self.deps
+            && n > 0
+            && path[0] != b'<'
         {
-            return Err(Error::facts(e));
+            if let Err(e) = d.write(system, &path[..n]) {
+                return Err(Error::window(e));
+            }
+            if let Err(e) = d.write(system, b"\n") {
+                return Err(Error::window(e));
+            }
+        }
+        if self.writer.is_some() {
+            let (length, hash) = match cap_common::text::hash::of_file(system, &path[..n]) {
+                Some(r) => r,
+                None => (0, 0),
+            };
+            let id = self.file_id(file);
+            if let Some(w) = &mut self.writer
+                && let Err(e) = w.file(system, id, &path[..n], length, hash)
+            {
+                return Err(Error::facts(e));
+            }
         }
         Ok(())
     }
@@ -229,6 +246,11 @@ impl Origins {
     pub fn finish(&mut self, system: &mut System) -> Result<(), Error> {
         self.kept.finish(system);
         self.written.finish(system);
+        if let Some(d) = &mut self.deps
+            && let Err(e) = d.finish(system)
+        {
+            return Err(Error::window(e));
+        }
         if let Some(w) = &mut self.writer
             && let Err(e) = w.finish(system)
         {

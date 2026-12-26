@@ -493,24 +493,34 @@ impl Types {
         self.get(t).enumeration
     }
 
-    pub fn name_record(&mut self, name: &[u8], t: u32) -> Result<bool, Fault> {
+    pub fn add_record_name(&mut self, name: &[u8], t: u32) -> Result<Option<usize>, Fault> {
         let k = self.get(t).kind;
         if k != Kind::Record && k != Kind::Union {
-            return Ok(false);
+            return Ok(None);
         }
         let n = match Name::from(name) {
             Some(n) => n,
-            None => return Ok(false),
+            None => return Ok(None),
         };
-        if self.named_record(name) == Some(t) {
-            return Ok(true);
-        }
         if self.record_name_count == RENAMES {
             return Err(Fault::new(b"R010", b"too many typedef names of records"));
         }
-        self.record_names[self.record_name_count] = (n, t);
+        let idx = self.record_name_count;
+        self.record_names[idx] = (n, t);
         self.record_name_count += 1;
-        Ok(true)
+        Ok(Some(idx))
+    }
+
+    pub fn record_name_at(&self, idx: usize) -> &[u8] {
+        self.record_names[idx].0.get()
+    }
+
+    pub fn record_name_is_written(&self, idx: usize) -> bool {
+        self.record_name_written[idx]
+    }
+
+    pub fn set_record_name_written(&mut self, idx: usize) {
+        self.record_name_written[idx] = true;
     }
 
     pub fn record_typedefs(&mut self, t: u32, out: &mut Text, written: bool) {
@@ -528,38 +538,6 @@ impl Types {
             }
             i += 1;
         }
-    }
-
-    pub fn record_name_written(&mut self, name: &[u8]) {
-        let mut i = 0;
-        while i < self.record_name_count {
-            if self.record_names[i].0.get() == name {
-                self.record_name_written[i] = true;
-            }
-            i += 1;
-        }
-    }
-
-    pub fn spelled_record(&self, name: &[u8]) -> Option<u32> {
-        let mut i = 0;
-        while i < self.record_name_count {
-            if self.record_names[i].0.get() == name && self.record_name_written[i] {
-                return Some(self.record_names[i].1);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn named_record(&self, name: &[u8]) -> Option<u32> {
-        let mut i = 0;
-        while i < self.record_name_count {
-            if self.record_names[i].0.get() == name {
-                return Some(self.record_names[i].1);
-            }
-            i += 1;
-        }
-        None
     }
 
     pub fn plain(&self, t: u32) -> u32 {
