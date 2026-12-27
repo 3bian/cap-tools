@@ -33,6 +33,8 @@
 (flag "--version" nothing "print the version")
 (flag "-h" nothing "print objcopy help")
 (flag "--help" nothing "print objcopy help")
+(flag "--color=" value "auto|always|never" "colouring: auto, always, never")
+(flag "--color" value "auto|always|never" "the same")
 (flag "-V" nothing "print the version")
 (flag "-v" nothing "list all object files modified")
 (flag "--verbose" nothing "list all object files modified")

@@ -487,3 +487,119 @@ fn cargo_help_version_and_additional_subcommands() {
     assert_eq!(clean.status, 0, "{}", clean.stderr);
     assert!(!dir.join("target").exists());
 }
+
+#[test]
+fn rustc_emit_lisp_multi_emit_and_flag_forwarding() {
+    let dir = scratch("rustc-emit-lisp-parity");
+    write(
+        &dir,
+        "demo.rs",
+        "#[cfg(feature = \"extra\")]\npub fn f(x: u32) -> u32 { x + 1 }\n\
+         #[cfg(not(feature = \"extra\"))]\npub fn f(x: u32) -> u32 { x }\n\
+         fn main() { let _ = f(1); }\n",
+    );
+
+    // --print --emit-lisp forwards --target, --cfg, and -O (cap-opt).
+    let pr = compat(
+        &dir,
+        "rustc",
+        &[
+            "--print",
+            "--emit-lisp=all",
+            "--edition",
+            "2024",
+            "--target",
+            "riscv32imac-unknown-none-elf",
+            "--cfg",
+            "feature=\"extra\"",
+            "-O",
+            "--out-dir",
+            "out",
+            "demo.rs",
+        ],
+    );
+    assert_eq!(pr.status, 0, "{}", pr.stderr);
+    assert!(pr.stdout.contains("--target rv32imac"), "{}", pr.stdout);
+    assert!(pr.stdout.contains("--cfg 'feature="), "{}", pr.stdout);
+    assert!(pr.stdout.contains("cap-opt "), "{}", pr.stdout);
+    assert!(pr.stdout.contains("cap-lisp "), "{}", pr.stdout);
+    assert!(pr.stdout.contains("out/demo.lisp"), "{}", pr.stdout);
+    assert!(pr.stdout.contains("out/demo.opt.lisp"), "{}", pr.stdout);
+    assert!(pr.stdout.contains("out/demo.s.lisp"), "{}", pr.stdout);
+    assert!(pr.stdout.contains("out/demo.s.opt.lisp"), "{}", pr.stdout);
+
+    // --emit=obj,lisp emits BOTH .o and .lisp in one invocation.
+    let obj_lisp = compat(
+        &dir,
+        "rustc",
+        &[
+            "--edition",
+            "2024",
+            "--emit=obj,lisp",
+            "--out-dir",
+            "out",
+            "demo.rs",
+        ],
+    );
+    assert_eq!(obj_lisp.status, 0, "{}", obj_lisp.stderr);
+    assert!(dir.join("out/demo.lisp").is_file());
+    let obj_bytes = std::fs::read(dir.join("out/demo.o")).unwrap();
+    assert_eq!(&obj_bytes[..4], b"\x7fELF");
+
+    // --emit=asm-lisp writes .s.lisp directly.
+    let asm_lisp = compat(
+        &dir,
+        "rustc",
+        &[
+            "--edition",
+            "2024",
+            "--emit=asm-lisp",
+            "-o",
+            "out/custom.s.lisp",
+            "demo.rs",
+        ],
+    );
+    assert_eq!(asm_lisp.status, 0, "{}", asm_lisp.stderr);
+    assert!(dir.join("out/custom.s.lisp").is_file());
+
+    // --emit=link,lisp prints both LISP import and cap build (no early return).
+    let link_lisp = compat(
+        &dir,
+        "rustc",
+        &[
+            "--print",
+            "--edition",
+            "2024",
+            "--emit=link,lisp",
+            "demo.rs",
+        ],
+    );
+    assert_eq!(link_lisp.status, 0, "{}", link_lisp.stderr);
+    assert!(
+        link_lisp.stdout.contains("cap-lang-rustc import "),
+        "{}",
+        link_lisp.stdout
+    );
+    assert!(
+        link_lisp.stdout.contains("cap build "),
+        "{}",
+        link_lisp.stdout
+    );
+
+    // --emit-lisp-dir mirrors .lisp alongside cap build.
+    let mirrored = compat(
+        &dir,
+        "rustc",
+        &[
+            "--print",
+            "--edition",
+            "2024",
+            "--emit-lisp-dir",
+            "mirror",
+            "demo.rs",
+        ],
+    );
+    assert_eq!(mirrored.status, 0, "{}", mirrored.stderr);
+    assert!(mirrored.stdout.contains("mirror/demo.lisp"), "{}", mirrored.stdout);
+    assert!(mirrored.stdout.contains("cap build "), "{}", mirrored.stdout);
+}

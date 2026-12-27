@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
@@ -15,7 +16,7 @@ use cap_common_elf::section::Section;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
 
-use crate::flags::{Flag, Flags as Table, Refusal, refuse};
+use crate::flags::{Flag, Flags as Table, Refusal, refuse, write_help_colored};
 use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
 use crate::style::Style;
@@ -42,8 +43,9 @@ const SIZE_SORT: u8 = 16;
 const SPECIAL_SYMS: u8 = 17;
 const JUST_NAME: u8 = 18;
 const END_OPTIONS: u8 = 19;
+const COLOR: u8 = 20;
 
-pub static FLAGS: [Flag; 37] = [
+pub static FLAGS: [Flag; 39] = [
     Flag::new(b"-n", Style::Single, NUMERIC),
     Flag::new(b"-v", Style::Single, NUMERIC),
     Flag::new(b"--numeric-sort", Style::Single, NUMERIC),
@@ -63,6 +65,8 @@ pub static FLAGS: [Flag; 37] = [
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
     Flag::new(b"-h", Style::Single, HELP),
     Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"-V", Style::Single, VERSION),
     Flag::new(b"-a", Style::Single, DEBUG_SYMS),
     Flag::new(b"--debug-syms", Style::Single, DEBUG_SYMS),
@@ -97,6 +101,7 @@ pub struct Options {
     pub defined_only: bool,
     pub reverse: bool,
     pub help: bool,
+    pub color: Color,
     pub version: bool,
     pub debug_syms: bool,
     pub print_file_name: bool,
@@ -118,6 +123,7 @@ impl Options {
             defined_only: false,
             reverse: false,
             help: false,
+            color: Color::Automatic,
             version: false,
             debug_syms: false,
             print_file_name: false,
@@ -180,6 +186,16 @@ impl Options {
                 }
                 if f.flag.id == TEMP_DIR {
                     self.temp_dir = Some(at);
+                } else if f.flag.id == COLOR {
+                    match Color::parse(value(line, at)) {
+                        Some(c) => self.color = c,
+                        None => {
+                            return Err(Refusal {
+                                argument: here,
+                                reason: b"--color takes auto, always or never",
+                            });
+                        }
+                    }
                 } else if f.flag.id == FORMAT {
                     let v = value(line, at);
                     if v != b"bsd" {
@@ -751,7 +767,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         return refuse(system, Tool::Nm, line, &r);
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT);
+        write_help_colored(system, o.color, HELP_TEXT);
         return 0;
     }
     if o.version {

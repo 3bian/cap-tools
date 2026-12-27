@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
@@ -12,6 +13,7 @@ use cap_common_elf::error::Error;
 use cap_common_elf::reader::Reader;
 use cap_common_elf::symbol::Symbol;
 
+use crate::flags::{scan_color, write_error_parts, write_help_colored};
 use crate::gcc::probes::BINUTILS;
 use crate::nm::options::Elf;
 use crate::words::Words;
@@ -1003,11 +1005,49 @@ fn print_members(
 
 pub fn run(system: &mut System, line: &Words) -> i32 {
     let mut force_thin = false;
+    let mut color = Color::Automatic;
     let mut idx = 0;
     while idx < line.count() {
         let a = line.get(idx);
+        if a == b"--color" {
+            if idx + 1 < line.count()
+                && let Some(c) = Color::parse(line.get(idx + 1))
+            {
+                color = c;
+                idx += 2;
+                continue;
+            }
+            write_error_parts(
+                system,
+                b"cap-compat-ar",
+                color,
+                b"C001",
+                &[b"--color takes auto, always or never"],
+            );
+            return 1;
+        }
+        if a.starts_with(b"--color=") {
+            if let Some(c) = Color::parse(&a[8..]) {
+                color = c;
+                idx += 1;
+                continue;
+            }
+            write_error_parts(
+                system,
+                b"cap-compat-ar",
+                color,
+                b"C001",
+                &[b"--color takes auto, always or never"],
+            );
+            return 1;
+        }
         if a == b"--help" || a == b"-h" {
-            let _ = system.write(File::OUTPUT, AR_HELP);
+            let eff = if color != Color::Automatic {
+                color
+            } else {
+                scan_color(line)
+            };
+            write_help_colored(system, eff, AR_HELP);
             return 0;
         }
         if a == b"--version" || a == b"-V" {
@@ -1024,17 +1064,26 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         break;
     }
     if idx >= line.count() {
-        say(system, &[b"error: no operation given"]);
+        write_error_parts(
+            system,
+            b"cap-compat-ar",
+            color,
+            b"",
+            &[b"no operation given"],
+        );
         return 1;
     }
     let mut r = match request(line.get(idx)) {
         Ok(r) => r,
         Err(c) => {
             let one = [c];
-            say(
+            write_error_parts(
                 system,
+                b"cap-compat-ar",
+                color,
+                b"C001",
                 &[
-                    b"error[C001]: unsupported operation or modifier '",
+                    b"unsupported operation or modifier '",
                     if c == b'?' { b"(none)" } else { &one },
                     b"' in '",
                     line.get(idx),
@@ -1192,6 +1241,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
 pub fn run_ranlib(system: &mut System, line: &Words) -> i32 {
     let mut archives = Words::new();
     let mut end_of_options = false;
+    let mut color = Color::Automatic;
     let mut i = 0;
     while i < line.count() {
         let a = line.get(i);
@@ -1201,8 +1251,44 @@ pub fn run_ranlib(system: &mut System, line: &Words) -> i32 {
                 end_of_options = true;
                 continue;
             }
+            if a == b"--color" {
+                if i < line.count()
+                    && let Some(c) = Color::parse(line.get(i))
+                {
+                    color = c;
+                    i += 1;
+                    continue;
+                }
+                write_error_parts(
+                    system,
+                    b"cap-compat-ranlib",
+                    color,
+                    b"C001",
+                    &[b"--color takes auto, always or never"],
+                );
+                return 1;
+            }
+            if a.starts_with(b"--color=") {
+                if let Some(c) = Color::parse(&a[8..]) {
+                    color = c;
+                    continue;
+                }
+                write_error_parts(
+                    system,
+                    b"cap-compat-ranlib",
+                    color,
+                    b"C001",
+                    &[b"--color takes auto, always or never"],
+                );
+                return 1;
+            }
             if a == b"-h" || a == b"--help" {
-                let _ = system.write(File::OUTPUT, RANLIB_HELP);
+                let eff = if color != Color::Automatic {
+                    color
+                } else {
+                    scan_color(line)
+                };
+                write_help_colored(system, eff, RANLIB_HELP);
                 return 0;
             }
             if a == b"-V" || a == b"-v" || a == b"--version" {
@@ -1214,17 +1300,25 @@ pub fn run_ranlib(system: &mut System, line: &Words) -> i32 {
             if a == b"-D" || a == b"-U" || a == b"-t" {
                 continue;
             }
-            say_as(
+            write_error_parts(
                 system,
                 b"cap-compat-ranlib",
-                &[b"error[C001]: unrecognized command-line option '", a, b"'"],
+                color,
+                b"C001",
+                &[b"unrecognized command-line option '", a, b"'"],
             );
             return 1;
         }
         let _ = archives.add(a);
     }
     if archives.count() == 0 {
-        say_as(system, b"cap-compat-ranlib", &[b"error: no archive given"]);
+        write_error_parts(
+            system,
+            b"cap-compat-ranlib",
+            color,
+            b"",
+            &[b"no archive given"],
+        );
         return 1;
     }
     let mut k = 0;

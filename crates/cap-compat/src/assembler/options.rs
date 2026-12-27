@@ -1,12 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::system::file::File;
+use cap_common::report::color::Color;
 use cap_common::system::system::System;
 
 use crate::commands::Commands;
-use crate::flags::{Flag, Flags, Refusal, refuse};
-use crate::gcc::options::{Value, given, value};
+use crate::flags::{
+    Flag, Flags, Refusal, push_color, refuse, write_error_parts, write_help_colored,
+};
+use crate::gcc::options::{
+    EmitLisp, Value, given, lisp_dir_path, lisp_sibling_path, parse_emit_lisp_stage,
+    replace_suffix, value,
+};
+use cap_common::text::path::{basename, concat, dirname};
 use crate::gcc::probes::Probes;
 use crate::style::Style;
 use crate::target::translate;
@@ -23,8 +29,12 @@ const PRINT: u8 = 7;
 const TEMP_DIR: u8 = 8;
 const HELP: u8 = 9;
 const EMIT_LISP: u8 = 10;
+const COLOR: u8 = 11;
+const EMIT_LISP_STAGE: u8 = 12;
+const EMIT_LISP_DIR: u8 = 13;
+const NO_LISP: u8 = 14;
 
-pub static FLAGS: [Flag; 32] = [
+pub static FLAGS: [Flag; 38] = [
     Flag::new(b"-o", Style::Separate, OUTPUT),
     Flag::new(b"-march=", Style::Joined, MARCH),
     Flag::new(b"-mabi=", Style::Joined, MABI),
@@ -35,6 +45,12 @@ pub static FLAGS: [Flag; 32] = [
     Flag::new(b"--version", Style::Single, VERSION),
     Flag::new(b"--print", Style::Single, PRINT),
     Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
+    Flag::new(b"--emit-lisp=", Style::Joined, EMIT_LISP_STAGE),
+    Flag::new(b"--emit-lisp-dir", Style::Separate, EMIT_LISP_DIR),
+    Flag::new(b"--emit-lisp-dir=", Style::Joined, EMIT_LISP_DIR),
+    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
     Flag::new(b"--", Style::Single, NOTHING),
     Flag::new(b"-h", Style::Single, HELP),
@@ -67,7 +83,10 @@ pub struct Options {
     pub help: bool,
     pub version: bool,
     pub print: bool,
-    pub emit_lisp: bool,
+    pub emit_lisp: EmitLisp,
+    pub emit_lisp_dir: Option<Value>,
+    pub no_lisp: bool,
+    pub color: Color,
     pub temp_dir: Option<Value>,
     pub input: Option<usize>,
 }
@@ -82,7 +101,10 @@ impl Options {
             help: false,
             version: false,
             print: false,
-            emit_lisp: false,
+            emit_lisp: EmitLisp::None,
+            emit_lisp_dir: None,
+            no_lisp: false,
+            color: Color::Automatic,
             temp_dir: None,
             input: None,
         }
@@ -133,7 +155,41 @@ impl Options {
                 HELP => self.help = true,
                 VERSION => self.version = true,
                 PRINT => self.print = true,
-                EMIT_LISP => self.emit_lisp = true,
+                EMIT_LISP => {
+                    self.no_lisp = false;
+                    if self.emit_lisp == EmitLisp::None {
+                        self.emit_lisp = EmitLisp::Default;
+                    }
+                }
+                EMIT_LISP_STAGE => {
+                    self.no_lisp = false;
+                    match parse_emit_lisp_stage(value(line, at)) {
+                        Some(stage) => self.emit_lisp = stage,
+                        None => {
+                            return Err(Refusal {
+                                argument: here,
+                                reason: b"--emit-lisp takes source, opt, lowered, asm-opt or all",
+                            });
+                        }
+                    }
+                }
+                EMIT_LISP_DIR => {
+                    self.no_lisp = false;
+                    self.emit_lisp_dir = Some(at);
+                }
+                NO_LISP => {
+                    self.no_lisp = true;
+                    self.emit_lisp = EmitLisp::None;
+                }
+                COLOR => match Color::parse(value(line, at)) {
+                    Some(c) => self.color = c,
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                },
                 TEMP_DIR => self.temp_dir = Some(at),
                 _ => {}
             }
@@ -162,6 +218,9 @@ Options:
   --fatal-warnings         Treat warnings as errors
   -EL                      Little-endian RISC-V output
   -f, -k, -L, -R           Accepted assembler compatibility flags
+  --emit-lisp[=STAGE]      Emit canonical CAP assembly LISP (source, opt, lowered, asm-opt, all)
+  --emit-lisp-dir DIR      Mirror emitted .s.lisp file under DIR alongside object output
+  --no-lisp                Do not keep .s.lisp beside object output
   --print                  Show translated cap-as command without running
   --temp-dir DIR           Directory for scratch files
   --                       Read assembly from stdin
@@ -173,52 +232,16 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         return refuse(system, Tool::As, line, &r);
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT);
+        write_help_colored(system, o.color, HELP_TEXT);
         return 0;
     }
     if o.version {
         Probes::assembler_version(system);
         return 0;
     }
-    let mut c = Commands::new();
-    if o.emit_lisp {
-        c.add(b"cap-lang-asm");
-        c.arg(b"import");
-        c.arg(b"--temp-dir");
-        c.arg(match o.temp_dir {
-            Some(t) => value(line, t),
-            None => b".",
-        });
-        c.arg(b"-o");
-        c.arg(match o.output {
-            Some(v) => value(line, v),
-            None => b"a.lisp",
-        });
-        if let Some(i) = o.input
-            && line.get(i) != b"-"
-        {
-            c.arg(line.get(i));
-        }
-        if c.full() {
-            let _ = system.write(
-                File::ERROR,
-                b"cap-compat-as: the command line is too long\n",
-            );
-            return 1;
-        }
-        if o.print {
-            c.write(system);
-            return 0;
-        }
-        return if c.run(system, directory) != 0 { 1 } else { 0 };
-    }
     let temp_dir = match o.temp_dir {
         Some(t) => value(line, t),
         None => b".",
-    };
-    let out_path = match o.output {
-        Some(v) => value(line, v),
-        None => b"a.out",
     };
     let march = given(line, o.target);
     let mabi = given(line, o.abi);
@@ -235,18 +258,92 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
             return refuse(system, Tool::As, line, &Refusal { argument, reason });
         }
     };
-    let mut lisp_buf = [0u8; 512];
-    let mut ln = 0usize;
-    let copy_len = out_path.len().min(500);
-    lisp_buf[..copy_len].copy_from_slice(&out_path[..copy_len]);
-    ln += copy_len;
-    let suf = b".s.lisp";
-    lisp_buf[ln..ln + suf.len()].copy_from_slice(suf);
-    ln += suf.len();
-    let lisp_path = &lisp_buf[..ln];
+    let mut c = Commands::new();
+    let standalone_lisp = !o.no_lisp && o.emit_lisp != EmitLisp::None && o.emit_lisp_dir.is_none();
+    if standalone_lisp {
+        let mut out_buf = [0u8; 4096];
+        let out_path: &[u8] = match o.output {
+            Some(v) => value(line, v),
+            None => match o.input {
+                Some(i) if line.get(i) != b"-" => {
+                    let n = replace_suffix(line.get(i), b".s.lisp", &mut out_buf);
+                    &out_buf[..n]
+                }
+                _ => b"a.s.lisp",
+            },
+        };
+        c.add(b"cap-lang-asm");
+        c.arg(b"import");
+        push_color(system, o.color, &mut c);
+        c.arg(b"--temp-dir");
+        c.arg(temp_dir);
+        if !translated.target().is_empty() {
+            c.arg(b"--target");
+            c.arg(translated.target());
+        }
+        if let Some(a) = translated.abi {
+            c.arg(b"--abi");
+            c.arg(a);
+        }
+        if let Some(d) = translated.allow_draft {
+            c.arg(b"--allow-draft");
+            c.arg(d);
+        }
+        c.arg(b"-o");
+        c.arg(out_path);
+        if let Some(i) = o.input
+            && line.get(i) != b"-"
+        {
+            c.arg(line.get(i));
+        }
+        if c.full() {
+            write_error_parts(
+                system,
+                b"cap-compat-as",
+                o.color,
+                b"",
+                &[b"the command line is too long"],
+            );
+            return 1;
+        }
+        if o.print {
+            c.write(system);
+            return 0;
+        }
+        let rc = if c.run(system, directory) != 0 { 1 } else { 0 };
+        if rc != 0 && dirname(out_path) != b"/dev" {
+            let _ = system.remove(out_path);
+        }
+        return rc;
+    }
+    let out_path = match o.output {
+        Some(v) => value(line, v),
+        None => b"a.out",
+    };
+    let mut lisp_buf = [0u8; 4096];
+    let keep_lisp = !o.no_lisp && (o.emit_lisp_dir.is_some() || dirname(out_path) != b"/dev");
+    let lisp_len = if !o.no_lisp && let Some(dv) = o.emit_lisp_dir {
+        let key: &[u8] = if dirname(out_path) != b"/dev" {
+            out_path
+        } else if let Some(i) = o.input
+            && line.get(i) != b"-"
+        {
+            line.get(i)
+        } else {
+            b"a.s"
+        };
+        lisp_dir_path(system, value(line, dv), key, b".s.lisp", &mut lisp_buf)
+    } else if !o.no_lisp && dirname(out_path) != b"/dev" {
+        lisp_sibling_path(out_path, b".s.lisp", &mut lisp_buf)
+    } else {
+        let base = basename(out_path);
+        concat(&[temp_dir, b"/", base, b".cap.s.lisp"], &mut lisp_buf).unwrap_or(0)
+    };
+    let lisp_path = &lisp_buf[..lisp_len];
 
     c.add(b"cap-lang-asm");
     c.arg(b"import");
+    push_color(system, o.color, &mut c);
     c.arg(b"--temp-dir");
     c.arg(temp_dir);
     if !translated.target().is_empty() {
@@ -270,6 +367,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     }
 
     c.add(b"cap-as");
+    push_color(system, o.color, &mut c);
     c.arg(b"--temp-dir");
     c.arg(temp_dir);
     if !translated.target().is_empty() {
@@ -291,9 +389,12 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     c.arg(out_path);
     c.arg(lisp_path);
     if c.full() {
-        let _ = system.write(
-            File::ERROR,
-            b"cap-compat-as: the command line is too long\n",
+        write_error_parts(
+            system,
+            b"cap-compat-as",
+            o.color,
+            b"",
+            &[b"the command line is too long"],
         );
         return 1;
     }
@@ -302,6 +403,11 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         return 0;
     }
     let rc = if c.run(system, directory) != 0 { 1 } else { 0 };
-    let _ = system.remove(lisp_path);
+    if !keep_lisp || rc != 0 {
+        let _ = system.remove(lisp_path);
+    }
+    if rc != 0 && dirname(out_path) != b"/dev" {
+        let _ = system.remove(out_path);
+    }
     rc
 }

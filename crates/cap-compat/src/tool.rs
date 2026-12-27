@@ -123,6 +123,20 @@ impl Tool {
         }
     }
 
+    pub fn display_name(self, invoked: &[u8]) -> &'static [u8] {
+        let base = basename(invoked);
+        if base == b"cap-cc" {
+            return b"cap-cc";
+        }
+        if base == b"cap-c++" {
+            return b"cap-c++";
+        }
+        if base == b"cap-rustc" {
+            return b"cap-rustc";
+        }
+        self.name()
+    }
+
     pub fn name(self) -> &'static [u8] {
         match self {
             Tool::Ar => b"cap-compat-ar",

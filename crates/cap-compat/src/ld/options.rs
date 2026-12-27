@@ -1,12 +1,15 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
 use crate::commands::Commands;
-use crate::flags::{Flag, Flags, Refusal, refuse};
+use crate::flags::{
+    Flag, Flags, Refusal, push_color, refuse, write_error_parts, write_help_colored,
+};
 use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
 use crate::ld::script::{Script, Unsupported};
@@ -51,8 +54,15 @@ const HELP: u8 = 31;
 const BUILD_ID_DEFAULT: u8 = 32;
 const SONAME_OR_HELP: u8 = 33;
 const ICF: u8 = 34;
+const COLOR: u8 = 35;
+const COLOR_DIAG: u8 = 36;
+const EMIT_BUILD_MANIFEST: u8 = 37;
+const LISP_DIR: u8 = 38;
+const NO_LISP: u8 = 39;
+const LTO: u8 = 40;
+const EMIT_VERDICT_AXIOMS: u8 = 41;
 
-pub static FLAGS: [Flag; 88] = [
+pub static FLAGS: [Flag; 99] = [
     Flag::new(b"-o", Style::Separate, OUTPUT),
     Flag::new(b"--output=", Style::Joined, OUTPUT),
     Flag::new(b"-T", Style::Separate, SCRIPT),
@@ -131,7 +141,9 @@ pub static FLAGS: [Flag; 88] = [
     Flag::new(b"--discard-all", Style::Single, NOTHING),
     Flag::new(b"-X", Style::Single, NOTHING),
     Flag::new(b"--discard-locals", Style::Single, NOTHING),
-    Flag::new(b"--color-diagnostics", Style::Single, NOTHING),
+    Flag::new(b"--color-diagnostics", Style::Single, COLOR_DIAG),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"--threads=", Style::Joined, NOTHING),
     Flag::new(b"--print-memory-usage", Style::Single, NOTHING),
     Flag::new(b"--relax", Style::Single, NOTHING),
@@ -141,6 +153,31 @@ pub static FLAGS: [Flag; 88] = [
     Flag::new(b"--discard-none", Style::Single, NOTHING),
     Flag::new(b"--icf=", Style::Joined, ICF),
     Flag::new(b"--print-gc-sections", Style::Single, NOTHING),
+    Flag::new(
+        b"--emit-build-manifest",
+        Style::Separate,
+        EMIT_BUILD_MANIFEST,
+    ),
+    Flag::new(
+        b"--emit-build-manifest=",
+        Style::Joined,
+        EMIT_BUILD_MANIFEST,
+    ),
+    Flag::new(b"--lisp-dir", Style::Separate, LISP_DIR),
+    Flag::new(b"--lisp-dir=", Style::Joined, LISP_DIR),
+    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
+    Flag::new(b"--lto", Style::Single, LTO),
+    Flag::new(b"-flto", Style::Single, LTO),
+    Flag::new(
+        b"--emit-verdict-axioms",
+        Style::Separate,
+        EMIT_VERDICT_AXIOMS,
+    ),
+    Flag::new(
+        b"--emit-verdict-axioms=",
+        Style::Joined,
+        EMIT_VERDICT_AXIOMS,
+    ),
 ];
 
 static Z_TRUE: [&[u8]; 11] = [
@@ -166,6 +203,7 @@ pub struct Options {
     pub script: Option<Value>,
     pub map: Option<Value>,
     pub help: bool,
+    pub color: Color,
     pub version: bool,
     pub print: bool,
     pub temp_dir: Option<Value>,
@@ -185,6 +223,7 @@ impl Options {
             script: None,
             map: None,
             help: false,
+            color: Color::Automatic,
             version: false,
             print: false,
             temp_dir: None,
@@ -358,6 +397,27 @@ impl Options {
                     self.help = true;
                     true
                 }
+                COLOR => match Color::parse(v) {
+                    Some(c) => {
+                        self.color = c;
+                        true
+                    }
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                },
+                COLOR_DIAG => {
+                    self.color = Color::Always;
+                    true
+                }
+                EMIT_BUILD_MANIFEST => self.cap.add(b"--emit-build-manifest") && self.cap.add(v),
+                LISP_DIR => self.cap.add(b"--lisp-dir") && self.cap.add(v),
+                NO_LISP => self.cap.add(b"--no-lisp"),
+                LTO => self.cap.add(b"--lto"),
+                EMIT_VERDICT_AXIOMS => self.cap.add(b"--emit-verdict-axioms") && self.cap.add(v),
                 SONAME_OR_HELP => true,
                 VERSION => {
                     self.version = true;
@@ -416,21 +476,47 @@ pub fn linker_version(system: &mut System) {
     let _ = system.write(File::OUTPUT, b"\n");
 }
 
-fn unsupported(system: &mut System, file: &[u8], script: &Script, u: &Unsupported) -> i32 {
+fn unsupported(
+    system: &mut System,
+    color: Color,
+    file: &[u8],
+    script: &Script,
+    u: &Unsupported,
+) -> i32 {
     let mut digits = [0u8; 10];
     let n = decimal(u.line as u64, &mut digits);
-    let _ = system.write(File::ERROR, b"cap-compat-ld: error[C001]: ");
-    let _ = system.write(File::ERROR, file);
-    let _ = system.write(File::ERROR, b":");
-    let _ = system.write(File::ERROR, &digits[..n]);
-    let _ = system.write(File::ERROR, b": unsupported linker script feature: ");
-    let _ = system.write(File::ERROR, u.feature);
     if u.end > u.start {
-        let _ = system.write(File::ERROR, b" ('");
-        let _ = system.write(File::ERROR, script.slice(u.start, u.end));
-        let _ = system.write(File::ERROR, b"')");
+        write_error_parts(
+            system,
+            b"cap-compat-ld",
+            color,
+            b"C001",
+            &[
+                file,
+                b":",
+                &digits[..n],
+                b": unsupported linker script feature: ",
+                u.feature,
+                b" ('",
+                script.slice(u.start, u.end),
+                b"')",
+            ],
+        );
+    } else {
+        write_error_parts(
+            system,
+            b"cap-compat-ld",
+            color,
+            b"C001",
+            &[
+                file,
+                b":",
+                &digits[..n],
+                b": unsupported linker script feature: ",
+                u.feature,
+            ],
+        );
     }
-    let _ = system.write(File::ERROR, b"\n");
     1
 }
 
@@ -480,7 +566,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         return refuse(system, Tool::Ld, line, &r);
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT_1);
+        write_help_colored(system, o.color, HELP_TEXT_1);
         let _ = system.write(File::OUTPUT, HELP_TEXT_2);
         return 0;
     }
@@ -490,6 +576,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     }
     let mut c = Commands::new();
     c.add(b"cap-ld");
+    push_color(system, o.color, &mut c);
     c.arg(b"--temp-dir");
     c.arg(match o.temp_dir {
         Some(t) => value(line, t),
@@ -521,12 +608,13 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         let opened = match system.open(file, Access::Read) {
             Ok(f) => f,
             Err(_) => {
-                let _ = system.write(
-                    File::ERROR,
-                    b"cap-compat-ld: error[C006]: cannot read the linker script ",
+                write_error_parts(
+                    system,
+                    b"cap-compat-ld",
+                    o.color,
+                    b"C006",
+                    &[b"cannot read the linker script ", file],
                 );
-                let _ = system.write(File::ERROR, file);
-                let _ = system.write(File::ERROR, b"\n");
                 return 1;
             }
         };
@@ -540,9 +628,12 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
             }
             if length == buffer.len() {
                 system.close(opened);
-                let _ = system.write(
-                    File::ERROR,
-                    b"cap-compat-ld: error: the linker script is over 1 MiB\n",
+                write_error_parts(
+                    system,
+                    b"cap-compat-ld",
+                    o.color,
+                    b"",
+                    &[b"the linker script is over 1 MiB"],
                 );
                 return 1;
             }
@@ -550,7 +641,7 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         system.close(opened);
         script.set_length(length);
         if let Err(u) = script.script(&mut c) {
-            return unsupported(system, file, &script, &u);
+            return unsupported(system, o.color, file, &script, &u);
         }
         if script.version_local && o.shared.is_some() && !o.symbolic {
             c.arg(b"-Bsymbolic");

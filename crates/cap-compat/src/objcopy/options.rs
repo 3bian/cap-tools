@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
@@ -15,7 +16,7 @@ use cap_common_elf::section_type::SectionType;
 use cap_common_elf::segment::Segment;
 use cap_common_elf::symbol::Symbol;
 
-use crate::flags::{Flag, Flags as Table, Refusal, refuse};
+use crate::flags::{Flag, Flags as Table, Refusal, refuse, write_help_colored};
 use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
 use crate::style::Style;
@@ -36,8 +37,9 @@ const KEEP_GLOBAL: u8 = 11;
 const OUTPUT_FILE: u8 = 12;
 const PREFIX_SYMBOLS: u8 = 13;
 const PREFIX_ALLOC_SECTIONS: u8 = 14;
+const COLOR: u8 = 15;
 
-pub static FLAGS: [Flag; 49] = [
+pub static FLAGS: [Flag; 51] = [
     Flag::new(b"-O", Style::Separate, TARGET),
     Flag::new(b"--output-target=", Style::Joined, TARGET),
     Flag::new(b"-R", Style::Separate, REMOVE),
@@ -77,6 +79,8 @@ pub static FLAGS: [Flag; 49] = [
     Flag::new(b"--version", Style::Single, VERSION),
     Flag::new(b"-h", Style::Single, HELP),
     Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"-V", Style::Single, VERSION),
     Flag::new(b"-v", Style::Single, NOTHING),
     Flag::new(b"--verbose", Style::Single, NOTHING),
@@ -116,6 +120,7 @@ pub struct Options {
     pub prefix_symbols: Option<Value>,
     pub prefix_alloc_sections: Option<Value>,
     pub help: bool,
+    pub color: Color,
     pub version: bool,
     pub gap_fill: u8,
     pub pad_to: Option<u64>,
@@ -175,6 +180,7 @@ impl Options {
             prefix_symbols: None,
             prefix_alloc_sections: None,
             help: false,
+            color: Color::Automatic,
             version: false,
             gap_fill: 0,
             pad_to: None,
@@ -267,6 +273,15 @@ impl Options {
                 PREFIX_SYMBOLS => self.prefix_symbols = Some(at),
                 PREFIX_ALLOC_SECTIONS => self.prefix_alloc_sections = Some(at),
                 HELP => self.help = true,
+                COLOR => match Color::parse(value(line, at)) {
+                    Some(c) => self.color = c,
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                },
                 VERSION => self.version = true,
                 GAP_FILL => match parse_u64(value(line, at)) {
                     Some(v) => self.gap_fill = (v & 0xff) as u8,
@@ -1084,7 +1099,7 @@ fn run_with_defaults(system: &mut System, line: &Words, strip_default: bool) -> 
         );
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT);
+        write_help_colored(system, o.color, HELP_TEXT);
         return 0;
     }
     if o.version {

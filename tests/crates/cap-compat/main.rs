@@ -48,9 +48,11 @@ pub fn bin() -> PathBuf {
         .to_path_buf()
 }
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cap-compat-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch_hygiene::managed("cap-compat", label);
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     for name in [
         "gcc",

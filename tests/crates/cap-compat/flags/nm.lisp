@@ -21,6 +21,8 @@
 (flag "--temp-dir" value "DIR" "where intermediate files go")
 (flag "-h" nothing "print nm help")
 (flag "--help" nothing "print nm help")
+(flag "--color=" value "auto|always|never" "colouring: auto, always, never")
+(flag "--color" value "auto|always|never" "the same")
 (flag "-V" nothing "print the version")
 (flag "-a" nothing "display debugger-only symbols")
 (flag "--debug-syms" nothing "display debugger-only symbols")

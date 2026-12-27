@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::runtime;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
@@ -8,7 +9,10 @@ use cap_common::system::system::System;
 use cap_common::target::target::Target;
 
 use crate::commands::Commands;
-use crate::flags::{Flag, Flags, Refusal, refuse};
+use crate::flags::{
+    Flag, Flags, Refusal, parse_diagnostics_color, push_color, refuse_as, scan_color,
+    write_error_parts, write_fatal_parts,
+};
 use crate::gcc::probes::Probes;
 use crate::style::Style;
 use crate::target::{Translated, clang_triple, translate};
@@ -96,8 +100,12 @@ const FACTS: u8 = 71;
 const FACTS_DIR: u8 = 72;
 const EMIT_LISP: u8 = 73;
 const COLOR: u8 = 74;
+const EMIT_LISP_STAGE: u8 = 75;
+const EMIT_LISP_DIR: u8 = 76;
+const EMIT_BUILD_MANIFEST: u8 = 77;
+const NO_LISP: u8 = 78;
 
-pub static FLAGS: [Flag; 89] = [
+pub static FLAGS: [Flag; 95] = [
     Flag::new(b"-c", Style::Single, COMPILE),
     Flag::new(b"-S", Style::Single, ASSEMBLY),
     Flag::new(b"-E", Style::Single, PREPROCESS),
@@ -149,6 +157,20 @@ pub static FLAGS: [Flag; 89] = [
     Flag::new(b"--facts", Style::Separate, FACTS),
     Flag::new(b"--facts-dir", Style::Separate, FACTS_DIR),
     Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
+    Flag::new(b"--emit-lisp=", Style::Joined, EMIT_LISP_STAGE),
+    Flag::new(b"--emit-lisp-dir", Style::Separate, EMIT_LISP_DIR),
+    Flag::new(b"--emit-lisp-dir=", Style::Joined, EMIT_LISP_DIR),
+    Flag::new(
+        b"--emit-build-manifest",
+        Style::Separate,
+        EMIT_BUILD_MANIFEST,
+    ),
+    Flag::new(
+        b"--emit-build-manifest=",
+        Style::Joined,
+        EMIT_BUILD_MANIFEST,
+    ),
+    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
     Flag::new(b"--color=", Style::Joined, COLOR),
     Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"-nostdinc", Style::Single, NOTHING),
@@ -284,10 +306,31 @@ static STANDARDS: [&[u8]; 8] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Preprocess,
-    Lisp,
     Assembly,
     Compile,
     Link,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EmitLisp {
+    None,
+    Default,
+    Source,
+    Opt,
+    Lowered,
+    AsmOpt,
+    All,
+}
+
+pub fn parse_emit_lisp_stage(v: &[u8]) -> Option<EmitLisp> {
+    match v {
+        b"source" => Some(EmitLisp::Source),
+        b"opt" => Some(EmitLisp::Opt),
+        b"lowered" => Some(EmitLisp::Lowered),
+        b"asm-opt" => Some(EmitLisp::AsmOpt),
+        b"all" => Some(EmitLisp::All),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,6 +373,11 @@ pub struct Options {
     pub triple: Option<Value>,
     pub model: Option<Value>,
     pub optimise: bool,
+    pub opt_size: bool,
+    pub opt_oz: bool,
+    pub lto: bool,
+    pub save_restore: bool,
+    pub no_save_restore: bool,
     pub ignore_temporal: bool,
     pub ignore_spatial: bool,
     pub function_sections: bool,
@@ -345,6 +393,10 @@ pub struct Options {
     pub temp_dir: Option<Value>,
     pub facts: Option<Value>,
     pub facts_dir: Option<Value>,
+    pub emit_lisp: EmitLisp,
+    pub emit_lisp_dir: Option<Value>,
+    pub build_manifest: Option<Value>,
+    pub no_lisp: bool,
     pub print: bool,
     pub version: Option<Value>,
     pub probe_version: bool,
@@ -358,7 +410,7 @@ pub struct Options {
     pub probe_search_dirs: bool,
     pub probe_prog_name: Option<Value>,
     pub help: bool,
-    pub color: Option<Value>,
+    pub color: Color,
     pub verbose: bool,
     pub dump_macros: bool,
     pub deps_only: bool,
@@ -421,6 +473,11 @@ impl Options {
             triple: None,
             model: None,
             optimise: false,
+            opt_size: false,
+            opt_oz: false,
+            lto: false,
+            save_restore: false,
+            no_save_restore: false,
             ignore_temporal: false,
             ignore_spatial: false,
             function_sections: false,
@@ -436,6 +493,10 @@ impl Options {
             temp_dir: None,
             facts: None,
             facts_dir: None,
+            emit_lisp: EmitLisp::None,
+            emit_lisp_dir: None,
+            build_manifest: None,
+            no_lisp: false,
             print: false,
             version: None,
             probe_version: false,
@@ -449,7 +510,7 @@ impl Options {
             probe_search_dirs: false,
             probe_prog_name: None,
             help: false,
-            color: None,
+            color: Color::Automatic,
             verbose: false,
             dump_macros: false,
             deps_only: false,
@@ -639,6 +700,8 @@ impl Options {
                     });
                 }
                 self.optimise = !(v == b"0" || v == b"g");
+                self.opt_size = v == b"s" || v == b"z";
+                self.opt_oz = v == b"z";
                 true
             }
             DEBUG => {
@@ -699,6 +762,16 @@ impl Options {
                 true
             }
             M => {
+                if v == b"save-restore" {
+                    self.save_restore = true;
+                    self.no_save_restore = false;
+                    return Ok(true);
+                }
+                if v == b"no-save-restore" {
+                    self.save_restore = false;
+                    self.no_save_restore = true;
+                    return Ok(true);
+                }
                 if !(one_of(v, &M_TRUE) || v.starts_with(b"tune=") || v.starts_with(b"cheri-")) {
                     return Err(Refusal {
                         argument: here,
@@ -765,6 +838,14 @@ impl Options {
                 }
                 if v == b"no-data-sections" {
                     self.data_sections = false;
+                    return Ok(true);
+                }
+                if v == b"lto" || v.starts_with(b"lto=") {
+                    self.lto = true;
+                    return Ok(true);
+                }
+                if v == b"no-lto" {
+                    self.lto = false;
                     return Ok(true);
                 }
                 if v == b"freestanding" {
@@ -839,13 +920,30 @@ impl Options {
                 {
                     return Ok(true);
                 }
+                if v == b"color-diagnostics" || v == b"diagnostics-color" {
+                    self.color = Color::Always;
+                    return Ok(true);
+                }
+                if v == b"no-color-diagnostics" {
+                    self.color = Color::Never;
+                    return Ok(true);
+                }
+                if v.starts_with(b"diagnostics-color=") {
+                    if let Some(c) = parse_diagnostics_color(&v[18..]) {
+                        self.color = c;
+                        return Ok(true);
+                    }
+                    return Err(Refusal {
+                        argument: here,
+                        reason: b"-fdiagnostics-color takes auto, always or never",
+                    });
+                }
                 if one_of(v, &F_PASSED) {
                     return Ok(self.cc.add(a));
                 }
                 if one_of(v, &F_TRUE)
                     || v.starts_with(b"no-builtin-")
                     || v.starts_with(b"macro-prefix-map=")
-                    || v.starts_with(b"diagnostics-color=")
                     || v.starts_with(b"visibility=")
                     || v.starts_with(b"use-ld=")
                 {
@@ -955,19 +1053,49 @@ impl Options {
                 true
             }
             EMIT_LISP => {
-                if self.mode != Mode::Preprocess {
-                    self.mode = Mode::Lisp;
+                self.no_lisp = false;
+                if self.emit_lisp == EmitLisp::None {
+                    self.emit_lisp = EmitLisp::Default;
                 }
                 true
             }
-            COLOR => {
-                if v != b"auto" && v != b"always" && v != b"never" {
-                    return Err(Refusal {
-                        argument: here,
-                        reason: b"--color takes auto, always or never",
-                    });
+            EMIT_LISP_STAGE => {
+                self.no_lisp = false;
+                match parse_emit_lisp_stage(v) {
+                    Some(stage) => self.emit_lisp = stage,
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--emit-lisp takes source, opt, lowered, asm-opt or all",
+                        });
+                    }
                 }
-                self.color = Some(at);
+                true
+            }
+            EMIT_LISP_DIR => {
+                self.no_lisp = false;
+                self.emit_lisp_dir = Some(at);
+                true
+            }
+            EMIT_BUILD_MANIFEST => {
+                self.build_manifest = Some(at);
+                true
+            }
+            NO_LISP => {
+                self.no_lisp = true;
+                self.emit_lisp = EmitLisp::None;
+                true
+            }
+            COLOR => {
+                match Color::parse(v) {
+                    Some(c) => self.color = c,
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                }
                 true
             }
             LIBRARY_DIR => self.link.add(b"-L") && self.link.add(v),
@@ -1104,6 +1232,135 @@ impl Options {
     }
 }
 
+pub fn strip_known_suffix(path: &[u8]) -> &[u8] {
+    let base = basename(path);
+    let dir_len = path.len() - base.len();
+    let suffixes: [&[u8]; 17] = [
+        b".s.opt.lisp",
+        b".opt.lisp",
+        b".s.lisp",
+        b".cap.o",
+        b".lisp",
+        b".rlib",
+        b".obj",
+        b".cpp",
+        b".cxx",
+        b".c++",
+        b".cc",
+        b".sx",
+        b".o",
+        b".s",
+        b".S",
+        b".c",
+        b".i",
+    ];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let s = suffixes[k];
+        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
+            return &path[..dir_len + base.len() - s.len()];
+        }
+        k += 1;
+    }
+    if base.len() > 2 && (&base[base.len() - 2..] == b".h" || &base[base.len() - 2..] == b".C") {
+        return &path[..dir_len + base.len() - 2];
+    }
+    path
+}
+
+pub fn lisp_sibling_path(base: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
+    let stem = strip_known_suffix(base);
+    let n = stem.len() + suffix.len();
+    if n > PATH {
+        return 0;
+    }
+    out[..stem.len()].copy_from_slice(stem);
+    out[stem.len()..n].copy_from_slice(suffix);
+    n
+}
+
+pub fn lisp_dir_path(
+    system: &mut System,
+    dir: &[u8],
+    key: &[u8],
+    suffix: &[u8],
+    out: &mut [u8; PATH],
+) -> usize {
+    let mut dlen = dir.len();
+    while dlen > 1 && dir[dlen - 1] == b'/' {
+        dlen -= 1;
+    }
+    if dlen == 0 || dlen + 1 >= PATH {
+        return 0;
+    }
+    out[..dlen].copy_from_slice(&dir[..dlen]);
+    let mut n = dlen;
+    if out[n - 1] != b'/' {
+        out[n] = b'/';
+        n += 1;
+    }
+    let trimmed = strip_known_suffix(key);
+    let mut i = 0usize;
+    while i < trimmed.len()
+        && (trimmed[i] == b'/' || (trimmed[i] == b'.' && i + 1 < trimmed.len() && trimmed[i + 1] == b'/'))
+    {
+        if trimmed[i] == b'/' {
+            i += 1;
+        } else {
+            i += 2;
+        }
+    }
+    let start_n = n;
+    let mut wrote_any = false;
+    while i < trimmed.len() {
+        while i < trimmed.len() && trimmed[i] == b'/' {
+            i += 1;
+        }
+        if i >= trimmed.len() {
+            break;
+        }
+        let seg_start = i;
+        while i < trimmed.len() && trimmed[i] != b'/' {
+            i += 1;
+        }
+        let seg = &trimmed[seg_start..i];
+        if seg == b"." {
+            continue;
+        }
+        if wrote_any {
+            if n + 1 >= PATH {
+                return 0;
+            }
+            out[n] = b'/';
+            n += 1;
+        }
+        let piece: &[u8] = if seg == b".." { b"_" } else { seg };
+        if n + piece.len() >= PATH {
+            return 0;
+        }
+        out[n..n + piece.len()].copy_from_slice(piece);
+        n += piece.len();
+        wrote_any = true;
+    }
+    if n == start_n {
+        if n + 4 >= PATH {
+            return 0;
+        }
+        out[n..n + 4].copy_from_slice(b"unit");
+        n += 4;
+    }
+    if n + suffix.len() > PATH {
+        return 0;
+    }
+    out[n..n + suffix.len()].copy_from_slice(suffix);
+    n += suffix.len();
+    let parent = dirname(&out[..n]);
+    if !parent.is_empty() && parent != b"." {
+        let _ = system.make_directory(parent);
+    }
+    n
+}
+
 pub fn replace_suffix(path: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
     let base = basename(path);
     let mut dot = base.len();
@@ -1166,7 +1423,9 @@ fn target_flags(o: &Options, line: &Words, c: &mut Commands) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn converter(
+    system: &System,
     o: &Options,
     line: &Words,
     c: &mut Commands,
@@ -1177,6 +1436,7 @@ fn converter(
 ) {
     c.add(b"cap-lang-cc");
     c.arg(pass);
+    push_color(system, o.color, c);
     c.arg(b"--temp-dir");
     c.arg(temp);
     if language == Language::Cxx {
@@ -1226,10 +1486,10 @@ fn converter(
     }
 }
 
-pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i32 {
+pub fn run(system: &mut System, tool: Tool, name: &[u8], line: &Words, directory: &[u8]) -> i32 {
     let mut o = Options::new(tool);
     if let Err(r) = o.parse(line) {
-        return refuse(system, tool, line, &r);
+        return refuse_as(system, name, scan_color(line), line, &r);
     }
     let mut vb = [0u8; 64];
     let vn = match o.version {
@@ -1269,15 +1529,11 @@ pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i
         b"riscv64-unknown-linux-gnu"
     };
     if o.help {
-        if let Some(v) = o.color {
-            Probes::help_colored(system, tool, Some(value(line, v)));
-        } else {
-            Probes::help_colored(system, tool, None);
-        }
+        Probes::help_colored(system, name, o.color);
         return 0;
     }
     if o.probe_version {
-        probes.version(system, tool);
+        probes.version(system, tool, name);
         return 0;
     }
     if o.probe_dumpversion {
@@ -1346,18 +1602,22 @@ pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i
     }
     if o.input_count == 0 {
         if o.verbose {
-            probes.verbose_version(system, tool, machine);
+            probes.verbose_version(system, tool, name, machine);
             return 0;
         }
-        let _ = system.write(File::ERROR, tool.name());
-        let _ = system.write(File::ERROR, b": fatal error: no input files\n");
+        write_fatal_parts(system, name, o.color, &[b"no input files"]);
         return 1;
     }
-    if o.output.is_some() && o.input_count > 1 && o.mode != Mode::Link {
-        let _ = system.write(File::ERROR, tool.name());
-        let _ = system.write(
-            File::ERROR,
-            b": fatal error: cannot specify '-o' with '-c', '-S' or '-E' with multiple files\n",
+    let standalone_lisp = o.mode == Mode::Link
+        && o.emit_lisp != EmitLisp::None
+        && o.emit_lisp_dir.is_none()
+        && o.build_manifest.is_none();
+    if o.output.is_some() && o.input_count > 1 && (o.mode != Mode::Link || standalone_lisp) {
+        write_fatal_parts(
+            system,
+            name,
+            o.color,
+            &[b"cannot specify '-o' with '-c', '-S', '-E' or '--emit-lisp' with multiple files"],
         );
         return 1;
     }
@@ -1376,41 +1636,190 @@ pub fn run(system: &mut System, tool: Tool, line: &Words, directory: &[u8]) -> i
         }
     };
     let temp = &tb[..tn];
-    all(system, &o, line, directory, temp, version)
+    all(system, &o, name, line, directory, temp, version)
+}
+
+fn push_facts_args(c: &mut Commands, facts: Option<&[u8]>, facts_only_deps: bool, unit: u64) {
+    if let Some(f) = facts {
+        c.arg(if facts_only_deps {
+            b"--deps-out"
+        } else {
+            b"--facts"
+        });
+        c.arg(f);
+        if !facts_only_deps && unit > 0 {
+            let mut ub = [0u8; 20];
+            let un = decimal(unit, &mut ub);
+            c.arg(b"--unit");
+            c.arg(&ub[..un]);
+        }
+    }
+}
+
+fn push_cap_lisp_flags(o: &Options, line: &Words, c: &mut Commands) {
+    if o.function_sections {
+        c.arg(b"--function-sections");
+    }
+    if o.data_sections {
+        c.arg(b"--data-sections");
+    }
+    if let Some(v) = o.min_function_alignment {
+        c.arg(b"--min-function-alignment");
+        c.arg(value(line, v));
+    }
+    if let Some(v) = o.patchable_function_entry {
+        c.arg(b"--patchable-function-entry");
+        c.arg(value(line, v));
+    }
+    if o.shadow_call_stack {
+        c.arg(b"--shadow-call-stack");
+    }
+    if o.sanitize_kcfi {
+        c.arg(b"--sanitize-kcfi");
+    }
+    if o.sanitize_cov_trace_pc {
+        c.arg(b"--sanitize-coverage-trace-pc");
+    }
+    if o.no_cap_table_relocs {
+        c.arg(b"--no-cap-table-relocs");
+    }
+    if o.save_restore || (o.opt_oz && !o.no_save_restore) {
+        c.arg(b"--save-restore");
+    }
+}
+
+fn isa_has_compressed(isa: &[u8]) -> bool {
+    if isa.is_empty() {
+        return true;
+    }
+    let mut end = isa.len();
+    let mut i = 0;
+    while i < isa.len() {
+        if isa[i] == b'-' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let core = &isa[..end];
+    let mut base_end = core.len();
+    i = 0;
+    while i < core.len() {
+        if core[i] == b'_' {
+            base_end = i;
+            break;
+        }
+        i += 1;
+    }
+    let start = if base_end >= 4
+        && (core[0] == b'r' || core[0] == b'R')
+        && (core[1] == b'v' || core[1] == b'V')
+    {
+        4
+    } else {
+        0
+    };
+    i = start;
+    while i < base_end {
+        if core[i] == b'c' || core[i] == b'C' {
+            return true;
+        }
+        i += 1;
+    }
+    let mut pos = base_end;
+    while pos < core.len() {
+        if core[pos] == b'_' {
+            pos += 1;
+            let s = pos;
+            while pos < core.len() && core[pos] != b'_' {
+                pos += 1;
+            }
+            let ext = &core[s..pos];
+            if ext.len() >= 3
+                && (ext[0] == b'z' || ext[0] == b'Z')
+                && (ext[1] == b'c' || ext[1] == b'C')
+                && (ext[2] == b'a' || ext[2] == b'A' || ext[2] == b'y' || ext[2] == b'Y')
+            {
+                return true;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+fn target_has_compressed(o: &Options, line: &Words) -> bool {
+    match translated(o, line) {
+        Ok(t) => isa_has_compressed(t.target()),
+        Err(_) => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LispOutputs<'a> {
+    source: Option<&'a [u8]>,
+    opt: Option<&'a [u8]>,
+    lowered: Option<&'a [u8]>,
+    asm_opt: Option<&'a [u8]>,
+}
+
+impl<'a> LispOutputs<'a> {
+    fn none() -> LispOutputs<'a> {
+        LispOutputs {
+            source: None,
+            opt: None,
+            lowered: None,
+            asm_opt: None,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.source.is_some()
+            || self.opt.is_some()
+            || self.lowered.is_some()
+            || self.asm_opt.is_some()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn steps(
+fn steps_with_lisp(
+    system: &System,
     o: &Options,
     line: &Words,
     c: &mut Commands,
     input: &[u8],
     language: Language,
     out: &[u8],
-    _stem: &[u8],
+    stem: &[u8],
     temp: &[u8],
     version: &[u8],
     facts: Option<&[u8]>,
+    facts_only_deps: bool,
     unit: u64,
-) {
+    emit_stage: EmitLisp,
+    standalone_lisp: bool,
+    lisp: LispOutputs,
+) -> bool {
+    let mut tmp_raw = [0u8; PATH];
+    let mut tmp_opt = [0u8; PATH];
+    let mut tmp_s_raw = [0u8; PATH];
+    let mut tmp_s_opt = [0u8; PATH];
+    let mut tmp_s = [0u8; PATH];
+    let raw_n = concat(&[stem, b".cap.raw.lisp"], &mut tmp_raw).unwrap_or(0);
+    let opt_n = concat(&[stem, b".cap.opt.lisp"], &mut tmp_opt).unwrap_or(0);
+    let s_raw_n = concat(&[stem, b".cap.s.raw.lisp"], &mut tmp_s_raw).unwrap_or(0);
+    let s_opt_n = concat(&[stem, b".cap.s.opt.lisp"], &mut tmp_s_opt).unwrap_or(0);
+    let s_n = concat(&[stem, b".cap.s"], &mut tmp_s).unwrap_or(0);
     match language {
         Language::C | Language::Cxx => {
             if o.mode == Mode::Preprocess {
-                converter(o, line, c, b"parse", temp, language, version);
+                converter(system, o, line, c, b"parse", temp, language, version);
                 c.arg(b"-E");
                 if o.dump_macros {
                     c.arg(b"-dM");
                 }
-                if let Some(f) = facts {
-                    c.arg(b"--facts");
-                    c.arg(f);
-                    if unit > 0 {
-                        let mut ub = [0u8; 20];
-                        let un = decimal(unit, &mut ub);
-                        c.arg(b"--unit");
-                        c.arg(&ub[..un]);
-                    }
-                }
+                push_facts_args(c, facts, facts_only_deps, unit);
                 if !out.is_empty() {
                     c.arg(b"-o");
                     c.arg(out);
@@ -1418,59 +1827,190 @@ pub fn steps(
                 if input != b"-" {
                     c.arg(input);
                 }
-                return;
+                return false;
             }
-            if o.mode == Mode::Lisp {
-                converter(o, line, c, b"import", temp, language, version);
-                if let Some(f) = facts {
-                    c.arg(b"--facts");
-                    c.arg(f);
-                    if unit > 0 {
-                        let mut ub = [0u8; 20];
-                        let un = decimal(unit, &mut ub);
-                        c.arg(b"--unit");
-                        c.arg(&ub[..un]);
-                    }
-                }
-                if o.optimise {
+            if standalone_lisp && emit_stage != EmitLisp::All {
+                let run_src_opt = o.optimise && emit_stage != EmitLisp::Source;
+                let run_lower = emit_stage == EmitLisp::Lowered || emit_stage == EmitLisp::AsmOpt;
+                let run_asm_opt = o.optimise && emit_stage == EmitLisp::AsmOpt;
+                let piped = run_src_opt || run_lower || run_asm_opt;
+                converter(system, o, line, c, b"import", temp, language, version);
+                push_facts_args(c, facts, facts_only_deps, unit);
+                if piped {
                     c.arg(b"-o");
                     c.arg(b"-");
-                    if input != b"-" {
-                        c.arg(input);
-                    }
+                } else if !out.is_empty() {
+                    c.arg(b"-o");
+                    c.arg(out);
+                }
+                if input != b"-" {
+                    c.arg(input);
+                }
+                if run_src_opt {
                     c.add(b"cap-opt");
+                    push_color(system, o.color, c);
                     c.arg(b"--temp-dir");
                     c.arg(temp);
                     c.arg(b"--spill");
                     c.arg(b"-");
                     target_flags(o, line, c);
-                    if !out.is_empty() {
-                        c.arg(b"-o");
+                    c.arg(b"-o");
+                    if run_lower {
+                        c.arg(b"-");
+                    } else if !out.is_empty() {
                         c.arg(out);
+                    } else {
+                        c.arg(b"-");
                     }
                     c.arg(b"-");
-                    return;
                 }
-                if !out.is_empty() {
+                if run_lower {
+                    c.add(b"cap-lisp");
+                    push_color(system, o.color, c);
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    target_flags(o, line, c);
+                    push_cap_lisp_flags(o, line, c);
                     c.arg(b"-o");
-                    c.arg(out);
+                    if run_asm_opt {
+                        c.arg(b"-");
+                    } else if !out.is_empty() {
+                        c.arg(out);
+                    } else {
+                        c.arg(b"-");
+                    }
+                    c.arg(b"-");
                 }
+                if run_asm_opt {
+                    c.add(b"cap-opt");
+                    push_color(system, o.color, c);
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    c.arg(b"--spill");
+                    c.arg(b"-");
+                    target_flags(o, line, c);
+                    if o.opt_size && target_has_compressed(o, line) {
+                        c.arg(b"--compress");
+                    }
+                    c.arg(b"-o");
+                    if !out.is_empty() {
+                        c.arg(out);
+                    } else {
+                        c.arg(b"-");
+                    }
+                    c.arg(b"-");
+                }
+                return false;
+            }
+            if lisp.any() || (o.lto && !standalone_lisp && o.mode != Mode::Assembly) {
+                let import_out: &[u8] = if o.optimise {
+                    match lisp.source {
+                        Some(p) => p,
+                        None => &tmp_raw[..raw_n],
+                    }
+                } else {
+                    match lisp.source.or(lisp.opt) {
+                        Some(p) => p,
+                        None => &tmp_raw[..raw_n],
+                    }
+                };
+                converter(system, o, line, c, b"import", temp, language, version);
+                push_facts_args(c, facts, facts_only_deps, unit);
+                c.arg(b"-o");
+                c.arg(import_out);
                 if input != b"-" {
                     c.arg(input);
                 }
-                return;
-            }
-            converter(o, line, c, b"import", temp, language, version);
-            if let Some(f) = facts {
-                c.arg(b"--facts");
-                c.arg(f);
-                if unit > 0 {
-                    let mut ub = [0u8; 20];
-                    let un = decimal(unit, &mut ub);
-                    c.arg(b"--unit");
-                    c.arg(&ub[..un]);
+                let cap_lisp_in: &[u8] = if o.optimise {
+                    let opt_out: &[u8] = match lisp.opt {
+                        Some(p) => p,
+                        None => &tmp_opt[..opt_n],
+                    };
+                    c.add(b"cap-opt");
+                    push_color(system, o.color, c);
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    target_flags(o, line, c);
+                    c.arg(b"-o");
+                    c.arg(opt_out);
+                    c.arg(import_out);
+                    opt_out
+                } else {
+                    import_out
+                };
+                if standalone_lisp && lisp.lowered.is_none() && lisp.asm_opt.is_none() {
+                    return true;
                 }
+                let low_out: &[u8] = if o.optimise {
+                    match lisp.lowered {
+                        Some(p) => p,
+                        None => &tmp_s_raw[..s_raw_n],
+                    }
+                } else {
+                    match lisp.lowered.or(lisp.asm_opt) {
+                        Some(p) => p,
+                        None => &tmp_s_raw[..s_raw_n],
+                    }
+                };
+                c.add(b"cap-lisp");
+                push_color(system, o.color, c);
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, c);
+                push_cap_lisp_flags(o, line, c);
+                c.arg(b"-o");
+                c.arg(low_out);
+                c.arg(cap_lisp_in);
+                let asm_in: &[u8] = if o.optimise {
+                    let ao_out: &[u8] = match lisp.asm_opt {
+                        Some(p) => p,
+                        None => &tmp_s_opt[..s_opt_n],
+                    };
+                    c.add(b"cap-opt");
+                    push_color(system, o.color, c);
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    target_flags(o, line, c);
+                    if o.opt_size && target_has_compressed(o, line) {
+                        c.arg(b"--compress");
+                    }
+                    c.arg(b"-o");
+                    c.arg(ao_out);
+                    c.arg(low_out);
+                    ao_out
+                } else {
+                    low_out
+                };
+                if standalone_lisp {
+                    return true;
+                }
+                if o.mode == Mode::Assembly {
+                    c.add(b"cap-lang-asm");
+                    c.arg(b"export");
+                    push_color(system, o.color, c);
+                    c.arg(b"--temp-dir");
+                    c.arg(temp);
+                    c.arg(b"-o");
+                    c.arg(out);
+                    c.arg(asm_in);
+                    return true;
+                }
+                c.add(b"cap-as");
+                push_color(system, o.color, c);
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, c);
+                if o.lto {
+                    c.arg(b"--embed-lisp");
+                    c.arg(cap_lisp_in);
+                }
+                c.arg(b"-o");
+                c.arg(out);
+                c.arg(asm_in);
+                return true;
             }
+            converter(system, o, line, c, b"import", temp, language, version);
+            push_facts_args(c, facts, facts_only_deps, unit);
             c.arg(b"-o");
             c.arg(b"-");
             if input != b"-" {
@@ -1478,6 +2018,7 @@ pub fn steps(
             }
             if o.optimise {
                 c.add(b"cap-opt");
+                push_color(system, o.color, c);
                 c.arg(b"--temp-dir");
                 c.arg(temp);
                 c.arg(b"--spill");
@@ -1488,45 +2029,25 @@ pub fn steps(
                 c.arg(b"-");
             }
             c.add(b"cap-lisp");
+            push_color(system, o.color, c);
             c.arg(b"--temp-dir");
             c.arg(temp);
             target_flags(o, line, c);
-            if o.function_sections {
-                c.arg(b"--function-sections");
-            }
-            if o.data_sections {
-                c.arg(b"--data-sections");
-            }
-            if let Some(v) = o.min_function_alignment {
-                c.arg(b"--min-function-alignment");
-                c.arg(value(line, v));
-            }
-            if let Some(v) = o.patchable_function_entry {
-                c.arg(b"--patchable-function-entry");
-                c.arg(value(line, v));
-            }
-            if o.shadow_call_stack {
-                c.arg(b"--shadow-call-stack");
-            }
-            if o.sanitize_kcfi {
-                c.arg(b"--sanitize-kcfi");
-            }
-            if o.sanitize_cov_trace_pc {
-                c.arg(b"--sanitize-coverage-trace-pc");
-            }
-            if o.no_cap_table_relocs {
-                c.arg(b"--no-cap-table-relocs");
-            }
+            push_cap_lisp_flags(o, line, c);
             c.arg(b"-o");
             c.arg(b"-");
             c.arg(b"-");
             if o.optimise {
                 c.add(b"cap-opt");
+                push_color(system, o.color, c);
                 c.arg(b"--temp-dir");
                 c.arg(temp);
                 c.arg(b"--spill");
                 c.arg(b"-");
                 target_flags(o, line, c);
+                if o.opt_size && target_has_compressed(o, line) {
+                    c.arg(b"--compress");
+                }
                 c.arg(b"-o");
                 c.arg(b"-");
                 c.arg(b"-");
@@ -1534,14 +2055,16 @@ pub fn steps(
             if o.mode == Mode::Assembly {
                 c.add(b"cap-lang-asm");
                 c.arg(b"export");
+                push_color(system, o.color, c);
                 c.arg(b"--temp-dir");
                 c.arg(temp);
                 c.arg(b"-o");
                 c.arg(out);
                 c.arg(b"-");
-                return;
+                return false;
             }
             c.add(b"cap-as");
+            push_color(system, o.color, c);
             c.arg(b"--temp-dir");
             c.arg(temp);
             c.arg(b"--spill");
@@ -1550,23 +2073,65 @@ pub fn steps(
             c.arg(b"-o");
             c.arg(out);
             c.arg(b"-");
+            false
         }
         Language::Assembler | Language::AssemblerCpp => {
+            if let Some(low_out) = lisp.lowered
+                && !standalone_lisp
+            {
+                let mut asm_src = input;
+                if language == Language::AssemblerCpp {
+                    converter(system, o, line, c, b"parse", temp, Language::C, version);
+                    c.arg(b"-E");
+                    c.arg(b"--assembler");
+                    push_facts_args(c, facts, facts_only_deps, unit);
+                    if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
+                        if !out.is_empty() {
+                            c.arg(b"-o");
+                            c.arg(out);
+                        }
+                        if input != b"-" {
+                            c.arg(input);
+                        }
+                        return true;
+                    }
+                    c.arg(b"-o");
+                    c.arg(&tmp_s[..s_n]);
+                    if input != b"-" {
+                        c.arg(input);
+                    }
+                    asm_src = &tmp_s[..s_n];
+                }
+                if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
+                    return true;
+                }
+                c.add(b"cap-lang-asm");
+                c.arg(b"import");
+                push_color(system, o.color, c);
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, c);
+                c.arg(b"-o");
+                c.arg(low_out);
+                if asm_src != b"-" {
+                    c.arg(asm_src);
+                }
+                c.add(b"cap-as");
+                push_color(system, o.color, c);
+                c.arg(b"--temp-dir");
+                c.arg(temp);
+                target_flags(o, line, c);
+                c.arg(b"-o");
+                c.arg(out);
+                c.arg(low_out);
+                return true;
+            }
             let mut piped_source = false;
             if language == Language::AssemblerCpp {
-                converter(o, line, c, b"parse", temp, Language::C, version);
+                converter(system, o, line, c, b"parse", temp, Language::C, version);
                 c.arg(b"-E");
                 c.arg(b"--assembler");
-                if let Some(f) = facts {
-                    c.arg(b"--facts");
-                    c.arg(f);
-                    if unit > 0 {
-                        let mut ub = [0u8; 20];
-                        let un = decimal(unit, &mut ub);
-                        c.arg(b"--unit");
-                        c.arg(&ub[..un]);
-                    }
-                }
+                push_facts_args(c, facts, facts_only_deps, unit);
                 if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
                     if !out.is_empty() {
                         c.arg(b"-o");
@@ -1575,7 +2140,7 @@ pub fn steps(
                     if input != b"-" {
                         c.arg(input);
                     }
-                    return;
+                    return false;
                 }
                 c.arg(b"-o");
                 c.arg(b"-");
@@ -1585,11 +2150,12 @@ pub fn steps(
                 piped_source = true;
             }
             if o.mode == Mode::Preprocess || o.mode == Mode::Assembly {
-                return;
+                return false;
             }
-            if o.mode == Mode::Lisp {
+            if standalone_lisp {
                 c.add(b"cap-lang-asm");
                 c.arg(b"import");
+                push_color(system, o.color, c);
                 c.arg(b"--temp-dir");
                 c.arg(temp);
                 target_flags(o, line, c);
@@ -1602,10 +2168,11 @@ pub fn steps(
                 } else if input != b"-" {
                     c.arg(input);
                 }
-                return;
+                return false;
             }
             c.add(b"cap-lang-asm");
             c.arg(b"import");
+            push_color(system, o.color, c);
             c.arg(b"--temp-dir");
             c.arg(temp);
             target_flags(o, line, c);
@@ -1617,6 +2184,7 @@ pub fn steps(
                 c.arg(input);
             }
             c.add(b"cap-as");
+            push_color(system, o.color, c);
             c.arg(b"--temp-dir");
             c.arg(temp);
             c.arg(b"--spill");
@@ -1625,19 +2193,74 @@ pub fn steps(
             c.arg(b"-o");
             c.arg(out);
             c.arg(b"-");
+            false
         }
-        Language::Object | Language::WholeArchive | Language::NoWholeArchive => {}
+        Language::Object | Language::WholeArchive | Language::NoWholeArchive => false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn steps(
+    system: &System,
+    o: &Options,
+    line: &Words,
+    c: &mut Commands,
+    input: &[u8],
+    language: Language,
+    out: &[u8],
+    stem: &[u8],
+    temp: &[u8],
+    version: &[u8],
+    facts: Option<&[u8]>,
+    facts_only_deps: bool,
+    unit: u64,
+) {
+    let _ = steps_with_lisp(
+        system,
+        o,
+        line,
+        c,
+        input,
+        language,
+        out,
+        stem,
+        temp,
+        version,
+        facts,
+        facts_only_deps,
+        unit,
+        o.emit_lisp,
+        false,
+        LispOutputs::none(),
+    );
 }
 
 pub fn all(
     system: &mut System,
     o: &Options,
+    name: &[u8],
     line: &Words,
     directory: &[u8],
     temp: &[u8],
     version: &[u8],
 ) -> i32 {
+    let standalone_lisp = o.mode == Mode::Link
+        && !o.no_lisp
+        && o.emit_lisp != EmitLisp::None
+        && o.emit_lisp_dir.is_none()
+        && o.build_manifest.is_none();
+    let emit_stage = if o.no_lisp || o.mode == Mode::Preprocess {
+        EmitLisp::None
+    } else if o.emit_lisp != EmitLisp::None {
+        o.emit_lisp
+    } else {
+        EmitLisp::All
+    };
+    let link_dir: &[u8] = match o.output {
+        Some(v) => dirname(value(line, v)),
+        None => b".",
+    };
+    let mut link_lisp_made = Words::new();
     let mut objects = Words::new();
     let mut k = 0;
     while k < o.input_count() {
@@ -1645,37 +2268,212 @@ pub fn all(
         k += 1;
         let input = line.get(index);
         if language == Language::Object {
-            if o.mode == Mode::Link && !objects.add(input) {
+            if o.mode == Mode::Link && !standalone_lisp && !objects.add(input) {
                 return 1;
             }
             continue;
         }
         if language == Language::WholeArchive {
-            if o.mode == Mode::Link && !objects.add(b"--whole-archive") {
+            if o.mode == Mode::Link && !standalone_lisp && !objects.add(b"--whole-archive") {
                 return 1;
             }
             continue;
         }
         if language == Language::NoWholeArchive {
-            if o.mode == Mode::Link && !objects.add(b"--no-whole-archive") {
+            if o.mode == Mode::Link && !standalone_lisp && !objects.add(b"--no-whole-archive") {
                 return 1;
             }
             continue;
         }
         let mut ob = [0u8; PATH];
-        let on = match (o.output, o.mode) {
-            (_, Mode::Link) => {
-                let mut b = [0u8; PATH];
-                let n = replace_suffix(input, b".cap.o", &mut b);
-                concat(&[temp, b"/", &b[..n]], &mut ob).unwrap_or(0)
+        let on = if standalone_lisp {
+            match o.output {
+                Some(v) => concat(&[value(line, v)], &mut ob).unwrap_or(0),
+                None => {
+                    let suf: &[u8] = if language == Language::Assembler
+                        || language == Language::AssemblerCpp
+                    {
+                        b".s.lisp"
+                    } else {
+                        match emit_stage {
+                            EmitLisp::Opt => b".opt.lisp",
+                            EmitLisp::Lowered => b".s.lisp",
+                            EmitLisp::AsmOpt => b".s.opt.lisp",
+                            _ => b".lisp",
+                        }
+                    };
+                    replace_suffix(input, suf, &mut ob)
+                }
             }
-            (Some(v), _) => concat(&[value(line, v)], &mut ob).unwrap_or(0),
-            (None, Mode::Preprocess) => 0,
-            (None, Mode::Lisp) => replace_suffix(input, b".lisp", &mut ob),
-            (None, Mode::Assembly) => replace_suffix(input, b".s", &mut ob),
-            (None, Mode::Compile) => replace_suffix(input, b".o", &mut ob),
+        } else {
+            match (o.output, o.mode) {
+                (_, Mode::Link) => {
+                    let mut b = [0u8; PATH];
+                    let n = replace_suffix(input, b".cap.o", &mut b);
+                    concat(&[temp, b"/", &b[..n]], &mut ob).unwrap_or(0)
+                }
+                (Some(v), _) => concat(&[value(line, v)], &mut ob).unwrap_or(0),
+                (None, Mode::Preprocess) => 0,
+                (None, Mode::Assembly) => replace_suffix(input, b".s", &mut ob),
+                (None, Mode::Compile) => replace_suffix(input, b".o", &mut ob),
+            }
         };
         let out = &ob[..on];
+        let mut lsrc = [0u8; PATH];
+        let mut lsrc_n = 0usize;
+        let mut lopt = [0u8; PATH];
+        let mut lopt_n = 0usize;
+        let mut llow = [0u8; PATH];
+        let mut llow_n = 0usize;
+        let mut lao = [0u8; PATH];
+        let mut lao_n = 0usize;
+        if emit_stage != EmitLisp::None && o.mode != Mode::Preprocess {
+            let mut link_base_buf = [0u8; PATH];
+            let sibling_base: &[u8] = if o.mode == Mode::Link && !standalone_lisp {
+                if link_dir == b"/dev" || input == b"-" {
+                    b"/dev/null"
+                } else if link_dir.is_empty() || link_dir == b"." {
+                    basename(input)
+                } else {
+                    let n = concat(&[link_dir, b"/", basename(input)], &mut link_base_buf)
+                        .unwrap_or(0);
+                    &link_base_buf[..n]
+                }
+            } else {
+                out
+            };
+            let skip_sibling = !standalone_lisp
+                && o.emit_lisp_dir.is_none()
+                && (sibling_base.is_empty() || dirname(sibling_base) == b"/dev");
+            if !skip_sibling {
+                let is_asm =
+                    language == Language::Assembler || language == Language::AssemblerCpp;
+                if is_asm {
+                    if !standalone_lisp {
+                        llow_n = match o.emit_lisp_dir {
+                            Some(dv) => {
+                                let key: &[u8] = if o.mode != Mode::Link
+                                    && !out.is_empty()
+                                    && dirname(out) != b"/dev"
+                                {
+                                    out
+                                } else {
+                                    input
+                                };
+                                lisp_dir_path(system, value(line, dv), key, b".s.lisp", &mut llow)
+                            }
+                            None => lisp_sibling_path(sibling_base, b".s.lisp", &mut llow),
+                        };
+                    }
+                } else if standalone_lisp && emit_stage == EmitLisp::All {
+                    let base: &[u8] = if o.output.is_some() { out } else { input };
+                    lsrc_n = lisp_sibling_path(base, b".lisp", &mut lsrc);
+                    if o.optimise {
+                        lopt_n = lisp_sibling_path(base, b".opt.lisp", &mut lopt);
+                    }
+                    llow_n = lisp_sibling_path(base, b".s.lisp", &mut llow);
+                    if o.optimise {
+                        lao_n = lisp_sibling_path(base, b".s.opt.lisp", &mut lao);
+                    }
+                } else if !standalone_lisp {
+                    let dir_key: &[u8] =
+                        if o.mode != Mode::Link && !out.is_empty() && dirname(out) != b"/dev" {
+                            out
+                        } else {
+                            input
+                        };
+                    let want_source = emit_stage == EmitLisp::Source
+                        || emit_stage == EmitLisp::All
+                        || (emit_stage == EmitLisp::Default && !o.optimise);
+                    let want_opt_as_lisp = emit_stage == EmitLisp::Default && o.optimise;
+                    let want_opt = emit_stage == EmitLisp::Opt
+                        || (emit_stage == EmitLisp::All && o.optimise);
+                    let want_lowered =
+                        emit_stage == EmitLisp::Lowered || emit_stage == EmitLisp::All;
+                    let want_asm_opt = emit_stage == EmitLisp::AsmOpt
+                        || (emit_stage == EmitLisp::All && o.optimise);
+                    if want_source {
+                        lsrc_n = match o.emit_lisp_dir {
+                            Some(dv) => lisp_dir_path(
+                                system,
+                                value(line, dv),
+                                dir_key,
+                                b".lisp",
+                                &mut lsrc,
+                            ),
+                            None => lisp_sibling_path(sibling_base, b".lisp", &mut lsrc),
+                        };
+                    }
+                    if want_opt_as_lisp {
+                        lopt_n = match o.emit_lisp_dir {
+                            Some(dv) => lisp_dir_path(
+                                system,
+                                value(line, dv),
+                                dir_key,
+                                b".lisp",
+                                &mut lopt,
+                            ),
+                            None => lisp_sibling_path(sibling_base, b".lisp", &mut lopt),
+                        };
+                    } else if want_opt {
+                        lopt_n = match o.emit_lisp_dir {
+                            Some(dv) => lisp_dir_path(
+                                system,
+                                value(line, dv),
+                                dir_key,
+                                b".opt.lisp",
+                                &mut lopt,
+                            ),
+                            None => lisp_sibling_path(sibling_base, b".opt.lisp", &mut lopt),
+                        };
+                    }
+                    if want_lowered {
+                        llow_n = match o.emit_lisp_dir {
+                            Some(dv) => lisp_dir_path(
+                                system,
+                                value(line, dv),
+                                dir_key,
+                                b".s.lisp",
+                                &mut llow,
+                            ),
+                            None => lisp_sibling_path(sibling_base, b".s.lisp", &mut llow),
+                        };
+                    }
+                    if want_asm_opt {
+                        lao_n = match o.emit_lisp_dir {
+                            Some(dv) => lisp_dir_path(
+                                system,
+                                value(line, dv),
+                                dir_key,
+                                b".s.opt.lisp",
+                                &mut lao,
+                            ),
+                            None => lisp_sibling_path(sibling_base, b".s.opt.lisp", &mut lao),
+                        };
+                    }
+                }
+            }
+        }
+        let lisp_outs = LispOutputs {
+            source: if lsrc_n > 0 { Some(&lsrc[..lsrc_n]) } else { None },
+            opt: if lopt_n > 0 { Some(&lopt[..lopt_n]) } else { None },
+            lowered: if llow_n > 0 { Some(&llow[..llow_n]) } else { None },
+            asm_opt: if lao_n > 0 { Some(&lao[..lao_n]) } else { None },
+        };
+        if o.mode == Mode::Link && !standalone_lisp && !o.print {
+            if let Some(p) = lisp_outs.source && system.size(p).is_err() {
+                let _ = link_lisp_made.add(p);
+            }
+            if let Some(p) = lisp_outs.opt && system.size(p).is_err() {
+                let _ = link_lisp_made.add(p);
+            }
+            if let Some(p) = lisp_outs.lowered && system.size(p).is_err() {
+                let _ = link_lisp_made.add(p);
+            }
+            if let Some(p) = lisp_outs.asm_opt && system.size(p).is_err() {
+                let _ = link_lisp_made.add(p);
+            }
+        }
         let mut sb = [0u8; PATH];
         let base: &[u8] = if on > 0 {
             basename(out)
@@ -1698,7 +2496,7 @@ pub fn all(
                 || language == Language::AssemblerCpp);
         let mut c = Commands::new();
         let mut facts = [0u8; PATH];
-        let mut fnn = concat(&[stem, b".cap.facts"], &mut facts).unwrap_or(0);
+        let mut fnn = concat(&[stem, b".cap.deps"], &mut facts).unwrap_or(0);
         let mut want_facts = deps;
         let mut user_facts = false;
         let key_src: &[u8] = if !out.is_empty() && dirname(out) != b"/dev" {
@@ -1734,16 +2532,21 @@ pub fn all(
             } else {
                 Language::C
             };
-            converter(o, line, &mut c, b"parse", temp, lang, version);
+            converter(system, o, line, &mut c, b"parse", temp, lang, version);
             if o.mode == Mode::Preprocess || language == Language::AssemblerCpp {
                 c.arg(b"-E");
             }
             if language == Language::AssemblerCpp {
                 c.arg(b"--assembler");
             }
-            c.arg(b"--facts");
+            let facts_only_deps = !user_facts;
+            c.arg(if facts_only_deps {
+                b"--deps-out"
+            } else {
+                b"--facts"
+            });
             c.arg(&facts[..fnn]);
-            if unit > 0 {
+            if !facts_only_deps && unit > 0 {
                 let mut ub = [0u8; 20];
                 let un = decimal(unit, &mut ub);
                 c.arg(b"--unit");
@@ -1755,24 +2558,40 @@ pub fn all(
                 c.arg(input);
             }
         }
+        let mut sequential = false;
         if !o.deps_only {
             let step_facts = if want_facts {
                 Some(&facts[..fnn])
             } else {
                 None
             };
-            steps(
-                o, line, &mut c, input, language, out, stem, temp, version, step_facts, unit,
+            sequential = steps_with_lisp(
+                system,
+                o,
+                line,
+                &mut c,
+                input,
+                language,
+                out,
+                stem,
+                temp,
+                version,
+                step_facts,
+                !user_facts,
+                unit,
+                emit_stage,
+                standalone_lisp,
+                lisp_outs,
             );
         }
         if c.full() {
-            let _ = system.write(File::ERROR, b"cap-compat: a command line is too long\n");
+            write_error_parts(system, name, o.color, b"", &[b"a command line is too long"]);
             return 1;
         }
         if o.print {
             c.write(system);
         } else {
-            let status = if !o.deps_only && c.count() > 1 {
+            let status = if !o.deps_only && !sequential && c.count() > 1 {
                 c.run_pipeline(system, directory)
             } else {
                 c.run(system, directory)
@@ -1787,8 +2606,13 @@ pub fn all(
                     out
                 };
                 if !write_deps(system, o, line, input, target_default, &facts[..fnn]) {
-                    let _ =
-                        system.write(File::ERROR, b"cap-compat: cannot write the dependencies\n");
+                    write_error_parts(
+                        system,
+                        name,
+                        o.color,
+                        b"",
+                        &[b"cannot write the dependencies"],
+                    );
                     remove_intermediates(system, stem);
                     return 1;
                 }
@@ -1798,14 +2622,26 @@ pub fn all(
                 if !out.is_empty() && dirname(out) != b"/dev" && o.mode != Mode::Preprocess {
                     let _ = system.remove(out);
                 }
+                if let Some(p) = lisp_outs.source {
+                    let _ = system.remove(p);
+                }
+                if let Some(p) = lisp_outs.opt {
+                    let _ = system.remove(p);
+                }
+                if let Some(p) = lisp_outs.lowered {
+                    let _ = system.remove(p);
+                }
+                if let Some(p) = lisp_outs.asm_opt {
+                    let _ = system.remove(p);
+                }
                 return 1;
             }
         }
-        if o.mode == Mode::Link && !objects.add(out) {
+        if o.mode == Mode::Link && !standalone_lisp && !objects.add(out) {
             return 1;
         }
     }
-    if o.mode != Mode::Link || o.deps_only {
+    if o.mode != Mode::Link || standalone_lisp || o.deps_only {
         return 0;
     }
     let output: &[u8] = match o.output {
@@ -1861,6 +2697,7 @@ pub fn all(
                     return 1;
                 }
                 c.add(b"cap-as");
+                push_color(system, o.color, &mut c);
                 c.arg(b"--temp-dir");
                 c.arg(temp);
                 target_flags(o, line, &mut c);
@@ -1873,10 +2710,28 @@ pub fn all(
     }
     c.add(b"cap-compat");
     c.arg(b"ld");
+    push_color(system, o.color, &mut c);
     c.arg(b"--temp-dir");
     c.arg(temp);
     c.arg(b"-o");
     c.arg(output);
+    if o.no_lisp {
+        c.arg(b"--no-lisp");
+    }
+    if o.lto {
+        c.arg(b"--lto");
+    }
+    if let Some(mv) = o.build_manifest {
+        c.arg(b"--emit-build-manifest");
+        c.arg(value(line, mv));
+    }
+    if let Some(dv) = o.emit_lisp_dir {
+        c.arg(b"--lisp-dir");
+        c.arg(value(line, dv));
+    } else if !o.no_lisp && o.temp_dir.is_some() && link_dir != b"/dev" && !link_dir.is_empty() {
+        c.arg(b"--lisp-dir");
+        c.arg(link_dir);
+    }
     let mut i = 0;
     while i < first.count() {
         c.arg(first.get(i));
@@ -1908,6 +2763,9 @@ pub fn all(
     }
     let status = c.run(system, directory);
     remove_all(system, &made);
+    if status != 0 {
+        remove_all(system, &link_lisp_made);
+    }
     i = 0;
     while i < objects.count() {
         let w = objects.get(i);
@@ -2110,11 +2968,16 @@ fn append_compilation_fact(
 }
 
 fn remove_intermediates(system: &mut System, stem: &[u8]) {
-    let suffixes: [&[u8]; 5] = [
+    let suffixes: [&[u8]; 10] = [
         b".cap.lisp",
+        b".cap.raw.lisp",
+        b".cap.opt.lisp",
         b".cap.s.lisp",
+        b".cap.s.raw.lisp",
+        b".cap.s.opt.lisp",
         b".cap.s",
         b".cap.facts",
+        b".cap.deps",
         b".cap.parse",
     ];
     let mut k = 0;
@@ -2160,6 +3023,7 @@ fn stream_fact_paths(system: &mut System, facts: &[u8], sink: File, phony: bool)
         while i < filled {
             if buf[i] == b'\n' {
                 let line = &buf[line_start..i];
+                let mut extracted: Option<&[u8]> = None;
                 if line.len() > key.len() && &line[..key.len()] == key {
                     let mut p = key.len();
                     while p < line.len() && line[p] != b'"' {
@@ -2176,26 +3040,31 @@ fn stream_fact_paths(system: &mut System, facts: &[u8], sink: File, phony: bool)
                             }
                         }
                         if p < line.len() {
-                            let path = &line[start..p];
-                            if !path.is_empty() && path[0] != b'<' {
-                                let mut w = [0u8; PATH];
-                                let wn = make_word(path, false, &mut w);
-                                if !phony {
-                                    ok = ok
-                                        && system
-                                            .write(sink, if count == 0 { b" " } else { b" \\\n  " })
-                                            .is_ok()
-                                        && system.write(sink, &w[..wn]).is_ok();
-                                } else if count > 0 {
-                                    ok = ok
-                                        && system.write(sink, b"\n").is_ok()
-                                        && system.write(sink, &w[..wn]).is_ok()
-                                        && system.write(sink, b":\n").is_ok();
-                                }
-                                count += 1;
-                            }
+                            extracted = Some(&line[start..p]);
                         }
                     }
+                } else if !line.is_empty() && line[0] != b'(' && line[0] != b';' {
+                    extracted = Some(line);
+                }
+                if let Some(path) = extracted
+                    && !path.is_empty()
+                    && path[0] != b'<'
+                {
+                    let mut w = [0u8; PATH];
+                    let wn = make_word(path, false, &mut w);
+                    if !phony {
+                        ok = ok
+                            && system
+                                .write(sink, if count == 0 { b" " } else { b" \\\n  " })
+                                .is_ok()
+                            && system.write(sink, &w[..wn]).is_ok();
+                    } else if count > 0 {
+                        ok = ok
+                            && system.write(sink, b"\n").is_ok()
+                            && system.write(sink, &w[..wn]).is_ok()
+                            && system.write(sink, b":\n").is_ok();
+                    }
+                    count += 1;
                 }
                 line_start = i + 1;
             }

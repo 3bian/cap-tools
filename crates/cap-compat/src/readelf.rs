@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
@@ -12,7 +13,8 @@ use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
 
-use crate::flags::{Flag, Flags as Table, Refusal, refuse};
+use crate::flags::{Flag, Flags as Table, Refusal, refuse, write_error_parts, write_help_colored};
+use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
 use crate::nm::options::Out;
 use crate::style::Style;
@@ -29,8 +31,9 @@ const VERSION: u8 = 7;
 const HELP: u8 = 8;
 const ALL: u8 = 9;
 const NOTHING: u8 = 10;
+const COLOR: u8 = 11;
 
-static FLAGS: [Flag; 22] = [
+static FLAGS: [Flag; 24] = [
     Flag::new(b"-r", Style::Single, RELOCS),
     Flag::new(b"--relocs", Style::Single, RELOCS),
     Flag::new(b"-h", Style::Single, HEADERS),
@@ -52,6 +55,8 @@ static FLAGS: [Flag; 22] = [
     Flag::new(b"--version", Style::Single, VERSION),
     Flag::new(b"-H", Style::Single, HELP),
     Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"-d", Style::Single, NOTHING),
 ];
 
@@ -63,6 +68,7 @@ struct Options {
     syms: bool,
     version: bool,
     help: bool,
+    color: Color,
 }
 
 impl Options {
@@ -75,6 +81,7 @@ impl Options {
             syms: false,
             version: false,
             help: false,
+            color: Color::Automatic,
         }
     }
 
@@ -110,7 +117,30 @@ impl Options {
                 continue;
             }
             if let Some(f) = flags.find(a) {
-                self.set(f.flag.id);
+                let mut at: Value = (here, f.at);
+                if f.next {
+                    if i == line.count() {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"a value is missing",
+                        });
+                    }
+                    at = (i, 0);
+                    i += 1;
+                }
+                if f.flag.id == COLOR {
+                    match Color::parse(value(line, at)) {
+                        Some(c) => self.color = c,
+                        None => {
+                            return Err(Refusal {
+                                argument: here,
+                                reason: b"--color takes auto, always or never",
+                            });
+                        }
+                    }
+                } else {
+                    self.set(f.flag.id);
+                }
                 continue;
             }
             let mut k = 1;
@@ -331,7 +361,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         return refuse(system, Tool::Readelf, line, &r);
     }
     if o.help {
-        let _ = system.write(File::OUTPUT, HELP_TEXT);
+        write_help_colored(system, o.color, HELP_TEXT);
         return 0;
     }
     if o.version {
@@ -341,7 +371,13 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         return 0;
     }
     if inputs.count() == 0 {
-        let _ = system.write(File::ERROR, b"cap-compat-readelf: error: no input file\n");
+        write_error_parts(
+            system,
+            b"cap-compat-readelf",
+            o.color,
+            b"",
+            &[b"no input file"],
+        );
         return 1;
     }
     let mut out = Out::new();
@@ -405,12 +441,46 @@ pub fn run_objdump(system: &mut System, line: &Words) -> i32 {
     let mut syms = false;
     let mut version = false;
     let mut help = false;
+    let mut color = Color::Automatic;
     let mut inputs = Words::new();
     let mut i = 0;
     while i < line.count() {
         let a = line.get(i);
+        let here = i;
         i += 1;
-        if a == b"-r" || a == b"--reloc" {
+        if a == b"--color" {
+            if i < line.count()
+                && let Some(c) = Color::parse(line.get(i))
+            {
+                color = c;
+                i += 1;
+                continue;
+            }
+            return refuse(
+                system,
+                Tool::Objdump,
+                line,
+                &Refusal {
+                    argument: here,
+                    reason: b"--color takes auto, always or never",
+                },
+            );
+        } else if a.starts_with(b"--color=") {
+            match Color::parse(&a[8..]) {
+                Some(c) => color = c,
+                None => {
+                    return refuse(
+                        system,
+                        Tool::Objdump,
+                        line,
+                        &Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        },
+                    );
+                }
+            }
+        } else if a == b"-r" || a == b"--reloc" {
             relocs = true;
         } else if a == b"-f" || a == b"--file-headers" {
             headers = true;
@@ -424,11 +494,22 @@ pub fn run_objdump(system: &mut System, line: &Words) -> i32 {
             help = true;
         } else if a.is_empty() || a[0] != b'-' {
             inputs.add(a);
+        } else {
+            return refuse(
+                system,
+                Tool::Objdump,
+                line,
+                &Refusal {
+                    argument: here,
+                    reason: b"",
+                },
+            );
         }
     }
     if help {
-        let _ = system.write(
-            File::OUTPUT,
+        write_help_colored(
+            system,
+            color,
             b"Usage: cap-compat-objdump [-r|-f|-h|-t|-V] file...\n",
         );
         return 0;

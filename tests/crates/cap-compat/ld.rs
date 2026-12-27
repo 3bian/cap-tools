@@ -128,11 +128,12 @@ fn the_assembler_runs_cap_as_in_gnu_syntax() {
     );
     assert_eq!(
         r.stdout.trim(),
-        "cap-lang-asm import --temp-dir . --target rv64imac --abi lp64 -o k.o.s.lisp k.s\ncap-as --temp-dir . --target rv64imac --abi lp64 -o k.o k.o.s.lisp"
+        "cap-lang-asm import --temp-dir . --target rv64imac --abi lp64 -o k.s.lisp k.s\ncap-as --temp-dir . --target rv64imac --abi lp64 -o k.o k.s.lisp"
     );
     let r = compat(&dir, "as", &["-mno-relax", "-o", "k.o", "k.s"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert_eq!(&std::fs::read(dir.join("k.o")).unwrap()[..4], b"\x7fELF");
+    assert!(dir.join("k.s.lisp").is_file(), "default as keeps sibling k.s.lisp");
     let r = compat(&dir, "as", &["-mfoo", "k.s"]);
     assert_eq!(r.status, 1);
     assert!(r.stderr.contains("'-mfoo'"), "{}", r.stderr);
@@ -249,6 +250,10 @@ fn a_vmlinux_style_script_links_where_it_says() {
     );
     let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "vmlinux", "k.o"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        dir.join("vmlinux.build.lisp").is_file(),
+        "auto-emitted vmlinux.build.lisp when companion k.s.lisp exists"
+    );
     let image = dir.join("vmlinux");
     assert_eq!(entry(&image), 0x8020_0000);
     let s = sections(&image);
@@ -450,6 +455,10 @@ fn linux_vmlinux_and_vdso_linker_scripts_link_end_to_end() {
     .unwrap();
     let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "vmlinux", "k.o"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        dir.join("vmlinux.build.lisp").is_file(),
+        "auto-emitted vmlinux.build.lisp when companion k.s.lisp exists"
+    );
     let syms = symbols(&dir.join("vmlinux"));
     let sym = |name: &str| -> u64 {
         syms.iter()
@@ -507,6 +516,31 @@ fn linux_vmlinux_and_vdso_linker_scripts_link_end_to_end() {
     assert!(
         !r.stdout.contains("R_RISCV_JUMP_SLOT"),
         "VERSION local:* should bind internal calls locally:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn lto_and_verdict_axioms_flags_forwarded() {
+    let dir = scratch("ld-step2-flags");
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "--lto",
+            "--emit-verdict-axioms",
+            "out.verdict.axioms",
+            "-o",
+            "out",
+            "a.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("--lto"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("--emit-verdict-axioms out.verdict.axioms"),
+        "{}",
         r.stdout
     );
 }

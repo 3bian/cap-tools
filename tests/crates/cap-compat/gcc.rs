@@ -241,13 +241,33 @@ fn a_compile_writes_the_object_and_removes_what_it_made_on_the_way() {
     let dir = project("compile");
     let r = compat(&dir, "gcc", &["-c", "-O2", "-g", "x.c"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert_eq!(files(&dir), ["answer.h", "x.c", "x.o"]);
+    assert_eq!(
+        files(&dir),
+        [
+            "answer.h",
+            "x.c",
+            "x.lisp",
+            "x.o",
+            "x.opt.lisp",
+            "x.s.lisp",
+            "x.s.opt.lisp"
+        ]
+    );
     let object = std::fs::read(dir.join("x.o")).unwrap();
     assert_eq!(&object[..4], b"\x7fELF");
     std::fs::create_dir_all(dir.join("out")).unwrap();
     let r = compat(&dir, "gcc", &["-c", "x.c", "-o", "out/y.o"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert_eq!(files(&dir.join("out")), ["y.o"]);
+    assert_eq!(files(&dir.join("out")), ["y.lisp", "y.o", "y.s.lisp"]);
+    std::fs::create_dir_all(dir.join("nolisp")).unwrap();
+    let r = compat(
+        &dir,
+        "gcc",
+        &["--no-lisp", "-c", "-O2", "x.c", "-o", "nolisp/z.o"],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert_eq!(files(&dir.join("nolisp")), ["z.o"]);
+    assert_eq!(object, std::fs::read(dir.join("nolisp/z.o")).unwrap());
     let r = compat(&dir, "gcc", &["-S", "x.c"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert!(
@@ -424,7 +444,11 @@ fn a_link_goes_through_cap_compat_ld() {
         ],
     );
     assert_eq!(r.status, 0, "{}", r.stderr);
-    assert_eq!(files(&dir), ["answer.h", "prog", "x.c"], "objects removed");
+    assert_eq!(
+        files(&dir),
+        ["answer.h", "prog", "prog.build.lisp", "x.c", "x.lisp", "x.s.lisp"],
+        "objects removed, build-folder LISP and manifest kept"
+    );
     let image = std::fs::read(dir.join("prog")).unwrap();
     assert_eq!(&image[..4], b"\x7fELF");
     assert_eq!(
@@ -495,10 +519,25 @@ fn a_link_gets_the_hosted_run_time_as_gcc_links_its_own() {
 
     let r = compat(&dir, "gcc", &["-O2", "main.c", "x.c", "-o", "prog"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
+    let expected = [
+        "answer.h",
+        "main.c",
+        "main.lisp",
+        "main.opt.lisp",
+        "main.s.lisp",
+        "main.s.opt.lisp",
+        "prog",
+        "prog.build.lisp",
+        "x.c",
+        "x.lisp",
+        "x.opt.lisp",
+        "x.s.lisp",
+        "x.s.opt.lisp",
+    ];
     assert_eq!(
         files(&dir),
-        ["answer.h", "main.c", "prog", "x.c"],
-        "intermediates removed"
+        expected,
+        "intermediates removed, build-folder LISP and manifest kept"
     );
     let nm = compat(&dir, "nm", &["prog"]);
     assert!(nm.stdout.contains(" T _start\n"), "{}", nm.stdout);
@@ -511,7 +550,8 @@ fn a_link_gets_the_hosted_run_time_as_gcc_links_its_own() {
     assert_eq!(r.status, 1, "{}", r.stderr);
     assert!(r.stderr.contains("K006"), "{}", r.stderr);
     assert!(!dir.join("nostart").exists());
-    assert_eq!(files(&dir), ["answer.h", "main.c", "prog", "x.c"]);
+    assert!(!dir.join("nostart.build.lisp").exists());
+    assert_eq!(files(&dir), expected);
 }
 
 #[test]
@@ -1782,4 +1822,414 @@ fn optimised_compat_builds_match_o0_execution_preserve_facts_and_keep_scrub_stor
         "purecap RV64Y volatile scrub store missing at -O2:\n{}",
         dis_rvy.stdout
     );
+}
+
+#[test]
+fn driver_aliases_preserve_invoked_name_in_help_and_errors() {
+    let dir = project("driver-aliases");
+    for alias in ["cap-cc", "cap-c++", "cap-rustc"] {
+        let link = dir.join("bin").join(alias);
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cap-compat"), &link).unwrap();
+
+        let help = std::process::Command::new(&link)
+            .arg("--help")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let help_out = String::from_utf8_lossy(&help.stdout);
+        assert!(help.status.success(), "{alias} --help failed");
+        assert!(
+            help_out.contains(&format!("Usage: {alias} ")),
+            "{alias} --help did not preserve alias name:\n{help_out}"
+        );
+        assert!(
+            !help_out.contains("\x1b["),
+            "{alias} piped --help leaked ANSI:\n{help_out}"
+        );
+
+        let help_color = std::process::Command::new(&link)
+            .args(["--color", "always", "--help"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let help_color_out = String::from_utf8_lossy(&help_color.stdout);
+        assert!(help_color.status.success());
+        assert!(
+            help_color_out.contains("\x1b[") && help_color_out.contains(alias),
+            "{alias} --color always --help missing ANSI or alias:\n{help_color_out}"
+        );
+
+        let bad = std::process::Command::new(&link)
+            .arg("--cap-no-such-flag")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let bad_err = String::from_utf8_lossy(&bad.stderr);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(
+            bad_err.starts_with(&format!("{alias}: error[C001]:")),
+            "{alias} bad-flag error did not preserve alias name:\n{bad_err}"
+        );
+        assert!(
+            !bad_err.contains("\x1b["),
+            "{alias} piped error leaked ANSI:\n{bad_err}"
+        );
+
+        let no_input = std::process::Command::new(&link)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let no_input_err = String::from_utf8_lossy(&no_input.stderr);
+        assert_eq!(no_input.status.code(), Some(1));
+        assert!(
+            no_input_err.starts_with(&format!("{alias}: ")),
+            "{alias} no-input error did not preserve alias name:\n{no_input_err}"
+        );
+    }
+}
+
+#[test]
+fn build_safe_ansi_coloring_and_child_stage_forwarding() {
+    let dir = project("compat-coloring");
+    std::fs::write(dir.join("bad.c"), "int broken( { return 1; }\n").unwrap();
+    std::fs::write(dir.join("ok.c"), "int ok(int x) { return x + 1; }\n").unwrap();
+
+    // 1. Default piped invocation (--color auto on non-TTY) emits zero ANSI on help, driver errors, and child diagnostics.
+    let help_auto = compat(&dir, "gcc", &["--help"]);
+    assert_eq!(help_auto.status, 0);
+    assert!(!help_auto.stdout.contains("\x1b["));
+
+    let err_auto = compat(&dir, "gcc", &["--cap-no-such-flag"]);
+    assert_eq!(err_auto.status, 1);
+    assert!(!err_auto.stderr.contains("\x1b["));
+
+    let child_auto = compat(&dir, "gcc", &["-c", "bad.c", "-o", "bad.o"]);
+    assert_eq!(child_auto.status, 1);
+    assert!(
+        !child_auto.stderr.contains("\x1b["),
+        "piped child stderr leaked ANSI:\n{}",
+        child_auto.stderr
+    );
+
+    // 2. Explicit --color always, -fcolor-diagnostics, and -fdiagnostics-color=always emit ANSI on help, driver errors, and child stages.
+    for color_args in [
+        vec!["--color", "always"],
+        vec!["--color=always"],
+        vec!["-fcolor-diagnostics"],
+        vec!["-fdiagnostics-color=always"],
+    ] {
+        let mut hargs = color_args.clone();
+        hargs.push("--help");
+        let h = compat(&dir, "gcc", &hargs);
+        assert_eq!(h.status, 0, "{color_args:?}: {}", h.stderr);
+        assert!(
+            h.stdout.contains("\x1b["),
+            "{color_args:?} --help emitted no ANSI:\n{}",
+            h.stdout
+        );
+
+        let mut eargs = color_args.clone();
+        eargs.push("--cap-no-such-flag");
+        let e = compat(&dir, "gcc", &eargs);
+        assert_eq!(e.status, 1);
+        assert!(
+            e.stderr.contains("\x1b["),
+            "{color_args:?} driver error emitted no ANSI:\n{}",
+            e.stderr
+        );
+
+        let mut cargs = color_args.clone();
+        cargs.extend(["-c", "bad.c", "-o", "bad.o"]);
+        let c = compat(&dir, "gcc", &cargs);
+        assert_eq!(c.status, 1);
+        assert!(
+            c.stderr.contains("\x1b["),
+            "{color_args:?} child compile diagnostic emitted no ANSI:\n{}",
+            c.stderr
+        );
+    }
+
+    // 3. Explicit --color never, -fno-color-diagnostics, and -fdiagnostics-color=never override earlier always and emit zero ANSI.
+    for color_args in [
+        vec!["--color", "always", "--color", "never"],
+        vec!["-fcolor-diagnostics", "-fno-color-diagnostics"],
+        vec!["-fdiagnostics-color=always", "-fdiagnostics-color=never"],
+    ] {
+        let mut cargs = color_args.clone();
+        cargs.extend(["-c", "bad.c", "-o", "bad.o"]);
+        let c = compat(&dir, "gcc", &cargs);
+        assert_eq!(c.status, 1);
+        assert!(
+            !c.stderr.contains("\x1b["),
+            "{color_args:?} leaked ANSI:\n{}",
+            c.stderr
+        );
+    }
+
+    // 4. Child stage forwarding verified via --print across C (-O2 -> cap-lang-cc, cap-opt, cap-lisp, cap-as), ld, as, and rustc.
+    let gcc_print = compat(
+        &dir,
+        "gcc",
+        &[
+            "--print", "--color", "always", "-O2", "-c", "ok.c", "-o", "ok.o",
+        ],
+    );
+    assert_eq!(gcc_print.status, 0, "{}", gcc_print.stderr);
+    for stage in ["cap-lang-cc", "cap-opt", "cap-lisp", "cap-as"] {
+        let matched = gcc_print
+            .stdout
+            .lines()
+            .any(|l| l.starts_with(stage) && l.contains("--color always"));
+        assert!(
+            matched,
+            "expected {stage} to receive --color always:\n{}",
+            gcc_print.stdout
+        );
+    }
+
+    let ld_print = compat(&dir, "ld", &["--print", "--color", "always", "ok.o"]);
+    assert_eq!(ld_print.status, 0, "{}", ld_print.stderr);
+    assert!(
+        ld_print.stdout.contains("cap-ld --color always"),
+        "expected cap-ld to receive --color always:\n{}",
+        ld_print.stdout
+    );
+
+    let as_print = compat(
+        &dir,
+        "as",
+        &["--print", "--color", "never", "-o", "a.o", "a.s"],
+    );
+    assert_eq!(as_print.status, 0, "{}", as_print.stderr);
+    assert!(
+        as_print
+            .stdout
+            .contains("cap-lang-asm import --color never")
+            && as_print.stdout.contains("cap-as --color never"),
+        "expected as child stages to receive --color never:\n{}",
+        as_print.stdout
+    );
+
+    let rustc_print = compat(
+        &dir,
+        "rustc",
+        &[
+            "--print",
+            "--color",
+            "always",
+            "--edition",
+            "2021",
+            "main.rs",
+        ],
+    );
+    assert_eq!(rustc_print.status, 0, "{}", rustc_print.stderr);
+    assert!(
+        rustc_print.stdout.contains("cap build --color always"),
+        "expected rustc child stage to receive --color always:\n{}",
+        rustc_print.stdout
+    );
+}
+
+#[test]
+fn emit_lisp_four_stage_and_object_parity() {
+    let dir = scratch("emit-lisp-parity");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("dead.c"),
+        "void poke(unsigned int x);\n\
+         unsigned int compute(unsigned int x) { if (1 == 2) { poke(99u); } return x + 1; poke(x); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("b.c"), "int two(void) { return 2; }\n").unwrap();
+    std::fs::write(
+        dir.join("entry.S"),
+        ".text\n.globl _start\n_start:\n  ret\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("entry_plain.s"),
+        ".text\n.globl plain\nplain:\n  ret\n",
+    )
+    .unwrap();
+
+    // Standalone default naming: .c -> .lisp, .s/.S -> .s.lisp.
+    let c_def = compat(&dir, "gcc", &["--emit-lisp", "dead.c"]);
+    assert_eq!(c_def.status, 0, "{}", c_def.stderr);
+    assert!(dir.join("dead.lisp").is_file());
+    let s_def = compat(&dir, "gcc", &["--emit-lisp", "entry.S"]);
+    assert_eq!(s_def.status, 0, "{}", s_def.stderr);
+    assert!(dir.join("entry.s.lisp").is_file());
+    let sp_def = compat(&dir, "gcc", &["--emit-lisp", "entry_plain.s"]);
+    assert_eq!(sp_def.status, 0, "{}", sp_def.stderr);
+    assert!(dir.join("entry_plain.s.lisp").is_file());
+
+    // Multi-file without -o emits one LISP file per input; with -o rejects cleanly.
+    let multi_ok = compat(&dir, "gcc", &["--emit-lisp", "dead.c", "b.c"]);
+    assert_eq!(multi_ok.status, 0, "{}", multi_ok.stderr);
+    assert!(dir.join("b.lisp").is_file());
+    let multi_err = compat(&dir, "gcc", &["--emit-lisp", "-o", "out.lisp", "dead.c", "b.c"]);
+    assert_eq!(multi_err.status, 1, "{}", multi_err.stderr);
+    assert!(multi_err.stderr.contains("cannot specify '-o'"), "{}", multi_err.stderr);
+
+    // Invalid stage rejected.
+    let bad_stage = compat(&dir, "gcc", &["--emit-lisp=bogus", "dead.c"]);
+    assert_eq!(bad_stage.status, 1, "{}", bad_stage.stderr);
+
+    // --emit-lisp=source emits raw pre-opt LISP even at -O2; --emit-lisp=opt emits post-opt.
+    let src_o2 = compat(&dir, "gcc", &["--emit-lisp=source", "-O2", "-o", "raw.lisp", "dead.c"]);
+    assert_eq!(src_o2.status, 0, "{}", src_o2.stderr);
+    let raw_text = std::fs::read_to_string(dir.join("raw.lisp")).unwrap();
+    assert!(raw_text.contains("(unreachable)"), "{raw_text}");
+    let opt_o2 = compat(&dir, "gcc", &["--emit-lisp=opt", "-O2", "-o", "opt.opt.lisp", "dead.c"]);
+    assert_eq!(opt_o2.status, 0, "{}", opt_o2.stderr);
+    let opt_text = std::fs::read_to_string(dir.join("opt.opt.lisp")).unwrap();
+    assert!(!opt_text.contains("(unreachable)"), "{opt_text}");
+
+    // Standalone --emit-lisp=all -O2 emits all 4 representations.
+    let all_o2 = compat(&dir, "gcc", &["--emit-lisp=all", "-O2", "-o", "sub/a.lisp", "dead.c"]);
+    assert_eq!(all_o2.status, 0, "{}", all_o2.stderr);
+    for suf in ["sub/a.lisp", "sub/a.opt.lisp", "sub/a.s.lisp", "sub/a.s.opt.lisp"] {
+        assert!(dir.join(suf).is_file(), "missing {suf}");
+    }
+
+    // Side-by-side -c --emit-lisp (and reversed order) keeps .o byte-identical to --no-lisp OS-piped -c.
+    let piped = compat(
+        &dir,
+        "gcc",
+        &["--no-lisp", "-c", "-o", "sub/piped.o", "dead.c"],
+    );
+    assert_eq!(piped.status, 0, "{}", piped.stderr);
+    assert!(!dir.join("sub/piped.lisp").exists());
+    let side1 = compat(&dir, "gcc", &["-c", "--emit-lisp", "-o", "sub/side1.o", "dead.c"]);
+    assert_eq!(side1.status, 0, "{}", side1.stderr);
+    let side2 = compat(&dir, "gcc", &["--emit-lisp", "-c", "-o", "sub/side2.o", "dead.c"]);
+    assert_eq!(side2.status, 0, "{}", side2.stderr);
+    let def_o2 = compat(&dir, "gcc", &["-c", "-O2", "-o", "sub/def_o2.o", "dead.c"]);
+    assert_eq!(def_o2.status, 0, "{}", def_o2.stderr);
+    for suf in [
+        "sub/def_o2.o",
+        "sub/def_o2.lisp",
+        "sub/def_o2.opt.lisp",
+        "sub/def_o2.s.lisp",
+        "sub/def_o2.s.opt.lisp",
+    ] {
+        assert!(dir.join(suf).is_file(), "default -c -O2 missing {suf}");
+    }
+    let b_piped = std::fs::read(dir.join("sub/piped.o")).unwrap();
+    assert_eq!(b_piped, std::fs::read(dir.join("sub/side1.o")).unwrap());
+    assert_eq!(b_piped, std::fs::read(dir.join("sub/side2.o")).unwrap());
+    assert!(dir.join("sub/side1.lisp").is_file());
+    assert!(dir.join("sub/side2.lisp").is_file());
+
+    // Side-by-side -c --emit-lisp=all -O2 emits .o plus all 4 LISP files.
+    let side_all = compat(
+        &dir,
+        "gcc",
+        &["-c", "--emit-lisp=all", "-O2", "-o", "sub/all.o", "dead.c"],
+    );
+    assert_eq!(side_all.status, 0, "{}", side_all.stderr);
+    for suf in [
+        "sub/all.o",
+        "sub/all.lisp",
+        "sub/all.opt.lisp",
+        "sub/all.s.lisp",
+        "sub/all.s.opt.lisp",
+    ] {
+        assert!(dir.join(suf).is_file(), "missing {suf}");
+    }
+
+    // -c --emit-lisp -o /dev/null skips sibling /dev/null.lisp.
+    let devnull = compat(&dir, "gcc", &["-c", "--emit-lisp", "-o", "/dev/null", "dead.c"]);
+    assert_eq!(devnull.status, 0, "{}", devnull.stderr);
+    assert!(!std::path::Path::new("/dev/null.lisp").exists());
+
+    // --emit-lisp-dir mirrors output tree without altering .o.
+    let mirrored = compat(
+        &dir,
+        "gcc",
+        &["-c", "--emit-lisp-dir", "mirror", "-o", "sub/mir.o", "dead.c"],
+    );
+    assert_eq!(mirrored.status, 0, "{}", mirrored.stderr);
+    assert!(dir.join("sub/mir.o").is_file());
+    assert!(dir.join("mirror/sub/mir.lisp").is_file());
+
+    // Link with --emit-build-manifest emits Clojure-compatible entry-point manifest.
+    let linked = compat(
+        &dir,
+        "gcc",
+        &[
+            "-nostdlib",
+            "--emit-build-manifest",
+            "prog.build.lisp",
+            "-o",
+            "prog",
+            "entry.S",
+            "sub/all.o",
+        ],
+    );
+    assert_eq!(linked.status, 0, "{}", linked.stderr);
+    let man = std::fs::read_to_string(dir.join("prog.build.lisp")).unwrap();
+    assert!(man.contains("(build-manifest"), "{man}");
+    assert!(man.contains(":entry \"_start\""), "{man}");
+    assert!(man.contains(":source-lisp \"sub/all.lisp\""), "{man}");
+    assert!(man.contains(":opt-lisp \"sub/all.opt.lisp\""), "{man}");
+    assert!(man.contains(":lowered-lisp \"sub/all.s.lisp\""), "{man}");
+    assert!(man.contains(":asm-opt-lisp \"sub/all.s.opt.lisp\""), "{man}");
+}
+
+#[test]
+fn lto_save_restore_and_size_compression_flags() {
+    let dir = scratch("step2-compat-flags");
+    std::fs::write(dir.join("a.c"), "int add(int x) { return x + 1; }\n").unwrap();
+
+    // 1. -flto (opt-in, default OFF): embeds --embed-lisp into cap-as and forwards --lto to cap-ld
+    let no_lto = compat(&dir, "gcc", &["--print", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(no_lto.status, 0, "{}", no_lto.stderr);
+    assert!(!no_lto.stdout.contains("--embed-lisp"), "{}", no_lto.stdout);
+
+    let with_lto = compat(&dir, "gcc", &["--print", "-flto", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(with_lto.status, 0, "{}", with_lto.stderr);
+    assert!(with_lto.stdout.contains("--embed-lisp"), "{}", with_lto.stdout);
+
+    let lto_link = compat(&dir, "gcc", &["--print", "-flto", "-nostdlib", "a.c", "-o", "p"]);
+    assert_eq!(lto_link.status, 0, "{}", lto_link.stderr);
+    assert!(lto_link.stdout.contains("--lto"), "{}", lto_link.stdout);
+
+    // Actually compile with -flto and verify `.cap.lisp` ELF section is embedded in the .o
+    let built = compat(&dir, "gcc", &["-flto", "-c", "-march=rv64imac", "a.c", "-o", "lto.o"]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let re = compat(&dir, "readelf", &["-S", "lto.o"]);
+    assert_eq!(re.status, 0, "{}", re.stderr);
+    assert!(re.stdout.contains(".cap.lisp"), "missing .cap.lisp section:\n{}", re.stdout);
+
+    // 2. -msave-restore and -Oz forward --save-restore to cap-lisp
+    let msr = compat(&dir, "gcc", &["--print", "-msave-restore", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(msr.status, 0, "{}", msr.stderr);
+    assert!(msr.stdout.contains("--save-restore"), "{}", msr.stdout);
+
+    let oz = compat(&dir, "gcc", &["--print", "-Oz", "-march=rv64imac", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(oz.status, 0, "{}", oz.stderr);
+    assert!(oz.stdout.contains("--save-restore"), "{}", oz.stdout);
+    assert!(oz.stdout.contains("--compress"), "{}", oz.stdout);
+
+    let oz_no_sr = compat(
+        &dir,
+        "gcc",
+        &["--print", "-Oz", "-mno-save-restore", "-march=rv64imac", "-c", "a.c", "-o", "a.o"],
+    );
+    assert_eq!(oz_no_sr.status, 0, "{}", oz_no_sr.stderr);
+    assert!(!oz_no_sr.stdout.contains("--save-restore"), "{}", oz_no_sr.stdout);
+
+    // 3. --compress auto-enabled at -Os/-Oz when ISA has c/zca/zcy, NOT at -O2 or rv64ima
+    let os_c = compat(&dir, "gcc", &["--print", "-Os", "-march=rv64imac", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(os_c.status, 0, "{}", os_c.stderr);
+    assert!(os_c.stdout.contains("--compress"), "{}", os_c.stdout);
+
+    let os_noc = compat(&dir, "gcc", &["--print", "-Os", "-march=rv64ima", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(os_noc.status, 0, "{}", os_noc.stderr);
+    assert!(!os_noc.stdout.contains("--compress"), "{}", os_noc.stdout);
+
+    let o2_c = compat(&dir, "gcc", &["--print", "-O2", "-march=rv64imac", "-c", "a.c", "-o", "a.o"]);
+    assert_eq!(o2_c.status, 0, "{}", o2_c.stderr);
+    assert!(!o2_c.stdout.contains("--compress"), "{}", o2_c.stdout);
 }

@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
 use crate::cargo::manifest::{List, Manifest, runner};
 use crate::commands::Commands;
-use crate::flags::{Flag, Flags, Refusal, refuse};
+use crate::flags::{Flag, Flags, Refusal, push_color, refuse, write_help_colored};
 use crate::gcc::options::{Value, value};
 use crate::style::Style;
 use crate::tool::Tool;
@@ -39,6 +40,7 @@ const HELP: u8 = 18;
 const MESSAGE_FORMAT: u8 = 19;
 const PROFILE: u8 = 20;
 const NO_RUN: u8 = 21;
+const COLOR: u8 = 22;
 
 pub static FLAGS: [Flag; 54] = [
     Flag::new(b"--release", Style::Single, RELEASE),
@@ -78,8 +80,8 @@ pub static FLAGS: [Flag; 54] = [
     Flag::new(b"-h", Style::Single, HELP),
     Flag::new(b"--help", Style::Single, HELP),
     Flag::new(b"-V", Style::Single, VERSION),
-    Flag::new(b"--color=", Style::Joined, NOTHING),
-    Flag::new(b"--color", Style::Separate, NOTHING),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"--message-format=", Style::Joined, MESSAGE_FORMAT),
     Flag::new(b"--message-format", Style::Separate, MESSAGE_FORMAT),
     Flag::new(b"--profile=", Style::Joined, PROFILE),
@@ -160,6 +162,7 @@ struct Options {
     verbose: bool,
     print: bool,
     help: bool,
+    color: Color,
     version: bool,
     filter: Option<usize>,
     rest: Option<usize>,
@@ -188,6 +191,7 @@ impl Options {
             verbose: false,
             print: false,
             help: false,
+            color: Color::Automatic,
             version: false,
             filter: None,
             rest: None,
@@ -293,6 +297,15 @@ impl Options {
                 VERBOSE => self.verbose = true,
                 PRINT => self.print = true,
                 HELP => self.help = true,
+                COLOR => match Color::parse(value(line, at)) {
+                    Some(c) => self.color = c,
+                    None => {
+                        return Err(Refusal {
+                            argument: here,
+                            reason: b"--color takes auto, always or never",
+                        });
+                    }
+                },
                 VERSION => self.version = true,
                 _ => {}
             }
@@ -836,6 +849,7 @@ fn build_crate(
     c.runner = b"cap-compat-cargo";
     c.add(b"cap");
     c.arg(if check { b"check" } else { b"build" });
+    push_color(system, o.color, &mut c);
     c.arg(b"--crate-type");
     c.arg(kind);
     c.arg(b"--crate-name");
@@ -1164,12 +1178,12 @@ Commands:
 Run 'cap-compat-cargo help <command>' for command options.
 ";
 
-fn write_cargo_help(system: &mut System) {
-    let _ = system.write(File::OUTPUT, CARGO_HELP_1);
-    let _ = system.write(File::OUTPUT, CARGO_HELP_2);
+fn write_cargo_help(system: &mut System, color: Color) {
+    write_help_colored(system, color, CARGO_HELP_1);
+    write_help_colored(system, color, CARGO_HELP_2);
 }
 
-fn write_subcommand_help(system: &mut System, verb: Verb) {
+fn write_subcommand_help(system: &mut System, color: Color, verb: Verb) {
     let text: &[u8] = match verb {
         Verb::Build => {
             b"\
@@ -1370,11 +1384,11 @@ Options:
         }
         Verb::Version => b"Print compatibility version banner\n\nUsage: cap-compat-cargo version\n",
         Verb::Help => {
-            write_cargo_help(system);
+            write_cargo_help(system, color);
             return;
         }
     };
-    let _ = system.write(File::OUTPUT, text);
+    write_help_colored(system, color, text);
 }
 
 fn write_json_str(system: &mut System, s: &[u8]) {
@@ -1690,9 +1704,9 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     }
     if o.help {
         match o.verb {
-            Some(v) => write_subcommand_help(system, v),
+            Some(v) => write_subcommand_help(system, o.color, v),
             None => {
-                write_cargo_help(system);
+                write_cargo_help(system, o.color);
             }
         }
         return 0;
@@ -1708,13 +1722,13 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         if let Some(idx) = o.filter {
             match parse_verb(line.get(idx)) {
                 Some(v) => {
-                    write_subcommand_help(system, v);
+                    write_subcommand_help(system, o.color, v);
                     return 0;
                 }
                 None => return error(system, &[b"no such subcommand: `", line.get(idx), b"`"]),
             }
         }
-        write_cargo_help(system);
+        write_cargo_help(system, o.color);
         return 0;
     }
     let verb = match o.verb {

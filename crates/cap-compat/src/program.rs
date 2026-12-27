@@ -1,9 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
+use crate::flags::{write_error_parts, write_help_colored};
 use crate::response::{Problem, Response};
 use crate::tool::Tool;
 use crate::words::Words;
@@ -67,18 +69,46 @@ const HELP_LISP: &[u8] = b"\
 (command rustc \"rustc-compatible compiler driver for Cap (base Rust)\")
 ";
 
-fn usage(system: &mut System, given: &[u8]) -> i32 {
-    let _ = system.write(File::ERROR, b"cap-compat: unknown tool '");
-    let _ = system.write(File::ERROR, given);
-    let _ = system.write(
-        File::ERROR,
-        b"'; run as cap-compat-NAME or cap-compat NAME, NAME one of: ar as cargo cc c++ clang clang++ gcc g++ ld ld.bfd ld.lld llvm-ar llvm-nm llvm-objcopy llvm-ranlib nm objcopy ranlib rustc\n",
+fn usage(system: &mut System, color: Color, given: &[u8]) -> i32 {
+    write_error_parts(
+        system,
+        b"cap-compat",
+        color,
+        b"C001",
+        &[
+            b"unknown tool '",
+            given,
+            b"'; run as cap-compat-NAME or cap-compat NAME, NAME one of: ar as cargo cc c++ clang clang++ gcc g++ ld ld.bfd ld.lld llvm-ar llvm-nm llvm-objcopy llvm-ranlib nm objcopy ranlib rustc",
+        ],
     );
     2
 }
 
 pub fn run_tool(system: &mut System, tool: Tool) -> i32 {
-    run_with(system, tool, 1)
+    run_with(system, tool, tool.name(), 1)
+}
+
+fn top_color(system: &mut System) -> Color {
+    let mut color = Color::Automatic;
+    let mut i = 1usize;
+    let mut arg = [0u8; PATH];
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let a = &arg[..n.min(PATH)];
+        if a == b"--color" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg)
+                && let Some(c) = Color::parse(&arg[..vn.min(PATH)])
+            {
+                color = c;
+            }
+        } else if a.starts_with(b"--color=")
+            && let Some(c) = Color::parse(&a[8..])
+        {
+            color = c;
+        }
+        i += 1;
+    }
+    color
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -88,15 +118,50 @@ pub fn run(system: &mut System) -> i32 {
         _ => 0,
     };
     let mut first = 1;
-    let tool = if basename(&name[..n]) == b"cap-compat" {
+    let (tool, display_name) = if basename(&name[..n]) == b"cap-compat" {
         let mut given = [0u8; PATH];
-        let g = match system.arguments(1, &mut given) {
-            Some(g) if g <= PATH => g,
-            _ => return usage(system, b""),
-        };
+        let mut arg_idx = 1usize;
+        let mut g = 0usize;
+        let mut top_col = Color::Automatic;
+        while let Some(len) = system.arguments(arg_idx, &mut given) {
+            if len > PATH {
+                return usage(system, top_col, b"");
+            }
+            let a = &given[..len];
+            if a == b"--color" {
+                arg_idx += 1;
+                if let Some(vn) = system.arguments(arg_idx, &mut given)
+                    && vn <= PATH
+                    && let Some(c) = Color::parse(&given[..vn])
+                {
+                    top_col = c;
+                    arg_idx += 1;
+                    continue;
+                }
+                return usage(system, top_col, b"--color");
+            }
+            if a.starts_with(b"--color=") {
+                if let Some(c) = Color::parse(&a[8..]) {
+                    top_col = c;
+                    arg_idx += 1;
+                    continue;
+                }
+                return usage(system, top_col, a);
+            }
+            g = len;
+            break;
+        }
+        if g == 0 {
+            return usage(system, top_col, b"");
+        }
         let arg1 = &given[..g];
         if arg1 == b"--help" || arg1 == b"-h" {
-            let _ = system.write(File::OUTPUT, HELP);
+            let color = if top_col != Color::Automatic {
+                top_col
+            } else {
+                top_color(system)
+            };
+            write_help_colored(system, color, HELP);
             return 0;
         }
         if arg1 == b"-V" || arg1 == b"--version" {
@@ -107,21 +172,25 @@ pub fn run(system: &mut System) -> i32 {
             let _ = system.write(File::OUTPUT, HELP_LISP);
             return 0;
         }
-        first = 2;
+        first = arg_idx + 1;
         match Tool::from_name(arg1) {
-            Some(t) if basename(arg1) == arg1 => t,
-            _ => return usage(system, arg1),
+            Some(t) if basename(arg1) == arg1 => (t, t.display_name(arg1)),
+            _ => return usage(system, top_col, arg1),
         }
     } else {
-        match Tool::from_name(&name[..n]) {
-            Some(t) => t,
-            None => return usage(system, basename(&name[..n])),
+        let invoked = &name[..n];
+        match Tool::from_name(invoked) {
+            Some(t) => (t, t.display_name(invoked)),
+            None => {
+                let c = top_color(system);
+                return usage(system, c, basename(invoked));
+            }
         }
     };
-    run_with(system, tool, first)
+    run_with(system, tool, display_name, first)
 }
 
-fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
+fn run_with(system: &mut System, tool: Tool, display_name: &[u8], first: usize) -> i32 {
     let mut line = Words::new();
     let mut response = Response::new();
     let mut argument = [0u8; 65536];
@@ -134,14 +203,16 @@ fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
             response.add(system, &argument[..a], &mut line).err()
         };
         if let Some(p) = problem {
-            let _ = system.write(File::ERROR, tool.name());
-            let _ = system.write(
-                File::ERROR,
-                if p == Problem::Deep {
-                    b": error: @file nested too deeply\n"
+            write_error_parts(
+                system,
+                display_name,
+                Color::Automatic,
+                b"",
+                &[if p == Problem::Deep {
+                    b"@file nested too deeply" as &[u8]
                 } else {
-                    b": error: the command line is too long\n"
-                },
+                    b"the command line is too long"
+                }],
             );
             return 1;
         }
@@ -150,9 +221,12 @@ fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
     let pn = match system.program(&mut program) {
         Some(p) if p <= PATH => p,
         _ => {
-            let _ = system.write(
-                File::ERROR,
-                b"cap-compat: cannot tell where it was run from\n",
+            write_error_parts(
+                system,
+                b"cap-compat",
+                Color::Automatic,
+                b"",
+                &[b"cannot tell where it was run from"],
             );
             return 1;
         }
@@ -163,7 +237,7 @@ fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
     directory[..dn].copy_from_slice(d);
     match tool {
         Tool::Gcc | Tool::Gxx | Tool::Clang | Tool::Clangxx => {
-            crate::gcc::options::run(system, tool, &line, &directory[..dn])
+            crate::gcc::options::run(system, tool, display_name, &line, &directory[..dn])
         }
         Tool::As => crate::assembler::options::run(system, &line, &directory[..dn]),
         Tool::Ld => crate::ld::options::run(system, &line, &directory[..dn]),
@@ -173,7 +247,7 @@ fn run_with(system: &mut System, tool: Tool, first: usize) -> i32 {
         Tool::Objdump => crate::readelf::run_objdump(system, &line),
         Tool::Ranlib => crate::ar::options::run_ranlib(system, &line),
         Tool::Readelf => crate::readelf::run(system, &line),
-        Tool::Rustc => crate::rustc::options::run(system, &line, &directory[..dn]),
+        Tool::Rustc => crate::rustc::options::run(system, display_name, &line, &directory[..dn]),
         Tool::Strip => crate::objcopy::options::run_strip(system, &line),
         Tool::Cargo => crate::cargo::options::run(system, &line, &directory[..dn]),
     }

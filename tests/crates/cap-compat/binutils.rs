@@ -394,3 +394,49 @@ fn ranlib_and_binutils_help_version_and_extra_flags() {
         );
     }
 }
+
+#[test]
+fn assembler_emit_lisp_parity_and_target_forwarding() {
+    let dir = scratch("as-emit-lisp-parity");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("boot.s"),
+        "\t.text\n\t.globl _start\n_start:\n\tret\n",
+    )
+    .unwrap();
+
+    // Default output is <stem>.s.lisp (not a.lisp).
+    let def = compat(&dir, "as", &["--emit-lisp", "boot.s"]);
+    assert_eq!(def.status, 0, "{}", def.stderr);
+    assert!(dir.join("boot.s.lisp").is_file());
+    assert!(!dir.join("a.lisp").exists());
+
+    // -march / -mabi are validated and forwarded on --emit-lisp.
+    let pr = compat(
+        &dir,
+        "as",
+        &[
+            "--print",
+            "--emit-lisp",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "boot.s",
+        ],
+    );
+    assert_eq!(pr.status, 0, "{}", pr.stderr);
+    assert!(pr.stdout.contains("--target rv64imac"), "{}", pr.stdout);
+    assert!(pr.stdout.contains("--abi lp64"), "{}", pr.stdout);
+
+    let bad = compat(&dir, "as", &["--emit-lisp", "-march=not-an-isa", "boot.s"]);
+    assert_eq!(bad.status, 1, "{}", bad.stderr);
+
+    // Side-by-side --emit-lisp-dir mirrors .s.lisp alongside .o.
+    let side = compat(
+        &dir,
+        "as",
+        &["--emit-lisp-dir", "mirror", "-o", "sub/boot.o", "boot.s"],
+    );
+    assert_eq!(side.status, 0, "{}", side.stderr);
+    assert!(dir.join("sub/boot.o").is_file());
+    assert!(dir.join("mirror/sub/boot.s.lisp").is_file());
+}

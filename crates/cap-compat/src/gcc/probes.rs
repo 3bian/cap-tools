@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::report::color::{CYAN, Color, GREEN, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
@@ -32,22 +33,22 @@ impl Probes {
         p
     }
 
-    pub fn version(&self, system: &mut System, tool: Tool) {
+    pub fn version(&self, system: &mut System, tool: Tool, name: &[u8]) {
         if tool.is_clang() {
             let _ = system.write(File::OUTPUT, b"clang version ");
             let _ = system.write(File::OUTPUT, &self.version[..self.length]);
             let _ = system.write(File::OUTPUT, b" (Cap ");
-            let _ = system.write(File::OUTPUT, tool.name());
+            let _ = system.write(File::OUTPUT, name);
             let _ = system.write(File::OUTPUT, b")\n");
         } else {
             let _ = system.write(File::OUTPUT, if tool.is_cxx() { b"g++" } else { b"gcc" });
             let _ = system.write(File::OUTPUT, b" (Cap ");
-            let _ = system.write(File::OUTPUT, tool.name());
+            let _ = system.write(File::OUTPUT, name);
             let _ = system.write(File::OUTPUT, b") ");
             let _ = system.write(File::OUTPUT, &self.version[..self.length]);
             let _ = system.write(File::OUTPUT, b"\n");
         }
-        let _ = system.write(File::OUTPUT, tool.name());
+        let _ = system.write(File::OUTPUT, name);
         let _ = system.write(
             File::OUTPUT,
             if tool.is_clang() {
@@ -64,12 +65,12 @@ impl Probes {
         let _ = system.write(File::OUTPUT, b"\n");
     }
 
-    pub fn verbose_version(&self, system: &mut System, tool: Tool, machine: &[u8]) {
+    pub fn verbose_version(&self, system: &mut System, tool: Tool, name: &[u8], machine: &[u8]) {
         if tool.is_clang() {
             let _ = system.write(File::ERROR, b"clang version ");
             let _ = system.write(File::ERROR, &self.version[..self.length]);
             let _ = system.write(File::ERROR, b" (");
-            let _ = system.write(File::ERROR, tool.name());
+            let _ = system.write(File::ERROR, name);
             let _ = system.write(File::ERROR, b")\nTarget: ");
             let _ = system.write(File::ERROR, machine);
             let _ = system.write(File::ERROR, b"\nThread model: posix\n");
@@ -79,35 +80,46 @@ impl Probes {
             let _ = system.write(File::ERROR, b"\nThread model: posix\ngcc version ");
             let _ = system.write(File::ERROR, &self.version[..self.length]);
             let _ = system.write(File::ERROR, b" (");
-            let _ = system.write(File::ERROR, tool.name());
+            let _ = system.write(File::ERROR, name);
             let _ = system.write(File::ERROR, b")\n");
         }
     }
 
     pub fn help(system: &mut System, tool: Tool) {
-        Self::help_colored(system, tool, None);
+        Self::help_colored(system, tool.name(), Color::Automatic);
     }
 
-    pub fn help_colored(system: &mut System, tool: Tool, color: Option<&[u8]>) {
-        let ansi = match color {
-            Some(b"always") => true,
-            Some(b"never") => false,
-            Some(b"auto") => system.is_terminal(File::OUTPUT),
-            _ => false,
-        };
+    pub fn help_colored(system: &mut System, name: &[u8], color: Color) {
+        let ansi = color.enabled(system, File::OUTPUT);
         if ansi {
-            let _ = system.write(File::OUTPUT, b"\x1b[1;32mUsage:\x1b[0m \x1b[1;36m");
-            let _ = system.write(File::OUTPUT, tool.name());
-            let _ = system.write(File::OUTPUT, b"\x1b[0m [options] file...\n");
+            let _ = system.write(File::OUTPUT, GREEN);
+            let _ = system.write(File::OUTPUT, b"Usage:");
+            let _ = system.write(File::OUTPUT, RESET);
+            let _ = system.write(File::OUTPUT, b" ");
+            let _ = system.write(File::OUTPUT, CYAN);
+            let _ = system.write(File::OUTPUT, name);
+            let _ = system.write(File::OUTPUT, RESET);
+            let _ = system.write(File::OUTPUT, b" [options] file...\n");
         } else {
             let _ = system.write(File::OUTPUT, b"Usage: ");
-            let _ = system.write(File::OUTPUT, tool.name());
+            let _ = system.write(File::OUTPUT, name);
             let _ = system.write(File::OUTPUT, b" [options] file...\n");
         }
         let _ = system.write(
             File::OUTPUT,
-            b"Cap compatibility driver for C/C++ compilation, assembly, and linking.\n\
-Options:\n\
+            b"Cap compatibility driver for C/C++ compilation, assembly, and linking.\n",
+        );
+        if ansi {
+            let _ = system.write(File::OUTPUT, GREEN);
+            let _ = system.write(File::OUTPUT, b"Options:");
+            let _ = system.write(File::OUTPUT, RESET);
+            let _ = system.write(File::OUTPUT, b"\n");
+        } else {
+            let _ = system.write(File::OUTPUT, b"Options:\n");
+        }
+        let _ = system.write(
+            File::OUTPUT,
+            b"\
   --help                   Show this usage summary.\n\
   --version                Print compatibility version banner.\n\
   -v                       Print version and target details to stderr.\n\
@@ -115,7 +127,10 @@ Options:\n\
   -dumpfullversion         Print full compatibility version.\n\
   -dumpmachine             Print target triple.\n\
   -E                       Run the preprocessor only.\n\
-  --emit-lisp              Stop after emitting canonical CAP LISP.\n\
+  --emit-lisp[=STAGE]      Emit canonical CAP LISP (source, opt, lowered, asm-opt, all).\n\
+  --emit-lisp-dir <dir>    Mirror emitted .lisp/.s.lisp files under <dir>.\n\
+  --emit-build-manifest <file> Write entry-point LISP build manifest on link.\n\
+  --no-lisp                Disable build-folder LISP/manifest emission (OS-pipe only).\n\
   -S                       Stop after emitting assembly.\n\
   -c                       Compile and assemble into an object file without linking.\n\
   -o <file>                Write output to <file>.\n\
