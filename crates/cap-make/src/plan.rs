@@ -79,6 +79,7 @@ pub enum Stage {
     OffsetsExtract,
     Convert,
     Lower,
+    Optimize,
     Assemble,
     Compartment,
     PostAssemble,
@@ -86,7 +87,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 11] = [
+    pub const ALL: [Stage; 12] = [
         Stage::Generate,
         Stage::OffsetsConvert,
         Stage::OffsetsLower,
@@ -94,6 +95,7 @@ impl Stage {
         Stage::OffsetsExtract,
         Stage::Convert,
         Stage::Lower,
+        Stage::Optimize,
         Stage::Assemble,
         Stage::Compartment,
         Stage::PostAssemble,
@@ -109,10 +111,11 @@ impl Stage {
             Stage::OffsetsExtract => 4,
             Stage::Convert => 5,
             Stage::Lower => 6,
-            Stage::Assemble => 7,
-            Stage::Compartment => 8,
-            Stage::PostAssemble => 9,
-            Stage::Firmware => 10,
+            Stage::Optimize => 7,
+            Stage::Assemble => 8,
+            Stage::Compartment => 9,
+            Stage::PostAssemble => 10,
+            Stage::Firmware => 11,
         }
     }
 
@@ -125,9 +128,10 @@ impl Stage {
             4 => Stage::OffsetsExtract,
             5 => Stage::Convert,
             6 => Stage::Lower,
-            7 => Stage::Assemble,
-            8 => Stage::Compartment,
-            9 => Stage::PostAssemble,
+            7 => Stage::Optimize,
+            8 => Stage::Assemble,
+            9 => Stage::Compartment,
+            10 => Stage::PostAssemble,
             _ => Stage::Firmware,
         }
     }
@@ -1184,6 +1188,8 @@ impl Plan {
         let mut target_buf = [0u8; 128];
         let target_len = copy(&mut target_buf, &self.target[..self.target_length]);
         let y_draft = target_needs_y_draft(&target_buf[..target_len]);
+        let mut raw_assembly = [0u8; PATH];
+        let rasn = self.intermediate(build, owner, stem, b".raw.s.lisp", &mut raw_assembly);
         let mut assembly = [0u8; PATH];
         let asn = self.intermediate(build, owner, stem, b".s.lisp", &mut assembly);
         let obn = self.intermediate(build, owner, stem, b".o", object);
@@ -1211,8 +1217,23 @@ impl Plan {
         if data_sections {
             add_arguments(o, &[b"--data-sections"])?;
         }
-        add_arguments(o, &[b"-o", &assembly[..asn], source])?;
+        add_arguments(o, &[b"-o", &raw_assembly[..rasn], source])?;
         add_input(o, source)?;
+        add_output(o, &raw_assembly[..rasn])?;
+        self.start(
+            Stage::Optimize,
+            Tool::Cap,
+            b"cap-opt",
+            &[b"opt", owner, stem],
+            origin,
+        )?;
+        let o = self.last();
+        add_arguments(o, &[b"--target", &target_buf[..target_len]])?;
+        if y_draft {
+            add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
+        }
+        add_arguments(o, &[b"-o", &assembly[..asn], &raw_assembly[..rasn]])?;
+        add_input(o, &raw_assembly[..rasn])?;
         add_output(o, &assembly[..asn])?;
         self.start(
             Stage::Assemble,

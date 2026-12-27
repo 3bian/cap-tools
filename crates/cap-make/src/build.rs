@@ -299,6 +299,7 @@ fn verb(stage: Stage) -> &'static [u8] {
         Stage::Generate | Stage::OffsetsExtract => b"Generating",
         Stage::OffsetsConvert | Stage::Convert => b"Converting",
         Stage::OffsetsLower | Stage::Lower => b"Lowering",
+        Stage::Optimize => b"Optimising",
         Stage::OffsetsAssemble | Stage::Assemble | Stage::PostAssemble => b"Compiling",
         Stage::Compartment => b"Linking",
         Stage::Firmware => b"Linking",

@@ -149,7 +149,8 @@ fn run(system: &mut System) -> i32 {
         return 0;
     }
     if cmd_idx > 1 {
-        let common = Common::new();
+        let mut common = Common::new();
+        common.color = top_color(system);
         report(system, &common, b"C001", b"--color");
         return 2;
     }
