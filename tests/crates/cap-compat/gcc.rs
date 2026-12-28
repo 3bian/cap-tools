@@ -290,7 +290,15 @@ fn findings_and_summary_are_those_of_the_cap_pipeline() {
     let direct = cap(
         &dir,
         "cap-lang-cc",
-        &["import", "--temp-dir", ".", "-o", "direct.lisp", "f.c"],
+        &[
+            "import",
+            "--temp-dir",
+            ".",
+            "--defer-cross-tu-warnings",
+            "-o",
+            "direct.lisp",
+            "f.c",
+        ],
     );
     let through = compat(&dir, "gcc", &["-c", "f.c", "-o", "f.o"]);
     assert!(!direct.stderr.contains("(summary "), "{}", direct.stderr);
@@ -305,6 +313,7 @@ fn findings_and_summary_are_those_of_the_cap_pipeline() {
             ".",
             "--ignore-temporal",
             "--ignore-spatial",
+            "--defer-cross-tu-warnings",
             "-o",
             "direct.lisp",
             "f.c",
@@ -2232,4 +2241,47 @@ fn lto_save_restore_and_size_compression_flags() {
     let o2_c = compat(&dir, "gcc", &["--print", "-O2", "-march=rv64imac", "-c", "a.c", "-o", "a.o"]);
     assert_eq!(o2_c.status, 0, "{}", o2_c.stderr);
     assert!(!o2_c.stdout.contains("--compress"), "{}", o2_c.stdout);
+}
+
+#[test]
+fn compile_only_defers_unproven_spatial_temporal_warnings_but_keeps_errors() {
+    let dir = scratch("compile-only-defer-w035-w036");
+    std::fs::write(
+        dir.join("ok.c"),
+        "extern int ext_fn(int *p);\nint wrap(int *p) { return ext_fn(p) + p[0]; }\n",
+    )
+    .unwrap();
+    let r = compat(
+        &dir,
+        "gcc",
+        &["-c", "-march=rv64imac", "ok.c", "-o", "ok.o"],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        !r.stderr.contains("W035") && !r.stderr.contains("W036"),
+        "single-file -c compile must defer unproven W035/W036 to whole-tree analysis:\n{}",
+        r.stderr
+    );
+    let lisp = std::fs::read_to_string(dir.join("ok.lisp")).unwrap();
+    assert!(
+        lisp.contains("(unsafe {:ignore"),
+        "deferred -c compile must still preserve :unproven/unsafe annotations in ok.lisp:\n{lisp}"
+    );
+
+    std::fs::write(
+        dir.join("oob.c"),
+        "int bad(void) { int a[2] = {1, 2}; return a[5]; }\n",
+    )
+    .unwrap();
+    let bad = compat(
+        &dir,
+        "gcc",
+        &["-c", "-march=rv64imac", "oob.c", "-o", "oob.o"],
+    );
+    assert_ne!(bad.status, 0, "definite local X002 must still fail immediately on -c");
+    assert!(
+        bad.stderr.contains("X002"),
+        "expected immediate X002 on definite local OOB:\n{}",
+        bad.stderr
+    );
 }

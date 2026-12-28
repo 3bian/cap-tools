@@ -1468,7 +1468,7 @@ fn converter(
     if o.ignore_spatial {
         c.arg(b"--ignore-spatial");
     }
-    if o.defer_cross_tu_warnings {
+    if o.defer_cross_tu_warnings || o.mode == Mode::Compile || o.mode == Mode::Assembly {
         c.arg(b"--defer-cross-tu-warnings");
     }
     if let Some(t) = given(line, o.triple)
