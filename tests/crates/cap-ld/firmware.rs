@@ -508,3 +508,50 @@ fn mixed_compiler_cheriot_llvm_and_cap_compartments_link_to_firmware() {
         "expected llvm_entry symbol in mixed firmware ELF"
     );
 }
+
+#[test]
+fn implicit_heap_clamps_to_allocator_maximum_on_large_ram() {
+    let dir = scratch("firmware-large-ram");
+    let objects = inputs(&dir, 0x100000);
+    part(&dir, "allocator", false, &|o: &mut Obj| {
+        ordinary(o);
+        o.section(".rodata.heap_refs", ALLOC, 4, &[0; 8]);
+        o.undefined("__export_mem_heap");
+        o.undefined("__export_mem_heap_end");
+        o.rel(0, 1, "__export_mem_heap", 0);
+        o.rel(4, 1, "__export_mem_heap_end", 0);
+    });
+    let (status, err) = firmware(&dir, &objects, "fw.elf");
+    assert_eq!(status, 0, "{err}");
+    let elf = Elf::read(&dir.join("fw.elf"));
+    let syms = elf.symbols(".symtab");
+    let heap_start = syms
+        .iter()
+        .find(|s| s.name == "__export_mem_heap")
+        .unwrap()
+        .value;
+    let heap_end = syms
+        .iter()
+        .find(|s| s.name == "__export_mem_heap_end")
+        .unwrap()
+        .value;
+    assert!(heap_end > heap_start, "heap must be non-empty");
+    assert!(
+        heap_end - heap_start <= 512 * 1024,
+        "implicit heap must clamp to allocator 512 KiB max, got {}",
+        heap_end - heap_start
+    );
+
+    let resolved = std::fs::read_to_string(dir.join("resolved.lisp")).unwrap();
+    let explicit = resolved.replace(
+        "(firmware fw {:compartments [hello],",
+        "(firmware fw {:heap 600000, :compartments [hello],",
+    );
+    std::fs::write(dir.join("resolved.lisp"), explicit).unwrap();
+    let (status, err) = firmware(&dir, &objects, "fw-too-big.elf");
+    assert_ne!(status, 0, "explicit :heap > 512 KiB must still fail");
+    assert!(
+        err.contains("K003") && err.contains("512 KiB"),
+        "expected K003 512 KiB error, got:\n{err}"
+    );
+}

@@ -1764,7 +1764,7 @@ impl Linker {
             heap_end
         };
         let allocator = fw.components[fw.with_role(Role::Allocator)].code;
-        if self.section(allocator)?.size != 0 && heap_end - heap > HEAP_MAXIMUM {
+        if self.section(allocator)?.size != 0 && fw.heap > 0 && heap_end - heap > HEAP_MAXIMUM {
             return Err(self.error(
                 b"K003",
                 &[b"the heap is larger than the allocator's 512 KiB"],
@@ -1857,8 +1857,14 @@ impl Linker {
         self.symbol(b"__mmio_region_end", mmio_end, fill, false)?;
         let mut heap_start = self.section(fw.heap_start)?.address;
         let region_end = self.heap_end(fw).0;
+        let allocator = fw.components[fw.with_role(Role::Allocator)].code;
         let mut heap_end = if fw.heap > 0 && heap_start + fw.heap <= region_end {
             heap_start + fw.heap
+        } else if self.section(allocator)?.size != 0
+            && region_end > heap_start
+            && region_end - heap_start > HEAP_MAXIMUM
+        {
+            heap_start + HEAP_MAXIMUM
         } else {
             region_end
         };
