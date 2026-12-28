@@ -47,5 +47,5 @@ case "$CMDLINE" in
         ;;
 esac
 
-echo "Starting interactive BusyBox ash shell..."
-exec /bin/sh -i
+echo "Starting BusyBox init (/etc/inittab)..."
+exec /sbin/init

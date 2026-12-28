@@ -10,4 +10,4 @@ Try these commands:
   wget -qO- http://10.0.2.2/ || true
   free
   ps
-  poweroff -f
+  poweroff

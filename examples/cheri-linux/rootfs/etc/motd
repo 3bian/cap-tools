@@ -4,4 +4,4 @@
 ============================================================
 Sample filesystem: /etc, /root/README.txt, /bin/busybox
 Networking:        VirtIO-net (eth0) via cap-riscv net-bridge
-Type `poweroff -f` to cleanly shut down the simulator.
+Type `poweroff` to cleanly shut down the simulator.
