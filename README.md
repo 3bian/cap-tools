@@ -6,7 +6,7 @@ CAP is a capability-aware RISC-V (RV32, RV64, RVY, CHERIoT) compiler, safety ver
 
 | Term | Description |
 | --- | --- |
-| CAP LISP and Assembly LISP | Canonical Clojure-parseable `.lisp` and `.s.lisp` IR lowered from C, C++, Rust, and GNU assembly. `cap build` and `cap check` keep formatted `.lisp` files in `.cap-build/` (override with `--build-dir`). |
+| CAP LISP and Assembly LISP | Canonical Clojure-parseable `.lisp`, `.opt.lisp`, `.s.lisp`, and `.s.opt.lisp` IR lowered from C, C++, Rust, and GNU assembly. Compilers emit all 4 stages into the build folder alongside `.o` files by default (`--no-lisp` disables), with entry-point `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms` manifests. |
 | Deterministic CLI | Core programs read no dotfiles or environment variables; the command line and named inputs define the build. |
 | Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `enforced_by`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` (or `--facts-dir DIR` for parallel builds) and queried or refactored with `cap-query`. |
 | Formatting & Linting | `cap-fmt` (`cap fmt`) formats CAP LISP into canonical / Clojure-compatible layout; `cap-lint` (`cap lint`) checks CAP LISP (`W001`-`W015`) and Base Rust (`W016`) rules. |
@@ -25,7 +25,7 @@ mkdir -p ~/cap-tools
 ./target/release/cap install ~/cap-tools
 ```
 
-`cap install` copies each distinct binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-as-riscv*`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` on any binary for full options.
+`cap install` copies each distinct binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` on any binary for full options.
 
 ## Get Started
 
@@ -211,7 +211,7 @@ Drives mixed-language builds, checks, conversions, formatting, linting, diagnost
 ```
 
 ### `cap-as`
-Assembles CAP Assembly LISP (or GNU assembly with `--gnu`) into ELF objects, or disassembles objects back to assembly LISP (aliases: `cap-as-riscv`, `cap-as-riscv-y`, `cap-as-riscv-cheriot`).
+Assembles CAP Assembly LISP (or GNU assembly with `--gnu`) into ELF objects, or disassembles objects back to assembly LISP.
 
 ```sh
 ~/cap-tools/cap-as --target rv64imac main.s.lisp -o main.o
@@ -237,6 +237,22 @@ Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`,
 ~/cap-tools/cap-compat-clang++ -c app.cc -o app.o
 ~/cap-tools/cap-compat-ar rcs libfoo.a main.o
 ~/cap-tools/cap-compat-cargo build
+```
+
+### `cap-inspect`
+Explains diagnostic codes (`cap explain`), lists supported targets (`cap targets`), and inspects ELF objects/executables, thin and regular `.a` archives, `.cap.lisp` sections, `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms` manifests.
+
+```sh
+~/cap-tools/cap-inspect explain L002
+~/cap-tools/cap-inspect targets
+~/cap-tools/cap-inspect inspect prog.build.lisp
+```
+
+### `cap-lsp`
+Language Server Protocol (`stdio` JSON-RPC) server backed by paged `LineIndex` and `FormIndex` for live CAP LISP syntax/contract diagnostics, hover, and go-to-definition (`~/cap-tools/cap lsp`).
+
+```sh
+~/cap-tools/cap-lsp
 ```
 
 ### `cap-infer`
@@ -357,19 +373,13 @@ Unified `rustc`-compatible Base Rust compiler driver supporting direct CAP LISP 
 ```
 
 ### `cap-riscv`
-Simulates RV32/RV64/RVY/CHERIoT ELF binaries and S-mode OS kernels (`--sbi`) with Sv39/Sv48/Sv57 + CHERI PTEs, PMP, UART, timers, traces, and WebSocket/socket devices.
+Simulates RV32/RV64/RVY/CHERIoT ELF binaries and S-mode OS kernels (`--sbi`) with Sv39/Sv48/Sv57 + CHERI PTEs, PMP, UART, timers, traces, GDB/DAP capability debugging, WebSocket/socket devices, and host GPIO/I2C/SPI bridging (`cap-riscv bridge`).
 
 ```sh
 ~/cap-tools/cap-riscv --target rv64imacy_zicsr_zifencei --privileges m firmware.elf
 ~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB kernel.elf
 ~/cap-tools/cap-riscv --dry-run --privileges mu examples/cap-riscv/asm/memory-map/main.elf
-```
-
-### `cap-riscv-bridge`
-Connects `cap-riscv` devices to host GPIO, I2C, or SPI hardware.
-
-```sh
-~/cap-tools/cap-riscv-bridge gpio gpiochip0 --out 0=17 --channel leds
+~/cap-tools/cap-riscv bridge gpio gpiochip0 --out 0=17 --channel leds
 ```
 
 ### `cap-test`
