@@ -471,17 +471,17 @@ fn audit_command_runs_stage5_manifest_infer_and_policy() {
         ],
     );
 
-    // 1. Default `plan` must NOT inject --defer-cross-tu-warnings unless requested or in `audit`.
+    // 1. Default `plan`/`build` defers unproven per-file W035/W036 warnings to Stage 5 whole-tree audit.
     let bdir = dir.join("out");
     let (rc_plan, out_plan, err_plan) =
         run(&dir, &["plan", "project.lisp", "--build-dir", bdir.to_str().unwrap()]);
     assert_eq!(rc_plan, 0, "{err_plan}");
     assert!(
-        !out_plan.contains("--defer-cross-tu-warnings"),
-        "plain plan/build must keep --defer-cross-tu-warnings opt-in:\n{out_plan}"
+        out_plan.contains("--defer-cross-tu-warnings"),
+        "default cap-make plan/build must defer per-file unproven W035/W036 to whole-tree audit:\n{out_plan}"
     );
 
-    // 2. Opt-in `--defer-cross-tu-warnings` forwards flag to cap-lang-cc.
+    // 2. Explicit `--defer-cross-tu-warnings` remains accepted and forwarded to cap-lang-cc.
     let (rc_plan2, out_plan2, err_plan2) = run(
         &dir,
         &[

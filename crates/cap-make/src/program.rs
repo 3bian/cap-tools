@@ -590,7 +590,7 @@ fn work_one(
     let places = Places {
         build: build_dir,
         output: &options.output_dir[..options.output_dir_length],
-        defer_cross_tu_warnings: options.defer_cross_tu_warnings || command == b"audit",
+        defer_cross_tu_warnings: true,
     };
     let mut plan = match Plan::new() {
         Some(p) => p,
