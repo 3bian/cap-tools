@@ -754,3 +754,22 @@ fn no_mod_rs_fails_on_planted_mod_rs() {
         "expected planted mod.rs to fail check: {problems:?}"
     );
 }
+
+#[test]
+fn strict_ascii_passes() {
+    assert_clean("strict 7-bit ASCII", checks::strict_ascii(&root()));
+}
+
+#[test]
+fn strict_ascii_fails_on_planted_non_ascii() {
+    let c = Copy::new("strict-ascii");
+    let planted = c.path.join("crates/cap-common/src/planted_ascii.rs");
+    fs::write(&planted, b"// em-dash \xe2\x80\x94 forbidden\n").unwrap();
+    let problems = checks::strict_ascii(&c.path);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("crates/cap-common/src/planted_ascii.rs")),
+        "expected planted non-ASCII byte to fail check: {problems:?}"
+    );
+}

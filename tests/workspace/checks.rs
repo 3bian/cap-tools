@@ -671,3 +671,32 @@ pub fn no_mod_rs(root: &Path) -> Vec<String> {
     }
     problems
 }
+
+pub fn strict_ascii(root: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    for top in ["README.md", "THREAT_MODEL.md", "LICENSE", "commit.sh"] {
+        let p = root.join(top);
+        if p.is_file() {
+            paths.push(p);
+        }
+    }
+    paths.extend(files(&root.join("crates"), ".rs"));
+    paths.extend(files(&root.join("tables"), ""));
+    let mut problems = Vec::new();
+    for path in paths {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        for (idx, line) in bytes.split(|&b| b == b'\n').enumerate() {
+            if line.iter().any(|&b| b >= 0x80) {
+                problems.push(format!(
+                    "{}:{}: non-ASCII byte found (ALL-025 requires strict 7-bit ASCII)",
+                    relative(root, &path),
+                    idx + 1
+                ));
+                break;
+            }
+        }
+    }
+    problems
+}
