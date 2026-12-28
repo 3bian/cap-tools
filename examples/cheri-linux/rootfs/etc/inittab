@@ -1,4 +1,4 @@
 # /etc/inittab - BusyBox init configuration for CAP-Linux
-ttyS0::respawn:/bin/sh -i
+ttyS0::once:/bin/sh -c '/bin/sh -i; exec /sbin/poweroff'
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/sync
