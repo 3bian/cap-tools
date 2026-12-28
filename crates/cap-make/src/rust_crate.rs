@@ -12,11 +12,11 @@ use cap_common::text::path::{basename, dirname};
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
 
-use crate::build::{converter, full, keep, link_rust_objects, remove_all, status, step, words};
 use crate::cache::{Cache, file_contains};
-use crate::error::{problem, report};
-use crate::options::{Options, PATH};
-use crate::tool::Tool;
+use crate::driver::{Options, PATH, Tool, format_clojure_in_place, problem, report, run_all};
+use crate::driver_build::{
+    converter, full, keep, link_rust_objects, remove_all, status, step, words,
+};
 use cap_common::language::{Converter, Language};
 
 const MODULES: usize = 256;
@@ -200,7 +200,7 @@ fn discover(
         if c.full() {
             return full(system, o, made);
         }
-        if crate::tool::run_all(system, tool, &c) != 0 {
+        if run_all(system, tool, &c) != 0 {
             return 1;
         }
         let mut text = [0u8; LIST];
@@ -473,7 +473,7 @@ fn lower(
     if c.full() {
         return full(system, o, made);
     }
-    if crate::tool::run_all(system, tool, &c) != 0 {
+    if run_all(system, tool, &c) != 0 {
         return 1;
     }
     if can_cache {
@@ -823,7 +823,11 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
         remove_all(system, &made);
         return 2;
     }
-    let cache = Cache::open(system, o.cache_dir());
+    let cache = if o.no_cache {
+        Cache::inactive()
+    } else {
+        Cache::open(system, o.cache_dir())
+    };
     let mut round = 0;
     while round < 2 {
         let mut m = 0;
@@ -927,7 +931,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             if c.full() {
                 return full(system, o, &made);
             }
-            let rc = crate::tool::run_all(system, tool, &c);
+            let rc = run_all(system, tool, &c);
             if rc != 0 && round == 1 {
                 remove_all(system, &made);
                 return 1;
@@ -993,7 +997,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
                 return full(system, o, &made);
             }
             status(system, o, b"Archiving", &[output]);
-            if crate::tool::run_all(system, tool, &c) != 0 {
+            if run_all(system, tool, &c) != 0 {
                 remove_all(system, &made);
                 return 1;
             }
@@ -1031,7 +1035,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             let mut lisp = [0u8; PATH];
             let ln = unit(build_dir, base, b"m", fm, b".cap.lisp", &mut lisp);
             if ln > 0 {
-                let _ = crate::tool::format_clojure_in_place(system, tool, &lisp[..ln]);
+                let _ = format_clojure_in_place(system, tool, &lisp[..ln]);
             }
         }
         fm += 1;
@@ -1107,7 +1111,7 @@ fn tests(
         if c.full() {
             return full(system, o, made);
         }
-        if crate::tool::run_all(system, tool, &c) != 0 {
+        if run_all(system, tool, &c) != 0 {
             remove_all(system, made);
             return 1;
         }

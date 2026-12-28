@@ -785,3 +785,142 @@ fn freebsd_kobj_headers_and_links_generate_cleanly() {
         "{kobj}"
     );
 }
+
+#[test]
+fn emit_lisp_flags_and_build_manifest_are_accepted() {
+    let d = scratch("emit-lisp-flags");
+    write(
+        &d,
+        &[
+            ("uart.lisp", "(ns uart)\n"),
+            ("hello.lisp", "(ns hello)\n"),
+            ("project.lisp", HELLO),
+        ],
+    );
+    let (bad, _, err) = run(
+        &d,
+        &["build", "--emit-lisp-stage", "invalid", "project.lisp"],
+    );
+    assert_eq!(bad, 2, "{err}");
+
+    let (ok, _, err) = run(
+        &d,
+        &[
+            "build",
+            "--dry-run",
+            "--emit-lisp",
+            "--emit-lisp-stage",
+            "lowered",
+            "--emit-lisp-dir",
+            "mirror",
+            "project.lisp",
+        ],
+    );
+    assert_eq!(ok, 0, "{err}");
+    assert!(!d.join("mirror").exists());
+
+    // Real (non-dry-run) build with --emit-lisp + --emit-lisp-dir on a C project.
+    let d2 = scratch("emit-lisp-real");
+    write(
+        &d2,
+        &[
+            ("main.c", "int _start(void) { return 42; }\n"),
+            (
+                "project.lisp",
+                "(project demo-lisp\n\
+                   {:target \"rv64imac\"\n\
+                    :output :elf\n\
+                    :flags [\"-nostdinc\" \"-ffreestanding\"]\n\
+                    :ignore [:spatial :temporal]\n\
+                    :link {:entry \"_start\"}})\n\
+                 (compartment app {:sources [\"main.c\"]})\n\
+                 (firmware demo_lisp {:compartments [app]})\n",
+            ),
+        ],
+    );
+    let (status, _, err) = run(
+        &d2,
+        &[
+            "build",
+            "--build-dir",
+            "out",
+            "--emit-lisp",
+            "--emit-lisp-dir",
+            "mirror",
+            "project.lisp",
+        ],
+    );
+    assert_eq!(status, 0, "{err}");
+    let man = std::fs::read_to_string(d2.join("out/build.lisp")).unwrap();
+    assert!(man.contains("(build-manifest"), "{man}");
+    assert!(man.contains(":source-lisp \""), "{man}");
+    assert!(man.contains(":lowered-lisp \""), "{man}");
+    assert!(man.contains(":asm-opt-lisp \""), "{man}");
+    assert!(man.contains(":lisp-dir \"mirror\""), "{man}");
+    assert!(!d2.join("out/demo_lisp.elf").exists());
+    let has_mirrored = std::fs::read_dir(d2.join("mirror/app"))
+        .map(|it| it.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().ends_with(".s.lisp")))
+        .unwrap_or(false);
+    assert!(has_mirrored, "expected mirrored .s.lisp under mirror/app");
+
+    // Default cap-make build (ZERO extra flags) produces all 4 LISP stages + image + <image>.build.lisp.
+    let (full_status, _, full_err) = run(&d2, &["build", "--build-dir", "full", "project.lisp"]);
+    assert_eq!(full_status, 0, "{full_err}");
+    for expected in [
+        "full/app/main.c.lisp",
+        "full/app/main.c.opt.lisp",
+        "full/app/main.c.s.lisp",
+        "full/app/main.c.s.opt.lisp",
+        "full/app/main.c.o",
+        "full/demo_lisp.elf",
+        "full/demo_lisp.elf.build.lisp",
+    ] {
+        assert!(d2.join(expected).is_file(), "missing {expected}");
+    }
+    let full_man = std::fs::read_to_string(d2.join("full/demo_lisp.elf.build.lisp")).unwrap();
+    assert!(full_man.contains("(build-manifest"), "{full_man}");
+    assert!(full_man.contains(":source-lisp \""), "{full_man}");
+    assert!(full_man.contains(":opt-lisp \""), "{full_man}");
+    assert!(full_man.contains(":lowered-lisp \""), "{full_man}");
+    assert!(full_man.contains(":asm-opt-lisp \""), "{full_man}");
+    assert!(full_man.contains(":object \""), "{full_man}");
+    assert!(full_man.contains(":sha1 \""), "{full_man}");
+}
+
+#[test]
+fn cap_make_handles_driver_build_convert_and_cache_commands() {
+    let dir = scratch("driver-mode");
+    write(
+        &dir,
+        &[(
+            "main.c",
+            "int main(void) { return 42; }\n",
+        )],
+    );
+    // Direct `cap-make build main.c -o prog` works seamlessly alongside project.lisp builds
+    let (status, _, err) = run(
+        &dir,
+        &["build", "main.c", "--target", "rv64imac", "--abi", "lp64", "-o", "prog"],
+    );
+    assert_eq!(status, 0, "cap-make build main.c failed: {err}");
+    assert!(dir.join("prog").is_file(), "expected prog output");
+
+    // Direct `cap-make convert --to lisp main.c` works
+    let (cstatus, cout, cerr) = run(&dir, &["convert", "--to", "lisp", "main.c"]);
+    assert_eq!(cstatus, 0, "cap-make convert failed: {cerr}");
+    assert!(cout.contains("(defn main"), "{cout}");
+
+    // Direct `cap-make cache info` and `prune` work on a cache dir populated by `check`
+    let cache_dir = dir.join("mycache");
+    let cstr = cache_dir.to_str().unwrap();
+    let (chk_status, _, chk_err) = run(&dir, &["check", "--cache-dir", cstr, "main.c"]);
+    assert_eq!(chk_status, 0, "cap-make check --cache-dir failed: {chk_err}");
+    let (info_status, info_out, info_err) = run(&dir, &["cache", "info", cstr]);
+    assert_eq!(info_status, 0, "cap-make cache info failed: {info_err}");
+    assert!(info_out.contains("cache:") && info_out.contains("entries"), "{info_out}");
+    let (prune_status, _, prune_err) = run(&dir, &["cache", "prune", cstr]);
+    assert_eq!(prune_status, 0, "cap-make cache prune failed: {prune_err}");
+    let (after_status, after_out, _) = run(&dir, &["cache", "info", cstr]);
+    assert_eq!(after_status, 0);
+    assert!(after_out.contains("0 entries"), "{after_out}");
+}

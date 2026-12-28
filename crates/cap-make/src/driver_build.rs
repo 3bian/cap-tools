@@ -3,22 +3,19 @@
 
 use cap_common::command::commands::Commands;
 use cap_common::command::words::{WORDS, Words};
+use cap_common::language::{Converter, Language};
 use cap_common::report::color::{GREEN, RESET};
 use cap_common::runtime;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::environment::Environment;
-use cap_common::text::path::{basename, dirname};
+use cap_common::text::number::decimal;
+use cap_common::text::path::{basename, concat, dirname};
 
 use crate::cache::{Cache, file_contains};
-use crate::error::{problem, report};
-use crate::options::{Options, PATH};
-use crate::record;
-use crate::tool::Tool;
-use cap_common::language::{Converter, Language};
-use cap_common::text::number::decimal;
-use cap_common::text::path::concat;
+use crate::driver::{Options, PATH, Tool, format_clojure_in_place, problem, report, run_all};
+use crate::driver_record;
 
 pub fn status(system: &mut System, o: &Options, verb: &[u8], rest: &[&[u8]]) {
     if o.common.quiet {
@@ -215,7 +212,11 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     }
     let base: &[u8] = if link { basename(output) } else { b"cap-check" };
     let label = &o.target.given[..o.target.given_length];
-    let cache = Cache::open(system, o.cache_dir());
+    let cache = if o.no_cache {
+        Cache::inactive()
+    } else {
+        Cache::open(system, o.cache_dir())
+    };
     let mut objects = Words::new();
     let mut facts = Words::new();
     let mut steps = Words::new();
@@ -327,7 +328,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
                     c.arg(lisp);
                     c.arg(input);
                 } else {
-                    if crate::tool::run_all(system, tool, &ic) != 0 {
+                    if run_all(system, tool, &ic) != 0 {
                         remove_all(system, &made);
                         return 1;
                     }
@@ -464,13 +465,13 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             return full(system, o, &made);
         }
         if o.facts_length > 0 {
-            let mut line = [0u8; crate::record::LINE];
-            let ln = crate::record::steps_line(&c, &mut line);
+            let mut line = [0u8; driver_record::LINE];
+            let ln = driver_record::steps_line(&c, &mut line);
             if !steps.add(&line[..ln]) || !sources.add(input) {
                 return full(system, o, &made);
             }
         }
-        if crate::tool::run_all(system, tool, &c) != 0 {
+        if run_all(system, tool, &c) != 0 {
             remove_all(system, &made);
             return 1;
         }
@@ -492,7 +493,8 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
         }
     }
     if o.facts_length > 0
-        && record::write(system, temp, o.facts(), &o.target, &facts, &steps, &sources).is_none()
+        && driver_record::write(system, temp, o.facts(), &o.target, &facts, &steps, &sources)
+            .is_none()
     {
         report(system, &o.common, b"C006", o.facts());
         remove_all(system, &made);
@@ -501,7 +503,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     remove_all(system, &made);
     let mut pi = 0;
     while pi < persisted_lisp.count() {
-        let _ = crate::tool::format_clojure_in_place(system, tool, persisted_lisp.get(pi));
+        let _ = format_clojure_in_place(system, tool, persisted_lisp.get(pi));
         pi += 1;
     }
     let mut number = [0u8; 20];
@@ -674,7 +676,7 @@ fn link_objects_with_runtime(
                         if rc.full() {
                             return full(system, o, made);
                         }
-                        if crate::tool::run_all(system, tool, &rc) != 0 {
+                        if run_all(system, tool, &rc) != 0 {
                             remove_all(system, made);
                             return 1;
                         }
@@ -708,6 +710,7 @@ fn link_objects_with_runtime(
         }
     }
     c.add(b"cap-ld");
+    c.arg(b"--no-lisp");
     c.arg(b"--temp-dir");
     c.arg(temp);
     words(&mut c, &o.common_flags);
@@ -720,7 +723,7 @@ fn link_objects_with_runtime(
         return full(system, o, made);
     }
     status(system, o, b"Linking", &[output]);
-    if crate::tool::run_all(system, tool, &c) != 0 {
+    if run_all(system, tool, &c) != 0 {
         remove_all(system, made);
         return 1;
     }

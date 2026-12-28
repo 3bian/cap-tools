@@ -3,14 +3,18 @@
 
 use cap_common::command::words::Words;
 use cap_common::system::access::Access;
+use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::hash::Hash;
+use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
 
-use crate::options::PATH;
+use crate::driver::{Options, PATH, problem, report};
+use crate::driver_build::status;
 
 const SCHEME: &[u8] = b"cap-cache-v1";
 const CHUNK: usize = 16384;
+const INDEX_LIMIT: usize = 65536;
 
 #[derive(Clone, Copy)]
 pub struct Key {
@@ -139,7 +143,7 @@ impl Cache {
         let mut tk = Key::new(b"tool");
         match system.program(&mut prog) {
             Some(n) if n <= PATH => {
-                if !tk.add_file(system, b"cap", &prog[..n]) {
+                if !tk.add_file(system, b"cap-make", &prog[..n]) {
                     return Cache::inactive();
                 }
             }
@@ -163,10 +167,74 @@ impl Cache {
         k
     }
 
-    fn entry_path(&self, key: &Key, ext: &[u8], out: &mut [u8; PATH]) -> usize {
+    fn entry_name(key: &Key, ext: &[u8], out: &mut [u8; 64]) -> usize {
         let mut hex = [0u8; 32];
         key.hex(&mut hex);
-        concat(&[&self.dir[..self.dir_length], b"/", &hex, ext], out).unwrap_or(0)
+        let n = 32 + ext.len();
+        if n > out.len() {
+            return 0;
+        }
+        out[..32].copy_from_slice(&hex);
+        out[32..n].copy_from_slice(ext);
+        n
+    }
+
+    fn entry_path(&self, key: &Key, ext: &[u8], out: &mut [u8; PATH]) -> usize {
+        let mut name = [0u8; 64];
+        let nn = Cache::entry_name(key, ext, &mut name);
+        if nn == 0 {
+            return 0;
+        }
+        concat(&[&self.dir[..self.dir_length], b"/", &name[..nn]], out).unwrap_or(0)
+    }
+
+    fn record_index(&self, system: &mut System, key: &Key, ext: &[u8]) {
+        let mut name = [0u8; 64];
+        let nn = Cache::entry_name(key, ext, &mut name);
+        if nn == 0 {
+            return;
+        }
+        let mut ipath = [0u8; PATH];
+        let ipn = match concat(&[&self.dir[..self.dir_length], b"/index"], &mut ipath) {
+            Some(n) => n,
+            None => return,
+        };
+        let mut buf = [0u8; INDEX_LIMIT];
+        let mut len = 0usize;
+        if let Ok(f) = system.open(&ipath[..ipn], Access::Read) {
+            loop {
+                if len == buf.len() {
+                    break;
+                }
+                match system.read(f, &mut buf[len..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => len += n,
+                }
+            }
+            system.close(f);
+        }
+        let entry = &name[..nn];
+        let mut start = 0usize;
+        while start < len {
+            let mut end = start;
+            while end < len && buf[end] != b'\n' {
+                end += 1;
+            }
+            if &buf[start..end] == entry {
+                return;
+            }
+            start = if end < len { end + 1 } else { end };
+        }
+        if len + nn + 1 > buf.len() {
+            return;
+        }
+        buf[len..len + nn].copy_from_slice(entry);
+        buf[len + nn] = b'\n';
+        len += nn + 1;
+        if let Ok(f) = system.open(&ipath[..ipn], Access::Write) {
+            let _ = system.write(f, &buf[..len]);
+            system.close(f);
+        }
     }
 
     pub fn has(&self, system: &mut System, key: &Key, ext: &[u8]) -> bool {
@@ -193,7 +261,12 @@ impl Cache {
         }
         let mut path = [0u8; PATH];
         let n = self.entry_path(key, ext, &mut path);
-        n > 0 && copy_file(system, src, &path[..n])
+        if n > 0 && copy_file(system, src, &path[..n]) {
+            self.record_index(system, key, ext);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn mark(&self, system: &mut System, key: &Key, ext: &[u8]) -> bool {
@@ -209,11 +282,108 @@ impl Cache {
             Ok(f) => {
                 let ok = system.write(f, b"ok\n").is_ok();
                 system.close(f);
+                if ok {
+                    self.record_index(system, key, ext);
+                }
                 ok
             }
             Err(_) => false,
         }
     }
+}
+
+pub fn run_command(system: &mut System, o: &Options) -> i32 {
+    if o.inputs.count() != 2 {
+        report(
+            system,
+            &o.common,
+            b"C002",
+            b"cap cache takes ACTION (info|clear|prune) and DIR",
+        );
+        return 2;
+    }
+    let action = o.inputs.get(0);
+    let dir = o.inputs.get(1);
+    if action != b"info" && action != b"status" && action != b"clear" && action != b"prune" {
+        problem(
+            system,
+            &o.common,
+            b"C002",
+            &[b"unknown cache action `", action, b"` (use info, clear, or prune)"],
+        );
+        return 2;
+    }
+    let mut ipath = [0u8; PATH];
+    let ipn = match concat(&[dir, b"/index"], &mut ipath) {
+        Some(n) => n,
+        None => {
+            report(system, &o.common, b"C002", b"cache path is too long");
+            return 2;
+        }
+    };
+    let mut buf = [0u8; INDEX_LIMIT];
+    let mut len = 0usize;
+    if let Ok(f) = system.open(&ipath[..ipn], Access::Read) {
+        loop {
+            if len == buf.len() {
+                break;
+            }
+            match system.read(f, &mut buf[len..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
+        system.close(f);
+    }
+    let mut entries = 0u64;
+    let mut bytes = 0u64;
+    let mut removed = 0u64;
+    let mut start = 0usize;
+    while start < len {
+        let mut end = start;
+        while end < len && buf[end] != b'\n' {
+            end += 1;
+        }
+        let line = &buf[start..end];
+        start = if end < len { end + 1 } else { end };
+        if line.is_empty() {
+            continue;
+        }
+        let mut ep = [0u8; PATH];
+        if let Some(en) = concat(&[dir, b"/", line], &mut ep)
+            && let Ok(sz) = system.size(&ep[..en])
+        {
+            entries += 1;
+            bytes += sz;
+            if (action == b"clear" || action == b"prune") && system.remove(&ep[..en]).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if action == b"clear" || action == b"prune" {
+        let _ = system.remove(&ipath[..ipn]);
+        let mut nb = [0u8; 20];
+        let nn = decimal(removed, &mut nb);
+        status(
+            system,
+            o,
+            b"Pruned",
+            &[&nb[..nn], b" entries in ", dir],
+        );
+    } else {
+        let mut nb = [0u8; 20];
+        let nn = decimal(entries, &mut nb);
+        let mut bb = [0u8; 20];
+        let bn = decimal(bytes, &mut bb);
+        let _ = system.write(File::OUTPUT, b"cache: ");
+        let _ = system.write(File::OUTPUT, dir);
+        let _ = system.write(File::OUTPUT, b" (");
+        let _ = system.write(File::OUTPUT, &nb[..nn]);
+        let _ = system.write(File::OUTPUT, b" entries, ");
+        let _ = system.write(File::OUTPUT, &bb[..bn]);
+        let _ = system.write(File::OUTPUT, b" bytes)\n");
+    }
+    0
 }
 
 pub fn copy_file(system: &mut System, from: &[u8], to: &[u8]) -> bool {

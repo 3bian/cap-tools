@@ -1,7 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::build::{self, JOBS, Settings};
+use crate::build::{self, EmitLispStage, JOBS, Settings};
 use crate::commands;
 use crate::plan::{Places, Plan};
 use crate::print::Out;
@@ -36,7 +36,7 @@ const COMMANDS: [&[u8]; 8] = [
     b"clean",
 ];
 
-static FLAGS: [Flag; 15] = [
+static FLAGS: [Flag; 20] = [
     Flag::new(
         b"COMMAND",
         Takes::Position,
@@ -122,6 +122,36 @@ static FLAGS: [Flag; 15] = [
         b"",
         b"print the project forms table",
     ),
+    Flag::new(
+        b"--emit-lisp",
+        Takes::Nothing,
+        b"",
+        b"stop after emitting CAP LISP without assembling or linking",
+    ),
+    Flag::new(
+        b"--emit-lisp-stage",
+        Takes::Value,
+        b"source|opt|lowered|asm-opt|all",
+        b"LISP stage for --emit-lisp/--emit-lisp-dir (default: all)",
+    ),
+    Flag::new(
+        b"--emit-lisp-dir",
+        Takes::Value,
+        b"DIR",
+        b"mirror emitted .lisp/.s.lisp files into DIR matching build layout",
+    ),
+    Flag::new(
+        b"--cache-dir",
+        Takes::Value,
+        b"DIR",
+        b"opt-in content-addressed build cache directory (stateless when omitted)",
+    ),
+    Flag::new(
+        b"--no-cache",
+        Takes::Nothing,
+        b"",
+        b"bypass --cache-dir and incremental record, forcing a full rebuild",
+    ),
 ];
 
 struct Options {
@@ -155,6 +185,13 @@ struct Options {
     verbose: bool,
     quiet: bool,
     help_forms: bool,
+    emit_lisp: bool,
+    emit_lisp_stage: EmitLispStage,
+    emit_lisp_dir: [u8; PATH],
+    emit_lisp_dir_length: usize,
+    cache_dir: [u8; PATH],
+    cache_dir_length: usize,
+    no_cache: bool,
     color: Color,
 }
 
@@ -191,6 +228,13 @@ impl Options {
             verbose: false,
             quiet: false,
             help_forms: false,
+            emit_lisp: false,
+            emit_lisp_stage: EmitLispStage::All,
+            emit_lisp_dir: [0; PATH],
+            emit_lisp_dir_length: 0,
+            cache_dir: [0; PATH],
+            cache_dir_length: 0,
+            no_cache: false,
             color: Color::Automatic,
         }
     }
@@ -210,6 +254,25 @@ impl Options {
             self.quiet = true;
         } else if arguments.is(b"--help-forms") {
             self.help_forms = true;
+        } else if arguments.is(b"--emit-lisp") {
+            self.emit_lisp = true;
+        } else if arguments.is(b"--emit-lisp-stage") {
+            match EmitLispStage::parse(v) {
+                Some(stage) => self.emit_lisp_stage = stage,
+                None => return Err(b"C002"),
+            }
+        } else if arguments.is(b"--emit-lisp-dir") {
+            if !fits {
+                return Err(b"C002");
+            }
+            self.emit_lisp_dir_length = copy(&mut self.emit_lisp_dir, v);
+        } else if arguments.is(b"--cache-dir") {
+            if !fits {
+                return Err(b"C002");
+            }
+            self.cache_dir_length = copy(&mut self.cache_dir, v);
+        } else if arguments.is(b"--no-cache") {
+            self.no_cache = true;
         } else if arguments.is(b"--jobs") {
             match parse_decimal(v, JOBS as u64) {
                 Some(n) if n >= 1 && n as usize <= JOBS => self.jobs = n as usize,
@@ -265,6 +328,9 @@ pub fn run(system: &mut System) -> i32 {
 }
 
 fn main(system: &mut System) -> i32 {
+    if let Some(status) = crate::driver::try_run(system) {
+        return status;
+    }
     let mut arguments = Arguments::new(
         b"cap-make",
         b"Build CHERIoT firmware from Cap LISP project files (add-cap-make).\nThe project file is always named on the command line.",
@@ -452,6 +518,9 @@ fn work_one(
         temp,
     };
     let resolved = resolve(system, store, problems, &choice)?;
+    if !crate::sbom::verify_dependencies_and_caps(system, store, problems, &resolved) {
+        return Err(Stop::Content);
+    }
     let command = options.command();
     if command == b"check" {
         return Ok(0);
@@ -588,6 +657,11 @@ fn work_with_plan(
         verbose: options.verbose,
         quiet: options.quiet,
         dry_run: options.dry_run,
+        emit_lisp: options.emit_lisp,
+        emit_lisp_stage: options.emit_lisp_stage,
+        emit_lisp_dir: &options.emit_lisp_dir[..options.emit_lisp_dir_length],
+        cache_dir: &options.cache_dir[..options.cache_dir_length],
+        no_cache: options.no_cache,
         color: options.color,
     };
     let status = build::build(

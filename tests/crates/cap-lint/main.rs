@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 mod lint;
+mod wave4;
 
 #[allow(dead_code)]
 #[path = "../../workspace/checks.rs"]
@@ -41,11 +42,11 @@ fn bin() -> PathBuf {
         .to_path_buf()
 }
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch(label: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cap-lint-{label}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-lint", label)
 }
 
 pub fn text(bytes: &[u8]) -> String {

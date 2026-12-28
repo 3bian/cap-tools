@@ -503,7 +503,7 @@ fn lisp(
         let _ = system.remove(checked);
         return status;
     }
-    let s = lint(
+    let mut s = lint(
         system,
         o,
         rules,
@@ -514,6 +514,10 @@ fn lisp(
         codes,
         reporter,
     );
+    let cs = crate::contracts::check_file(system, input, codes, reporter);
+    if cs > s {
+        s = cs;
+    }
     if s > status {
         status = s;
     }

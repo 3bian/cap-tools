@@ -1,0 +1,24 @@
+[package]
+name = "cap-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-common-elf = { path = "../cap-common-elf" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-inspect"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-inspect"
+path = "../../tests/crates/cap-inspect/main.rs"
+
+[lints]
+workspace = true

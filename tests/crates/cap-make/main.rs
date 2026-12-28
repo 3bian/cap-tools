@@ -3,6 +3,7 @@
 
 mod examples;
 mod project;
+mod wave6;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,12 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("cap-make-{}-{}-{}", std::process::id(), name, n));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-make", &format!("{name}-{n}"))
 }
 
 pub fn write(dir: &Path, files: &[(&str, &str)]) {

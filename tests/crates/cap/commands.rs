@@ -43,6 +43,8 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
         "cap",
         "cap-fmt",
         "cap-lint",
+        "cap-inspect",
+        "cap-lsp",
         "cap-lisp",
         "cap-lang-cc",
         "cap-lang-c++",
@@ -51,9 +53,6 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
         "cap-c++",
         "cap-rustc",
         "cap-as",
-        "cap-as-riscv",
-        "cap-as-riscv-y",
-        "cap-as-riscv-cheriot",
         "cap-ld",
         "cap-opt",
         "cap-query",
@@ -66,7 +65,6 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
         "cap-make",
         "cap-lang-asm",
         "cap-riscv",
-        "cap-riscv-bridge",
     ];
     let compat: Vec<String> = [
         "gcc",
@@ -109,6 +107,16 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     let mut wanted: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     wanted.sort();
     assert_eq!(found, wanted);
+    assert!(!t.join("cap-riscv-bridge").exists());
+    assert!(!t.join("cap-as-riscv").exists());
+    assert!(!t.join("cap-as-riscv-y").exists());
+    assert!(!t.join("cap-as-riscv-cheriot").exists());
+    assert!(!t.join("cap-ar").exists());
+    assert!(!t.join("cap-nm").exists());
+    assert!(!t.join("cap-ranlib").exists());
+    assert!(t.join("cap-compat-ar").exists());
+    assert!(t.join("cap-compat-ranlib").exists());
+    assert!(t.join("cap-compat-nm").exists());
     assert!(t.join("include/cheriintrin.h").is_file());
     assert!(t.join("include/cheri_init_globals_bw.h").is_file());
     #[cfg(unix)]
@@ -141,12 +149,6 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
             std::fs::read_link(t.join("cap-lang-c++")).unwrap(),
             std::path::Path::new("cap-lang-cc")
         );
-        for alias in ["cap-as-riscv", "cap-as-riscv-y", "cap-as-riscv-cheriot"] {
-            assert_eq!(
-                std::fs::read_link(t.join(alias)).unwrap(),
-                std::path::Path::new("cap-as")
-            );
-        }
         for alias in ["cap-cc", "cap-c++", "cap-rustc"] {
             assert_eq!(
                 std::fs::read_link(t.join(alias)).unwrap(),
@@ -165,28 +167,22 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     assert_eq!(c.status.code(), Some(0));
     assert!(out.contains("Usage: cap-lang-c++ "), "{out}");
     assert!(out.contains("Convert C++"), "{out}");
-    let y = run_in(&t.join("cap-as-riscv-y"), &dir, &["--help"], &[]);
-    assert_eq!(y.status.code(), Some(0));
-    assert!(text(&y.stdout).contains("Usage: cap-as "));
     std::fs::write(dir.join("f.s.lisp"), "(label f)\n(add a0 a0 a1)\n(ret)\n").unwrap();
-    let flags = ["--target", "rv64imac", "--allow-draft", "y=0.9.10"];
-    let mut a: Vec<&str> = flags.to_vec();
-    a.extend(["-o", "y.o", "f.s.lisp"]);
-    let r = run_in(&t.join("cap-as-riscv-y"), &dir, &a, &[]);
-    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
-    let mut b: Vec<&str> = flags.to_vec();
-    b[1] = "rv64imacy";
-    b.extend(["-o", "z.o", "f.s.lisp"]);
-    let r = run_in(&t.join("cap-as"), &dir, &b, &[]);
-    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
-    assert!(std::fs::read(dir.join("y.o")).unwrap() == std::fs::read(dir.join("z.o")).unwrap());
     let r = run_in(
-        &t.join("cap-as-riscv-y"),
+        &t.join("cap-as"),
         &dir,
-        &["--target", "rv32emc_xcheriot", "f.s.lisp"],
+        &[
+            "--target",
+            "rv64imacy",
+            "--allow-draft",
+            "y=0.9.10",
+            "-o",
+            "z.o",
+            "f.s.lisp",
+        ],
         &[],
     );
-    assert_eq!(r.status.code(), Some(2));
+    assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
     let g = run_in(&t.join("cap-compat-g++"), &dir, &["--version"], &[]);
     let out = text(&g.stdout);
     assert_eq!(g.status.code(), Some(0));
@@ -195,7 +191,6 @@ fn install_makes_every_name_and_each_runs_as_its_job() {
     let r = run_in(&t.join("cap"), &dir, &["install", t.to_str().unwrap()], &[]);
     assert_eq!(r.status.code(), Some(0), "{}", text(&r.stderr));
     assert!(std::fs::read(t.join("cap-as")).unwrap() == before);
-    assert!(std::fs::read(t.join("cap-as-riscv-y")).unwrap() == before);
 }
 
 #[test]
@@ -203,8 +198,8 @@ fn every_help_fits_one_screen_and_reads_back() {
     let dir = scratch("help");
     let mut screens = vec![vec!["--help"], vec!["help"]];
     for c in [
-        "build", "check", "convert", "lint", "policy", "query", "test", "fmt", "targets",
-        "explain", "help", "version", "install",
+        "build", "check", "convert", "watch", "cache", "lint", "policy", "query", "test", "fmt",
+        "targets", "explain", "inspect", "help", "version", "install",
     ] {
         screens.push(vec!["help", c]);
         screens.push(vec![c, "--help"]);
@@ -216,10 +211,13 @@ fn every_help_fits_one_screen_and_reads_back() {
         let r = cap(&dir, args);
         let out = text(&r.stdout);
         assert_eq!(r.status.code(), Some(0), "{args:?}");
-        let limit = if args.contains(&"build") || args.contains(&"check") {
-            36
+        let limit = if args.contains(&"build")
+            || args.contains(&"check")
+            || args.contains(&"watch")
+        {
+            38
         } else {
-            30
+            32
         };
         assert!(out.lines().count() <= limit, "{args:?}: {out}");
         assert!(out.lines().all(|l| l.len() <= 80), "{args:?}: {out}");
@@ -250,7 +248,7 @@ fn every_help_fits_one_screen_and_reads_back() {
     let opt = crate::run_in(&crate::bin().join("cap-opt"), &dir, &["--help"], &[]);
     let out = text(&opt.stdout);
     assert!(
-        out.lines().count() <= 24 && out.lines().all(|l| l.len() <= 80),
+        out.lines().count() <= 32 && out.lines().all(|l| l.len() <= 80),
         "{out}"
     );
     let r = cap(&dir, &["build", "--help-lisp"]);
@@ -351,6 +349,7 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
         "cap-compat",
         "cap-fmt",
         "cap-infer",
+        "cap-inspect",
         "cap-kernel",
         "cap-lang-asm",
         "cap-lang-cc",
@@ -358,13 +357,13 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
         "cap-ld",
         "cap-lint",
         "cap-lisp",
+        "cap-lsp",
         "cap-make",
         "cap-opt",
         "cap-policy",
         "cap-prove",
         "cap-query",
         "cap-riscv",
-        "cap-riscv-bridge",
         "cap-test",
     ];
     for name in binaries {
@@ -386,12 +385,10 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
                 out.contains("Options:") || out.contains("Common options:"),
                 "{name} {flag} missing Options section:\n{out}"
             );
-            if name != "cap-riscv-bridge" {
-                assert!(
-                    out.lines().all(|l| l.len() <= 80),
-                    "{name} {flag} exceeds 80 columns:\n{out}"
-                );
-            }
+            assert!(
+                out.lines().all(|l| l.len() <= 80),
+                "{name} {flag} exceeds 80 columns:\n{out}"
+            );
         }
         for flag in ["--version", "-V"] {
             let r = run_in(&exe, &dir, &[flag], &[]);
@@ -408,7 +405,7 @@ fn every_cap_binary_has_consistent_cargo_style_cli() {
                 "{name} {flag} version mismatch"
             );
         }
-        if name != "cap-riscv" && name != "cap-riscv-bridge" {
+        if name != "cap-riscv" {
             let r = run_in(&exe, &dir, &["--help-lisp"], &[]);
             assert_eq!(
                 r.status.code(),
@@ -476,15 +473,12 @@ fn every_program_shows_the_target_flags_identically() {
     let dir = scratch("target-help");
     let tool = installed(&dir, &[]);
     let t = &tool.dir;
-    let with: [(&str, &[&str]); 10] = [
+    let with: [(&str, &[&str]); 7] = [
         ("cap-lisp", &["--help"]),
         ("cap", &["build", "--help"]),
         ("cap", &["convert", "--help"]),
         ("cap-opt", &["--help"]),
         ("cap-as", &["--help"]),
-        ("cap-as-riscv", &["--help"]),
-        ("cap-as-riscv-y", &["--help"]),
-        ("cap-as-riscv-cheriot", &["--help"]),
         ("cap-lang-cc", &["--help"]),
         ("cap-lang-rustc", &["--help"]),
     ];

@@ -78,6 +78,7 @@ pub enum Stage {
     OffsetsAssemble,
     OffsetsExtract,
     Convert,
+    SourceOptimize,
     Lower,
     Optimize,
     Assemble,
@@ -87,13 +88,14 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 12] = [
+    pub const ALL: [Stage; 13] = [
         Stage::Generate,
         Stage::OffsetsConvert,
         Stage::OffsetsLower,
         Stage::OffsetsAssemble,
         Stage::OffsetsExtract,
         Stage::Convert,
+        Stage::SourceOptimize,
         Stage::Lower,
         Stage::Optimize,
         Stage::Assemble,
@@ -110,12 +112,13 @@ impl Stage {
             Stage::OffsetsAssemble => 3,
             Stage::OffsetsExtract => 4,
             Stage::Convert => 5,
-            Stage::Lower => 6,
-            Stage::Optimize => 7,
-            Stage::Assemble => 8,
-            Stage::Compartment => 9,
-            Stage::PostAssemble => 10,
-            Stage::Firmware => 11,
+            Stage::SourceOptimize => 6,
+            Stage::Lower => 7,
+            Stage::Optimize => 8,
+            Stage::Assemble => 9,
+            Stage::Compartment => 10,
+            Stage::PostAssemble => 11,
+            Stage::Firmware => 12,
         }
     }
 
@@ -127,11 +130,12 @@ impl Stage {
             3 => Stage::OffsetsAssemble,
             4 => Stage::OffsetsExtract,
             5 => Stage::Convert,
-            6 => Stage::Lower,
-            7 => Stage::Optimize,
-            8 => Stage::Assemble,
-            9 => Stage::Compartment,
-            10 => Stage::PostAssemble,
+            6 => Stage::SourceOptimize,
+            7 => Stage::Lower,
+            8 => Stage::Optimize,
+            9 => Stage::Assemble,
+            10 => Stage::Compartment,
+            11 => Stage::PostAssemble,
             _ => Stage::Firmware,
         }
     }
@@ -263,6 +267,7 @@ pub struct Plan {
     data_sections: bool,
     medany: bool,
     library: bool,
+    release: bool,
     thread_count: u64,
     thread_max_priority: u64,
 }
@@ -337,6 +342,7 @@ impl Plan {
             data_sections: false,
             medany: false,
             library: false,
+            release: true,
             thread_count: 0,
             thread_max_priority: 0,
         })
@@ -552,6 +558,7 @@ impl Plan {
         let proj_body = Resolved::body(store, resolved.project);
         self.project = proj_body;
         self.firmware = fw_body;
+        self.release = resolved.release;
         self.board = if resolved.board == NONE {
             NONE
         } else {
@@ -1176,22 +1183,70 @@ impl Plan {
         join(build, name, out).unwrap_or(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cap_unit(
         &mut self,
         source: &[u8],
         owner: &[u8],
         stem: &[u8],
         build: &[u8],
+        siblings: &Words,
         origin: Origin,
         object: &mut [u8; PATH],
     ) -> Result<usize, Stop> {
         let mut target_buf = [0u8; 128];
         let target_len = copy(&mut target_buf, &self.target[..self.target_length]);
         let y_draft = target_needs_y_draft(&target_buf[..target_len]);
-        let mut raw_assembly = [0u8; PATH];
-        let rasn = self.intermediate(build, owner, stem, b".raw.s.lisp", &mut raw_assembly);
+        let compress = target_supports_compressed(&target_buf[..target_len]);
+        let release = self.release;
+        let is_cheriot_comp = !self.library
+            && (self.output_kind == OutputKind::Firmware
+                || self.output_kind == OutputKind::Compartment);
+        let mut opt_lisp = [0u8; PATH];
+        let mut oln = 0usize;
+        if release {
+            oln = self.intermediate(build, owner, stem, b".opt.lisp", &mut opt_lisp);
+            self.start(
+                Stage::SourceOptimize,
+                Tool::Cap,
+                b"cap-opt",
+                &[b"source-opt", owner, stem],
+                origin,
+            )?;
+            let o = self.last();
+            add_arguments(o, &[b"--target", &target_buf[..target_len]])?;
+            if y_draft {
+                add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
+            }
+            if is_cheriot_comp {
+                add_arguments(o, &[b"--compartment", owner])?;
+            }
+            let mut si = 0usize;
+            let mut added = 0usize;
+            while si < siblings.count() && added < 16 {
+                let sib = siblings.get(si);
+                si += 1;
+                if sib != source {
+                    let mut sb = [0u8; PATH];
+                    let sbn = copy(&mut sb, sib);
+                    add_arguments(o, &[b"--inline-from", &sb[..sbn]])?;
+                    add_input(o, &sb[..sbn])?;
+                    added += 1;
+                }
+            }
+            add_arguments(o, &[b"-o", &opt_lisp[..oln], source])?;
+            add_input(o, source)?;
+            add_output(o, &opt_lisp[..oln])?;
+        }
+        let lower_input: &[u8] = if release { &opt_lisp[..oln] } else { source };
         let mut assembly = [0u8; PATH];
         let asn = self.intermediate(build, owner, stem, b".s.lisp", &mut assembly);
+        let mut opt_assembly = [0u8; PATH];
+        let oan = if release {
+            self.intermediate(build, owner, stem, b".s.opt.lisp", &mut opt_assembly)
+        } else {
+            0
+        };
         let obn = self.intermediate(build, owner, stem, b".o", object);
         self.start(
             Stage::Lower,
@@ -1217,24 +1272,34 @@ impl Plan {
         if data_sections {
             add_arguments(o, &[b"--data-sections"])?;
         }
-        add_arguments(o, &[b"-o", &raw_assembly[..rasn], source])?;
-        add_input(o, source)?;
-        add_output(o, &raw_assembly[..rasn])?;
-        self.start(
-            Stage::Optimize,
-            Tool::Cap,
-            b"cap-opt",
-            &[b"opt", owner, stem],
-            origin,
-        )?;
-        let o = self.last();
-        add_arguments(o, &[b"--target", &target_buf[..target_len]])?;
-        if y_draft {
-            add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
-        }
-        add_arguments(o, &[b"-o", &assembly[..asn], &raw_assembly[..rasn]])?;
-        add_input(o, &raw_assembly[..rasn])?;
+        add_arguments(o, &[b"-o", &assembly[..asn], lower_input])?;
+        add_input(o, lower_input)?;
         add_output(o, &assembly[..asn])?;
+        if release {
+            self.start(
+                Stage::Optimize,
+                Tool::Cap,
+                b"cap-opt",
+                &[b"opt", owner, stem],
+                origin,
+            )?;
+            let o = self.last();
+            add_arguments(o, &[b"--target", &target_buf[..target_len]])?;
+            if y_draft {
+                add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
+            }
+            if compress {
+                add_arguments(o, &[b"--compress"])?;
+            }
+            add_arguments(o, &[b"-o", &opt_assembly[..oan], &assembly[..asn]])?;
+            add_input(o, &assembly[..asn])?;
+            add_output(o, &opt_assembly[..oan])?;
+        }
+        let assemble_input: &[u8] = if release {
+            &opt_assembly[..oan]
+        } else {
+            &assembly[..asn]
+        };
         self.start(
             Stage::Assemble,
             Tool::Cap,
@@ -1247,8 +1312,8 @@ impl Plan {
         if y_draft {
             add_arguments(o, &[b"--allow-draft", b"y=0.9.10"])?;
         }
-        add_arguments(o, &[b"-o", &object[..obn], &assembly[..asn]])?;
-        add_input(o, &assembly[..asn])?;
+        add_arguments(o, &[b"-o", &object[..obn], assemble_input])?;
+        add_input(o, assemble_input)?;
         add_output(o, &object[..obn])?;
         Ok(obn)
     }
@@ -1272,6 +1337,42 @@ impl Plan {
             return Ok(true);
         }
         let mut objects = Words::BLANK;
+        let mut siblings = Words::BLANK;
+        if self.release {
+            let mut sp = store.first(sources);
+            while sp != NONE {
+                let sat = if store.shape(sp) == Shape::Map {
+                    store.lookup(sp, b":path")
+                } else {
+                    sp
+                };
+                let mut spath = [0u8; PATH];
+                let spn = relative(store, sat, store.text(sat), &mut spath);
+                let sp_slice = &spath[..spn];
+                let mut sstem = [0u8; PATH];
+                let ssn = unique_stem(store, sources, sp, basename(sp_slice), &mut sstem);
+                match Language::parse(sp_slice) {
+                    Some(Language::Lisp) => {
+                        let _ = siblings.add(sp_slice);
+                    }
+                    Some(Language::C) | Some(Language::Cpp) | Some(Language::Rust) => {
+                        let mut slisp = [0u8; PATH];
+                        let sln = self.intermediate(
+                            places.build,
+                            name,
+                            &sstem[..ssn],
+                            b".lisp",
+                            &mut slisp,
+                        );
+                        if sln > 0 {
+                            let _ = siblings.add(&slisp[..sln]);
+                        }
+                    }
+                    _ => {}
+                }
+                sp = store.next(sp);
+            }
+        }
         let mut good = true;
         let mut include = [0u8; PATH];
         let inc = if self.output_kind == OutputKind::Firmware {
@@ -1303,7 +1404,15 @@ impl Plan {
             let mut on = 0;
             match language {
                 Some(Language::Lisp) => {
-                    on = self.cap_unit(path, name, file, places.build, origin, &mut object)?;
+                    on = self.cap_unit(
+                        path,
+                        name,
+                        file,
+                        places.build,
+                        &siblings,
+                        origin,
+                        &mut object,
+                    )?;
                 }
                 Some(Language::Assembly)
                 | Some(Language::Gnu)
@@ -1335,6 +1444,7 @@ impl Plan {
                             l,
                             places,
                             &include[..inc],
+                            &siblings,
                             origin,
                             &mut object,
                         )?;
@@ -1413,6 +1523,7 @@ impl Plan {
         language: Language,
         places: &Places,
         include: &[u8],
+        siblings: &Words,
         origin: Origin,
         object: &mut [u8; PATH],
     ) -> Result<usize, Stop> {
@@ -1491,7 +1602,7 @@ impl Plan {
             add_input(o, &ac_copy[..acl])?;
         }
         add_output(o, &lisp[..lp])?;
-        self.cap_unit(&lisp[..lp], owner, file, places.build, origin, object)
+        self.cap_unit(&lisp[..lp], owner, file, places.build, siblings, origin, object)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1699,6 +1810,60 @@ struct From<'a> {
     gen_inc: &'a [u8],
     gen_z_inc: &'a [u8],
     autoconf: &'a [u8],
+}
+
+fn target_supports_compressed(target: &[u8]) -> bool {
+    if target.len() < 5 {
+        return false;
+    }
+    // Find first '_' separating base ISA (e.g. rv64imac, rv32emc) from multi-letter extensions.
+    let mut first_sep = target.len();
+    let mut i = 0;
+    while i < target.len() {
+        if target[i] == b'_' {
+            first_sep = i;
+            break;
+        }
+        i += 1;
+    }
+    let start = if target.len() >= 4
+        && (target[0] == b'r' || target[0] == b'R')
+        && (target[1] == b'v' || target[1] == b'V')
+    {
+        4
+    } else {
+        0
+    };
+    let mut j = start;
+    while j < first_sep {
+        if target[j] == b'c' || target[j] == b'C' {
+            return true;
+        }
+        j += 1;
+    }
+    let mut pos = first_sep;
+    while pos < target.len() {
+        if target[pos] == b'_' {
+            pos += 1;
+            continue;
+        }
+        let s = pos;
+        while pos < target.len() && target[pos] != b'_' {
+            pos += 1;
+        }
+        let ext = &target[s..pos];
+        if ext.len() == 3
+            && (ext[0] == b'z' || ext[0] == b'Z')
+            && (ext[1] == b'c' || ext[1] == b'C')
+            && (ext[2] == b'a' || ext[2] == b'A' || ext[2] == b'y' || ext[2] == b'Y')
+        {
+            return true;
+        }
+        if ext.len() == 1 && (ext[0] == b'c' || ext[0] == b'C') {
+            return true;
+        }
+    }
+    false
 }
 
 fn target_needs_y_draft(target: &[u8]) -> bool {

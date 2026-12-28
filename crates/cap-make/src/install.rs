@@ -4,18 +4,18 @@
 use cap_common::command::compat_names::COMPAT_NAMES;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
-
-use crate::build::status;
-use crate::error::report;
-use crate::options::{Options, PATH};
-use crate::tool::Tool;
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
 
-pub static PROGRAMS: [(&[u8], &[u8]); 27] = [
+use crate::driver::{Options, PATH, Tool, report};
+use crate::driver_build::status;
+
+pub static PROGRAMS: [(&[u8], &[u8]); 25] = [
     (b"cap", b"cap"),
     (b"cap-fmt", b"cap-fmt"),
     (b"cap-lint", b"cap-lint"),
+    (b"cap-inspect", b"cap-inspect"),
+    (b"cap-lsp", b"cap-lsp"),
     (b"cap-lisp", b"cap-lisp"),
     (b"cap-infer", b"cap-infer"),
     (b"cap-kernel", b"cap-kernel"),
@@ -30,14 +30,10 @@ pub static PROGRAMS: [(&[u8], &[u8]); 27] = [
     (b"cap-compat", b"cap-c++"),
     (b"cap-compat", b"cap-rustc"),
     (b"cap-as", b"cap-as"),
-    (b"cap-as", b"cap-as-riscv"),
-    (b"cap-as", b"cap-as-riscv-y"),
-    (b"cap-as", b"cap-as-riscv-cheriot"),
     (b"cap-ld", b"cap-ld"),
     (b"cap-opt", b"cap-opt"),
     (b"cap-query", b"cap-query"),
     (b"cap-riscv", b"cap-riscv"),
-    (b"cap-riscv-bridge", b"cap-riscv-bridge"),
     (b"cap-test", b"cap-test"),
     (b"cap-compat", b"cap-compat"),
 ];

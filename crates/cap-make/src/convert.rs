@@ -2,15 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 use cap_common::command::commands::Commands;
-use cap_common::system::system::System;
-use cap_common::text::path::basename;
-
-use crate::build::converter;
-use crate::error::{problem, report};
-use crate::options::{Options, PATH};
-use crate::tool::Tool;
 use cap_common::language::Language;
-use cap_common::text::path::concat;
+use cap_common::system::system::System;
+use cap_common::text::path::{basename, concat};
+
+use crate::driver::{Options, PATH, Tool, problem, report, run_all};
+use crate::driver_build::converter;
 
 pub fn run(system: &mut System, o: &Options, tool: &Tool) -> i32 {
     if o.inputs.count() != 1 {
@@ -86,7 +83,7 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool) -> i32 {
         }
         c.arg(source);
     }
-    let status = crate::tool::run_all(system, tool, &c);
+    let status = run_all(system, tool, &c);
     if source == lisp {
         let _ = system.remove(lisp);
     }

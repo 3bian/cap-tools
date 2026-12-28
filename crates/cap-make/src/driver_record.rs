@@ -3,12 +3,11 @@
 
 use cap_common::command::commands::{Commands, quote};
 use cap_common::command::words::Words;
+use cap_common::facts::writer::Writer;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::target::target::Target;
 use cap_common::window::output::Output;
-
-use cap_common::facts::writer::Writer;
 
 pub const LINE: usize = 65536;
 

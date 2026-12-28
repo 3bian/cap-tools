@@ -1,15 +1,14 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::options::arguments::Arguments;
+use cap_common::language::{EXTENSIONS, Language};
 use cap_common::options::common::COMMON;
 use cap_common::report::color::{CYAN, Color, GREEN, PLACEHOLDER, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 
-use crate::command::{COMMANDS, Command, TOOL_NAMES};
-use crate::options::table;
-use cap_common::language::{EXTENSIONS, Language};
+use crate::command::{COMMANDS, Command, Route, TOOL_NAMES};
+use crate::tool::Tool;
 
 pub const SUMMARY: &[u8] = b"Build, check and convert Cap programs (specification section 13.1).";
 
@@ -115,7 +114,12 @@ pub fn main(system: &mut System, file: File, color: Color) {
     let mut i = 0;
     while i < COMMANDS.len() {
         let c = COMMANDS[i].command;
-        if c == Command::Build || c == Command::Check || c == Command::Convert {
+        if c == Command::Build
+            || c == Command::Check
+            || c == Command::Convert
+            || c == Command::Watch
+            || c == Command::Cache
+        {
             t.put(b"  ");
             t.styled(CYAN, COMMANDS[i].name);
             if !COMMANDS[i].arguments.is_empty() {
@@ -144,10 +148,7 @@ pub fn main(system: &mut System, file: File, color: Color) {
         t.word(item.get(), item.column, 1);
         i += 1;
     }
-    t.put(b"\n  ");
-    t.styled(PLACEHOLDER, b"NAME ARGUMENTS");
-    t.pad(COLUMN);
-    t.put(b"run any cap-NAME program beside cap\n\n");
+    t.put(b"\n\n");
     t.styled(GREEN, b"Utilities:");
     t.put(b"\n");
     i = 0;
@@ -155,6 +156,7 @@ pub fn main(system: &mut System, file: File, color: Color) {
         let c = COMMANDS[i].command;
         if c == Command::Targets
             || c == Command::Explain
+            || c == Command::Inspect
             || c == Command::Install
             || c == Command::Help
             || c == Command::Version
@@ -226,7 +228,7 @@ fn string(t: &mut Text, text: &[u8]) {
     t.put(b"\"");
 }
 
-pub fn lisp(system: &mut System, file: File) {
+pub fn lisp(system: &mut System, file: File, tool: Option<&Tool>) {
     let mut t = Text::new(false);
     t.put(b"(program cap ");
     string(&mut t, SUMMARY);
@@ -244,38 +246,101 @@ pub fn lisp(system: &mut System, file: File) {
     }
     t.put(b"(command NAME \"ARGUMENTS\" \"run the program cap-NAME beside cap\")\n");
     let _ = system.write(file, t.get());
-    i = 0;
-    while i < COMMANDS.len() {
-        let (flags, program, summary) = table(COMMANDS[i].command);
-        if !flags.is_empty() {
-            Arguments::new(program, summary, flags).help_lisp(system, file);
+    if let Some(tool) = tool {
+        if tool.exists(system, b"cap-make") {
+            let make_cmds: [&[u8]; 6] = [
+                b"build", b"check", b"convert", b"watch", b"cache", b"install",
+            ];
+            let mut k = 0;
+            while k < make_cmds.len() {
+                let _ = tool.spawn_exact(
+                    system,
+                    b"cap-make",
+                    &[b"--driver", make_cmds[k], b"--help-lisp"],
+                );
+                k += 1;
+            }
         }
-        i += 1;
+        if tool.exists(system, b"cap-inspect") {
+            let inspect_cmds: [&[u8]; 3] = [b"explain", b"targets", b"inspect"];
+            let mut k = 0;
+            while k < inspect_cmds.len() {
+                let _ = tool.spawn_exact(
+                    system,
+                    b"cap-inspect",
+                    &[inspect_cmds[k], b"--help-lisp"],
+                );
+                k += 1;
+            }
+        }
     }
 }
 
-pub fn command(system: &mut System, command: Command, color: Color) {
-    let (flags, program, summary) = table(command);
-    if let Some(bin) = command.tool_bin() {
-        let mut t = Text::new(color.enabled(system, File::OUTPUT));
-        t.put(summary);
-        t.put(b"\n\n");
-        t.styled(GREEN, b"Usage:");
-        t.put(b" ");
-        t.styled(CYAN, program);
-        t.put(b" ");
-        t.styled(PLACEHOLDER, b"[OPTIONS] [ARGUMENTS...]");
-        t.put(b"\n\nArguments are passed unchanged to ");
-        t.styled(CYAN, bin);
-        t.put(b"; see `");
-        t.styled(CYAN, bin);
-        t.put(b" --help`.\n");
-        let _ = system.write(File::OUTPUT, t.get());
-        return;
+fn color_name(color: Color) -> &'static [u8] {
+    match color {
+        Color::Automatic => b"auto",
+        Color::Always => b"always",
+        Color::Never => b"never",
     }
-    let mut args = Arguments::new(program, summary, flags);
-    args.set_color(color);
-    args.help(system, File::OUTPUT);
+}
+
+pub fn command(system: &mut System, tool: &Tool, command: Command, color: Color) -> i32 {
+    match command.route() {
+        Route::MakeDriver(sub) => {
+            if !tool.exists(system, b"cap-make") {
+                return tool.run_with_prefix(system, b"cap-make", &[b"--driver", sub, b"--help"], 99);
+            }
+            tool.spawn_exact(
+                system,
+                b"cap-make",
+                &[b"--driver", sub, b"--color", color_name(color), b"--help"],
+            )
+        }
+        Route::Inspect(sub) => {
+            if !tool.exists(system, b"cap-inspect") {
+                return tool.run_with_prefix(system, b"cap-inspect", &[sub, b"--help"], 99);
+            }
+            tool.spawn_exact(
+                system,
+                b"cap-inspect",
+                &[sub, b"--color", color_name(color), b"--help"],
+            )
+        }
+        Route::Tool(bin) => {
+            let mut t = Text::new(color.enabled(system, File::OUTPUT));
+            t.put(command.summary());
+            t.put(b"\n\n");
+            t.styled(GREEN, b"Usage:");
+            t.put(b" ");
+            t.styled(CYAN, b"cap ");
+            t.styled(CYAN, command.name());
+            t.put(b" ");
+            t.styled(PLACEHOLDER, b"[OPTIONS] [ARGUMENTS...]");
+            t.put(b"\n\nArguments are passed unchanged to ");
+            t.styled(CYAN, bin);
+            t.put(b"; see `");
+            t.styled(CYAN, bin);
+            t.put(b" --help`.\n");
+            let _ = system.write(File::OUTPUT, t.get());
+            0
+        }
+        Route::BuiltIn => {
+            let mut t = Text::new(color.enabled(system, File::OUTPUT));
+            t.put(command.summary());
+            t.put(b"\n\n");
+            t.styled(GREEN, b"Usage:");
+            t.put(b" ");
+            t.styled(CYAN, b"cap ");
+            t.styled(CYAN, command.name());
+            if command == Command::Help {
+                t.put(b" ");
+                t.styled(PLACEHOLDER, b"[COMMAND]");
+            }
+            t.put(b"\n");
+            let _ = system.write(File::OUTPUT, t.get());
+            0
+        }
+    }
 }
 
 pub fn version(system: &mut System) {

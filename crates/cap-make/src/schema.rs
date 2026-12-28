@@ -177,6 +177,21 @@ impl Schema {
                             );
                             good = false;
                         }
+                    } else if (form_head == b"project" || form_head == b"firmware")
+                        && key_text == b":dependencies"
+                    {
+                        if !check_dependencies_vec(system, store, problems, v) {
+                            good = false;
+                        }
+                    } else if (form_head == b"project"
+                        || form_head == b"firmware"
+                        || form_head == b"compartment"
+                        || form_head == b"library")
+                        && key_text == b":caps"
+                    {
+                        if !check_caps_vec(system, store, problems, v) {
+                            good = false;
+                        }
                     } else {
                         let mut keys: [&[u8]; CANDIDATES] = [b""; CANDIDATES];
                         let mut n = keys_of(store, spec, &mut keys);
@@ -185,6 +200,21 @@ impl Schema {
                             n += 1;
                         } else if form_head == b"thread" && n < CANDIDATES {
                             keys[n] = b":guard-page";
+                            n += 1;
+                        }
+                        if (form_head == b"project" || form_head == b"firmware")
+                            && n < CANDIDATES
+                        {
+                            keys[n] = b":dependencies";
+                            n += 1;
+                        }
+                        if (form_head == b"project"
+                            || form_head == b"firmware"
+                            || form_head == b"compartment"
+                            || form_head == b"library")
+                            && n < CANDIDATES
+                        {
+                            keys[n] = b":caps";
                             n += 1;
                         }
                         let mut detail = [0u8; 128];
@@ -420,4 +450,137 @@ pub fn suggestion(word: &[u8], names: &[&[u8]], otherwise: &[u8], out: &mut [u8]
         }
         None => append(out, 0, otherwise),
     }
+}
+
+fn check_caps_vec(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    v: u32,
+) -> bool {
+    if store.shape(v) != Shape::Vector {
+        problems.parts(system, store, v, b"B005", &[b"expected a vector of capabilities"]);
+        return false;
+    }
+    let mut good = true;
+    let mut e = store.first(v);
+    while e != NONE {
+        let s = store.shape(e);
+        if s != Shape::Keyword && s != Shape::Symbol && s != Shape::Text {
+            problems.parts(
+                system,
+                store,
+                e,
+                b"B005",
+                &[b"expected a capability keyword or name"],
+            );
+            good = false;
+        }
+        e = store.next(e);
+    }
+    good
+}
+
+fn check_dependencies_vec(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    v: u32,
+) -> bool {
+    if store.shape(v) != Shape::Vector {
+        problems.parts(
+            system,
+            store,
+            v,
+            b"B005",
+            &[b"expected a vector of dependency maps"],
+        );
+        return false;
+    }
+    let mut good = true;
+    let mut e = store.first(v);
+    while e != NONE {
+        if store.shape(e) != Shape::Map {
+            problems.parts(
+                system,
+                store,
+                e,
+                b"B005",
+                &[b"each :dependencies entry must be a map"],
+            );
+            good = false;
+            e = store.next(e);
+            continue;
+        }
+        let mut has_name = false;
+        let mut has_path = false;
+        let mut has_sha256 = false;
+        let mut k = store.first(e);
+        while k != NONE {
+            let val = store.next(k);
+            if store.shape(k) != Shape::Keyword {
+                problems.item(
+                    system,
+                    store,
+                    k,
+                    b"B005",
+                    b"dependency map keys must be keywords",
+                );
+                good = false;
+            } else {
+                let kt = store.text(k);
+                if kt == b":name" {
+                    has_name = true;
+                    let s = store.shape(val);
+                    if s != Shape::Text && s != Shape::Symbol && s != Shape::Keyword {
+                        problems.item(system, store, val, b"B005", b":name must be a string or symbol");
+                        good = false;
+                    }
+                } else if kt == b":path" {
+                    has_path = true;
+                    if store.shape(val) != Shape::Text {
+                        problems.item(system, store, val, b"B005", b":path must be a path string");
+                        good = false;
+                    }
+                } else if kt == b":sha256" {
+                    has_sha256 = true;
+                    if store.shape(val) != Shape::Text {
+                        problems.item(system, store, val, b"B005", b":sha256 must be a 64-char hex string");
+                        good = false;
+                    }
+                } else if kt == b":caps" {
+                    if !check_caps_vec(system, store, problems, val) {
+                        good = false;
+                    }
+                } else {
+                    problems.parts(
+                        system,
+                        store,
+                        k,
+                        b"B003",
+                        &[kt, b" is not a valid :dependencies key"],
+                    );
+                    good = false;
+                }
+            }
+            if val == NONE {
+                break;
+            }
+            k = store.next(val);
+        }
+        if !has_name {
+            problems.item(system, store, e, b"B004", b":name is required in :dependencies entry");
+            good = false;
+        }
+        if !has_path {
+            problems.item(system, store, e, b"B004", b":path is required in :dependencies entry");
+            good = false;
+        }
+        if !has_sha256 {
+            problems.item(system, store, e, b"B004", b":sha256 is required in :dependencies entry");
+            good = false;
+        }
+        e = store.next(e);
+    }
+    good
 }

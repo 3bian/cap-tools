@@ -4,14 +4,17 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Build,
+    Cache,
     Check,
     Convert,
     Explain,
     Fmt,
     Help,
     Infer,
+    Inspect,
     Install,
     Lint,
+    Lsp,
     Make,
     Policy,
     Prove,
@@ -19,6 +22,15 @@ pub enum Command {
     Targets,
     Test,
     Version,
+    Watch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    MakeDriver(&'static [u8]),
+    Inspect(&'static [u8]),
+    Tool(&'static [u8]),
+    BuiltIn,
 }
 
 pub struct Entry {
@@ -42,7 +54,7 @@ const fn entry(
     }
 }
 
-pub static COMMANDS: [Entry; 16] = [
+pub static COMMANDS: [Entry; 20] = [
     entry(
         b"build",
         Command::Build,
@@ -62,6 +74,18 @@ pub static COMMANDS: [Entry; 16] = [
         b"run a converter",
     ),
     entry(
+        b"watch",
+        Command::Watch,
+        b"FILES...",
+        b"re-run check or build on file changes",
+    ),
+    entry(
+        b"cache",
+        Command::Cache,
+        b"info|clear|prune DIR",
+        b"inspect or prune a --cache-dir",
+    ),
+    entry(
         b"infer",
         Command::Infer,
         b"[FLAGS] [FILE]",
@@ -72,6 +96,12 @@ pub static COMMANDS: [Entry; 16] = [
         Command::Lint,
         b"FILES...",
         b"check Cap LISP against the lint rules",
+    ),
+    entry(
+        b"lsp",
+        Command::Lsp,
+        b"[OPTIONS]",
+        b"run cap-lsp: Language Server for Cap LISP",
     ),
     entry(
         b"make",
@@ -112,7 +142,7 @@ pub static COMMANDS: [Entry; 16] = [
     entry(
         b"targets",
         Command::Targets,
-        b"",
+        b"[TARGET]",
         b"list the targets and the emulator for each",
     ),
     entry(
@@ -120,6 +150,12 @@ pub static COMMANDS: [Entry; 16] = [
         Command::Explain,
         b"CODE",
         b"describe a diagnostic",
+    ),
+    entry(
+        b"inspect",
+        Command::Inspect,
+        b"FILE",
+        b"inspect ELF, .a archive, or LISP manifest",
     ),
     entry(
         b"help",
@@ -159,28 +195,50 @@ impl Command {
         b""
     }
 
-    pub fn tool_bin(self) -> Option<&'static [u8]> {
+    pub fn summary(self) -> &'static [u8] {
+        let mut i = 0;
+        while i < COMMANDS.len() {
+            if COMMANDS[i].command == self {
+                return COMMANDS[i].help;
+            }
+            i += 1;
+        }
+        b""
+    }
+
+    pub fn route(self) -> Route {
         match self {
-            Command::Fmt => Some(b"cap-fmt"),
-            Command::Infer => Some(b"cap-infer"),
-            Command::Lint => Some(b"cap-lint"),
-            Command::Make => Some(b"cap-make"),
-            Command::Policy => Some(b"cap-policy"),
-            Command::Prove => Some(b"cap-prove"),
-            Command::Query => Some(b"cap-query"),
-            Command::Test => Some(b"cap-test"),
-            _ => None,
+            Command::Build => Route::MakeDriver(b"build"),
+            Command::Check => Route::MakeDriver(b"check"),
+            Command::Convert => Route::MakeDriver(b"convert"),
+            Command::Watch => Route::MakeDriver(b"watch"),
+            Command::Cache => Route::MakeDriver(b"cache"),
+            Command::Install => Route::MakeDriver(b"install"),
+            Command::Explain => Route::Inspect(b"explain"),
+            Command::Targets => Route::Inspect(b"targets"),
+            Command::Inspect => Route::Inspect(b"inspect"),
+            Command::Fmt => Route::Tool(b"cap-fmt"),
+            Command::Infer => Route::Tool(b"cap-infer"),
+            Command::Lint => Route::Tool(b"cap-lint"),
+            Command::Lsp => Route::Tool(b"cap-lsp"),
+            Command::Make => Route::Tool(b"cap-make"),
+            Command::Policy => Route::Tool(b"cap-policy"),
+            Command::Prove => Route::Tool(b"cap-prove"),
+            Command::Query => Route::Tool(b"cap-query"),
+            Command::Test => Route::Tool(b"cap-test"),
+            Command::Help | Command::Version => Route::BuiltIn,
         }
     }
 }
 
-pub static TOOL_NAMES: [&[u8]; 21] = [
+pub static TOOL_NAMES: [&[u8]; 23] = [
     b"as",
     b"cc",
     b"c++",
     b"compat",
     b"fmt",
     b"infer",
+    b"inspect",
     b"kernel",
     b"lang-asm",
     b"lang-cc",
@@ -188,6 +246,7 @@ pub static TOOL_NAMES: [&[u8]; 21] = [
     b"ld",
     b"lint",
     b"lisp",
+    b"lsp",
     b"make",
     b"opt",
     b"policy",

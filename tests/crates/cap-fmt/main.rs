@@ -31,11 +31,11 @@ pub fn bin() -> PathBuf {
         .to_path_buf()
 }
 
+#[path = "../../helpers/scratch.rs"]
+mod scratch_hygiene;
+
 pub fn scratch(label: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cap-fmt-{label}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch_hygiene::managed("cap-fmt", label)
 }
 
 pub fn run_in(program: &Path, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {

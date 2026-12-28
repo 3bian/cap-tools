@@ -2,21 +2,20 @@
 // SPDX-License-Identifier: MIT
 
 use cap_common::command::words::Words;
-use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
-use cap::command::Command;
-use cap::error::{problem, report};
-use cap::help;
-use cap::options::{Options, PATH, table};
-use cap::tool::Tool;
 use cap_common::text::path::concat;
 
-fn external(system: &mut System, tool: &Tool, name: &[u8]) -> i32 {
-    let common = Common::new();
+use cap::command::{Command, Route};
+use cap::error::{problem, report};
+use cap::help;
+use cap::tool::{PATH, Tool};
+
+fn external(system: &mut System, tool: &Tool, name: &[u8], color: Color) -> i32 {
+    let mut common = Common::new();
+    common.color = color;
     if name.is_empty() || name[0] == b'-' {
         report(system, &common, b"C001", name);
         return 2;
@@ -49,15 +48,63 @@ fn external(system: &mut System, tool: &Tool, name: &[u8]) -> i32 {
     tool.run(system, &pb[..pn], 2)
 }
 
-fn help(system: &mut System, o: &Options, tool: &Tool) -> i32 {
-    if o.inputs.count() == 0 {
-        help::main(system, File::OUTPUT, o.common.color);
+fn run_help(system: &mut System, tool: &Tool, color: Color) -> i32 {
+    let mut target = [0u8; PATH];
+    let mut target_len = 0usize;
+    let mut cur_color = color;
+    let mut arg = [0u8; PATH];
+    let mut i = 2usize;
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let len = n.min(PATH);
+        let a = &arg[..len];
+        if a == b"--help" || a == b"-h" {
+            return help::command(system, tool, Command::Help, cur_color);
+        }
+        if a == b"--version" || a == b"-V" {
+            help::version(system);
+            return 0;
+        }
+        if a == b"--color" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg)
+                && let Some(c) = Color::parse(&arg[..vn.min(PATH)])
+            {
+                cur_color = c;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with(b"--color=") {
+            if let Some(c) = Color::parse(&a[8..]) {
+                cur_color = c;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with(b"-") {
+            let mut common = Common::new();
+            common.color = cur_color;
+            report(system, &common, b"C001", a);
+            return 2;
+        }
+        if target_len == 0 {
+            target[..len].copy_from_slice(a);
+            target_len = len;
+        } else {
+            let mut common = Common::new();
+            common.color = cur_color;
+            report(system, &common, b"C002", a);
+            return 2;
+        }
+        i += 1;
+    }
+    if target_len == 0 {
+        help::main(system, File::OUTPUT, cur_color);
         return 0;
     }
-    let name = o.inputs.get(0);
+    let name = &target[..target_len];
     if let Some(c) = Command::parse(name) {
-        help::command(system, c, o.common.color);
-        return 0;
+        return help::command(system, tool, c, cur_color);
     }
     let mut pb = [0u8; PATH];
     if let Some(pn) = concat(&[b"cap-", name], &mut pb)
@@ -76,8 +123,50 @@ fn help(system: &mut System, o: &Options, tool: &Tool) -> i32 {
         let _ = system.write(File::OUTPUT, line.get(0));
         return 0;
     }
-    problem(system, &o.common, b"C002", &[b"no command `", name, b"`"]);
+    let mut common = Common::new();
+    common.color = cur_color;
+    problem(system, &common, b"C002", &[b"no command `", name, b"`"]);
     2
+}
+
+fn run_version(system: &mut System, tool: &Tool, color: Color) -> i32 {
+    let mut arg = [0u8; PATH];
+    let mut i = 2usize;
+    let mut cur_color = color;
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let len = n.min(PATH);
+        let a = &arg[..len];
+        if a == b"--help" || a == b"-h" {
+            return help::command(system, tool, Command::Version, cur_color);
+        }
+        if a == b"--version" || a == b"-V" {
+            i += 1;
+            continue;
+        }
+        if a == b"--color" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg)
+                && let Some(c) = Color::parse(&arg[..vn.min(PATH)])
+            {
+                cur_color = c;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with(b"--color=") {
+            if let Some(c) = Color::parse(&a[8..]) {
+                cur_color = c;
+            }
+            i += 1;
+            continue;
+        }
+        let mut common = Common::new();
+        common.color = cur_color;
+        report(system, &common, b"C001", a);
+        return 2;
+    }
+    help::version(system);
+    0
 }
 
 const STACK: usize = 64 << 20;
@@ -129,19 +218,19 @@ fn run(system: &mut System) -> i32 {
         first_len = len;
         break;
     }
+    let color = top_color(system);
     if first_len == 0 {
-        let color = top_color(system);
         help::main(system, File::ERROR, color);
         return 2;
     }
     let word = &first[..first_len];
     if word == b"--help" || word == b"-h" {
-        let color = top_color(system);
         help::main(system, File::OUTPUT, color);
         return 0;
     }
     if word == b"--help-lisp" {
-        help::lisp(system, File::OUTPUT);
+        let tool = Tool::find(system);
+        help::lisp(system, File::OUTPUT, tool.as_ref());
         return 0;
     }
     if word == b"--version" || word == b"-V" {
@@ -150,7 +239,7 @@ fn run(system: &mut System) -> i32 {
     }
     if cmd_idx > 1 {
         let mut common = Common::new();
-        common.color = top_color(system);
+        common.color = color;
         report(system, &common, b"C001", b"--color");
         return 2;
     }
@@ -167,66 +256,17 @@ fn run(system: &mut System) -> i32 {
     let command = match Command::parse(word) {
         Some(c) => c,
         None => {
-            return external(system, &tool, word);
+            return external(system, &tool, word, color);
         }
     };
-    if let Some(bin) = command.tool_bin() {
-        return tool.run(system, bin, 2);
-    }
-    let (flags, program, summary) = table(command);
-    let mut arguments = Arguments::new(program, summary, flags);
-    let mut o = Options::new(command);
-    if let Err(u) = o.parse(system, &mut arguments) {
-        report(system, &o.common, u.code, u.text());
-        return 2;
-    }
-    if o.common.help {
-        help::command(system, command, o.common.color);
-        return 0;
-    }
-    if o.common.version {
-        help::version(system);
-        return 0;
-    }
-    if o.common.help_lisp {
-        arguments.help_lisp(system, File::OUTPUT);
-        return 0;
-    }
-    if command == Command::Build || command == Command::Check || command == Command::Convert {
-        let mut directory = [0u8; PATH];
-        let temp = o.common.temp_dir(b".");
-        let dn = if temp.len() > PATH { PATH } else { temp.len() };
-        directory[..dn].copy_from_slice(&temp[..dn]);
-        if let Err(p) = o.target.check(system, &directory[..dn]) {
-            report(system, &o.common, p.code, p.text());
-            return 2;
-        }
-    }
-    match command {
-        Command::Build | Command::Check if o.watch => {
-            cap::watch::run(system, &o, &tool, command == Command::Build)
-        }
-        Command::Build | Command::Check if o.crate_type_length > 0 => {
-            cap::rust_crate::run(system, &o, &tool, command == Command::Build)
-        }
-        Command::Build => cap::build::run(system, &o, &tool, true),
-        Command::Check => cap::build::run(system, &o, &tool, false),
-        Command::Convert => cap::convert::run(system, &o, &tool),
-        Command::Explain => cap::explain::run(system, &o),
-        Command::Targets => cap::targets::run(system, &o),
-        Command::Help => help(system, &o, &tool),
-        Command::Install => cap::install::run(system, &o, &tool),
-        Command::Version => {
-            help::version(system);
-            0
-        }
-        Command::Fmt
-        | Command::Lint
-        | Command::Query
-        | Command::Test
-        | Command::Make
-        | Command::Infer
-        | Command::Policy
-        | Command::Prove => 0,
+    match command.route() {
+        Route::MakeDriver(sub) => tool.run_with_prefix(system, b"cap-make", &[b"--driver", sub], 2),
+        Route::Inspect(sub) => tool.run_with_prefix(system, b"cap-inspect", &[sub], 2),
+        Route::Tool(bin) => tool.run(system, bin, 2),
+        Route::BuiltIn => match command {
+            Command::Help => run_help(system, &tool, color),
+            Command::Version => run_version(system, &tool, color),
+            _ => 0,
+        },
     }
 }

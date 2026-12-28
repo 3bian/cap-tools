@@ -10,11 +10,11 @@ use crate::error::{problem, report};
 use crate::options::Options;
 
 pub fn run(system: &mut System, o: &Options) -> i32 {
-    if o.inputs.count() != 1 {
-        report(system, &o.common, b"C002", b"cap explain takes one CODE");
+    if o.args.count() != 1 {
+        report(system, &o.common, b"C002", b"cap-inspect explain takes one CODE");
         return 2;
     }
-    let name = o.inputs.get(0);
+    let name = o.args.get(0);
     let directory = o.common.temp_dir(b".");
     let codes = match Codes::new(system, directory) {
         Ok(c) => c,

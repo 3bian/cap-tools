@@ -1,0 +1,23 @@
+[package]
+name = "cap-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cap-lsp"
+path = "src/main.rs"
+
+[[test]]
+name = "cap-lsp"
+path = "../../tests/crates/cap-lsp/main.rs"
+
+[lints]
+workspace = true

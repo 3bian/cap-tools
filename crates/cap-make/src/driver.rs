@@ -1,20 +1,56 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::commands::Commands;
 use cap_common::command::words::Words;
+use cap_common::language::Language;
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
+use cap_common::report::codes::Codes;
+use cap_common::report::diagnostic::Diagnostic;
+use cap_common::report::reporter::Reporter;
+use cap_common::report::severity::Severity;
+use cap_common::system::access::Access;
+use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::target::{TARGET_FLAGS, Target};
-
-use crate::command::Command;
-use cap_common::language::Language;
+use cap_common::text::path::dirname;
 
 pub const PATH: usize = 4096;
 
-pub static BUILD_FLAGS: [Flag; 25] = [
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DriverCommand {
+    Build,
+    Check,
+    Convert,
+    Watch,
+    Cache,
+    Install,
+}
+
+impl DriverCommand {
+    pub fn parse(name: &[u8]) -> Option<DriverCommand> {
+        if name == b"build" {
+            Some(DriverCommand::Build)
+        } else if name == b"check" {
+            Some(DriverCommand::Check)
+        } else if name == b"convert" {
+            Some(DriverCommand::Convert)
+        } else if name == b"watch" {
+            Some(DriverCommand::Watch)
+        } else if name == b"cache" {
+            Some(DriverCommand::Cache)
+        } else if name == b"install" {
+            Some(DriverCommand::Install)
+        } else {
+            None
+        }
+    }
+}
+
+pub static BUILD_FLAGS: [Flag; 26] = [
     Flag::new(
         b"FILES",
         Takes::Position,
@@ -124,6 +160,12 @@ pub static BUILD_FLAGS: [Flag; 25] = [
         b"cache interfaces, checks and objects in DIR",
     ),
     Flag::new(
+        b"--no-cache",
+        Takes::Nothing,
+        b"",
+        b"ignore --cache-dir and force a full rebuild",
+    ),
+    Flag::new(
         b"--watch",
         Takes::Nothing,
         b"",
@@ -142,7 +184,7 @@ pub static BUILD_FLAGS: [Flag; 25] = [
     TARGET_FLAGS[4],
 ];
 
-pub static CHECK_FLAGS: [Flag; 25] = [
+pub static CHECK_FLAGS: [Flag; 26] = [
     BUILD_FLAGS[0],
     BUILD_FLAGS[1],
     BUILD_FLAGS[2],
@@ -168,6 +210,7 @@ pub static CHECK_FLAGS: [Flag; 25] = [
     BUILD_FLAGS[17],
     BUILD_FLAGS[18],
     BUILD_FLAGS[19],
+    BUILD_FLAGS[20],
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
     TARGET_FLAGS[2],
@@ -206,13 +249,6 @@ pub static CONVERT_FLAGS: [Flag; 13] = [
     TARGET_FLAGS[4],
 ];
 
-pub static EXPLAIN_FLAGS: [Flag; 1] = [Flag::new(
-    b"CODE",
-    Takes::Position,
-    b"",
-    b"a diagnostic code, such as L002",
-)];
-
 pub static INSTALL_FLAGS: [Flag; 1] = [Flag::new(
     b"DIR",
     Takes::Position,
@@ -220,80 +256,52 @@ pub static INSTALL_FLAGS: [Flag; 1] = [Flag::new(
     b"the folder to install the programs into",
 )];
 
-pub static HELP_FLAGS: [Flag; 1] = [Flag::new(
-    b"COMMAND",
-    Takes::Position,
-    b"",
-    b"the command to describe",
-)];
+pub static CACHE_FLAGS: [Flag; 2] = [
+    Flag::new(
+        b"ACTION",
+        Takes::Position,
+        b"",
+        b"info | clear | prune",
+    ),
+    Flag::new(
+        b"DIR",
+        Takes::Position,
+        b"",
+        b"the cache directory",
+    ),
+];
 
-pub static NO_FLAGS: [Flag; 0] = [];
-
-pub fn table(command: Command) -> (&'static [Flag], &'static [u8], &'static [u8]) {
+pub fn table(command: DriverCommand) -> (&'static [Flag], &'static [u8], &'static [u8]) {
     match command {
-        Command::Build => (
+        DriverCommand::Build => (
             &BUILD_FLAGS,
             b"cap build",
             b"Convert, check, assemble and link a program (specification section 13.1).",
         ),
-        Command::Check => (
+        DriverCommand::Check => (
             &CHECK_FLAGS,
             b"cap check",
             b"Convert and check; nothing is assembled or linked.",
         ),
-        Command::Convert => (
+        DriverCommand::Convert => (
             &CONVERT_FLAGS,
             b"cap convert",
             b"Convert between C, C++, Rust and Cap LISP.",
         ),
-        Command::Fmt => (
-            &NO_FLAGS,
-            b"cap fmt",
-            b"Run cap-fmt: print a LISP file in canonical layout (design D22).",
+        DriverCommand::Watch => (
+            &CHECK_FLAGS,
+            b"cap watch",
+            b"Watch source files and re-run check or build on change.",
         ),
-        Command::Explain => (
-            &EXPLAIN_FLAGS,
-            b"cap explain",
-            b"Describe a diagnostic code.",
+        DriverCommand::Cache => (
+            &CACHE_FLAGS,
+            b"cap cache",
+            b"Inspect or prune a disposable --cache-dir directory.",
         ),
-        Command::Install => (
+        DriverCommand::Install => (
             &INSTALL_FLAGS,
             b"cap install",
             b"Install every Cap program into DIR under each of its installed names.",
-        ),
-        Command::Help => (
-            &HELP_FLAGS,
-            b"cap help",
-            b"Describe cap or one of its commands.",
-        ),
-        Command::Lint => (
-            &NO_FLAGS,
-            b"cap lint",
-            b"Run cap-lint: check Cap LISP and Base Rust rules (cap explain W001).",
-        ),
-        Command::Version => (&NO_FLAGS, b"cap version", b"Print cap's version."),
-        Command::Targets => (
-            &NO_FLAGS,
-            b"cap targets",
-            b"List the targets: capabilities, pointers and emulator (design D23).",
-        ),
-        Command::Query => (&NO_FLAGS, b"cap query", b"Run cap-query."),
-        Command::Test => (&NO_FLAGS, b"cap test", b"Run cap-test."),
-        Command::Make => (&NO_FLAGS, b"cap make", b"Run cap-make."),
-        Command::Policy => (
-            &NO_FLAGS,
-            b"cap policy",
-            b"Run cap-policy: audit contracts, proofs and trust boundaries.",
-        ),
-        Command::Prove => (
-            &NO_FLAGS,
-            b"cap prove",
-            b"Run cap-prove: formal verification and RV64I translation validation.",
-        ),
-        Command::Infer => (
-            &NO_FLAGS,
-            b"cap infer",
-            b"Run cap-infer: RAII, temporal and spatial safety inference on Cap LISP.",
         ),
     }
 }
@@ -331,7 +339,7 @@ impl Usage {
 }
 
 pub struct Options {
-    pub command: Command,
+    pub command: DriverCommand,
     pub common: Common,
     pub target: Target,
     pub inputs: Words,
@@ -367,10 +375,11 @@ pub struct Options {
     pub build_dir_length: usize,
     pub cache_dir: [u8; PATH],
     pub cache_dir_length: usize,
+    pub no_cache: bool,
     pub watch: bool,
 }
 
-fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
+fn keep_path(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
     if from.is_empty() || from.len() > PATH {
         return None;
     }
@@ -379,7 +388,7 @@ fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
 }
 
 impl Options {
-    pub fn new(command: Command) -> Options {
+    pub fn new(command: DriverCommand) -> Options {
         Options {
             command,
             common: Common::new(),
@@ -417,6 +426,7 @@ impl Options {
             build_dir_length: 0,
             cache_dir: [0; PATH],
             cache_dir_length: 0,
+            no_cache: false,
             watch: false,
         }
     }
@@ -449,7 +459,6 @@ impl Options {
         &self.signatures[..self.signatures_length]
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn parse(&mut self, system: &mut System, arguments: &mut Arguments) -> Result<(), Usage> {
         let mut named = false;
         loop {
@@ -501,7 +510,7 @@ impl Options {
                     self.inputs.add(v)
                 }
             } else if flag == b"-o" {
-                match keep(&mut self.output, v) {
+                match keep_path(&mut self.output, v) {
                     Some(n) => {
                         self.output_length = n;
                         true
@@ -509,7 +518,7 @@ impl Options {
                     None => false,
                 }
             } else if flag == b"--facts" {
-                match keep(&mut self.facts, v) {
+                match keep_path(&mut self.facts, v) {
                     Some(n) => {
                         self.facts_length = n;
                         true
@@ -517,7 +526,7 @@ impl Options {
                     None => false,
                 }
             } else if flag == b"--emit-signatures" {
-                match keep(&mut self.signatures, v) {
+                match keep_path(&mut self.signatures, v) {
                     Some(n) => {
                         self.signatures_length = n;
                         true
@@ -570,7 +579,7 @@ impl Options {
             } else if flag == b"--extern" {
                 !v.is_empty() && self.externs.add(v)
             } else if flag == b"--dep-info" {
-                match keep(&mut self.dep_info, v) {
+                match keep_path(&mut self.dep_info, v) {
                     Some(n) => {
                         self.dep_info_length = n;
                         true
@@ -586,7 +595,7 @@ impl Options {
                     true
                 }
             } else if flag == b"--build-dir" {
-                match keep(&mut self.build_dir, v) {
+                match keep_path(&mut self.build_dir, v) {
                     Some(n) => {
                         self.build_dir_length = n;
                         true
@@ -594,13 +603,16 @@ impl Options {
                     None => false,
                 }
             } else if flag == b"--cache-dir" {
-                match keep(&mut self.cache_dir, v) {
+                match keep_path(&mut self.cache_dir, v) {
                     Some(n) => {
                         self.cache_dir_length = n;
                         true
                     }
                     None => false,
                 }
+            } else if flag == b"--no-cache" {
+                self.no_cache = true;
+                true
             } else if flag == b"--watch" {
                 self.watch = true;
                 true
@@ -620,5 +632,364 @@ impl Options {
                 return Err(Usage::new(b"C002", &[flag, b" ", v]));
             }
         }
+    }
+}
+
+pub struct Tool {
+    directory: [u8; PATH],
+    length: usize,
+}
+
+impl Tool {
+    pub fn find(system: &System) -> Option<Tool> {
+        let mut program = [0u8; PATH];
+        let n = match system.program(&mut program) {
+            Some(n) if n <= PATH => n,
+            _ => return None,
+        };
+        let d = dirname(&program[..n]);
+        let mut t = Tool {
+            directory: [0; PATH],
+            length: d.len(),
+        };
+        t.directory[..d.len()].copy_from_slice(d);
+        Some(t)
+    }
+
+    pub fn directory(&self) -> &[u8] {
+        &self.directory[..self.length]
+    }
+
+    pub fn path(&self, name: &[u8], out: &mut [u8; PATH]) -> Option<usize> {
+        let n = self.length + 1 + name.len();
+        if n > PATH {
+            return None;
+        }
+        out[..self.length].copy_from_slice(self.directory());
+        out[self.length] = b'/';
+        out[self.length + 1..n].copy_from_slice(name);
+        Some(n)
+    }
+
+    pub fn exists(&self, system: &mut System, name: &[u8]) -> bool {
+        let mut p = [0u8; PATH];
+        let n = match self.path(name, &mut p) {
+            Some(n) => n,
+            None => return false,
+        };
+        match system.open(&p[..n], Access::Read) {
+            Ok(f) => {
+                system.close(f);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub fn run_all(system: &mut System, tool: &Tool, c: &Commands) -> i32 {
+    c.run(system, tool.directory())
+}
+
+pub fn format_clojure_in_place(system: &mut System, tool: &Tool, path: &[u8]) -> bool {
+    let mut c = Commands::new();
+    c.runner = b"cap";
+    c.add(b"cap-fmt");
+    c.arg(b"--clojure");
+    c.arg(b"--in-place");
+    c.arg(path);
+    c.run(system, tool.directory()) == 0
+}
+
+pub fn report(system: &mut System, common: &Common, code: &[u8], detail: &[u8]) {
+    let directory = common.temp_dir(b".");
+    let codes = match Codes::new(system, directory) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = system.write(File::ERROR, b"cap-make: error ");
+            let _ = system.write(File::ERROR, code);
+            let _ = system.write(File::ERROR, b": ");
+            let _ = system.write(File::ERROR, detail);
+            let _ = system.write(File::ERROR, b"\n");
+            return;
+        }
+    };
+    let mut reporter = Reporter::new(system, File::ERROR, common.format, common.color);
+    if let Some(mut d) = Diagnostic::bare(&codes, Severity::Error, code) {
+        d.detail(detail);
+        reporter.report(system, &d, b"");
+    }
+}
+
+pub fn problem(system: &mut System, common: &Common, code: &[u8], parts: &[&[u8]]) {
+    let mut detail = [0u8; 1024];
+    let mut n = 0;
+    let mut k = 0;
+    while k < parts.len() {
+        let p = parts[k];
+        let mut i = 0;
+        while i < p.len() && n < detail.len() {
+            detail[n] = p[i];
+            n += 1;
+            i += 1;
+        }
+        k += 1;
+    }
+    report(system, common, code, &detail[..n]);
+}
+
+fn flag_name(arg: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < arg.len() && arg[i] != b'=' {
+        i += 1;
+    }
+    &arg[..i]
+}
+
+fn is_driver_only_flag(flag: &[u8]) -> bool {
+    flag == b"-o"
+        || flag == b"--target"
+        || flag == b"--abi"
+        || flag == b"--code-model"
+        || flag == b"--allow-draft"
+        || flag == b"--environment"
+        || flag == b"--release"
+        || flag == b"--facts"
+        || flag == b"--ignore-spatial"
+        || flag == b"--ignore-temporal"
+        || flag == b"--ignore-raii"
+        || flag == b"--strict-safety"
+        || flag == b"--contracts"
+        || flag == b"--emit-signatures"
+        || flag == b"--crate-type"
+        || flag == b"--crate-name"
+        || flag == b"--edition"
+        || flag == b"--cfg"
+        || flag == b"--extern"
+        || flag == b"--test"
+        || flag == b"--dep-info"
+        || flag == b"--watch"
+        || flag == b"--only"
+        || flag == b"--cheri"
+        || flag == b"--pointers"
+}
+
+fn is_project_only_flag(flag: &[u8]) -> bool {
+    flag == b"--board"
+        || flag == b"--sdk"
+        || flag == b"--firmware"
+        || flag == b"--mode"
+        || flag == b"--overlay"
+        || flag == b"--output-dir"
+        || flag == b"--jobs"
+        || flag == b"--compartment"
+        || flag == b"--output"
+        || flag == b"--dry-run"
+        || flag == b"--help-forms"
+        || flag == b"--emit-lisp"
+        || flag == b"--emit-lisp-stage"
+        || flag == b"--emit-lisp-dir"
+}
+
+fn flag_takes_value(flag: &[u8]) -> bool {
+    flag == b"--build-dir"
+        || flag == b"--cache-dir"
+        || flag == b"--color"
+        || flag == b"--message-format"
+        || flag == b"--temp-dir"
+        || flag == b"--window-pages"
+        || flag == b"--board"
+        || flag == b"--sdk"
+        || flag == b"--firmware"
+        || flag == b"--mode"
+        || flag == b"--overlay"
+        || flag == b"--output-dir"
+        || flag == b"--jobs"
+        || flag == b"--compartment"
+        || flag == b"--output"
+        || flag == b"--emit-lisp-stage"
+        || flag == b"--emit-lisp-dir"
+}
+
+fn is_source_or_object(path: &[u8]) -> bool {
+    match Language::parse(path) {
+        Some(Language::Lisp) => {
+            // `.cap` is unambiguously a CAP LISP source; `.lisp` might be project.lisp.
+            path.len() >= 4 && &path[path.len() - 4..] == b".cap"
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn looks_like_driver_build_or_check(system: &System) -> bool {
+    let mut arg = [0u8; PATH];
+    let mut positionals = 0usize;
+    let mut any_non_project_input = false;
+    let mut i = 2usize;
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let len = n.min(PATH);
+        let a = &arg[..len];
+        if a.starts_with(b"-") && a.len() > 1 {
+            let f = flag_name(a);
+            if is_driver_only_flag(f) {
+                return true;
+            }
+            if is_project_only_flag(f) {
+                return false;
+            }
+            if flag_takes_value(f) && f.len() == a.len() {
+                i += 2;
+                continue;
+            }
+        } else {
+            positionals += 1;
+            if is_source_or_object(a) {
+                any_non_project_input = true;
+            }
+        }
+        i += 1;
+    }
+    any_non_project_input || positionals > 1
+}
+
+fn strip_driver_prefix(system: &mut System) -> bool {
+    let mut words = Words::new();
+    let mut arg = [0u8; PATH];
+    let mut i = 0usize;
+    while let Some(n) = system.arguments(i, &mut arg) {
+        if i != 1 {
+            let len = n.min(PATH);
+            if !words.add(&arg[..len]) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    let mut list: [&[u8]; 1024] = [b""; 1024];
+    let count = words.count();
+    let mut k = 0;
+    while k < count && k < 1024 {
+        list[k] = words.get(k);
+        k += 1;
+    }
+    system.set_arguments(&list[..k]);
+    true
+}
+
+pub fn try_run(system: &mut System) -> Option<i32> {
+    let mut a1 = [0u8; PATH];
+    let n1 = system.arguments(1, &mut a1)?;
+    let w1 = &a1[..n1.min(PATH)];
+    let explicit = w1 == b"--driver";
+    let command = if explicit {
+        let mut a2 = [0u8; PATH];
+        let n2 = match system.arguments(2, &mut a2) {
+            Some(n) => n,
+            None => {
+                let common = Common::new();
+                report(system, &common, b"C002", b"--driver requires a command");
+                return Some(2);
+            }
+        };
+        let w2 = &a2[..n2.min(PATH)];
+        match DriverCommand::parse(w2) {
+            Some(c) => {
+                if !strip_driver_prefix(system) {
+                    let common = Common::new();
+                    report(system, &common, b"C002", b"the command line is too long");
+                    return Some(2);
+                }
+                c
+            }
+            None => {
+                let common = Common::new();
+                problem(system, &common, b"C002", &[b"unknown command `", w2, b"`"]);
+                return Some(2);
+            }
+        }
+    } else if w1 == b"convert" {
+        DriverCommand::Convert
+    } else if w1 == b"watch" {
+        DriverCommand::Watch
+    } else if w1 == b"cache" {
+        DriverCommand::Cache
+    } else if w1 == b"install" {
+        DriverCommand::Install
+    } else if (w1 == b"build" || w1 == b"check") && looks_like_driver_build_or_check(system) {
+        if w1 == b"build" {
+            DriverCommand::Build
+        } else {
+            DriverCommand::Check
+        }
+    } else {
+        return None;
+    };
+    Some(run_command(system, command))
+}
+
+fn run_command(system: &mut System, command: DriverCommand) -> i32 {
+    let (flags, program, summary) = table(command);
+    let mut arguments = Arguments::new(program, summary, flags);
+    let mut o = Options::new(command);
+    if let Err(u) = o.parse(system, &mut arguments) {
+        report(system, &o.common, u.code, u.text());
+        return 2;
+    }
+    if o.common.help {
+        arguments.set_color(o.common.color);
+        arguments.help(system, File::OUTPUT);
+        return 0;
+    }
+    if o.common.version {
+        let _ = system.write(File::OUTPUT, b"cap ");
+        let _ = system.write(File::OUTPUT, crate::VERSION);
+        let _ = system.write(File::OUTPUT, b"\n");
+        return 0;
+    }
+    if o.common.help_lisp {
+        arguments.help_lisp(system, File::OUTPUT);
+        return 0;
+    }
+    let tool = match Tool::find(system) {
+        Some(t) => t,
+        None => {
+            let _ = system.write(
+                File::ERROR,
+                b"cap-make: cannot tell which folder it was run from\n",
+            );
+            return 1;
+        }
+    };
+    if command == DriverCommand::Build
+        || command == DriverCommand::Check
+        || command == DriverCommand::Convert
+        || command == DriverCommand::Watch
+    {
+        let mut directory = [0u8; PATH];
+        let temp = o.common.temp_dir(b".");
+        let dn = if temp.len() > PATH { PATH } else { temp.len() };
+        directory[..dn].copy_from_slice(&temp[..dn]);
+        if let Err(p) = o.target.check(system, &directory[..dn]) {
+            report(system, &o.common, p.code, p.text());
+            return 2;
+        }
+    }
+    match command {
+        DriverCommand::Watch => {
+            let link = o.output_length > 0;
+            crate::watch::run(system, &o, &tool, link)
+        }
+        DriverCommand::Build | DriverCommand::Check if o.watch => {
+            crate::watch::run(system, &o, &tool, command == DriverCommand::Build)
+        }
+        DriverCommand::Build | DriverCommand::Check if o.crate_type_length > 0 => {
+            crate::rust_crate::run(system, &o, &tool, command == DriverCommand::Build)
+        }
+        DriverCommand::Build => crate::driver_build::run(system, &o, &tool, true),
+        DriverCommand::Check => crate::driver_build::run(system, &o, &tool, false),
+        DriverCommand::Convert => crate::convert::run(system, &o, &tool),
+        DriverCommand::Cache => crate::cache::run_command(system, &o),
+        DriverCommand::Install => crate::install::run(system, &o, &tool),
     }
 }

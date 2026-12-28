@@ -1,12 +1,14 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::command::commands::Commands;
 use cap_common::command::words::Words;
+use cap_common::options::common::Common;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::path::dirname;
+
+use crate::error::problem;
 
 pub const PATH: usize = 4096;
 
@@ -62,7 +64,35 @@ impl Tool {
     }
 
     pub fn run(&self, system: &mut System, name: &[u8], first: usize) -> i32 {
+        self.run_with_prefix(system, name, &[], first)
+    }
+
+    pub fn run_with_prefix(
+        &self,
+        system: &mut System,
+        name: &[u8],
+        prefix: &[&[u8]],
+        first: usize,
+    ) -> i32 {
+        if !self.exists(system, name) {
+            let common = Common::new();
+            problem(
+                system,
+                &common,
+                b"C002",
+                &[b"there is no ", name, b" beside cap"],
+            );
+            return 2;
+        }
         let mut line = Words::new();
+        let mut pi = 0;
+        while pi < prefix.len() {
+            if !line.add(prefix[pi]) {
+                let _ = system.write(File::ERROR, b"cap: the command line is too long\n");
+                return 2;
+            }
+            pi += 1;
+        }
         let mut word = [0u8; 65536];
         let mut i = first;
         while let Some(n) = system.arguments(i, &mut word) {
@@ -78,12 +108,16 @@ impl Tool {
             arguments[k] = line.get(k);
             k += 1;
         }
+        self.spawn_exact(system, name, &arguments[..k])
+    }
+
+    pub fn spawn_exact(&self, system: &mut System, name: &[u8], arguments: &[&[u8]]) -> i32 {
         let mut p = [0u8; PATH];
         let n = match self.path(name, &mut p) {
             Some(n) => n,
             None => return 1,
         };
-        match system.spawn(&p[..n], &arguments[..k]) {
+        match system.spawn(&p[..n], arguments) {
             Ok(status) => status,
             Err(_) => {
                 let _ = system.write(File::ERROR, b"cap: cannot run ");
@@ -93,18 +127,4 @@ impl Tool {
             }
         }
     }
-}
-
-pub fn run_all(system: &mut System, tool: &Tool, c: &Commands) -> i32 {
-    c.run(system, tool.directory())
-}
-
-pub fn format_clojure_in_place(system: &mut System, tool: &Tool, path: &[u8]) -> bool {
-    let mut c = Commands::new();
-    c.runner = b"cap";
-    c.add(b"cap-fmt");
-    c.arg(b"--clojure");
-    c.arg(b"--in-place");
-    c.arg(path);
-    c.run(system, tool.directory()) == 0
 }
