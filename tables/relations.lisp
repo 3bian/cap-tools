@@ -67,3 +67,8 @@
   {:key [unit thread]})
 (relation section_digest [unit u64, stage sym, section str, size u64, sha256 str]
   {:key [unit stage section]})
+
+(relation reachability_tier [unit u64, node u64, function str, tier sym]
+  {:key [unit node]})
+(relation callee_blame [unit u64, callee str, count u64, tier sym]
+  {:key [unit callee]})
