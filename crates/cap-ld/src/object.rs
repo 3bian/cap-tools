@@ -419,6 +419,7 @@ impl Linker {
                 let slot = self.layout.needed_count;
                 self.layout.needed_names[slot][..soname_len].copy_from_slice(&soname[..soname_len]);
                 self.layout.needed_lengths[slot] = soname_len as u8;
+                self.layout.needed_files[slot] = o.file;
                 self.layout.needed_count += 1;
             }
         }

@@ -307,6 +307,25 @@ pub fn write_build_manifest(linker: &mut Linker, output: &[u8]) -> Result<(), St
                 }
             }
         }
+        if !any_companion && linker.layout.needed_count > 0 {
+            let mut si = 0usize;
+            while si < linker.layout.needed_count && !any_companion {
+                let file_idx = linker.layout.needed_files[si];
+                si += 1;
+                if file_idx != NONE {
+                    let mut pbuf = [0u8; PATH];
+                    let pn = linker.options.input(&mut linker.system, file_idx, &mut pbuf);
+                    if pn > 0 {
+                        let mut sm = [0u8; PATH];
+                        if let Some(smn) = concat(&[&pbuf[..pn], b".build.lisp"], &mut sm)
+                            && linker.system.size(&sm[..smn]).is_ok()
+                        {
+                            any_companion = true;
+                        }
+                    }
+                }
+            }
+        }
         if !any_companion {
             return Ok(());
         }
@@ -486,7 +505,51 @@ pub fn write_build_manifest(linker: &mut Linker, output: &[u8]) -> Result<(), St
         }
         ok = ok && linker.system.write(f, b"}").is_ok();
     }
-    ok = ok && linker.system.write(f, b"]})\n").is_ok();
+    ok = ok && linker.system.write(f, b"]").is_ok();
+    let needed_count = linker.layout.needed_count;
+    if needed_count > 0 && ok {
+        ok = ok && linker.system.write(f, b"\n   :shared-libs\n   [").is_ok();
+        let mut si = 0usize;
+        while si < needed_count && ok {
+            if si > 0 {
+                ok = ok && linker.system.write(f, b"\n    ").is_ok();
+            }
+            let slen = linker.layout.needed_lengths[si] as usize;
+            let mut sname = [0u8; 128];
+            sname[..slen].copy_from_slice(&linker.layout.needed_names[si][..slen]);
+            let file_idx = linker.layout.needed_files[si];
+            let mut lib_path = [0u8; PATH];
+            let lpn = if file_idx != NONE {
+                linker
+                    .options
+                    .input(&mut linker.system, file_idx, &mut lib_path)
+            } else {
+                0
+            };
+            ok = ok && linker.system.write(f, b"{:soname ").is_ok();
+            ok = ok && write_str(&mut linker.system, f, &sname[..slen]);
+            if lpn > 0 {
+                ok = ok && linker.system.write(f, b"\n     :path ").is_ok();
+                ok = ok && write_str(&mut linker.system, f, &lib_path[..lpn]);
+                let mut shex = [0u8; 40];
+                if file_sha1_hex(&mut linker.system, &lib_path[..lpn], &mut shex) {
+                    ok = ok && linker.system.write(f, b"\n     :sha1 ").is_ok();
+                    ok = ok && write_str(&mut linker.system, f, &shex);
+                }
+                let mut sm = [0u8; PATH];
+                if let Some(smn) = concat(&[&lib_path[..lpn], b".build.lisp"], &mut sm)
+                    && linker.system.size(&sm[..smn]).is_ok()
+                {
+                    ok = ok && linker.system.write(f, b"\n     :manifest ").is_ok();
+                    ok = ok && write_str(&mut linker.system, f, &sm[..smn]);
+                }
+            }
+            ok = ok && linker.system.write(f, b"}").is_ok();
+            si += 1;
+        }
+        ok = ok && linker.system.write(f, b"]").is_ok();
+    }
+    ok = ok && linker.system.write(f, b"})\n").is_ok();
     linker.system.close(f);
     if !ok {
         let _ = linker.system.remove(manifest_path);
