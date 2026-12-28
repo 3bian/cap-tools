@@ -51,3 +51,4 @@ pub mod text;
 pub mod types;
 pub mod value;
 pub mod verdict;
+pub mod whole_tree;

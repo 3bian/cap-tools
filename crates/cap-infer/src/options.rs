@@ -14,7 +14,7 @@ use crate::safety::{Checks, Enforcement};
 pub const PATH: usize = 1024;
 pub const CONTRACTS: usize = 32;
 
-pub const FLAGS: [Flag; 6] = [
+pub const FLAGS: [Flag; 7] = [
     Flag::new(
         b"--ignore-temporal",
         Takes::Nothing,
@@ -50,6 +50,12 @@ pub const FLAGS: [Flag; 6] = [
         Takes::Nothing,
         b"",
         b"treat unproven RAII, temporal, and spatial sites as errors unless ignored",
+    ),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Takes::Nothing,
+        b"",
+        b"defer unproven external-callee warnings to Stage 5 manifest inference",
     ),
 ];
 
@@ -89,6 +95,7 @@ impl Path {
 pub struct Options {
     pub ignore: Ignore,
     pub strict_safety: bool,
+    pub defer_cross_tu_warnings: bool,
     pub contracts: [Path; CONTRACTS],
     pub contract_count: usize,
     pub emit_signatures: Path,
@@ -112,6 +119,7 @@ impl Options {
         Options {
             ignore: Ignore::new(),
             strict_safety: false,
+            defer_cross_tu_warnings: false,
             contracts: [Path::new(); CONTRACTS],
             contract_count: 0,
             emit_signatures: Path::new(),
@@ -163,6 +171,10 @@ impl Options {
         }
         if flag == b"--strict-safety" {
             self.strict_safety = true;
+            return true;
+        }
+        if flag == b"--defer-cross-tu-warnings" {
+            self.defer_cross_tu_warnings = true;
             return true;
         }
         if flag == b"--contracts" {

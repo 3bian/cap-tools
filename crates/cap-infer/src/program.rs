@@ -14,25 +14,56 @@ use cap_common::target::target::{TARGET_FLAGS, Target};
 
 use crate::options::{FLAGS as INFER_FLAGS, Options, PATH, Path};
 use crate::pass::Infer;
+use crate::whole_tree::{ManifestConfig, run_manifest};
 
-pub static FLAGS: [Flag; 15] = [
+pub static FLAGS: [Flag; 21] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
         b"",
-        b"the checked Cap LISP file to infer; standard input when omitted",
+        b"checked Cap LISP file (stdin when omitted)",
     ),
     Flag::new(
         b"-o",
         Takes::Value,
         b"FILE",
-        b"write annotated Cap LISP to FILE (default standard output)",
+        b"write annotated Cap LISP to FILE (default stdout)",
     ),
     Flag::new(
         b"--facts",
         Takes::Value,
         b"FILE",
-        b"write verdict, enforced_by, and unsafe_region facts to FILE",
+        b"write verdict and unsafe_region facts to FILE",
+    ),
+    Flag::new(
+        b"--manifest",
+        Takes::Value,
+        b"FILE",
+        b"Stage 5 whole-tree inference over .build.lisp",
+    ),
+    Flag::new(
+        b"--follow-shared-libs",
+        Takes::Nothing,
+        b"",
+        b"follow :shared-libs :manifest paths in --manifest",
+    ),
+    Flag::new(
+        b"--roots",
+        Takes::Value,
+        b"SYMS",
+        b"comma-separated attack-surface roots for --manifest",
+    ),
+    Flag::new(
+        b"--strict-cross-tu",
+        Takes::Nothing,
+        b"",
+        b"fail --manifest on any unresolved cross-TU site",
+    ),
+    Flag::new(
+        b"--no-facts",
+        Takes::Nothing,
+        b"",
+        b"skip default <stem>.facts output in --manifest",
     ),
     UNIT_FLAG,
     INFER_FLAGS[0],
@@ -41,6 +72,7 @@ pub static FLAGS: [Flag; 15] = [
     INFER_FLAGS[3],
     INFER_FLAGS[4],
     INFER_FLAGS[5],
+    INFER_FLAGS[6],
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
     TARGET_FLAGS[2],
@@ -93,6 +125,7 @@ pub fn run(system: &mut System) -> i32 {
     let mut common = Common::new();
     let mut target = Target::new();
     let mut options = Options::new();
+    let mut manifest_cfg = ManifestConfig::new();
     let mut input = [0u8; PATH];
     let mut input_length = 0usize;
     let mut output = [0u8; PATH];
@@ -139,6 +172,31 @@ pub fn run(system: &mut System) -> i32 {
         }
         let ok = if !flag.is_empty() && options.parse(flag, v) {
             true
+        } else if arguments.is(b"--manifest") {
+            match copy_path(&mut manifest_cfg.manifest, v) {
+                Some(n) => {
+                    manifest_cfg.manifest_length = n;
+                    true
+                }
+                None => false,
+            }
+        } else if arguments.is(b"--follow-shared-libs") {
+            manifest_cfg.follow_shared_libs = true;
+            true
+        } else if arguments.is(b"--strict-cross-tu") {
+            manifest_cfg.strict_cross_tu = true;
+            true
+        } else if arguments.is(b"--no-facts") {
+            manifest_cfg.no_facts = true;
+            true
+        } else if arguments.is(b"--roots") {
+            if v.is_empty() || v.len() > manifest_cfg.roots.len() {
+                false
+            } else {
+                manifest_cfg.roots[..v.len()].copy_from_slice(v);
+                manifest_cfg.roots_length = v.len();
+                true
+            }
         } else if arguments.is(b"-o") {
             match copy_path(&mut output, v) {
                 Some(n) => {
@@ -222,6 +280,10 @@ pub fn run(system: &mut System) -> i32 {
     options.format = common.format;
     options.color = common.color;
     options.quiet = common.quiet;
+
+    if manifest_cfg.has_manifest() {
+        return run_manifest(system, &options, &manifest_cfg, &codes, &mut reporter);
+    }
 
     let mut spooled: Option<File> = None;
     let label: &[u8] = if input_length > 0 {

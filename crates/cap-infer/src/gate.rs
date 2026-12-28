@@ -77,6 +77,9 @@ pub struct Gate {
     pub enforcement: Enforcement,
 }
 
+pub const TEMPORAL_VIOLATION_CODE: &[u8] = b"X001";
+pub const SPATIAL_VIOLATION_CODE: &[u8] = b"X002";
+
 pub fn raii_warning_code(reason: Option<Reason>) -> &'static [u8] {
     match reason {
         Some(Reason::ConditionalLeak) => b"W030",

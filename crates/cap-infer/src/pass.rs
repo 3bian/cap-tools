@@ -403,22 +403,28 @@ impl Infer {
         while i < count {
             let mut f = self.function.findings[i];
             f.enforced_by = self.gate.enforcement.of(f.safety);
-            let with_fix = self.first_fix(&f.fix)?;
-            let mut file = [0u8; LOC_FILE];
-            let mut file_length = if input.len() > LOC_FILE {
-                LOC_FILE
-            } else {
-                input.len()
-            };
-            file[..file_length].copy_from_slice(&input[..file_length]);
-            if options.map_locations {
-                file_length = self.place(system, nodes, &mut f.span, &mut file)?;
-            }
-            if let Some(d) = self
-                .gate
-                .run(&self.codes, &f, &file[..file_length], with_fix)
-            {
-                reporter.report(system, &d, b"");
+            let deferred = options.defer_cross_tu_warnings
+                && !options.strict_safety
+                && f.verdict == Verdict::Unproven
+                && f.reason == Some(Reason::UnknownFunction);
+            if !deferred {
+                let with_fix = self.first_fix(&f.fix)?;
+                let mut file = [0u8; LOC_FILE];
+                let mut file_length = if input.len() > LOC_FILE {
+                    LOC_FILE
+                } else {
+                    input.len()
+                };
+                file[..file_length].copy_from_slice(&input[..file_length]);
+                if options.map_locations {
+                    file_length = self.place(system, nodes, &mut f.span, &mut file)?;
+                }
+                if let Some(d) = self
+                    .gate
+                    .run(&self.codes, &f, &file[..file_length], with_fix)
+                {
+                    reporter.report(system, &d, b"");
+                }
             }
             i += 1;
         }

@@ -15,6 +15,7 @@ mod relations;
 mod spatial;
 mod targets;
 mod temporal;
+mod whole_tree;
 
 use std::path::{Path, PathBuf};
 
