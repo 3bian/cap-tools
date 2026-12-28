@@ -135,4 +135,10 @@ fn raw_tty_console_escape_ctrl_a_x_quits_and_ctrl_a_ctrl_a_passes_literal() {
     assert_eq!(n2, 0);
     assert!(q2);
     assert!(!pending);
+
+    // Ctrl-A followed by Ctrl-X (0x18, holding Ctrl down) also quits.
+    let (n3, q3) = cap_riscv::transport::filter_raw_tty_escape(b"\x01\x18", &mut out, &mut pending);
+    assert_eq!(n3, 0);
+    assert!(q3);
+    assert!(!pending);
 }

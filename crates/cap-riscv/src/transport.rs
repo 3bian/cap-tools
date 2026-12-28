@@ -94,10 +94,19 @@ impl Transport {
                     if io.system.is_terminal(File::INPUT)
                         && io.system.terminal_mode(File::INPUT, true).is_ok()
                     {
-                        io.mark_raw_input(File::INPUT);
+                        io.mark_raw_input(File::INPUT, false);
                         if io.system.is_terminal(File::OUTPUT) {
                             io.mark_raw_terminal(File::OUTPUT);
                         }
+                    }
+                    io.watch(File::INPUT, false)?;
+                } else if io.system.is_terminal(File::INPUT)
+                    && io.raw_input_file().is_none()
+                    && io.system.terminal_mode(File::INPUT, true).is_ok()
+                {
+                    io.mark_raw_input(File::INPUT, true);
+                    if io.system.is_terminal(File::OUTPUT) {
+                        io.mark_raw_terminal(File::OUTPUT);
                     }
                     io.watch(File::INPUT, false)?;
                 }
@@ -132,6 +141,7 @@ impl Transport {
                             && io.system.is_terminal(file)
                             && io.system.terminal_mode(file, true).is_ok()
                         {
+                            io.mark_raw_input(file, false);
                             io.mark_raw_terminal(file);
                         }
                         if reads && !whole {
@@ -161,6 +171,7 @@ impl Transport {
                 };
                 io.opened(file);
                 if io.system.terminal_mode(file, true).is_ok() {
+                    io.mark_raw_input(file, !reads);
                     io.mark_raw_terminal(file);
                 }
                 if reads {
@@ -585,7 +596,7 @@ pub fn filter_raw_tty_escape(
         r += 1;
         if *escape_pending {
             *escape_pending = false;
-            if byte == b'x' || byte == b'X' {
+            if byte == b'x' || byte == b'X' || byte == 0x18 {
                 return (w, true);
             }
             if byte == CONSOLE_ESCAPE {
@@ -622,6 +633,7 @@ pub struct Io<'a> {
     printer: Status,
     raw_input: Option<File>,
     raw_input_escape: bool,
+    raw_input_escape_only: bool,
     raw_terminals: [RawTerminal; MAXIMUM_FRAMINGS],
     watches: [Watch; MAXIMUM_WATCHES],
 }
@@ -637,14 +649,16 @@ impl<'a> Io<'a> {
             printer,
             raw_input: None,
             raw_input_escape: false,
+            raw_input_escape_only: false,
             raw_terminals: [RawTerminal::EMPTY; MAXIMUM_FRAMINGS],
             watches: [Watch::Empty; MAXIMUM_WATCHES],
         }
     }
 
-    pub fn mark_raw_input(&mut self, file: File) {
+    pub fn mark_raw_input(&mut self, file: File, escape_only: bool) {
         self.raw_input = Some(file);
         self.raw_input_escape = false;
+        self.raw_input_escape_only = escape_only;
     }
 
     pub fn raw_input_file(&self) -> Option<File> {
@@ -747,8 +761,11 @@ impl<'a> Io<'a> {
     pub fn is_waiting(&self) -> bool {
         let mut index = 0;
         while index < MAXIMUM_WATCHES {
-            if self.watches[index] != Watch::Empty {
-                return true;
+            match self.watches[index] {
+                Watch::Empty => {}
+                Watch::Source { file, .. }
+                    if self.raw_input_escape_only && self.raw_input == Some(file) => {}
+                _ => return true,
             }
             index += 1;
         }
@@ -900,6 +917,16 @@ impl<'a> Io<'a> {
                     Some(framing) => framing,
                     None => {
                         if self.raw_input == Some(file) {
+                            if self.raw_input_escape_only {
+                                let mut idx = 0;
+                                while idx < count {
+                                    if buffer[idx] == 0x03 {
+                                        self.quit_requested = true;
+                                        return Ok(());
+                                    }
+                                    idx += 1;
+                                }
+                            }
                             let mut filtered = [0u8; READ_CHUNK + 1];
                             let (written, quit) = filter_raw_tty_escape(
                                 &buffer[..count],
@@ -910,7 +937,7 @@ impl<'a> Io<'a> {
                                 self.quit_requested = true;
                                 return Ok(());
                             }
-                            if written > 0 {
+                            if !self.raw_input_escape_only && written > 0 {
                                 Io::deliver(queues, outbox, stage, &filtered[..written]);
                             }
                             return Ok(());
@@ -1123,6 +1150,9 @@ impl<'a> Io<'a> {
     }
 
     pub fn close_all(&mut self) {
+        if let Some(file) = self.raw_input.take() {
+            let _ = self.system.terminal_mode(file, false);
+        }
         let mut index = 0;
         while index < MAXIMUM_FRAMINGS {
             if let Some(state) = &mut self.framings[index] {
