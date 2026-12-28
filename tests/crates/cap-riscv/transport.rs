@@ -71,3 +71,28 @@ fn addresses_keep_their_text() {
     assert!(!address.text().is_empty());
     assert!(TransportAddress::parse(b"stdio").is_ok());
 }
+
+#[test]
+fn raw_tty_normalizes_bare_lf_without_doubling_crlf() {
+    let mut out = [0u8; 64];
+    let mut last_cr = false;
+
+    let n = cap_riscv::transport::normalize_raw_tty_newlines(
+        b"Booting Linux\nNext\n",
+        &mut out,
+        &mut last_cr,
+    );
+    assert_eq!(&out[..n], b"Booting Linux\r\nNext\r\n");
+
+    let n = cap_riscv::transport::normalize_raw_tty_newlines(
+        b"CheriBSD\r\nPrompt# ",
+        &mut out,
+        &mut last_cr,
+    );
+    assert_eq!(&out[..n], b"CheriBSD\r\nPrompt# ");
+
+    let n1 = cap_riscv::transport::normalize_raw_tty_newlines(b"split\r", &mut out, &mut last_cr);
+    assert_eq!(&out[..n1], b"split\r");
+    let n2 = cap_riscv::transport::normalize_raw_tty_newlines(b"\nnext\n", &mut out, &mut last_cr);
+    assert_eq!(&out[..n2], b"\nnext\r\n");
+}

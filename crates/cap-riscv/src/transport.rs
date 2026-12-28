@@ -91,8 +91,11 @@ impl Transport {
         let file = match address.kind {
             AddressKind::Stdio => {
                 if reads {
-                    if io.system.is_terminal(File::INPUT) {
-                        let _ = io.system.terminal_mode(File::INPUT, true);
+                    if io.system.is_terminal(File::INPUT)
+                        && io.system.terminal_mode(File::INPUT, true).is_ok()
+                        && io.system.is_terminal(File::OUTPUT)
+                    {
+                        io.mark_raw_terminal(File::OUTPUT);
                     }
                     io.watch(File::INPUT, false)?;
                 }
@@ -123,8 +126,11 @@ impl Transport {
                             Err(code) => return Err(failed(channel, code)),
                         };
                         io.opened(file);
-                        if reads && io.system.is_terminal(file) {
-                            let _ = io.system.terminal_mode(file, true);
+                        if reads
+                            && io.system.is_terminal(file)
+                            && io.system.terminal_mode(file, true).is_ok()
+                        {
+                            io.mark_raw_terminal(file);
                         }
                         if reads && !whole {
                             io.watch(file, false)?;
@@ -152,7 +158,9 @@ impl Transport {
                     Err(code) => return Err(failed(channel, code)),
                 };
                 io.opened(file);
-                let _ = io.system.terminal_mode(file, true);
+                if io.system.terminal_mode(file, true).is_ok() {
+                    io.mark_raw_terminal(file);
+                }
                 if reads {
                     io.watch(file, false)?;
                 }
@@ -527,12 +535,47 @@ impl Chunks {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RawTerminal {
+    active: bool,
+    file: File,
+    last_cr: bool,
+}
+
+impl RawTerminal {
+    const EMPTY: RawTerminal = RawTerminal {
+        active: false,
+        file: File::OUTPUT,
+        last_cr: false,
+    };
+}
+
+pub fn normalize_raw_tty_newlines(input: &[u8], out: &mut [u8], last_cr: &mut bool) -> usize {
+    let mut r = 0;
+    let mut w = 0;
+    while r < input.len() && w < out.len() {
+        let byte = input[r];
+        if byte == b'\n' && !*last_cr && w + 1 < out.len() {
+            out[w] = b'\r';
+            out[w + 1] = b'\n';
+            w += 2;
+        } else {
+            out[w] = byte;
+            w += 1;
+        }
+        *last_cr = byte == b'\r';
+        r += 1;
+    }
+    w
+}
+
 pub struct Io<'a> {
     pub system: &'a mut System,
     pub stage: usize,
     framings: [Option<Framing>; MAXIMUM_FRAMINGS],
     opened: [Option<File>; MAXIMUM_WATCHES],
     printer: Status,
+    raw_terminals: [RawTerminal; MAXIMUM_FRAMINGS],
     watches: [Watch; MAXIMUM_WATCHES],
 }
 
@@ -544,8 +587,42 @@ impl<'a> Io<'a> {
             framings: [None; MAXIMUM_FRAMINGS],
             opened: [None; MAXIMUM_WATCHES],
             printer,
+            raw_terminals: [RawTerminal::EMPTY; MAXIMUM_FRAMINGS],
             watches: [Watch::Empty; MAXIMUM_WATCHES],
         }
+    }
+
+    pub fn mark_raw_terminal(&mut self, file: File) {
+        let mut index = 0;
+        while index < MAXIMUM_FRAMINGS {
+            if self.raw_terminals[index].active && self.raw_terminals[index].file == file {
+                return;
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < MAXIMUM_FRAMINGS {
+            if !self.raw_terminals[index].active {
+                self.raw_terminals[index] = RawTerminal {
+                    active: true,
+                    file,
+                    last_cr: false,
+                };
+                return;
+            }
+            index += 1;
+        }
+    }
+
+    fn raw_terminal_index(&self, file: File) -> Option<usize> {
+        let mut index = 0;
+        while index < MAXIMUM_FRAMINGS {
+            if self.raw_terminals[index].active && self.raw_terminals[index].file == file {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
     }
 
     pub fn watch(&mut self, file: File, mark_end: bool) -> Result<(), Error> {
@@ -890,7 +967,13 @@ impl<'a> Io<'a> {
             }
             result = self.system.write(target, &header[..size]);
         }
+        let raw_tty = if framing.is_none() {
+            self.raw_terminal_index(target)
+        } else {
+            None
+        };
         let mut piece = [0u8; 4096];
+        let mut expanded = [0u8; 8192];
         let mut done = 0;
         while result.is_ok() && done < length {
             let mut count = length - done;
@@ -908,7 +991,16 @@ impl<'a> Io<'a> {
             {
                 state.mask(&mut piece[..count], done);
             }
-            result = self.system.write(target, &piece[..count]);
+            if let Some(rt) = raw_tty {
+                let elen = normalize_raw_tty_newlines(
+                    &piece[..count],
+                    &mut expanded,
+                    &mut self.raw_terminals[rt].last_cr,
+                );
+                result = self.system.write(target, &expanded[..elen]);
+            } else {
+                result = self.system.write(target, &piece[..count]);
+            }
             done += count;
         }
         match result {
