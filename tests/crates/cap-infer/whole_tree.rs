@@ -382,6 +382,30 @@ fn defer_cross_tu_warnings_hides_unknown_callee_w036_but_keeps_local_x001_x002()
     );
     assert_ne!(oob.status, 0, "definite local X002 must never be deferred");
     assert!(oob.count("X002") >= 1, "{}", oob.report);
+
+    // Parameter unknown-length spatial warnings (W036) are also deferred when compiling a single TU,
+    // while remaining wrapped as (unsafe {:ignore :spatial}) for Stage 5 whole-tree resolution.
+    let param_src = r#"(ns param)
+(defn first_elem [p (ptr i32)] i32
+  (return (deref p)))
+"#;
+    let param_deferred = infer(
+        "defer-param-len",
+        param_src,
+        &["--ignore-spatial", "--ignore-temporal", "--defer-cross-tu-warnings"],
+    );
+    assert_eq!(param_deferred.status, 0);
+    assert_eq!(
+        param_deferred.count("W036") + param_deferred.count("W035"),
+        0,
+        "parameter unknown-length W036 must be deferred on per-file compile:\n{}",
+        param_deferred.report
+    );
+    assert!(
+        param_deferred.output.contains("(unsafe {:ignore :spatial"),
+        "deferred parameter site must still record :unproven / unsafe in LISP:\n{}",
+        param_deferred.output
+    );
 }
 
 #[test]

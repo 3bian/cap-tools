@@ -406,7 +406,7 @@ impl Infer {
             let deferred = options.defer_cross_tu_warnings
                 && !options.strict_safety
                 && f.verdict == Verdict::Unproven
-                && f.reason == Some(Reason::UnknownFunction);
+                && (f.safety == Safety::Spatial || f.safety == Safety::Temporal);
             if !deferred {
                 let with_fix = self.first_fix(&f.fix)?;
                 let mut file = [0u8; LOC_FILE];
