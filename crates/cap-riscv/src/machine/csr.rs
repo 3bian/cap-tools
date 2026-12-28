@@ -813,6 +813,8 @@ impl DebugRegisters {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct CapabilityRegisters {
+    pub ibex_cpuctrlsts: u64,
+    pub ibex_secureseed: u64,
     pub mepcc: Capability,
     pub mscratchc: Capability,
     pub mshwm: u64,
@@ -824,6 +826,8 @@ pub struct CapabilityRegisters {
 
 impl CapabilityRegisters {
     pub const BLANK: CapabilityRegisters = CapabilityRegisters {
+        ibex_cpuctrlsts: 0,
+        ibex_secureseed: 0,
         mepcc: CHERIOT_NULL,
         mscratchc: CHERIOT_NULL,
         mshwm: 0,
@@ -835,6 +839,8 @@ impl CapabilityRegisters {
 
     pub fn new() -> CapabilityRegisters {
         CapabilityRegisters {
+            ibex_cpuctrlsts: 0,
+            ibex_secureseed: 0,
             mepcc: Capability::executable_root(),
             mscratchc: Capability::sealing_root(),
             mshwm: 0,

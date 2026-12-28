@@ -9,6 +9,7 @@ pub mod gpio_block;
 pub mod i2c_controller;
 pub mod platform;
 pub mod plic;
+pub mod revoker;
 pub mod sd_card;
 pub mod spi_controller;
 pub mod stage;
@@ -27,6 +28,7 @@ use crate::devices::clint::Clint;
 use crate::devices::gpio_block::GpioBlock;
 use crate::devices::i2c_controller::I2cController;
 use crate::devices::plic::Plic;
+use crate::devices::revoker::Revoker;
 use crate::devices::spi_controller::SpiController;
 use crate::devices::test_device::TestDevice;
 use crate::devices::uart16550::Uart16550;
@@ -47,6 +49,7 @@ pub enum DeviceModel {
     GpioBlock(GpioBlock),
     I2cController(I2cController),
     Plic(Plic),
+    Revoker(Revoker),
     SpiController(SpiController),
     TestDevice(TestDevice),
     Uart16550(Uart16550),
@@ -63,6 +66,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.deadline(),
             DeviceModel::I2cController(device) => device.deadline(),
             DeviceModel::Plic(device) => device.deadline(),
+            DeviceModel::Revoker(device) => device.deadline(),
             DeviceModel::SpiController(device) => device.deadline(),
             DeviceModel::TestDevice(device) => device.deadline(),
             DeviceModel::Uart16550(device) => device.deadline(),
@@ -79,6 +83,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.drain(channel, cycle, outbox),
             DeviceModel::I2cController(device) => device.drain(channel, cycle, outbox),
             DeviceModel::Plic(device) => device.drain(channel, cycle, outbox),
+            DeviceModel::Revoker(device) => device.drain(channel, cycle, outbox),
             DeviceModel::SpiController(device) => device.drain(channel, cycle, outbox),
             DeviceModel::TestDevice(device) => device.drain(channel, cycle, outbox),
             DeviceModel::Uart16550(device) => device.drain(channel, cycle, outbox),
@@ -95,6 +100,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.give_up(),
             DeviceModel::I2cController(device) => device.give_up(),
             DeviceModel::Plic(device) => device.give_up(),
+            DeviceModel::Revoker(device) => device.give_up(),
             DeviceModel::SpiController(device) => device.give_up(),
             DeviceModel::TestDevice(device) => device.give_up(),
             DeviceModel::Uart16550(device) => device.give_up(),
@@ -111,6 +117,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.hello_count(),
             DeviceModel::I2cController(device) => device.hello_count(),
             DeviceModel::Plic(device) => device.hello_count(),
+            DeviceModel::Revoker(device) => device.hello_count(),
             DeviceModel::SpiController(device) => device.hello_count(),
             DeviceModel::TestDevice(device) => device.hello_count(),
             DeviceModel::Uart16550(device) => device.hello_count(),
@@ -136,6 +143,7 @@ impl DeviceModel {
                 device.hello(part, channel, base, interrupt, outbox)
             }
             DeviceModel::Plic(device) => device.hello(part, channel, base, interrupt, outbox),
+            DeviceModel::Revoker(device) => device.hello(part, channel, base, interrupt, outbox),
             DeviceModel::SpiController(device) => {
                 device.hello(part, channel, base, interrupt, outbox)
             }
@@ -162,6 +170,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.interrupt_pending(),
             DeviceModel::I2cController(device) => device.interrupt_pending(),
             DeviceModel::Plic(device) => device.interrupt_pending(),
+            DeviceModel::Revoker(device) => device.interrupt_pending(),
             DeviceModel::SpiController(device) => device.interrupt_pending(),
             DeviceModel::TestDevice(device) => device.interrupt_pending(),
             DeviceModel::Uart16550(device) => device.interrupt_pending(),
@@ -178,6 +187,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(_) => GpioBlock::KIND,
             DeviceModel::I2cController(_) => I2cController::KIND,
             DeviceModel::Plic(_) => Plic::KIND,
+            DeviceModel::Revoker(_) => Revoker::KIND,
             DeviceModel::SpiController(_) => SpiController::KIND,
             DeviceModel::TestDevice(_) => TestDevice::KIND,
             DeviceModel::Uart16550(_) => Uart16550::KIND,
@@ -194,6 +204,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.next_event(),
             DeviceModel::I2cController(device) => device.next_event(),
             DeviceModel::Plic(device) => device.next_event(),
+            DeviceModel::Revoker(device) => device.next_event(),
             DeviceModel::SpiController(device) => device.next_event(),
             DeviceModel::TestDevice(device) => device.next_event(),
             DeviceModel::Uart16550(device) => device.next_event(),
@@ -210,6 +221,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.read(offset, length),
             DeviceModel::I2cController(device) => device.read(offset, length),
             DeviceModel::Plic(device) => device.read(offset, length),
+            DeviceModel::Revoker(device) => device.read(offset, length),
             DeviceModel::SpiController(device) => device.read(offset, length),
             DeviceModel::TestDevice(device) => device.read(offset, length),
             DeviceModel::Uart16550(device) => device.read(offset, length),
@@ -226,6 +238,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.receive(messages, slot),
             DeviceModel::I2cController(device) => device.receive(messages, slot),
             DeviceModel::Plic(device) => device.receive(messages, slot),
+            DeviceModel::Revoker(device) => device.receive(messages, slot),
             DeviceModel::SpiController(device) => device.receive(messages, slot),
             DeviceModel::TestDevice(device) => device.receive(messages, slot),
             DeviceModel::Uart16550(device) => device.receive(messages, slot),
@@ -242,6 +255,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.release(),
             DeviceModel::I2cController(device) => device.release(),
             DeviceModel::Plic(device) => device.release(),
+            DeviceModel::Revoker(device) => device.release(),
             DeviceModel::SpiController(device) => device.release(),
             DeviceModel::TestDevice(device) => device.release(),
             DeviceModel::Uart16550(device) => device.release(),
@@ -258,6 +272,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.serve(memory, cycle),
             DeviceModel::I2cController(device) => device.serve(memory, cycle),
             DeviceModel::Plic(device) => device.serve(memory, cycle),
+            DeviceModel::Revoker(device) => device.serve(memory, cycle),
             DeviceModel::SpiController(device) => device.serve(memory, cycle),
             DeviceModel::TestDevice(device) => device.serve(memory, cycle),
             DeviceModel::Uart16550(device) => device.serve(memory, cycle),
@@ -270,10 +285,11 @@ impl DeviceModel {
     }
     pub fn size(&self) -> u64 {
         match self {
-            DeviceModel::Clint(_) => Clint::SIZE,
+            DeviceModel::Clint(device) => device.size(),
             DeviceModel::GpioBlock(_) => GpioBlock::SIZE,
             DeviceModel::I2cController(_) => I2cController::SIZE,
             DeviceModel::Plic(_) => Plic::SIZE,
+            DeviceModel::Revoker(_) => Revoker::SIZE,
             DeviceModel::SpiController(_) => SpiController::SIZE,
             DeviceModel::TestDevice(_) => TestDevice::SIZE,
             DeviceModel::Uart16550(_) => Uart16550::SIZE,
@@ -290,6 +306,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.tick(cycle),
             DeviceModel::I2cController(device) => device.tick(cycle),
             DeviceModel::Plic(device) => device.tick(cycle),
+            DeviceModel::Revoker(device) => device.tick(cycle),
             DeviceModel::SpiController(device) => device.tick(cycle),
             DeviceModel::TestDevice(device) => device.tick(cycle),
             DeviceModel::Uart16550(device) => device.tick(cycle),
@@ -306,6 +323,7 @@ impl DeviceModel {
             DeviceModel::GpioBlock(device) => device.write(offset, length, value),
             DeviceModel::I2cController(device) => device.write(offset, length, value),
             DeviceModel::Plic(device) => device.write(offset, length, value),
+            DeviceModel::Revoker(device) => device.write(offset, length, value),
             DeviceModel::SpiController(device) => device.write(offset, length, value),
             DeviceModel::TestDevice(device) => device.write(offset, length, value),
             DeviceModel::Uart16550(device) => device.write(offset, length, value),

@@ -211,3 +211,112 @@ fn simulator_error_codes_match_register() {
     assert_eq!(cap_riscv::error::codes::MESSAGE, b"S003");
     assert_eq!(cap_riscv::error::codes::INTERNAL, b"S004");
 }
+
+#[test]
+fn wfi_with_armed_timer_skips_idle_cycles_until_deadline() {
+    on_a_large_stack(|| {
+        // wfi; j 0 (encoded as 0x10500073, 0x0000006f)
+        let words: [u32; 2] = [0x1050_0073, 0x0000_006f];
+        let mut bytes = Vec::new();
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut machine = Machine::BLANK;
+        let mut options = MachineOptions::BLANK;
+        options.clock = 100_000_000;
+        options.core = CoreTiming::Plain;
+        options.harts = 1;
+        options.isa = isa(b"rv64imac_zicsr_zifencei");
+        options.memory = 1 << 20;
+        options.quantum = 10_000;
+        options.timebase = 10_000_000;
+        options.timing = Timing::Exact;
+        options.uart_register_spacing = 1;
+        assert!(machine.build(&options).is_ok());
+        assert!(machine.load_memory(platform::RAM, &bytes).is_ok());
+
+        // Arm MTIE + CLINT mtimecmp 100_000 ticks (1_000_000 cycles) in the future.
+        machine.bus.set_clint_time_compare(0, 100_000);
+        machine.bus.tick(0);
+        // Run with MTIE set via CSR write: enable MTIE (bit 7 = 0x80) before WFI.
+        // csrsi mie, ... -> li t0, 0x80; csrw mie, t0; wfi; j 0
+        let prog: [u32; 4] = [
+            0x0800_0293, // addi t0, zero, 0x80
+            0x3042_9073, // csrrw zero, mie, t0
+            0x1050_0073, // wfi
+            0x0000_006f, // j 0
+        ];
+        bytes.clear();
+        for w in prog {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(machine.load_memory(platform::RAM, &bytes).is_ok());
+
+        let mut outbox = Outbox::create().ok().expect("outbox");
+        machine.run(500_000, &mut outbox);
+        assert!(
+            machine.all_waiting(),
+            "hart should stay in WFI until armed timer deadline (cycle={})",
+            machine.cycle
+        );
+        assert!(
+            machine.instructions < 10,
+            "WFI must not spin-wake every 10 ticks; retired {} instructions over {} cycles",
+            machine.instructions,
+            machine.cycle
+        );
+        assert!(machine.cycle >= 500_000);
+
+        // Running past 1_000_000 cycles wakes the hart at the CLINT deadline.
+        machine.run(600_000, &mut outbox);
+        assert!(!machine.all_waiting(), "hart should wake at timer deadline");
+        outbox.release();
+        machine.release();
+    });
+}
+
+#[test]
+fn ibex_safe_simulator_board_maps_ram_revoker_and_uart_exit() {
+    on_a_large_stack(|| {
+        let mut machine = Machine::BLANK;
+        let mut options = MachineOptions::BLANK;
+        options.board = platform::Board::IbexSafeSimulator;
+        options.capabilities = CapabilityKind::Cheriot;
+        options.clock = 100_000;
+        options.core = CoreTiming::Plain;
+        options.harts = 1;
+        options.isa = isa(b"rv32emc_xcheriot_zicsr_zifencei");
+        options.memory = 0x10_0000;
+        options.quantum = 1000;
+        options.timebase = 100_000;
+        options.timing = Timing::Exact;
+        options.uart_register_spacing = 4;
+        assert!(machine.build(&options).is_ok());
+
+        // RAM starts at 0x2004_0000 and covers shadow at 0x200f_e000.
+        assert!(machine.bus.memory.contains(platform::IBEX_RAM, 4));
+        assert!(machine.bus.memory.contains(platform::IBEX_SHADOW, 4));
+        assert_eq!(machine.bus.shadow_base, platform::IBEX_SHADOW);
+
+        // Revoker control reports 0x5500 signature, kicks epoch 0 -> 1 -> 2, and raises IRQ 1.
+        let ctrl = machine.bus.read(platform::IBEX_REVOKER + 0x08, 4).unwrap();
+        assert_eq!(ctrl >> 16, 0x5500);
+        assert_eq!(machine.bus.read(platform::IBEX_REVOKER + 0x0c, 4), Some(0));
+        assert!(machine.bus.write(platform::IBEX_REVOKER + 0x14, 4, 1));
+        assert!(machine.bus.write(platform::IBEX_REVOKER + 0x08, 4, 1));
+        assert_eq!(machine.bus.read(platform::IBEX_REVOKER + 0x0c, 4), Some(1));
+        machine.bus.tick(512);
+        assert_eq!(machine.bus.read(platform::IBEX_REVOKER + 0x0c, 4), Some(2));
+        assert_eq!(machine.bus.read(platform::IBEX_REVOKER + 0x10, 4), Some(1));
+        // PLIC IRQ 1 was latched on the completion pulse; the next tick drops the line
+        // so edge-triggered completion does not re-fire endlessly.
+        assert_eq!(machine.bus.read(platform::IBEX_PLIC + 0x1000, 4), Some(1 << 1));
+        machine.bus.tick(513);
+        assert_eq!(machine.bus.read(platform::IBEX_REVOKER + 0x10, 4), Some(1));
+
+        // SAFE UART exit on byte >= 0x80 sets end_code = byte - 0x80.
+        assert!(machine.bus.write(platform::IBEX_UART, 4, 0x80));
+        assert_eq!(machine.bus.end_code, Some(0));
+        machine.release();
+    });
+}

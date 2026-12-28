@@ -10,6 +10,8 @@ use crate::transport::Outbox;
 const MACHINE_SOFTWARE_INTERRUPT: u64 = 0x0;
 const MACHINE_TIME: u64 = 0xbff8;
 const MACHINE_TIME_COMPARE: u64 = 0x4000;
+const SAFE_MACHINE_TIME: u64 = 0x10;
+const SAFE_MACHINE_TIME_COMPARE: u64 = 0x18;
 pub const MAXIMUM_HARTS: u64 = (MACHINE_TIME - MACHINE_TIME_COMPARE) / 8;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -18,6 +20,7 @@ pub struct Clint {
     harts: usize,
     machine_time: u64,
     machine_time_offset: u64,
+    safe_offsets: bool,
     software_interrupts: [u32; HARTS],
     time_compares: [u64; HARTS],
 }
@@ -44,6 +47,15 @@ fn write_sixty_four(old: u64, offset: u64, length: u64, value: u64) -> u64 {
 impl Clint {
     pub const KIND: &'static [u8] = b"clint";
     pub const SIZE: u64 = 0x1_0000;
+    pub const SAFE_SIZE: u64 = 0x1000;
+
+    pub fn size(&self) -> u64 {
+        if self.safe_offsets {
+            Clint::SAFE_SIZE
+        } else {
+            Clint::SIZE
+        }
+    }
 
     pub fn cycles_per_tick(&self) -> u64 {
         self.cycles_per_tick
@@ -67,9 +79,16 @@ impl Clint {
             harts: if harts > HARTS { HARTS } else { harts },
             machine_time: 0,
             machine_time_offset: 0,
+            safe_offsets: false,
             software_interrupts: [0; HARTS],
             time_compares: [0; HARTS],
         }
+    }
+
+    pub fn new_safe(harts: usize, cycles_per_tick: u64) -> Clint {
+        let mut clint = Clint::new(harts, cycles_per_tick);
+        clint.safe_offsets = true;
+        clint
     }
 
     pub fn set_time_compare(&mut self, hart: usize, value: u64) {
@@ -139,15 +158,20 @@ impl Clint {
 
     pub fn read(&mut self, offset: u64, length: u64) -> u64 {
         let harts = self.harts as u64;
-        if offset < MACHINE_SOFTWARE_INTERRUPT + 4 * harts {
+        let (time_off, cmp_off) = if self.safe_offsets {
+            (SAFE_MACHINE_TIME, SAFE_MACHINE_TIME_COMPARE)
+        } else {
+            (MACHINE_TIME, MACHINE_TIME_COMPARE)
+        };
+        if !self.safe_offsets && offset < MACHINE_SOFTWARE_INTERRUPT + 4 * harts {
             return self.software_interrupts[(offset / 4) as usize] as u64;
         }
-        if offset >= MACHINE_TIME_COMPARE && offset < MACHINE_TIME_COMPARE + 8 * harts {
-            let hart = ((offset - MACHINE_TIME_COMPARE) / 8) as usize;
-            return read_sixty_four(self.time_compares[hart], offset, length);
+        if offset >= cmp_off && offset < cmp_off + 8 * harts {
+            let hart = ((offset - cmp_off) / 8) as usize;
+            return read_sixty_four(self.time_compares[hart], offset - cmp_off, length);
         }
-        if offset >= MACHINE_TIME && offset < MACHINE_TIME + 8 {
-            return read_sixty_four(self.machine_time, offset, length);
+        if offset >= time_off && offset < time_off + 8 {
+            return read_sixty_four(self.machine_time, offset - time_off, length);
         }
         0
     }
@@ -164,14 +188,19 @@ impl Clint {
 
     pub fn write(&mut self, offset: u64, length: u64, value: u64) {
         let harts = self.harts as u64;
-        if offset < MACHINE_SOFTWARE_INTERRUPT + 4 * harts {
+        let (time_off, cmp_off) = if self.safe_offsets {
+            (SAFE_MACHINE_TIME, SAFE_MACHINE_TIME_COMPARE)
+        } else {
+            (MACHINE_TIME, MACHINE_TIME_COMPARE)
+        };
+        if !self.safe_offsets && offset < MACHINE_SOFTWARE_INTERRUPT + 4 * harts {
             self.software_interrupts[(offset / 4) as usize] = (value & 1) as u32;
-        } else if offset >= MACHINE_TIME_COMPARE && offset < MACHINE_TIME_COMPARE + 8 * harts {
-            let hart = ((offset - MACHINE_TIME_COMPARE) / 8) as usize;
+        } else if offset >= cmp_off && offset < cmp_off + 8 * harts {
+            let hart = ((offset - cmp_off) / 8) as usize;
             self.time_compares[hart] =
-                write_sixty_four(self.time_compares[hart], offset, length, value);
-        } else if offset >= MACHINE_TIME && offset < MACHINE_TIME + 8 {
-            let wanted = write_sixty_four(self.machine_time, offset, length, value);
+                write_sixty_four(self.time_compares[hart], offset - cmp_off, length, value);
+        } else if offset >= time_off && offset < time_off + 8 {
+            let wanted = write_sixty_four(self.machine_time, offset - time_off, length, value);
             self.machine_time_offset = self
                 .machine_time_offset
                 .wrapping_add(wanted.wrapping_sub(self.machine_time));

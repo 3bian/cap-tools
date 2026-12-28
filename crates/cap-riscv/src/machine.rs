@@ -137,8 +137,9 @@ impl Machine {
         } else {
             None
         };
-        platform::build(
+        platform::build_board(
             &mut self.bus,
+            options.board,
             options.isa.xlen,
             options.memory,
             granule,
@@ -162,7 +163,8 @@ impl Machine {
         self.end = None;
         self.initrd_range = None;
         self.instructions = 0;
-        self.kernel_end = platform::RAM;
+        let ram_base = options.board.ram_base();
+        self.kernel_end = ram_base;
         self.options = *options;
         self.record = RetireRecord::BLANK;
         self.resume_hart = 0;
@@ -178,7 +180,7 @@ impl Machine {
         self.hart_count = count;
         let mut index = 0;
         while index < count {
-            self.harts[index] = Hart::new(index as u64, &options.isa, platform::RAM);
+            self.harts[index] = Hart::new(index as u64, &options.isa, ram_base);
             self.harts[index].set_vlen(options.vlen);
             if let Some(triggers) = self.harts[index].csrs.triggers.as_mut() {
                 triggers.uses_tcontrol = options.tcontrol;
@@ -484,7 +486,7 @@ impl Machine {
             );
         }
         let (text_offset, image_size) = Machine::linux_image_layout(bytes, self.options.isa.xlen);
-        let load_addr = platform::RAM.saturating_add(text_offset);
+        let load_addr = self.options.board.ram_base().saturating_add(text_offset);
         self.load_memory(load_addr, bytes)?;
         let span = if image_size > bytes.len() as u64 {
             image_size
@@ -525,7 +527,7 @@ impl Machine {
             .with_code(codes::MALFORMED_OBJECT));
         }
         let (text_offset, image_size) = Machine::linux_image_layout(&header, self.options.isa.xlen);
-        let load_addr = platform::RAM.saturating_add(text_offset);
+        let load_addr = self.options.board.ram_base().saturating_add(text_offset);
         if let Err(err) = self.load_memory(load_addr, &header) {
             system.close(file);
             return Err(err);
@@ -567,11 +569,12 @@ impl Machine {
         system: &mut System,
         path: &[u8],
     ) -> Result<(u64, u64), Error> {
+        let ram_base = self.options.board.ram_base();
         let start = Machine::align_up(
-            if self.kernel_end > platform::RAM {
+            if self.kernel_end > ram_base {
                 self.kernel_end
             } else {
-                platform::RAM + sizes::PAGE_SIZE
+                ram_base + sizes::PAGE_SIZE
             },
             sizes::PAGE_SIZE,
         );
@@ -588,11 +591,12 @@ impl Machine {
         {
             after = initrd_end;
         }
+        let ram_base = self.options.board.ram_base();
         let addr = Machine::align_up(
-            if after > platform::RAM {
+            if after > ram_base {
                 after
             } else {
-                platform::RAM + sizes::PAGE_SIZE
+                ram_base + sizes::PAGE_SIZE
             },
             sizes::PAGE_SIZE,
         );
@@ -1277,6 +1281,26 @@ impl Machine {
         }
     }
 
+    pub fn all_waiting(&self) -> bool {
+        if self.hart_count == 0 || self.end.is_some() {
+            return false;
+        }
+        let mut index = 0;
+        let mut any_running = false;
+        while index < self.hart_count {
+            let hart = &self.harts[index];
+            index += 1;
+            if hart.stopped {
+                continue;
+            }
+            any_running = true;
+            if hart.waiting_until.is_none() {
+                return false;
+            }
+        }
+        any_running
+    }
+
     fn skip_waiting(&mut self, until: u64) {
         let csrs = &self.harts[0].csrs;
         let mut cycles_per_tick = csrs.cycles_per_tick;
@@ -1500,6 +1524,7 @@ fn register_name(letter: u8, register: u64, out: &mut [u8; 32]) -> usize {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MachineOptions {
+    pub board: platform::Board,
     pub capabilities: CapabilityKind,
     pub clock: u64,
     pub core: CoreTiming,
@@ -1524,6 +1549,7 @@ pub struct MachineOptions {
 
 impl MachineOptions {
     pub const BLANK: MachineOptions = MachineOptions {
+        board: platform::Board::Default,
         capabilities: CapabilityKind::None,
         clock: 1,
         core: CoreTiming::Plain,

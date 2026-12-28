@@ -16,6 +16,8 @@ const INPUT_CLOCK: u64 = 1_843_200;
 pub struct Uart16550 {
     configuration_changed: bool,
     divisor_latch: u16,
+    pub end_code: Option<u64>,
+    exit_on_high_byte: bool,
     interrupt_enable: u8,
     line_control: u8,
     modem_control: u8,
@@ -44,6 +46,8 @@ impl Uart16550 {
         Uart16550 {
             configuration_changed: false,
             divisor_latch: 0,
+            end_code: None,
+            exit_on_high_byte: false,
             interrupt_enable: 0,
             line_control: 0x03,
             modem_control: 0,
@@ -59,6 +63,12 @@ impl Uart16550 {
             transmit_empty_interrupt: false,
             transmitted: ByteQueue::EMPTY,
         }
+    }
+
+    pub fn new_safe(register_spacing: u64) -> Uart16550 {
+        let mut uart = Uart16550::new(register_spacing);
+        uart.exit_on_high_byte = true;
+        uart
     }
 
     fn interrupt_identification(&self) -> u8 {
@@ -238,7 +248,11 @@ impl Uart16550 {
                 self.configuration_changed = true;
             }
             0 => {
-                self.transmitted.push_byte(byte);
+                if self.exit_on_high_byte && byte >= 0x80 {
+                    self.end_code = Some(u64::from(byte - 0x80));
+                } else {
+                    self.transmitted.push_byte(byte);
+                }
                 self.transmit_empty_interrupt = true;
             }
             1 if latch => {

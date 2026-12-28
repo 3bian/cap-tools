@@ -40,6 +40,7 @@ pub struct Bus {
     pub memory: Memory,
     pub next_event: Option<u64>,
     pub physical_limit: u64,
+    pub shadow_base: u64,
     pub stores: [(u64, u64); STORES],
     pub store_count: usize,
     pub stores_overflowed: bool,
@@ -61,6 +62,7 @@ impl Bus {
         memory: Memory::BLANK,
         next_event: None,
         physical_limit: 0,
+        shadow_base: crate::devices::platform::SHADOW,
         stores: [(0, 0); STORES],
         store_count: 0,
         stores_overflowed: false,
@@ -79,6 +81,7 @@ impl Bus {
         self.memory = memory;
         self.next_event = None;
         self.physical_limit = physical_limit;
+        self.shadow_base = crate::devices::platform::SHADOW;
         self.store_count = 0;
         self.stores_overflowed = false;
         self.tohost = None;
@@ -463,6 +466,11 @@ impl Bus {
             {
                 self.end_code = Some(code);
             }
+            if let DeviceModel::Uart16550(uart) = &mut device.model
+                && let Some(code) = uart.end_code.take()
+            {
+                self.end_code = Some(code);
+            }
             index += 1;
         }
         index = 0;
@@ -511,6 +519,11 @@ impl Bus {
         self.touched = true;
         if let DeviceModel::TestDevice(test) = &mut device.model
             && let Some(code) = test.end_code.take()
+        {
+            self.end_code = Some(code);
+        }
+        if let DeviceModel::Uart16550(uart) = &mut device.model
+            && let Some(code) = uart.end_code.take()
         {
             self.end_code = Some(code);
         }

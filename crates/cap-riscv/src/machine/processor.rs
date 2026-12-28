@@ -3,7 +3,6 @@
 
 pub mod y;
 
-use crate::devices::platform;
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::addresses as address;
@@ -31,8 +30,9 @@ const CAPABILITY_SIZE: u64 = 8;
 const CHERIOT_CONTROL: u16 = 0xbc0;
 const CHERIOT_CONTROL_VALUE: u64 = 3;
 const EMBEDDED_REGISTERS: usize = 16;
+const IBEX_CPUCTRLSTS: u16 = 0x7c0;
+const IBEX_SECURESEED: u16 = 0x7c1;
 pub const RESERVATION_SHIFT: u32 = 3;
-const REVOCATION_BITS: u64 = 0x8300_0000;
 const STACK_HIGH_WATER: u16 = 0xbc1;
 const STACK_HIGH_WATER_BASE: u16 = 0xbc2;
 
@@ -191,6 +191,18 @@ impl<'machine> Processor<'machine> {
             match csr {
                 CHERIOT_CONTROL => {
                     self.record.csr_writes.push((csr, CHERIOT_CONTROL_VALUE));
+                    return Ok(());
+                }
+                IBEX_CPUCTRLSTS => {
+                    let stored = self.hart.xlen.unsigned(value) & 0xff;
+                    registers.ibex_cpuctrlsts = stored;
+                    self.record.csr_writes.push((csr, stored));
+                    return Ok(());
+                }
+                IBEX_SECURESEED => {
+                    let stored = self.hart.xlen.unsigned(value);
+                    registers.ibex_secureseed = stored;
+                    self.record.csr_writes.push((csr, stored));
                     return Ok(());
                 }
                 STACK_HIGH_WATER => {
@@ -739,12 +751,22 @@ impl<'machine> Processor<'machine> {
         {
             return Err(self.illegal());
         }
-        self.hart.waiting_until = Some(
-            self.hart
-                .csrs
-                .time()
-                .saturating_add(sizes::MAXIMUM_WAIT_TIME),
-        );
+        let now = self.hart.csrs.time();
+        let stie = crate::machine::trap::InterruptCause::SupervisorTimer.bit();
+        let mtie = crate::machine::trap::InterruptCause::MachineTimer.bit();
+        let armed_stime = self.hart.csrs.supervisor
+            && self.hart.csrs.mie & stie != 0
+            && self.hart.csrs.stimecmp > now
+            && self.hart.csrs.stimecmp < u64::MAX;
+        let armed_mtime = self.hart.csrs.mie & mtie != 0 && self.bus.next_event.is_some();
+        let until = if armed_stime {
+            self.hart.csrs.stimecmp
+        } else if armed_mtime {
+            u64::MAX
+        } else {
+            now.saturating_add(sizes::MAXIMUM_WAIT_TIME)
+        };
+        self.hart.waiting_until = Some(until);
         Ok(())
     }
 
@@ -858,6 +880,8 @@ impl<'machine> Processor<'machine> {
             address::MTVEC => Some(u64::from(registers.mtcc.address)),
             address::MEPC => Some(u64::from(registers.mepcc.address & !1)),
             CHERIOT_CONTROL => Some(CHERIOT_CONTROL_VALUE),
+            IBEX_CPUCTRLSTS => Some(registers.ibex_cpuctrlsts),
+            IBEX_SECURESEED => Some(registers.ibex_secureseed),
             STACK_HIGH_WATER => Some(registers.mshwm),
             STACK_HIGH_WATER_BASE => Some(registers.mshwmb),
             _ => self.hart.csrs.read(csr, self.hart.privilege),
@@ -908,10 +932,11 @@ impl<'machine> Processor<'machine> {
     }
 
     fn revoked(&self, granule: u64) -> bool {
-        if granule < platform::RAM {
+        let ram_base = self.bus.memory.base;
+        if granule < ram_base {
             return false;
         }
-        let byte_address = REVOCATION_BITS + ((granule - platform::RAM) >> 6);
+        let byte_address = self.bus.shadow_base + ((granule - ram_base) >> 6);
         if !self.bus.memory.contains(byte_address, 1) {
             return false;
         }

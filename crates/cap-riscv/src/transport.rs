@@ -93,9 +93,11 @@ impl Transport {
                 if reads {
                     if io.system.is_terminal(File::INPUT)
                         && io.system.terminal_mode(File::INPUT, true).is_ok()
-                        && io.system.is_terminal(File::OUTPUT)
                     {
-                        io.mark_raw_terminal(File::OUTPUT);
+                        io.mark_raw_input(File::INPUT);
+                        if io.system.is_terminal(File::OUTPUT) {
+                            io.mark_raw_terminal(File::OUTPUT);
+                        }
                     }
                     io.watch(File::INPUT, false)?;
                 }
@@ -569,12 +571,57 @@ pub fn normalize_raw_tty_newlines(input: &[u8], out: &mut [u8], last_cr: &mut bo
     w
 }
 
+pub const CONSOLE_ESCAPE: u8 = 0x01;
+
+pub fn filter_raw_tty_escape(
+    input: &[u8],
+    out: &mut [u8],
+    escape_pending: &mut bool,
+) -> (usize, bool) {
+    let mut r = 0;
+    let mut w = 0;
+    while r < input.len() {
+        let byte = input[r];
+        r += 1;
+        if *escape_pending {
+            *escape_pending = false;
+            if byte == b'x' || byte == b'X' {
+                return (w, true);
+            }
+            if byte == CONSOLE_ESCAPE {
+                if w < out.len() {
+                    out[w] = CONSOLE_ESCAPE;
+                    w += 1;
+                }
+            } else {
+                if w < out.len() {
+                    out[w] = CONSOLE_ESCAPE;
+                    w += 1;
+                }
+                if w < out.len() {
+                    out[w] = byte;
+                    w += 1;
+                }
+            }
+        } else if byte == CONSOLE_ESCAPE {
+            *escape_pending = true;
+        } else if w < out.len() {
+            out[w] = byte;
+            w += 1;
+        }
+    }
+    (w, false)
+}
+
 pub struct Io<'a> {
     pub system: &'a mut System,
     pub stage: usize,
+    pub quit_requested: bool,
     framings: [Option<Framing>; MAXIMUM_FRAMINGS],
     opened: [Option<File>; MAXIMUM_WATCHES],
     printer: Status,
+    raw_input: Option<File>,
+    raw_input_escape: bool,
     raw_terminals: [RawTerminal; MAXIMUM_FRAMINGS],
     watches: [Watch; MAXIMUM_WATCHES],
 }
@@ -584,12 +631,24 @@ impl<'a> Io<'a> {
         Io {
             system,
             stage: 0,
+            quit_requested: false,
             framings: [None; MAXIMUM_FRAMINGS],
             opened: [None; MAXIMUM_WATCHES],
             printer,
+            raw_input: None,
+            raw_input_escape: false,
             raw_terminals: [RawTerminal::EMPTY; MAXIMUM_FRAMINGS],
             watches: [Watch::Empty; MAXIMUM_WATCHES],
         }
+    }
+
+    pub fn mark_raw_input(&mut self, file: File) {
+        self.raw_input = Some(file);
+        self.raw_input_escape = false;
+    }
+
+    pub fn raw_input_file(&self) -> Option<File> {
+        self.raw_input
     }
 
     pub fn mark_raw_terminal(&mut self, file: File) {
@@ -840,6 +899,22 @@ impl<'a> Io<'a> {
                 let framing = match self.framing(file) {
                     Some(framing) => framing,
                     None => {
+                        if self.raw_input == Some(file) {
+                            let mut filtered = [0u8; READ_CHUNK + 1];
+                            let (written, quit) = filter_raw_tty_escape(
+                                &buffer[..count],
+                                &mut filtered,
+                                &mut self.raw_input_escape,
+                            );
+                            if quit {
+                                self.quit_requested = true;
+                                return Ok(());
+                            }
+                            if written > 0 {
+                                Io::deliver(queues, outbox, stage, &filtered[..written]);
+                            }
+                            return Ok(());
+                        }
                         Io::deliver(queues, outbox, stage, &buffer[..count]);
                         return Ok(());
                     }

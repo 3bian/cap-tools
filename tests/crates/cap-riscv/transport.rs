@@ -96,3 +96,43 @@ fn raw_tty_normalizes_bare_lf_without_doubling_crlf() {
     let n2 = cap_riscv::transport::normalize_raw_tty_newlines(b"\nnext\n", &mut out, &mut last_cr);
     assert_eq!(&out[..n2], b"\nnext\r\n");
 }
+
+#[test]
+fn raw_tty_console_escape_ctrl_a_x_quits_and_ctrl_a_ctrl_a_passes_literal() {
+    let mut out = [0u8; 64];
+    let mut pending = false;
+
+    // Plain input passes through unchanged.
+    let (n, quit) = cap_riscv::transport::filter_raw_tty_escape(b"ls -la\n", &mut out, &mut pending);
+    assert_eq!(&out[..n], b"ls -la\n");
+    assert!(!quit);
+    assert!(!pending);
+
+    // Ctrl-A Ctrl-A forwards a single literal Ctrl-A (0x01).
+    let (n, quit) = cap_riscv::transport::filter_raw_tty_escape(b"\x01\x01abc", &mut out, &mut pending);
+    assert_eq!(&out[..n], b"\x01abc");
+    assert!(!quit);
+    assert!(!pending);
+
+    // Ctrl-A followed by non-x forwards both bytes untouched.
+    let (n, quit) = cap_riscv::transport::filter_raw_tty_escape(b"\x01e", &mut out, &mut pending);
+    assert_eq!(&out[..n], b"\x01e");
+    assert!(!quit);
+    assert!(!pending);
+
+    // Ctrl-A x in a single chunk quits immediately.
+    let (n, quit) = cap_riscv::transport::filter_raw_tty_escape(b"hi\x01xignored", &mut out, &mut pending);
+    assert_eq!(&out[..n], b"hi");
+    assert!(quit);
+    assert!(!pending);
+
+    // Split across two reads: Ctrl-A then uppercase X.
+    let (n1, q1) = cap_riscv::transport::filter_raw_tty_escape(b"\x01", &mut out, &mut pending);
+    assert_eq!(n1, 0);
+    assert!(!q1);
+    assert!(pending);
+    let (n2, q2) = cap_riscv::transport::filter_raw_tty_escape(b"X", &mut out, &mut pending);
+    assert_eq!(n2, 0);
+    assert!(q2);
+    assert!(!pending);
+}

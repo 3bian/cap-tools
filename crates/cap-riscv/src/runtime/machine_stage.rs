@@ -59,6 +59,8 @@ use cap_common_riscv::capability::cheriot::Capability as CheriotCap;
 use cap_common_riscv::capability::y::Capability as Y128;
 
 pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
+    OptionDefinition::value(b"board", b"NAME", b"Board: default or ibex")
+        .with_default(b"default"),
     OptionDefinition::value(b"clock", b"HZ", b"Guest cycles per second").with_default(b"100000000"),
     OptionDefinition::value(b"cmdline", b"TEXT", b"Kernel boot command line"),
     OptionDefinition::value(
@@ -385,6 +387,7 @@ impl MachineStage {
             guard_index += 1;
         }
         Ok(MachineOptions {
+            board: crate::devices::platform::Board::parse(text_value(command_line, b"board")?)?,
             capabilities: choice.capabilities(),
             clock: required_value(command_line, b"clock")?,
             core,
@@ -1461,6 +1464,9 @@ impl MachineStage {
         let cycle = self.machine.cycle;
         let mut cycles = if self.steps_remaining > 0 {
             smaller(quantum, self.steps_remaining)
+        } else if self.machine.all_waiting() && self.horizon().is_none() {
+            let idle = self.machine.options.clock / 100;
+            if idle > quantum { idle } else { quantum }
         } else {
             quantum
         };

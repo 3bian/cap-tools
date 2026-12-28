@@ -989,6 +989,9 @@ impl Runtime {
             let stalled = blocked && !moved;
             if active || (!quiet && !stalled) {
                 io.poll(0, &mut self.queues, outbox)?;
+                if io.quit_requested {
+                    return self.quit_by_escape(outbox, io);
+                }
                 continue;
             }
             let disconnected = !io.is_waiting();
@@ -1034,7 +1037,22 @@ impl Runtime {
                 }
             };
             io.poll(timeout, &mut self.queues, outbox)?;
+            if io.quit_requested {
+                return self.quit_by_escape(outbox, io);
+            }
         }
+    }
+
+    fn quit_by_escape(&mut self, outbox: &mut Outbox, io: &mut Io<'_>) -> Result<ExitStatus, Error> {
+        if let Some(file) = io.raw_input_file() {
+            let _ = io.system.terminal_mode(file, false);
+        }
+        let _ = io.system.write(
+            cap_common::system::file::File::ERROR,
+            b"\ncap-riscv: stopped by console escape (Ctrl-A X)\n",
+        );
+        self.finish_all(outbox, 0, io)?;
+        Ok(ExitStatus::Success)
     }
 
     fn turn(
