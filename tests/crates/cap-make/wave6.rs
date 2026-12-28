@@ -31,6 +31,10 @@ fn build_siblings() {
                 "-p",
                 "cap-ld",
                 "-p",
+                "cap-infer",
+                "-p",
+                "cap-policy",
+                "-p",
                 "cap-prove",
                 "-p",
                 "cap-kernel",
@@ -434,4 +438,82 @@ fn dependencies_sha256_pins_caps_budget_and_sbom_emission() {
     let (rc_caps, _oc, err_caps) = run(&dir, &["check", "bad_caps.lisp"]);
     assert_ne!(rc_caps, 0, "over-broad :caps exceeding project budget MUST fail");
     assert!(err_caps.contains("B005"), "expected B005 capability violation:\n{err_caps}");
+}
+
+#[test]
+fn audit_command_runs_stage5_manifest_infer_and_policy() {
+    build_siblings();
+    let dir = scratch("wave6-audit");
+    write(
+        &dir,
+        &[
+            (
+                "callee.c",
+                "int read_first(const int *p) { return p[0]; }\n",
+            ),
+            (
+                "caller.c",
+                "extern int read_first(const int *p);\nint _start(void) { int a[2] = {1, 2}; return read_first(a); }\n",
+            ),
+            (
+                "project.lisp",
+                r#"
+(project audit_demo
+  {:target "rv64imac"
+   :output :elf
+   :mode :release
+   :ignore [:spatial :temporal]})
+
+(compartment app {:sources ["callee.c" "caller.c"]})
+(firmware audit_demo {:compartments [app]})
+"#,
+            ),
+        ],
+    );
+
+    // 1. Default `plan` must NOT inject --defer-cross-tu-warnings unless requested or in `audit`.
+    let bdir = dir.join("out");
+    let (rc_plan, out_plan, err_plan) =
+        run(&dir, &["plan", "project.lisp", "--build-dir", bdir.to_str().unwrap()]);
+    assert_eq!(rc_plan, 0, "{err_plan}");
+    assert!(
+        !out_plan.contains("--defer-cross-tu-warnings"),
+        "plain plan/build must keep --defer-cross-tu-warnings opt-in:\n{out_plan}"
+    );
+
+    // 2. Opt-in `--defer-cross-tu-warnings` forwards flag to cap-lang-cc.
+    let (rc_plan2, out_plan2, err_plan2) = run(
+        &dir,
+        &[
+            "plan",
+            "project.lisp",
+            "--build-dir",
+            bdir.to_str().unwrap(),
+            "--defer-cross-tu-warnings",
+        ],
+    );
+    assert_eq!(rc_plan2, 0, "{err_plan2}");
+    assert!(
+        out_plan2.contains("--defer-cross-tu-warnings"),
+        "opt-in --defer-cross-tu-warnings must be passed to cap-lang-cc:\n{out_plan2}"
+    );
+
+    // 3. `cap-make audit --strict` builds + runs Stage 5 cap-infer --manifest + cap-policy --manifest --strict.
+    let (rc_audit, out_audit, err_audit) = run(
+        &dir,
+        &[
+            "audit",
+            "project.lisp",
+            "--build-dir",
+            bdir.to_str().unwrap(),
+            "--strict",
+        ],
+    );
+    assert_eq!(
+        rc_audit, 0,
+        "cap-make audit --strict failed:\nstdout:\n{out_audit}\nstderr:\n{err_audit}"
+    );
+    assert!(out_audit.contains("Whole-tree audit"), "{out_audit}");
+    assert!(bdir.join("audit_demo.elf.build.lisp").is_file());
+    assert!(bdir.join("audit_demo.elf.facts").is_file());
 }

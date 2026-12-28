@@ -25,23 +25,24 @@ use cap_common::text::words::{copy, one_of};
 
 const STACK: usize = 64 << 20;
 
-const COMMANDS: [&[u8]; 8] = [
+const COMMANDS: [&[u8]; 9] = [
     b"check",
     b"configuration",
     b"plan",
     b"explain",
     b"build",
     b"run",
+    b"audit",
     b"size",
     b"clean",
 ];
 
-static FLAGS: [Flag; 20] = [
+static FLAGS: [Flag; 22] = [
     Flag::new(
         b"COMMAND",
         Takes::Position,
         b"",
-        b"check, configuration, plan, explain ID, build, run, size or clean; then the project file",
+        b"check, configuration, plan, explain ID, build, run, audit, size or clean; then the project file",
     ),
     Flag::new(
         b"--board",
@@ -152,6 +153,18 @@ static FLAGS: [Flag; 20] = [
         b"",
         b"bypass --cache-dir and incremental record, forcing a full rebuild",
     ),
+    Flag::new(
+        b"--strict",
+        Takes::Nothing,
+        b"",
+        b"audit: pass --strict to Stage 5 cap-policy --manifest",
+    ),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Takes::Nothing,
+        b"",
+        b"defer Stage 1 external-callee warnings to Stage 5 (auto in audit)",
+    ),
 ];
 
 struct Options {
@@ -192,6 +205,8 @@ struct Options {
     cache_dir: [u8; PATH],
     cache_dir_length: usize,
     no_cache: bool,
+    strict: bool,
+    defer_cross_tu_warnings: bool,
     color: Color,
 }
 
@@ -235,6 +250,8 @@ impl Options {
             cache_dir: [0; PATH],
             cache_dir_length: 0,
             no_cache: false,
+            strict: false,
+            defer_cross_tu_warnings: false,
             color: Color::Automatic,
         }
     }
@@ -273,6 +290,10 @@ impl Options {
             self.cache_dir_length = copy(&mut self.cache_dir, v);
         } else if arguments.is(b"--no-cache") {
             self.no_cache = true;
+        } else if arguments.is(b"--strict") {
+            self.strict = true;
+        } else if arguments.is(b"--defer-cross-tu-warnings") {
+            self.defer_cross_tu_warnings = true;
         } else if arguments.is(b"--jobs") {
             match parse_decimal(v, JOBS as u64) {
                 Some(n) if n >= 1 && n as usize <= JOBS => self.jobs = n as usize,
@@ -569,6 +590,7 @@ fn work_one(
     let places = Places {
         build: build_dir,
         output: &options.output_dir[..options.output_dir_length],
+        defer_cross_tu_warnings: options.defer_cross_tu_warnings || command == b"audit",
     };
     let mut plan = match Plan::new() {
         Some(p) => p,
@@ -678,6 +700,16 @@ fn work_with_plan(
     }
     if status != 0 || command == b"build" || options.dry_run {
         return Ok(status);
+    }
+    if command == b"audit" {
+        return Ok(commands::audit(
+            system,
+            store,
+            problems,
+            plan.image(),
+            options.strict,
+            options.color,
+        ));
     }
     Ok(commands::run(
         system,

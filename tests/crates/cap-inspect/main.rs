@@ -406,3 +406,28 @@ fn inspect_sbom_lisp_manifest_and_malformed_rejection() {
     assert_eq!(r_bad.status.code(), Some(2));
     assert!(text(&r_bad.stderr).contains("C002"));
 }
+
+#[test]
+fn inspect_build_manifest_summarizes_shared_libs() {
+    let dir = scratch_hygiene::managed("cap-inspect", "shared-libs");
+    let bman = dir.join("app.build.lisp");
+    std::fs::write(
+        &bman,
+        "(build-manifest\n  {:version 1\n   :output \"app\"\n   :entry \"_start\"\n   :bits 64\n   :units\n   [{:object \"app.o\" :source-lisp \"app.lisp\"}]\n   :shared-libs\n   [{:soname \"libhelper.so\"\n     :path \"/tmp/libhelper.so\"\n     :sha1 \"0123456789abcdef0123456789abcdef01234567\"\n     :manifest \"/tmp/libhelper.so.build.lisp\"}\n    {:soname \"libc.so\"\n     :path \"/lib/libc.so\"\n     :sha1 \"fedcba9876543210fedcba9876543210fedcba98\"}]})\n",
+    )
+    .unwrap();
+    let r = inspect(&dir, &["--color", "never", "inspect", bman.to_str().unwrap()]);
+    let out = text(&r.stdout);
+    let err = text(&r.stderr);
+    assert_eq!(r.status.code(), Some(0), "inspect failed:\n{err}");
+    assert!(out.contains("units: 1"), "{out}");
+    assert!(out.contains("shared-libs: 2"), "{out}");
+    assert!(
+        out.contains("shared-lib libhelper.so path=/tmp/libhelper.so sha1=0123456789abcdef0123456789abcdef01234567 manifest=/tmp/libhelper.so.build.lisp"),
+        "{out}"
+    );
+    assert!(
+        out.contains("shared-lib libc.so path=/lib/libc.so sha1=fedcba9876543210fedcba9876543210fedcba98 manifest=none"),
+        "{out}"
+    );
+}

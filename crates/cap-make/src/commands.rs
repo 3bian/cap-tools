@@ -518,3 +518,86 @@ pub fn run(
         }
     }
 }
+
+pub fn audit(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    image: &[u8],
+    strict: bool,
+    color: cap_common::report::color::Color,
+) -> i32 {
+    let mut manifest = [0u8; PATH];
+    let mn = match cap_common::text::path::concat(&[image, b".build.lisp"], &mut manifest) {
+        Some(n) => n,
+        None => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B001",
+                &[image, b".build.lisp path too long"],
+            );
+            return 1;
+        }
+    };
+    let manifest_slice = &manifest[..mn];
+    let mut own = [0u8; PATH];
+    let on = system.program(&mut own).unwrap_or(0);
+    let folder = dirname(&own[..on]);
+    let dir: &[u8] = if folder.is_empty() { b"." } else { folder };
+    let color_val: &[u8] = match color {
+        cap_common::report::color::Color::Automatic => b"auto",
+        cap_common::report::color::Color::Always => b"always",
+        cap_common::report::color::Color::Never => b"never",
+    };
+
+    let mut infer_bin = [0u8; PATH];
+    let in_len = join(dir, b"cap-infer", &mut infer_bin).unwrap_or(0);
+    let infer_args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
+    let infer_rc = match system.spawn(&infer_bin[..in_len], &infer_args) {
+        Ok(rc) => rc,
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[b"cap-infer cannot be started from ", &infer_bin[..in_len]],
+            );
+            return 1;
+        }
+    };
+    if infer_rc != 0 {
+        return infer_rc;
+    }
+
+    let mut policy_bin = [0u8; PATH];
+    let pn_len = join(dir, b"cap-policy", &mut policy_bin).unwrap_or(0);
+    let policy_res = if strict {
+        let args: [&[u8]; 5] = [
+            b"--color",
+            color_val,
+            b"--strict",
+            b"--manifest",
+            manifest_slice,
+        ];
+        system.spawn(&policy_bin[..pn_len], &args)
+    } else {
+        let args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
+        system.spawn(&policy_bin[..pn_len], &args)
+    };
+    match policy_res {
+        Ok(rc) => rc,
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[b"cap-policy cannot be started from ", &policy_bin[..pn_len]],
+            );
+            1
+        }
+    }
+}

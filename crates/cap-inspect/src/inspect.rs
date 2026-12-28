@@ -597,6 +597,7 @@ fn inspect_build_manifest(
     write_kv(system, colored, b"format", b"build-manifest");
 
     let mut units_id = NO_NODE;
+    let mut shared_libs_id = NO_NODE;
     let mut cur = map.first;
     while cur != NO_NODE {
         let key_node = match nodes.get(system, cur) {
@@ -621,6 +622,8 @@ fn inspect_build_manifest(
         };
         if key == b":units" {
             units_id = val_id;
+        } else if key == b":shared-libs" {
+            shared_libs_id = val_id;
         } else if val_node.kind != Kind::List {
             let mut vbuf = [0u8; PATH];
             let vn = format_atom(system, nodes, &val_node, &mut vbuf);
@@ -685,6 +688,75 @@ fn inspect_build_manifest(
                 let _ = system.write(File::OUTPUT, b"\n");
             }
             ucur = unode.next;
+        }
+    }
+
+    if shared_libs_id != NO_NODE
+        && let Ok(slibs_node) = nodes.get(system, shared_libs_id)
+    {
+        write_kv_u64(system, colored, b"shared-libs", slibs_node.children as u64);
+        let mut scur = slibs_node.first;
+        while scur != NO_NODE {
+            let snode = match nodes.get(system, scur) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if snode.kind == Kind::List && snode.bracket == Bracket::Curly {
+                let mut soname = [0u8; 256];
+                let mut soname_len = 0;
+                let mut lpath = [0u8; PATH];
+                let mut lpath_len = 0;
+                let mut sha1 = [0u8; 64];
+                let mut sha1_len = 0;
+                let mut manifest = [0u8; PATH];
+                let mut manifest_len = 0;
+                let mut entry = snode.first;
+                while entry != NO_NODE {
+                    let ek = match nodes.get(system, entry) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    let ev_id = ek.next;
+                    if ev_id == NO_NODE {
+                        break;
+                    }
+                    let ev = match nodes.get(system, ev_id) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    let mut kbuf = [0u8; 64];
+                    let kn = node_text(system, nodes, &ek, &mut kbuf);
+                    let key = &kbuf[..kn];
+                    if key == b":soname" {
+                        soname_len = format_atom(system, nodes, &ev, &mut soname);
+                    } else if key == b":path" {
+                        lpath_len = format_atom(system, nodes, &ev, &mut lpath);
+                    } else if key == b":sha1" {
+                        sha1_len = format_atom(system, nodes, &ev, &mut sha1);
+                    } else if key == b":manifest" {
+                        manifest_len = format_atom(system, nodes, &ev, &mut manifest);
+                    }
+                    entry = ev.next;
+                }
+                let _ = system.write(File::OUTPUT, b"  shared-lib ");
+                write_styled(system, colored, CYAN, &soname[..soname_len]);
+                if lpath_len > 0 {
+                    let _ = system.write(File::OUTPUT, b" path=");
+                    let _ = system.write(File::OUTPUT, &lpath[..lpath_len]);
+                }
+                if sha1_len > 0 {
+                    let _ = system.write(File::OUTPUT, b" sha1=");
+                    let _ = system.write(File::OUTPUT, &sha1[..sha1_len]);
+                }
+                if manifest_len > 0 {
+                    let _ = system.write(File::OUTPUT, b" manifest=");
+                    let _ = system.write(File::OUTPUT, &manifest[..manifest_len]);
+                } else {
+                    let _ = system.write(File::OUTPUT, b" manifest=none");
+                }
+                let _ = system.write(File::OUTPUT, b"\n");
+            }
+            scur = snode.next;
         }
     }
     0

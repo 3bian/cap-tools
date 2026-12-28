@@ -50,7 +50,7 @@ impl DriverCommand {
     }
 }
 
-pub static BUILD_FLAGS: [Flag; 26] = [
+pub static BUILD_FLAGS: [Flag; 27] = [
     Flag::new(
         b"FILES",
         Takes::Position,
@@ -98,6 +98,12 @@ pub static BUILD_FLAGS: [Flag; 26] = [
         Takes::Nothing,
         b"",
         b"treat unproven RAII, temporal and spatial as errors",
+    ),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Takes::Nothing,
+        b"",
+        b"defer unproven external-callee warnings to Stage 5",
     ),
     Flag::new(
         b"--contracts",
@@ -350,6 +356,7 @@ pub struct Options {
     pub ignore_temporal: bool,
     pub ignore_raii: bool,
     pub strict_safety: bool,
+    pub defer_cross_tu_warnings: bool,
     pub release: bool,
     pub output: [u8; PATH],
     pub output_length: usize,
@@ -401,6 +408,7 @@ impl Options {
             ignore_temporal: false,
             ignore_raii: false,
             strict_safety: false,
+            defer_cross_tu_warnings: false,
             release: false,
             output: [0; PATH],
             output_length: 0,
@@ -549,6 +557,9 @@ impl Options {
                 true
             } else if flag == b"--strict-safety" {
                 self.strict_safety = true;
+                true
+            } else if flag == b"--defer-cross-tu-warnings" {
+                self.defer_cross_tu_warnings = true;
                 true
             } else if flag == b"--crate-type" {
                 if v == b"bin" || v == b"lib" || v == b"rlib" {
@@ -759,6 +770,7 @@ fn is_driver_only_flag(flag: &[u8]) -> bool {
         || flag == b"--ignore-temporal"
         || flag == b"--ignore-raii"
         || flag == b"--strict-safety"
+        || flag == b"--defer-cross-tu-warnings"
         || flag == b"--contracts"
         || flag == b"--emit-signatures"
         || flag == b"--crate-type"

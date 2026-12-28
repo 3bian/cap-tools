@@ -237,6 +237,7 @@ impl Operation {
 pub struct Places<'a> {
     pub build: &'a [u8],
     pub output: &'a [u8],
+    pub defer_cross_tu_warnings: bool,
 }
 
 pub struct Plan {
@@ -1593,6 +1594,9 @@ impl Plan {
         }
         if converter.infer {
             add_ignores_layered(store, o, sdk_body, proj_body, body)?;
+            if places.defer_cross_tu_warnings {
+                add_arguments(o, &[b"--defer-cross-tu-warnings"])?;
+            }
             add_arguments(o, &[b"--facts", &facts[..fp]])?;
             add_output(o, &facts[..fp])?;
         }

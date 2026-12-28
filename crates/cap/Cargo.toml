@@ -19,5 +19,9 @@ path = "src/main.rs"
 name = "cap"
 path = "../../tests/crates/cap/main.rs"
 
+[[test]]
+name = "bootstrap"
+path = "../../tests/crates/cap/bootstrap.rs"
+
 [lints]
 workspace = true

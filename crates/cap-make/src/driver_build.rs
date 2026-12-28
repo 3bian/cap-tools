@@ -90,6 +90,9 @@ pub fn converter(o: &Options, c: &mut Commands, v: &Converter, pass: &[u8], temp
         if o.strict_safety {
             c.arg(b"--strict-safety");
         }
+        if o.defer_cross_tu_warnings {
+            c.arg(b"--defer-cross-tu-warnings");
+        }
         if o.signatures_length > 0 {
             c.arg(b"--emit-signatures");
             c.arg(o.signatures());

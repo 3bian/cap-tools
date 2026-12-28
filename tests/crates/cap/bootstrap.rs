@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{bin, cap, elf, scratch, text};
+mod harness;
+
+use harness::{bin, cap, elf, scratch, text};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
