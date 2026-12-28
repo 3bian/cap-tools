@@ -383,3 +383,70 @@ fn defer_cross_tu_warnings_hides_unknown_callee_w036_but_keeps_local_x001_x002()
     assert_ne!(oob.status, 0, "definite local X002 must never be deferred");
     assert!(oob.count("X002") >= 1, "{}", oob.report);
 }
+
+#[test]
+fn whole_tree_conditional_free_callee_stays_unproven_without_false_x001() {
+    let dir = scratch_dir("wt-may-free");
+    write(
+        &dir,
+        "allocator.lisp",
+        r#"(ns allocator {:language :c})
+(defn maybe_realloc [p (ptr u8), n usize] (ptr u8)
+  (if (eq n (the usize 0))
+    (begin
+      (kfree p)
+      (return nil)))
+  (return p))
+(defn maybe_release [p (ptr u8), inflight i32] i32
+  (if (eq inflight (the i32 0))
+    (kfree p))
+  (return inflight))
+"#,
+    );
+    write(
+        &dir,
+        "caller.lisp",
+        r#"(ns caller {:language :c})
+(defn _start [] i32
+  (let [p (the (ptr u8) (malloc 64))]
+    (let [n (the (ptr u8)
+              (unsafe {:ignore :temporal, :safety "imported with --ignore-temporal: `p` may be kept or freed by `c/maybe_realloc`, which has no contract"}
+                (c/maybe_realloc p (the usize 128))))]
+      (if (eq n nil)
+        (kfree p)))
+    (if (ne (c/maybe_release p (the i32 1)) (the i32 0))
+      (set! (deref p) (the u8 1)))
+    (return 0)))
+"#,
+    );
+    write(
+        &dir,
+        "mayfree.build.lisp",
+        r#"(build-manifest
+  {:version 1
+   :output "mayfree"
+   :entry "_start"
+   :bits 64
+   :units
+   [{:object "allocator.o" :source-lisp "allocator.lisp"}
+    {:object "caller.o" :source-lisp "caller.lisp"}]})
+"#,
+    );
+
+    let r = run_infer_cli(
+        &dir,
+        &["--color", "never", "--manifest", "mayfree.build.lisp"],
+    );
+    let stdout = as_str(&r.stdout);
+    let stderr = as_str(&r.stderr);
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "conditional may-free callee must not emit false X001:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("cross-TU errors: 0 X001, 0 X002"), "{stdout}");
+    assert!(
+        stdout.contains("unsafe regions: 1 -> 1 (0 resolved)"),
+        "conditional may-free callee must remain fail-closed unproven:\n{stdout}"
+    );
+}

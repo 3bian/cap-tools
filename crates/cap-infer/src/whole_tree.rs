@@ -82,6 +82,8 @@ const EV_CALL_ARG: u8 = 1;
 const EV_DIRECT_DEREF: u8 = 2;
 const EV_REASSIGN: u8 = 3;
 
+const EDGE_IN_BRANCH: u16 = 1 << 0;
+
 const TIER_UNREACHABLE: u8 = 0;
 const TIER_INIT_ONLY: u8 = 1;
 const TIER_ATTACK_SURFACE: u8 = 2;
@@ -140,6 +142,7 @@ struct SymRec {
     counted_by_param: [u8; 4],
     edge_head: u32,
     blame_count: u32,
+    may_free_mask: u8,
 }
 
 impl SymRec {
@@ -168,6 +171,7 @@ impl SymRec {
         }
         Field::put32(b, 56, self.edge_head);
         Field::put32(b, 60, self.blame_count);
+        b[64] = self.may_free_mask;
     }
 
     fn decode(b: &[u8; SYM_REC]) -> SymRec {
@@ -200,6 +204,7 @@ impl SymRec {
             counted_by_param,
             edge_head: Field::get32(b, 56),
             blame_count: Field::get32(b, 60),
+            may_free_mask: b[64],
         }
     }
 }
@@ -399,6 +404,7 @@ struct FnContext {
     unknown_call_on_param: bool,
     in_unsafe_depth: u32,
     branch_depth: u16,
+    saw_early_return: bool,
     active_unsafe_callee: u32,
     active_unsafe_buf_len: u16,
     active_unsafe_len_val: u16,
@@ -430,6 +436,7 @@ impl FnContext {
             unknown_call_on_param: false,
             in_unsafe_depth: 0,
             branch_depth: 0,
+            saw_early_return: false,
             active_unsafe_callee: NONE,
             active_unsafe_buf_len: 0,
             active_unsafe_len_val: 0,
@@ -692,6 +699,7 @@ impl WholeTree {
             counted_by_param: [0xff; 4],
             edge_head: NONE,
             blame_count: 0,
+            may_free_mask: 0,
         };
         let mut rec = [0u8; SYM_REC];
         s.encode(&mut rec);
@@ -1911,6 +1919,9 @@ fn walk_expr(
     }
 
     if h == b"return" {
+        if fctx.branch_depth > 0 {
+            fctx.saw_early_return = true;
+        }
         if let Ok(Some(rv)) = nodes.child(system, expr_id, 1) {
             walk_expr(system, wt, nodes, fctx, rv, depth + 1, false);
             if let Some(li) = peel_local_ref(system, nodes, fctx, rv, 0) {
@@ -2057,7 +2068,11 @@ fn walk_expr(
         arg_param_map,
         arg_const_len,
         arg_len_val,
-        arg_flags: 0,
+        arg_flags: if fctx.branch_depth > 0 || fctx.saw_early_return {
+            EDGE_IN_BRANCH
+        } else {
+            0
+        },
     };
     wt.add_edge(system, edge);
 
@@ -2230,7 +2245,11 @@ fn scan_defn(
         }
         k += 1;
     }
-    if s.retains_mask == 0 && s.frees_mask == 0 && !fctx.unknown_call_on_param {
+    if s.retains_mask == 0
+        && s.frees_mask == 0
+        && s.may_free_mask == 0
+        && !fctx.unknown_call_on_param
+    {
         s.flags |= SYM_PURE_BORROW;
     }
     let norm = normalize_sym(&nbuf[..nn]);
@@ -2414,7 +2433,17 @@ fn pass2_fixed_point(system: &mut System, wt: &mut WholeTree) {
                                     c_changed = true;
                                 }
                             } else {
-                                if (callee.frees_mask & abit) != 0 && (caller.frees_mask & pbit) == 0
+                                let edge_cond = (edge.arg_flags & EDGE_IN_BRANCH) != 0;
+                                if ((callee.frees_mask | callee.may_free_mask) & abit) != 0
+                                    && (caller.may_free_mask & pbit) == 0
+                                {
+                                    caller.may_free_mask |= pbit;
+                                    caller.flags &= !SYM_PURE_BORROW;
+                                    c_changed = true;
+                                }
+                                if !edge_cond
+                                    && (callee.frees_mask & abit) != 0
+                                    && (caller.frees_mask & pbit) == 0
                                 {
                                     caller.frees_mask |= pbit;
                                     caller.flags &= !SYM_PURE_BORROW;
@@ -2509,7 +2538,8 @@ fn pass2_evaluate_sites_and_bugs(
                 if known {
                     let temporal_ok = (callee.flags & SYM_PURE_BORROW) != 0
                         && callee.retains_mask == 0
-                        && callee.frees_mask == 0;
+                        && callee.frees_mask == 0
+                        && callee.may_free_mask == 0;
                     let spatial_no_deref = callee.reads_mask == 0 && callee.writes_mask == 0;
                     let spatial_const_ok = callee.bound_const[0] > 0
                         && (site.buf_len == 0 || callee.bound_const[0] <= site.buf_len);
@@ -2643,7 +2673,7 @@ fn pass2_evaluate_sites_and_bugs(
 
                 // Cross-TU temporal check: UAF or double-free
                 if freed_by[lid] != NONE && !reported_uaf[lid] {
-                    let is_free = (callee.frees_mask & abit) != 0;
+                    let is_free = ((callee.frees_mask | callee.may_free_mask) & abit) != 0;
                     let is_use = (callee.reads_mask & abit) != 0
                         || (callee.writes_mask & abit) != 0
                         || (a < 4 && callee.bound_const[a] > 0);
