@@ -113,9 +113,20 @@ impl Parser {
                 || name.get() == b"enum_values"
                 || name.get() == b"enum_cast"
                 || name.get() == b"enum_name"
-                || name.get() == b"enum_for_each")
+                || name.get() == b"enum_for_each"
+                || name.get() == b"enum_switch")
         {
+            if name.get() == b"enum_switch" {
+                return self.cpp_magic_enum_switch(system, m);
+            }
             return self.cpp_magic_enum(system, m, name.get());
+        }
+        if !taken
+            && name.get() == b"apply"
+            && (self.cpp.namespace_at(ns).name() == b"std"
+                || self.cpp.namespace_at(ns).name() == b"__1")
+        {
+            return self.cpp_std_apply(system, m);
         }
         let mut found = Candidates::new();
         self.cpp.qualified(ns, name.get(), &mut found, USING_STEPS);
@@ -2972,6 +2983,466 @@ impl Parser {
             self.cpp_save_punctuator(system, &at, b")")?;
             self.cpp_save_punctuator(system, &at, b")")?;
         }
+        let end = self.cpp.tokens()?.length();
+        let inst = self.cpp.instance;
+        self.cpp_replay(system, made, end, inst)?;
+        self.primary_expression(system)
+    }
+
+    fn cpp_magic_save_enum_type(
+        &mut self,
+        system: &mut System,
+        like: &crate::lex::token::Token,
+        tag_row: usize,
+        e_range: super::state::Range,
+        val_range: super::state::Range,
+    ) -> Result<(), Error> {
+        if !e_range.is_empty() {
+            return self.cpp_magic_copy(system, e_range);
+        }
+        if self.cpp.tag_classes[tag_row] != NONE {
+            self.cpp_save_word(system, like, b"decltype", b"")?;
+            self.cpp_save_punctuator(system, like, b"(")?;
+            self.cpp_magic_copy(system, val_range)?;
+            return self.cpp_save_punctuator(system, like, b")");
+        }
+        let mut spaces = [0usize; 16];
+        let mut sc = 0usize;
+        let mut ns = self.cpp.tag_spaces[tag_row];
+        while ns != super::state::GLOBAL && sc < spaces.len() {
+            let sp = self.cpp.namespace_at(ns);
+            if !sp.anonymous && !sp.name().is_empty() {
+                spaces[sc] = ns;
+                sc += 1;
+            }
+            ns = sp.parent;
+        }
+        while sc > 0 {
+            sc -= 1;
+            let mut nbuf = [0u8; 128];
+            let sp = self.cpp.namespace_at(spaces[sc]);
+            let nl = sp.name().len().min(nbuf.len());
+            nbuf[..nl].copy_from_slice(&sp.name()[..nl]);
+            self.cpp_save_word(system, like, &nbuf[..nl], b"")?;
+            self.cpp_save_punctuator(system, like, b":")?;
+            self.cpp_save_punctuator(system, like, b":")?;
+        }
+        let (tname, _, tlen) = self.cpp.tags[tag_row];
+        self.cpp_save_word(system, like, &tname[..tlen], b"")
+    }
+
+    fn cpp_magic_enum_switch(&mut self, system: &mut System, m: u64) -> Result<(), Error> {
+        let at = self.t;
+        self.advance(system)?;
+        let mut res_range = super::state::Range::new();
+        let mut e_range = super::state::Range::new();
+        let mut e_lisp = Line::new();
+        let mut res_is_void = false;
+        if self.is(b"<") {
+            self.advance(system)?;
+            let r_start = self.cpp_record(system)?;
+            let t0 = self.mark();
+            self.type_name(system)?;
+            let t1 = self.mark();
+            let mut r_lisp = Line::new();
+            self.cpp_copy(system, t0, t1, &mut r_lisp)?;
+            self.out.truncate(m);
+            res_range = self.cpp_range(r_start);
+            res_is_void = r_lisp.get() == b"void" || r_lisp.get() == b"unit";
+            if self.is(b",") {
+                self.advance(system)?;
+                let e_start = self.cpp_record(system)?;
+                let et0 = self.mark();
+                self.type_name(system)?;
+                let et1 = self.mark();
+                self.cpp_copy(system, et0, et1, &mut e_lisp)?;
+                self.out.truncate(m);
+                e_range = self.cpp_range(e_start);
+            }
+            self.close_angle(system)?;
+        }
+        self.expect(system, b"(")?;
+        let mut args = [super::state::Range::new(); 4];
+        let mut arg_count = 0usize;
+        if !self.is(b")") {
+            loop {
+                let a_start = self.cpp_record(system)?;
+                let mut depth = 0u32;
+                while self.t.kind != Kind::End {
+                    if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                        depth += 1;
+                    } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                        if depth == 0 && self.is(b")") {
+                            break;
+                        }
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0 && self.is(b",") {
+                        break;
+                    }
+                    self.advance(system)?;
+                }
+                let r = self.cpp_range(a_start);
+                if arg_count < args.len() {
+                    args[arg_count] = r;
+                    arg_count += 1;
+                }
+                if self.is(b",") {
+                    self.advance(system)?;
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(system, b")")?;
+        if arg_count < 2 {
+            return Err(Error::at(
+                b"X006",
+                &at,
+                &[b"magic_enum::enum_switch requires at least a lambda and a value"],
+            ));
+        }
+        if e_lisp.get().is_empty() {
+            let floor = self.cpp_bounded(system, args[1], self.cpp.instance)?;
+            let em0 = self.mark();
+            let read = self.assignment_expression(system);
+            let em1 = self.mark();
+            let end = self.cpp_bounded_end(system, floor, read.is_ok(), b"magic_enum argument");
+            read?;
+            end?;
+            let mut expr_text = Line::new();
+            self.cpp_copy(system, em0, em1, &mut expr_text)?;
+            self.out.truncate(m);
+            let mut el = super::lisp::Lisp::new();
+            let got = match el.read(expr_text.get()) {
+                Some(en) => self.written_type(system, &el, en, &mut e_lisp, 0)?,
+                None => false,
+            };
+            if !got {
+                e_lisp.clear();
+            }
+        }
+        let mut stripped = e_lisp.get();
+        loop {
+            if stripped.starts_with(b"(lease read ") && stripped.ends_with(b")") {
+                stripped = &stripped[12..stripped.len() - 1];
+            } else if stripped.starts_with(b"(lease write ") && stripped.ends_with(b")") {
+                stripped = &stripped[13..stripped.len() - 1];
+            } else if stripped.starts_with(b"(const ") && stripped.ends_with(b")") {
+                stripped = &stripped[7..stripped.len() - 1];
+            } else if stripped.starts_with(b"(volatile ") && stripped.ends_with(b")") {
+                stripped = &stripped[10..stripped.len() - 1];
+            } else {
+                break;
+            }
+        }
+        let mut canon = Line::new();
+        self.canonical_types(stripped, &mut canon, 0);
+        let tag_row = self.cpp_enum_tag_from_lisp(canon.get());
+        if self.cpp.dependent
+            && (tag_row == NONE || self.dependent_arguments(system, canon.get())?)
+        {
+            self.write(system, b"(call magic_enum.enum_switch")?;
+            let mut ai = 0;
+            while ai < arg_count {
+                self.write(system, b" ")?;
+                let floor = self.cpp_bounded(system, args[ai], self.cpp.instance)?;
+                let read = self.assignment_expression(system);
+                let end = self.cpp_bounded_end(system, floor, read.is_ok(), b"magic_enum argument");
+                read?;
+                end?;
+                ai += 1;
+            }
+            return self.write(system, b")");
+        }
+        if tag_row == NONE {
+            return Err(Error::at(
+                b"X006",
+                &at,
+                &[b"magic_enum requires a known enumeration type"],
+            ));
+        }
+        let mut names = [[0u8; 64]; 64];
+        let mut lens = [0usize; 64];
+        let mut vals = [0i128; 64];
+        let count = self.cpp_enum_distinct_entries(tag_row, &mut names, &mut lens, &mut vals);
+        let made = self.cpp.tokens()?.length();
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_punctuator(system, &at, b"[")?;
+        self.cpp_save_punctuator(system, &at, b"&")?;
+        self.cpp_save_punctuator(system, &at, b"]")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_word(system, &at, b"long", b"")?;
+        self.cpp_save_word(system, &at, b"long", b"")?;
+        self.cpp_save_word(system, &at, b"__cap_me_v", b"")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        if !res_range.is_empty() {
+            self.cpp_save_punctuator(system, &at, b"->")?;
+            self.cpp_magic_copy(system, res_range)?;
+        }
+        self.cpp_save_punctuator(system, &at, b"{")?;
+        self.cpp_save_word(system, &at, b"auto", b"")?;
+        self.cpp_save_word(system, &at, b"__cap_me_fn", b"")?;
+        self.cpp_save_punctuator(system, &at, b"=")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_magic_copy(system, args[0])?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b";")?;
+        self.cpp_save_word(system, &at, b"switch", b"")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_word(system, &at, b"__cap_me_v", b"")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b"{")?;
+        let mut k = 0;
+        while k < count {
+            self.cpp_save_word(system, &at, b"case", b"")?;
+            self.cpp_magic_save_i128(system, &at, vals[k])?;
+            self.cpp_save_punctuator(system, &at, b":")?;
+            self.cpp_save_word(system, &at, b"return", b"")?;
+            self.cpp_save_word(system, &at, b"__cap_me_fn", b"")?;
+            self.cpp_save_punctuator(system, &at, b"(")?;
+            self.cpp_save_word(system, &at, b"std", b"")?;
+            self.cpp_save_punctuator(system, &at, b":")?;
+            self.cpp_save_punctuator(system, &at, b":")?;
+            self.cpp_save_word(system, &at, b"integral_constant", b"")?;
+            self.cpp_save_punctuator(system, &at, b"<")?;
+            self.cpp_magic_save_enum_type(system, &at, tag_row, e_range, args[1])?;
+            self.cpp_save_punctuator(system, &at, b",")?;
+            self.cpp_save_word(system, &at, b"static_cast", b"")?;
+            self.cpp_save_punctuator(system, &at, b"<")?;
+            self.cpp_magic_save_enum_type(system, &at, tag_row, e_range, args[1])?;
+            self.cpp_save_punctuator(system, &at, b">")?;
+            self.cpp_save_punctuator(system, &at, b"(")?;
+            self.cpp_magic_save_i128(system, &at, vals[k])?;
+            self.cpp_save_punctuator(system, &at, b")")?;
+            self.cpp_save_punctuator(system, &at, b">")?;
+            self.cpp_save_punctuator(system, &at, b"{")?;
+            self.cpp_save_punctuator(system, &at, b"}")?;
+            self.cpp_save_punctuator(system, &at, b")")?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+            k += 1;
+        }
+        self.cpp_save_word(system, &at, b"default", b"")?;
+        self.cpp_save_punctuator(system, &at, b":")?;
+        if arg_count >= 3 {
+            self.cpp_save_word(system, &at, b"return", b"")?;
+            self.cpp_save_punctuator(system, &at, b"(")?;
+            self.cpp_magic_copy(system, args[2])?;
+            self.cpp_save_punctuator(system, &at, b")")?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+        } else if !res_range.is_empty() && !res_is_void {
+            self.cpp_save_word(system, &at, b"return", b"")?;
+            self.cpp_magic_copy(system, res_range)?;
+            self.cpp_save_punctuator(system, &at, b"{")?;
+            self.cpp_save_punctuator(system, &at, b"}")?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+        } else {
+            self.cpp_save_word(system, &at, b"return", b"")?;
+            self.cpp_save_punctuator(system, &at, b";")?;
+        }
+        self.cpp_save_punctuator(system, &at, b"}")?;
+        self.cpp_save_punctuator(system, &at, b"}")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_word(system, &at, b"static_cast", b"")?;
+        self.cpp_save_punctuator(system, &at, b"<")?;
+        self.cpp_save_word(system, &at, b"long", b"")?;
+        self.cpp_save_word(system, &at, b"long", b"")?;
+        self.cpp_save_punctuator(system, &at, b">")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_magic_copy(system, args[1])?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        let end = self.cpp.tokens()?.length();
+        let inst = self.cpp.instance;
+        self.cpp_replay(system, made, end, inst)?;
+        self.primary_expression(system)
+    }
+
+    fn cpp_std_apply(&mut self, system: &mut System, m: u64) -> Result<(), Error> {
+        let at = self.t;
+        self.advance(system)?;
+        self.expect(system, b"(")?;
+        let mut args = [super::state::Range::new(); 4];
+        let mut arg_count = 0usize;
+        if !self.is(b")") {
+            loop {
+                let a_start = self.cpp_record(system)?;
+                let mut depth = 0u32;
+                while self.t.kind != Kind::End {
+                    if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                        depth += 1;
+                    } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                        if depth == 0 && self.is(b")") {
+                            break;
+                        }
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0 && self.is(b",") {
+                        break;
+                    }
+                    self.advance(system)?;
+                }
+                let r = self.cpp_range(a_start);
+                if arg_count < args.len() {
+                    args[arg_count] = r;
+                    arg_count += 1;
+                }
+                if self.is(b",") {
+                    self.advance(system)?;
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(system, b")")?;
+        if arg_count != 2 {
+            return Err(Error::at(
+                b"X006",
+                &at,
+                &[b"std::apply requires a callable and a tuple argument"],
+            ));
+        }
+        if self.cpp.generic {
+            self.write(system, b"(call std.apply ")?;
+            let floor0 = self.cpp_bounded(system, args[0], self.cpp.instance)?;
+            let r0 = self.assignment_expression(system);
+            let e0 = self.cpp_bounded_end(system, floor0, r0.is_ok(), b"std::apply fn");
+            r0?;
+            e0?;
+            self.write(system, b" ")?;
+            let floor1 = self.cpp_bounded(system, args[1], self.cpp.instance)?;
+            let r1 = self.assignment_expression(system);
+            let e1 = self.cpp_bounded_end(system, floor1, r1.is_ok(), b"std::apply tuple");
+            r1?;
+            e1?;
+            return self.write(system, b")");
+        }
+        let mut t_lisp = Line::new();
+        {
+            let floor = self.cpp_bounded(system, args[1], self.cpp.instance)?;
+            let em0 = self.mark();
+            let read = self.assignment_expression(system);
+            let em1 = self.mark();
+            let end = self.cpp_bounded_end(system, floor, read.is_ok(), b"std::apply tuple");
+            read?;
+            end?;
+            let mut expr_text = Line::new();
+            self.cpp_copy(system, em0, em1, &mut expr_text)?;
+            self.out.truncate(m);
+            let mut el = super::lisp::Lisp::new();
+            if let Some(en) = el.read(expr_text.get()) {
+                let _ = self.written_type(system, &el, en, &mut t_lisp, 0)?;
+            }
+        }
+        let mut stripped = t_lisp.get();
+        loop {
+            if stripped.starts_with(b"(lease read ") && stripped.ends_with(b")") {
+                stripped = &stripped[12..stripped.len() - 1];
+            } else if stripped.starts_with(b"(lease write ") && stripped.ends_with(b")") {
+                stripped = &stripped[13..stripped.len() - 1];
+            } else if stripped.starts_with(b"(rref ") && stripped.ends_with(b")") {
+                stripped = &stripped[6..stripped.len() - 1];
+            } else if stripped.starts_with(b"(const ") && stripped.ends_with(b")") {
+                stripped = &stripped[7..stripped.len() - 1];
+            } else if stripped.starts_with(b"(volatile ") && stripped.ends_with(b")") {
+                stripped = &stripped[10..stripped.len() - 1];
+            } else {
+                break;
+            }
+        }
+        let mut canon = Line::new();
+        self.canonical_types(stripped, &mut canon, 0);
+        let mut cls = self.cpp.class(canon.get());
+        let mut realised = Line::new();
+        if cls == NONE && !self.dependent_arguments(system, canon.get())? {
+            let _ = self.realise(system, canon.get(), &mut realised, &at);
+            self.cpp_member_types(&mut realised);
+            let mut rstrip = realised.get();
+            loop {
+                if rstrip.starts_with(b"(const ") && rstrip.ends_with(b")") {
+                    rstrip = &rstrip[7..rstrip.len() - 1];
+                } else if rstrip.starts_with(b"(volatile ") && rstrip.ends_with(b")") {
+                    rstrip = &rstrip[10..rstrip.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            cls = self.cpp.class(rstrip);
+        }
+        if self.cpp.dependent
+            && (cls == NONE || self.dependent_arguments(system, canon.get())?)
+        {
+            self.write(system, b"(call std.apply ")?;
+            let floor0 = self.cpp_bounded(system, args[0], self.cpp.instance)?;
+            let r0 = self.assignment_expression(system);
+            let e0 = self.cpp_bounded_end(system, floor0, r0.is_ok(), b"std::apply fn");
+            r0?;
+            e0?;
+            self.write(system, b" ")?;
+            let floor1 = self.cpp_bounded(system, args[1], self.cpp.instance)?;
+            let r1 = self.assignment_expression(system);
+            let e1 = self.cpp_bounded_end(system, floor1, r1.is_ok(), b"std::apply tuple");
+            r1?;
+            e1?;
+            return self.write(system, b")");
+        }
+        if cls == NONE {
+            return Err(Error::at(
+                b"X006",
+                &at,
+                &[b"std::apply requires a concrete tuple or pair type"],
+            ));
+        }
+        let c = self.cpp.class_at(cls);
+        let mut elem_count = 0usize;
+        if c.name() == b"pair" {
+            elem_count = 2;
+        } else if !c.args().is_empty() {
+            let mut al = super::lisp::Lisp::new();
+            if let Some(mut node) = al.read(c.args()) {
+                while node != super::lisp::NIL {
+                    if al.shape(node) == super::lisp::Shape::List
+                        && al.first(node) != super::lisp::NIL
+                        && al.bytes(al.first(node)) == b"pack"
+                    {
+                        let mut p = al.next(al.first(node));
+                        while p != super::lisp::NIL {
+                            elem_count += 1;
+                            p = al.next(p);
+                        }
+                    } else {
+                        elem_count += 1;
+                    }
+                    node = al.next(node);
+                }
+            }
+        }
+        let made = self.cpp.tokens()?.length();
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        self.cpp_magic_copy(system, args[0])?;
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b"(")?;
+        let mut k = 0usize;
+        while k < elem_count {
+            if k > 0 {
+                self.cpp_save_punctuator(system, &at, b",")?;
+            }
+            self.cpp_save_word(system, &at, b"std", b"")?;
+            self.cpp_save_punctuator(system, &at, b":")?;
+            self.cpp_save_punctuator(system, &at, b":")?;
+            self.cpp_save_word(system, &at, b"get", b"")?;
+            self.cpp_save_punctuator(system, &at, b"<")?;
+            self.cpp_magic_save_i128(system, &at, k as i128)?;
+            self.cpp_save_punctuator(system, &at, b">")?;
+            self.cpp_save_punctuator(system, &at, b"(")?;
+            self.cpp_magic_copy(system, args[1])?;
+            self.cpp_save_punctuator(system, &at, b")")?;
+            k += 1;
+        }
+        self.cpp_save_punctuator(system, &at, b")")?;
+        self.cpp_save_punctuator(system, &at, b")")?;
         let end = self.cpp.tokens()?.length();
         let inst = self.cpp.instance;
         self.cpp_replay(system, made, end, inst)?;

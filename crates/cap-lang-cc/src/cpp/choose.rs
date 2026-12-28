@@ -559,7 +559,10 @@ impl Parser {
                     || (arithmetic(want) != NOT_ARITHMETIC
                         && (have.starts_with(b"enum.") || self.cpp_is_enum_lisp(have)))
                 {
-                    rank = if self.converts(system, have, want)? == Some(true) {
+                    let want_nonconst_lref =
+                        l.is(ty, b"lease") && l.bytes(l.nth(ty, 1)) == b"write";
+                    rank = if !want_nonconst_lref && self.converts(system, have, want)? == Some(true)
+                    {
                         CONVERSION
                     } else {
                         NO_FIT

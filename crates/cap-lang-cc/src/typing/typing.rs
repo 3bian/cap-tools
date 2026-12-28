@@ -5633,6 +5633,7 @@ impl Typing {
         let ulong = self.types.long(false);
         let t = match s.get() {
             b"void" => VOID,
+            b"std.nullptr_t" | b"std.__1.nullptr_t" | b"nullptr_t" => self.types.pointer(VOID)?,
             b"_Bool" | b"bool" => BOOL,
             b"char" => self.types.char(),
             b"signed-char" => I8,

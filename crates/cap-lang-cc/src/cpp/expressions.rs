@@ -896,16 +896,19 @@ impl Parser {
                 };
                 if kt_fb != NONE && self.cpp.member_at(kt_fb).template != NONE {
                     let hoisted_mark = self.hoisted.length();
-                    let save = self.cpp_record(system)?;
+                    let args_range = self.cpp_record_paren_args(system)?;
+                    let replay_depth = self.cpp_replay(
+                        system,
+                        args_range.start,
+                        args_range.end,
+                        self.cpp.instance,
+                    )?;
                     let (fulls, temps) = (self.cpp.full_count, self.cpp.temp_count);
                     let (direct, arguments) = (self.cpp.direct, self.cpp.arguments);
                     let scope_depth = self.scope.depth;
                     match self.member_call(system, m, &this, class, steps, k, true) {
-                        Ok(()) => {
-                            let _ = self.cpp_stop();
-                        }
+                        Ok(()) => {}
                         Err(e) if e.code == b"X005" || e.code == b"X006" => {
-                            let r = self.cpp_range(save);
                             self.out.truncate(m);
                             self.hoisted.truncate(hoisted_mark);
                             self.cpp.full_count = fulls;
@@ -915,7 +918,13 @@ impl Parser {
                             while self.scope.depth > scope_depth {
                                 let _ = self.scope.leave(system);
                             }
-                            self.cpp_replay(system, r.start, r.end, self.cpp.instance)?;
+                            self.cpp_abandon(system, replay_depth)?;
+                            self.cpp_replay(
+                                system,
+                                args_range.start,
+                                args_range.end,
+                                self.cpp.instance,
+                            )?;
                             let mut base_obj = Line::new();
                             if self.cpp.member_at(kt_fb).explicit_this {
                                 base_obj.put(this.get());
@@ -936,7 +945,6 @@ impl Parser {
                             return Ok(true);
                         }
                         Err(e) => {
-                            let _ = self.cpp_stop();
                             return Err(e);
                         }
                     }
@@ -3028,16 +3036,19 @@ impl Parser {
         };
         if kt_fb != NONE && self.cpp.member_at(kt_fb).template != NONE {
             let hoisted_mark = self.hoisted.length();
-            let save = self.cpp_record(system)?;
+            let args_range = self.cpp_record_paren_args(system)?;
+            let replay_depth = self.cpp_replay(
+                system,
+                args_range.start,
+                args_range.end,
+                self.cpp.instance,
+            )?;
             let (fulls, temps) = (self.cpp.full_count, self.cpp.temp_count);
             let (direct, arguments) = (self.cpp.direct, self.cpp.arguments);
             let scope_depth = self.scope.depth;
             match self.member_call(system, m, &object, o.class, steps, k, dispatch) {
-                Ok(()) => {
-                    let _ = self.cpp_stop();
-                }
+                Ok(()) => {}
                 Err(e) if e.code == b"X005" || e.code == b"X006" => {
-                    let r = self.cpp_range(save);
                     self.out.truncate(m);
                     self.hoisted.truncate(hoisted_mark);
                     self.cpp.full_count = fulls;
@@ -3047,7 +3058,13 @@ impl Parser {
                     while self.scope.depth > scope_depth {
                         let _ = self.scope.leave(system);
                     }
-                    self.cpp_replay(system, r.start, r.end, self.cpp.instance)?;
+                    self.cpp_abandon(system, replay_depth)?;
+                    self.cpp_replay(
+                        system,
+                        args_range.start,
+                        args_range.end,
+                        self.cpp.instance,
+                    )?;
                     let mut base_obj = Line::new();
                     if self.cpp.member_at(kt_fb).explicit_this {
                         base_obj.put(object.get());
@@ -3068,7 +3085,6 @@ impl Parser {
                     return Ok(true);
                 }
                 Err(e) => {
-                    let _ = self.cpp_stop();
                     return Err(e);
                 }
             }
@@ -3869,6 +3885,27 @@ impl Parser {
         }
         self.expect(system, b")")?;
         self.write(system, b")")
+    }
+
+    fn cpp_record_paren_args(
+        &mut self,
+        system: &mut System,
+    ) -> Result<super::state::Range, Error> {
+        let save = self.cpp_record(system)?;
+        let mut depth = 0u32;
+        while self.t.kind != Kind::End {
+            if self.is(b"(") {
+                depth += 1;
+            } else if self.is(b")") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    self.advance(system)?;
+                    break;
+                }
+            }
+            self.advance(system)?;
+        }
+        Ok(self.cpp_range(save))
     }
 
     fn cpp_pick_member_call(

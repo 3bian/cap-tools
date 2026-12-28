@@ -853,6 +853,44 @@ impl Typing {
         if ae.kind == Kind::Pointer && (ae.owner == READ || ae.owner == WRITE) {
             return Ok(false);
         }
+        if ae.kind == Kind::Pointer
+            && ae.owner == POINTER
+            && self.types.plain(ae.inner) == self.types.plain(t.inner)
+        {
+            let bw: &[u8] = if is_write { b"borrow-mut" } else { b"borrow" };
+            if is_head(system, nodes, a, b"begin")? {
+                let mut last = NO_NODE;
+                let mut c = child(system, nodes, a, 1)?;
+                while c != NO_NODE {
+                    last = c;
+                    c = next(system, nodes, c)?;
+                }
+                if last != NO_NODE && is_head(system, nodes, last, b"addr-of")? {
+                    let target = child(system, nodes, last, 1)?;
+                    if target != NO_NODE && self.cpp_is_place(system, nodes, target)? {
+                        self.w(system, b"(begin")?;
+                        let mut c = child(system, nodes, a, 1)?;
+                        while c != NO_NODE && c != last {
+                            self.w(system, b" ")?;
+                            self.emit(system, nodes, c)?;
+                            c = next(system, nodes, c)?;
+                        }
+                        self.w(system, b" (")?;
+                        self.w(system, bw)?;
+                        self.w(system, b" ")?;
+                        self.place(system, nodes, target)?;
+                        self.w(system, b"))")?;
+                        return Ok(true);
+                    }
+                }
+            }
+            self.w(system, b"(")?;
+            self.w(system, bw)?;
+            self.w(system, b" (deref ")?;
+            self.emit(system, nodes, a)?;
+            self.w(system, b"))")?;
+            return Ok(true);
+        }
         if is_head(system, nodes, a, b"if")? {
             let cond = child(system, nodes, a, 1)?;
             let then = next(system, nodes, cond)?;
@@ -877,8 +915,18 @@ impl Typing {
             }
         }
         if is_write {
+            let inner_ty = self.types.unqualified(t.inner)?;
+            let need_the = self.types.get(inner_ty).kind == Kind::Pointer;
             self.w(system, b"(let [^:mut __cap_ref ")?;
+            if need_the {
+                self.w(system, b"(the ")?;
+                self.spell(system, inner_ty)?;
+                self.w(system, b" ")?;
+            }
             self.value(system, nodes, a, t.inner)?;
+            if need_the {
+                self.w(system, b")")?;
+            }
             self.w(system, b"] (borrow-mut __cap_ref))")?;
         } else {
             self.w(system, b"(borrow ")?;

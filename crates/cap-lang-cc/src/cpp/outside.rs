@@ -633,13 +633,19 @@ impl Parser {
                 ));
             }
         };
+        let saved_scope = self.scope.suspend(system)?;
         let here = self.cpp.namespace;
         self.cpp.namespace = tp.namespace;
-        self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i)?;
+        if let Err(e) = self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i) {
+            self.cpp.namespace = here;
+            let _ = self.scope.resume(system, saved_scope);
+            return Err(e);
+        }
         self.hold += 1;
         let result = self.external_declaration(system);
         self.hold -= 1;
         self.cpp.namespace = here;
+        self.scope.resume(system, saved_scope)?;
         result?;
         self.flush(system)
     }

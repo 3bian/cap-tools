@@ -1121,8 +1121,18 @@ impl Typing {
                 && let Some(v) = self.constant_value(system, nodes, index)?
             {
                 if t.kind == Kind::Pointer && t.owner != 0 {
+                    let inner_ty = self.types.unqualified(t.inner)?;
+                    let need_the = self.types.get(inner_ty).kind == Kind::Pointer;
                     self.w(system, b"(let [^:mut __cap_ref ")?;
+                    if need_the {
+                        self.w(system, b"(the ")?;
+                        self.spell(system, inner_ty)?;
+                        self.w(system, b" ")?;
+                    }
                     self.literal(system, t.inner, v)?;
+                    if need_the {
+                        self.w(system, b")")?;
+                    }
                     self.w(
                         system,
                         if t.owner == crate::typing::cpp::READ {
@@ -1251,8 +1261,18 @@ impl Typing {
                     }
                     return Ok(());
                 }
+                let inner_ty = self.types.unqualified(t.inner)?;
+                let need_the = self.types.get(inner_ty).kind == Kind::Pointer;
                 self.w(system, b"(let [^:mut __cap_ref ")?;
+                if need_the {
+                    self.w(system, b"(the ")?;
+                    self.spell(system, inner_ty)?;
+                    self.w(system, b" ")?;
+                }
                 self.emit(system, nodes, index)?;
+                if need_the {
+                    self.w(system, b")")?;
+                }
                 self.w(system, b"] (")?;
                 self.w(system, bw)?;
                 self.w(system, b" __cap_ref))")?;
@@ -3796,6 +3816,9 @@ impl Typing {
                                 let already_lease = ae.kind == Kind::Pointer
                                     && (ae.owner == crate::typing::cpp::READ
                                         || ae.owner == crate::typing::cpp::WRITE);
+                                let already_ptr_to_inner = ae.kind == Kind::Pointer
+                                    && ae.owner == crate::typing::cpp::POINTER
+                                    && self.types.plain(ae.inner) == self.types.plain(pt_e.inner);
                                 let mut if_places = false;
                                 if is_head(system, nodes, a, b"if")? {
                                     let cond = child(system, nodes, a, 1)?;
@@ -3808,7 +3831,7 @@ impl Typing {
                                         if_places = true;
                                     }
                                 }
-                                if !already_lease && !if_places {
+                                if !already_lease && !already_ptr_to_inner && !if_places {
                                     val_node = a;
                                 }
                             }
@@ -3854,10 +3877,20 @@ impl Typing {
                         }
                         if val_node != NO_NODE {
                             let tmp = self.tag(b"__cap_ref", b"");
+                            let inner_ty = self.types.unqualified(pt_e.inner)?;
+                            let need_the = self.types.get(inner_ty).kind == Kind::Pointer;
                             self.w(system, b"(let [^:mut ")?;
                             self.w(system, tmp.get())?;
                             self.w(system, b" ")?;
+                            if need_the {
+                                self.w(system, b"(the ")?;
+                                self.spell(system, inner_ty)?;
+                                self.w(system, b" ")?;
+                            }
                             self.value(system, nodes, val_node, pt_e.inner)?;
+                            if need_the {
+                                self.w(system, b")")?;
+                            }
                             self.w(system, b"] ")?;
                             hoisted_arg[hoisted_count] = si;
                             hoisted_name[hoisted_count] = tmp;

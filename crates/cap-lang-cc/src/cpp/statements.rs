@@ -320,7 +320,11 @@ impl Parser {
                     self.out.copy(system, m, &mut head)?;
                 }
                 if len < 7 || &head != b"(local " {
-                    self.hoist(system, m)?;
+                    if self.cpp.generic || self.cpp.dependent {
+                        self.out.truncate(m);
+                    } else {
+                        self.hoist(system, m)?;
+                    }
                 }
                 return Ok(true);
             }

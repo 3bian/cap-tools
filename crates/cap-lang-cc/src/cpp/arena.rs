@@ -832,6 +832,7 @@ pub fn encode_template(pool: &mut Option<BytePool>, tp: &Template, out: &mut [u8
         | ((tp.variable as u32) << 4)
         | ((tp.alias as u32) << 5)
         | ((tp.pack_after as u32) << 6)
+        | ((tp.always_inline as u32) << 7)
         | ((tp.pack_mask & 0xFFFF) << 8);
     Field::put32(out, 32, flags);
     Field::put32(out, 36, tp.values);
@@ -928,6 +929,7 @@ pub fn decode_template(pool: &Option<BytePool>, rec: &[u8; TEMPLATE_BYTES]) -> T
     tp.variable = flags & (1 << 4) != 0;
     tp.alias = flags & (1 << 5) != 0;
     tp.pack_after = flags & (1 << 6) != 0;
+    tp.always_inline = flags & (1 << 7) != 0;
     tp.pack_mask = (flags >> 8) & 0xFFFF;
     tp.values = Field::get32(rec, 36);
     tp.template_params = Field::get32(rec, 40);

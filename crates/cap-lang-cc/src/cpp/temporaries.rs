@@ -1211,6 +1211,16 @@ impl Parser {
                 break;
             }
         }
+        let mut target_canon = Line::new();
+        self.canonical_types(self.cpp.class_at(target).lisp(), &mut target_canon, 0);
+        let have_cls = self.cpp.class_unqualified(have);
+        if have == self.cpp.class_at(target).lisp()
+            || (target_canon.length > 0 && have == target_canon.get())
+            || have_cls == target
+            || (have_cls != NONE && self.base_steps(have_cls, target) > 0)
+        {
+            return Ok(false);
+        }
         let is_nullptr_arg = expr.get() == b"(the (ptr void) 0)"
             || expr.get() == b"0"
             || expr.get() == b"(the std.nullptr_t 0)"

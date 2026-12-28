@@ -283,6 +283,10 @@ impl Parser {
         let a = l.nth(n, 1);
         let b = l.nth(n, 2);
         match l.bytes(head) {
+            b"cast" if l.bytes(n) == b"(cast (ptr void) (the int 0))" => {
+                out.put(b"std.nullptr_t");
+                Ok(true)
+            }
             b"the" | b"cast" | b"cast.trap" | b"make" | b"compound-literal" | b"zero-init" => {
                 if a == NIL {
                     return Ok(false);
@@ -458,10 +462,29 @@ impl Parser {
                     && then_node != NIL
                 {
                     self.written_type(system, l, then_node, out, depth + 1)
-                } else if then_node != NIL
-                    && self.written_type(system, l, then_node, out, depth + 1)?
-                {
-                    Ok(true)
+                } else if then_node != NIL {
+                    let saved_len = out.length;
+                    if self.written_type(system, l, then_node, out, depth + 1)? {
+                        let mut tb = &out.bytes[saved_len..out.length];
+                        while tb.starts_with(b"(const ") && tb.ends_with(b")") {
+                            tb = &tb[7..tb.len() - 1];
+                        }
+                        if else_node != NIL
+                            && (tb == b"std.__1.nullopt_t"
+                                || tb == b"std.nullopt_t"
+                                || tb.ends_with(b".nullopt_t"))
+                        {
+                            out.length = saved_len;
+                            self.written_type(system, l, else_node, out, depth + 1)
+                        } else {
+                            Ok(true)
+                        }
+                    } else if else_node != NIL {
+                        out.length = saved_len;
+                        self.written_type(system, l, else_node, out, depth + 1)
+                    } else {
+                        Ok(false)
+                    }
                 } else if else_node != NIL {
                     self.written_type(system, l, else_node, out, depth + 1)
                 } else {

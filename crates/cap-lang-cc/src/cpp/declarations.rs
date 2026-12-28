@@ -2167,10 +2167,29 @@ impl Parser {
             }
             return Ok(());
         }
+        let mut chosen_default = None;
+        if !copying && !instantiated_ctor && (!direct || self.cpp.argument_count == 0) && k != NONE
+        {
+            chosen_default = self.cpp_chosen_constructor(system, k, false)?;
+            let no_zero_arg = chosen_default.is_none()
+                && (self.cpp.overloads(k).count >= 2
+                    || self.cpp_is_copy_constructor(k)
+                    || self.cpp_is_move_constructor(k));
+            if no_zero_arg {
+                if direct_full {
+                    self.cpp_full_close(system, false)?;
+                }
+                return Ok(());
+            }
+        }
         line.put(b"\n(call ");
         if copying {
             self.copy_name(system, var.class, false, &mut line)?;
         } else if instantiated_ctor {
+            line.put(self.cpp.member_at(k).mangled());
+        } else if let Some(chosen) = chosen_default {
+            k = chosen;
+            self.cpp.mark_member_used(k);
             line.put(self.cpp.member_at(k).mangled());
         } else if direct && k != NONE && self.cpp_overloads_differ(system, k)? {
             k = self.cpp_choose_member(system, k)?;
@@ -2704,13 +2723,15 @@ impl Parser {
 
     pub(crate) fn cpp_constructor(&self, c: usize) -> usize {
         let k = self.cpp.class_at(c).constructor;
-        if k == NONE || !self.cpp_is_copy_constructor(k) {
+        if k == NONE || (!self.cpp_is_copy_constructor(k) && !self.cpp_is_move_constructor(k)) {
             return k;
         }
         let found = self.cpp.overloads(k);
         let mut i = 0;
         while i < found.count {
-            if !self.cpp_is_copy_constructor(found.found[i]) {
+            if !self.cpp_is_copy_constructor(found.found[i])
+                && !self.cpp_is_move_constructor(found.found[i])
+            {
                 return found.found[i];
             }
             i += 1;

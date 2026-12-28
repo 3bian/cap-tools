@@ -277,7 +277,7 @@ impl Parser {
         Ok(Some(self.cpp_converted(system, v, ty.get())?))
     }
 
-    fn cpp_variable_special(
+    pub(crate) fn cpp_variable_special(
         &mut self,
         _system: &mut System,
         primary: usize,

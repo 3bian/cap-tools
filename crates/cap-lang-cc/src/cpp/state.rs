@@ -589,6 +589,7 @@ pub struct Template {
     pub constraint_args: [Range; PARAMETERS],
     pub template_params: u32,
     pub pack_after: bool,
+    pub always_inline: bool,
     pub pack_mask: u32,
     pub nested_owner: usize,
 }
@@ -636,6 +637,7 @@ impl Template {
             constraint_args: [Range::new(); PARAMETERS],
             template_params: 0,
             pack_after: false,
+            always_inline: false,
             pack_mask: 0,
             nested_owner: NONE,
         }
@@ -2495,8 +2497,7 @@ impl Cpp {
                 let m = self.member_at(i);
                 if m.class == class
                     && m.name() == name
-                    && m.instance == NONE
-                    && (m.role == Role::Field || m.role == Role::Method)
+                    && (m.role == Role::Field || (m.role == Role::Method && m.instance == NONE))
                 {
                     return (i, steps);
                 }
@@ -3164,17 +3165,16 @@ impl Cpp {
         hops: usize,
     ) -> Found {
         let h = name_hash(name);
-        let mut i = 0;
-        while i < self.class_count {
+        let mut i = self.class_count;
+        while i > 0 {
+            i -= 1;
             if i < HASH_CAP && (self.class_enclosing[i] != NO_U16 || self.class_hashes[i] != h) {
-                i += 1;
                 continue;
             }
             let c = self.class_at(i);
             if c.template == NONE && c.name() == name && self.member_of(c.namespace, ns) {
                 return Found::Class(i);
             }
-            i += 1;
         }
         let mut buf = [0u8; NAME];
         i = self.typedef_count;

@@ -104,6 +104,7 @@ impl Parser {
                 break;
             }
             if self.in_stmt_expr > 0
+                && !self.dialect.cpp
                 && self.hoisted.length() > h_mark
                 && let Err(e) = self.splice_hoisted(system, item_mark, h_mark)
             {

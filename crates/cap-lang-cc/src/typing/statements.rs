@@ -1067,6 +1067,12 @@ impl Typing {
                     self.w(system, ref_tmp.get())?;
                     self.w(system, b" ")?;
                     let target_inner = self.types.unqualified(self.types.get(l.ty).inner)?;
+                    let need_the = self.types.get(target_inner).kind == Kind::Pointer;
+                    if need_the {
+                        self.w(system, b"(the ")?;
+                        self.spell(system, target_inner)?;
+                        self.w(system, b" ")?;
+                    }
                     if self.types.get(target_inner).kind == Kind::Array
                         && crate::typing::source::get(system, nodes, inner)?.kind
                             == cap_common::lisp::kind::Kind::Text
@@ -1074,6 +1080,9 @@ impl Typing {
                         self.string(system, nodes, inner)?;
                     } else {
                         self.emit(system, nodes, inner)?;
+                    }
+                    if need_the {
+                        self.w(system, b")")?;
                     }
                     self.w(system, b", ")?;
                 }

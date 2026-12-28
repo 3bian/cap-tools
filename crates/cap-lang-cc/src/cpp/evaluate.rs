@@ -7772,12 +7772,10 @@ impl Parser {
                 return Ok(Some(true));
             }
             if f_sealed != t_sealed {
-                return Ok(Some(
-                    !f_sealed && fe != NIL && l.shape(fe) == Shape::Atom && l.bytes(fe) == b"void",
-                ));
+                return Ok(Some(false));
             }
             if fe != NIL && l.shape(fe) == Shape::Atom && l.bytes(fe) == b"void" {
-                return Ok(Some(true));
+                return Ok(Some(false));
             }
             if fe != NIL && te != NIL {
                 if l.bytes(fe) == m.bytes(te) {

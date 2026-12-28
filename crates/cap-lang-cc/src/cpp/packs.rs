@@ -295,6 +295,7 @@ impl Parser {
         self.cpp.generic = true;
         self.cpp.declaring = row.parameters;
         self.cpp.declaring_count = row.count;
+        let saved_scope = self.scope.suspend(system)?;
         self.scope.enter(at)?;
         let mut bi = 0usize;
         while bi < row.count {
@@ -309,6 +310,7 @@ impl Parser {
         let read = self.member_declaration(system, c);
         self.cpp_resume_at(system, after)?;
         self.scope.leave(system)?;
+        self.scope.resume(system, saved_scope)?;
         self.out.truncate(saved_out);
         self.cpp.recording = saved_rec;
         self.cpp.record_depth = saved_rd;

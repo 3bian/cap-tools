@@ -606,7 +606,14 @@ impl Parser {
             if self.dialect.cpp {
                 self.cpp_function_declared(system, c, &name)?;
             }
-            if name.given && (!self.dialect.cpp || self.cpp.c_linkage) {
+            if name.given
+                && (!self.dialect.cpp
+                    || self.cpp.c_linkage
+                    || (self.cpp.namespace == crate::cpp::state::GLOBAL
+                        && self
+                            .cpp
+                            .qualified_c_fn(crate::cpp::state::GLOBAL, name.spelling())))
+            {
                 self.oracle_mangled(system, c, &name)?;
             }
             return Ok((c, true));
@@ -647,7 +654,7 @@ impl Parser {
             } else {
                 self.write(system, b" ")?;
                 let start = self.mark();
-                let full = self.dialect.cpp && self.scope.depth > 0;
+                let full = self.dialect.cpp;
                 if full {
                     self.cpp_full_open()?;
                 }

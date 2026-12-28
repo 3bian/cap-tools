@@ -73,6 +73,9 @@ impl Parser {
             self.cpp.class_here(name)
         };
         let mut redefined = false;
+        if making == NONE && c != NONE && self.scope.depth > 0 && self.cpp.class_at(c).complete {
+            c = NONE;
+        }
         if making == NONE && c == NONE {
             c = self.cpp_class_row(name, &token)?;
         } else if making == NONE && self.cpp.class_at(c).complete {
@@ -177,7 +180,11 @@ impl Parser {
         if self.is_name() || self.is(b"*") || self.is(b"&") {
             self.complete_class(system, c)?;
             if self.scope.depth > 0 {
-                self.hoist(system, entry)?;
+                if self.cpp.generic || self.cpp.dependent {
+                    self.out.truncate(entry);
+                } else {
+                    self.hoist(system, entry)?;
+                }
             }
             let mut base_ty = Line::new();
             base_ty.put(self.cpp.class_at(c).lisp());
@@ -764,6 +771,14 @@ impl Parser {
             dotted.put(name);
         } else {
             self.cpp_put_item(k.namespace, name, &mut dotted);
+        }
+        if self.scope.depth > 0
+            && self.cpp.instance != NONE
+            && !self.cpp.generic
+            && !self.cpp.dependent
+        {
+            dotted.put(b".__cap_i");
+            dotted.number(self.cpp.instance as u64);
         }
         if !keep(&mut k.lisp, &mut k.lisp_length, dotted.get()) {
             return Err(Error::at(b"R010", token, &[b"a class name is too long"]));
@@ -2750,7 +2765,11 @@ impl Parser {
             m.role = Role::Field;
             m.signature = ty;
             m.body = (dmi.start, dmi.end);
-            m.instance = self.cpp.instance;
+            m.instance = if dmi.end > dmi.start {
+                self.cpp.instance
+            } else {
+                NONE
+            };
             m.mutable_ = mutable_;
             m.no_unique_address = no_unique_address;
             let mut line = Line::new();
@@ -4331,71 +4350,128 @@ impl Parser {
             let mut deduced = Line::new();
             let mut saw_value_return = false;
             let mut scan = body_start;
+            let mut defn_depth = 0u32;
+            let mut in_str = false;
+            let mut in_comment = false;
             let mut chunk = [0u8; 512];
-            while scan + 8 <= body_end && deduced.length == 0 {
+            while scan < body_end && deduced.length == 0 {
                 let want = ((body_end - scan) as usize).min(chunk.len());
                 let n = self.out.copy(system, scan, &mut chunk[..want]).unwrap_or(0);
-                if n < 8 {
+                if n == 0 {
                     break;
                 }
                 let mut pos = 0usize;
-                while pos + 8 <= n {
-                    if &chunk[pos..pos + 8] == b"(return " {
-                        saw_value_return = true;
-                        let expr_abs = scan + pos as u64 + 8;
-                        let expr_cap = ((body_end - expr_abs) as usize).min(super::support::LINE);
-                        let mut expr_line = Line::new();
-                        let _ = self.cpp_copy(
-                            system,
-                            expr_abs,
-                            expr_abs + expr_cap as u64,
-                            &mut expr_line,
-                        );
-                        let ebytes = expr_line.get();
-                        let mut pdepth = 1u32;
-                        let mut j = 0usize;
-                        let mut in_str = false;
-                        while j < ebytes.len() && pdepth > 0 {
-                            let ch = ebytes[j];
-                            if in_str {
-                                if ch == b'\\' && j + 1 < ebytes.len() {
-                                    j += 2;
-                                    continue;
+                while pos < n {
+                    let ch = chunk[pos];
+                    if in_comment {
+                        if ch == b'\n' {
+                            in_comment = false;
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                    if in_str {
+                        if ch == b'\\' {
+                            if pos + 1 >= n && scan + (n as u64) < body_end {
+                                break;
+                            }
+                            pos = (pos + 2).min(n);
+                            continue;
+                        }
+                        if ch == b'"' {
+                            in_str = false;
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                    if ch == b';' {
+                        in_comment = true;
+                        pos += 1;
+                        continue;
+                    }
+                    if ch == b'"' {
+                        in_str = true;
+                        pos += 1;
+                        continue;
+                    }
+                    if defn_depth > 0 {
+                        if ch == b'(' || ch == b'[' || ch == b'{' {
+                            defn_depth += 1;
+                        } else if ch == b')' || ch == b']' || ch == b'}' {
+                            defn_depth -= 1;
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                    if ch == b'(' {
+                        if pos + 8 > n && scan + (n as u64) < body_end {
+                            break;
+                        }
+                        if pos + 6 <= n && &chunk[pos..pos + 6] == b"(defn " {
+                            defn_depth = 1;
+                            pos += 6;
+                            continue;
+                        }
+                        if pos + 8 <= n && &chunk[pos..pos + 8] == b"(return " {
+                            saw_value_return = true;
+                            let expr_abs = scan + pos as u64 + 8;
+                            let expr_cap =
+                                ((body_end - expr_abs) as usize).min(super::support::LINE);
+                            let mut expr_line = Line::new();
+                            let _ = self.cpp_copy(
+                                system,
+                                expr_abs,
+                                expr_abs + expr_cap as u64,
+                                &mut expr_line,
+                            );
+                            let ebytes = expr_line.get();
+                            let mut pdepth = 1u32;
+                            let mut j = 0usize;
+                            let mut estr = false;
+                            while j < ebytes.len() && pdepth > 0 {
+                                let ech = ebytes[j];
+                                if estr {
+                                    if ech == b'\\' && j + 1 < ebytes.len() {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    if ech == b'"' {
+                                        estr = false;
+                                    }
+                                } else if ech == b'"' {
+                                    estr = true;
+                                } else if ech == b'(' || ech == b'[' || ech == b'{' {
+                                    pdepth += 1;
+                                } else if ech == b')' || ech == b']' || ech == b'}' {
+                                    pdepth -= 1;
+                                    if pdepth == 0 {
+                                        break;
+                                    }
                                 }
-                                if ch == b'"' {
-                                    in_str = false;
-                                }
-                            } else if ch == b'"' {
-                                in_str = true;
-                            } else if ch == b'(' || ch == b'[' || ch == b'{' {
-                                pdepth += 1;
-                            } else if ch == b')' || ch == b']' || ch == b'}' {
-                                pdepth -= 1;
-                                if pdepth == 0 {
+                                j += 1;
+                            }
+                            if j > 0 {
+                                let mut ety = Line::new();
+                                if self
+                                    .cpp_text_type(system, &ebytes[..j], false, &mut ety)
+                                    .unwrap_or(false)
+                                    && ety.length > 0
+                                    && !ety.overflow
+                                {
+                                    deduced.put(ety.get());
                                     break;
                                 }
                             }
-                            j += 1;
-                        }
-                        if j > 0 {
-                            let mut ety = Line::new();
-                            if self
-                                .cpp_text_type(system, &ebytes[..j], false, &mut ety)
-                                .unwrap_or(false)
-                                && ety.length > 0
-                                && !ety.overflow
-                            {
-                                deduced.put(ety.get());
-                                break;
-                            }
+                            pos += 8;
+                            continue;
                         }
                     }
                     pos += 1;
                 }
-                if scan + n as u64 >= body_end {
+                if pos == 0 {
                     break;
                 }
-                scan += (n - 7) as u64;
+                scan += pos as u64;
             }
             if !saw_value_return {
                 deduced.put(b"void");

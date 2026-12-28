@@ -50,6 +50,9 @@ impl Parser {
                 self.cpp.nested_outer = prev;
                 return res;
             }
+            if self.cpp_variable_specialisation(system, &tp)? {
+                return Ok(());
+            }
             return self.function_specialisation(system, tp);
         }
         loop {
@@ -1438,17 +1441,15 @@ impl Parser {
                 return Ok(());
             }
         }
-        if !self.cpp.dependent
-            && !self.cpp.generic
-            && let Some(sym) = self.cpp_fn_template_nttp(system, r, row)?
-        {
+        if !self.cpp.dependent && !self.cpp.generic {
             let mut ty = Line::new();
             let mut args = Line::new();
             args.put(types.get());
             self.cpp_value_type(system, t, i, args.get(), &mut ty)?;
-            if ty.get() == b"auto"
+            if (ty.get() == b"auto"
                 || ty.get().starts_with(b"(ptr ")
-                || ty.get().starts_with(b"(fn ")
+                || ty.get().starts_with(b"(fn "))
+                && let Some(sym) = self.cpp_fn_template_nttp(system, r, row)?
             {
                 if types.length > 0 {
                     types.put(b" ");
@@ -1635,9 +1636,43 @@ impl Parser {
         if !has_angle || flen == 0 {
             return Ok(None);
         }
-        let ft = self.cpp.template(&fname[..flen]);
+        let ft_raw = self.cpp.template(&fname[..flen]);
+        let ft = if ft_raw != NONE && !self.cpp.template_at(ft_raw).variable {
+            ft_raw
+        } else {
+            NONE
+        };
         if ft == NONE {
-            return Ok(None);
+            let vt = self.cpp.variable_template(&fname[..flen]);
+            if vt == NONE {
+                return Ok(None);
+            }
+            let floor = self.cpp_bounded(system, r, row)?;
+            if self.is(b"&") {
+                self.advance(system)?;
+            }
+            self.advance(system)?;
+            let mut vtypes = Line::new();
+            self.cpp.arguments_of = vt;
+            let res = self.template_arguments(system, super::state::PARAMETERS, &mut vtypes);
+            let end_ok = res.is_ok() && self.t.kind == Kind::End;
+            if !end_ok {
+                let _ = self.cpp_bounded_end(system, floor, false, b"a variable template argument");
+                return Ok(None);
+            }
+            self.cpp_bounded_end(system, floor, true, b"a variable template argument")?;
+            if self.dependent_arguments(system, vtypes.get())? {
+                return Ok(None);
+            }
+            let chosen = self.cpp_variable_special(system, vt, &vtypes)?;
+            if chosen == vt {
+                return Ok(None);
+            }
+            let init = self.cpp.template_at(chosen).tokens;
+            if let Some(sym) = self.cpp_symbol_nttp(system, init)? {
+                return Ok(Some(sym));
+            }
+            return self.cpp_fn_template_nttp(system, init, row);
         }
         let floor = self.cpp_bounded(system, r, row)?;
         if self.is(b"&") {
@@ -1647,9 +1682,12 @@ impl Parser {
         self.advance(system)?;
         let res = self.function_instance(system, ft, &use_tok, true);
         let end_ok = res.is_ok() && self.t.kind == Kind::End;
-        let end_res = self.cpp_bounded_end(system, floor, end_ok, b"a function template argument");
+        if !end_ok {
+            let _ = self.cpp_bounded_end(system, floor, false, b"a function template argument");
+            return Ok(None);
+        }
+        self.cpp_bounded_end(system, floor, true, b"a function template argument")?;
         let (row_idx, _) = res?;
-        end_res?;
         let mut out = Line::new();
         out.put(self.cpp.instance_at(row_idx).mangled());
         if out.overflow {
@@ -1989,6 +2027,69 @@ impl Parser {
         Ok(self.cpp_range(start))
     }
 
+    fn cpp_variable_specialisation(
+        &mut self,
+        system: &mut System,
+        tp: &Template,
+    ) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        let m = self.mark();
+        let mut s = Specifiers::new(m);
+        let parsed = self.declaration_specifiers(system, &mut s);
+        if parsed.is_err() || !self.is_name() {
+            self.out.truncate(m);
+            let r = self.cpp_range(start);
+            self.cpp_replay(system, r.start, r.end, self.cpp.instance)?;
+            return Ok(false);
+        }
+        let mut ty_line = Line::new();
+        self.cpp_copy(system, s.type_start, s.end, &mut ty_line)?;
+        self.out.truncate(m);
+        let (w, n) = self.cpp_word();
+        let primary = self.cpp.variable_template(&w[..n]);
+        if primary == NONE {
+            let r = self.cpp_range(start);
+            self.cpp_replay(system, r.start, r.end, self.cpp.instance)?;
+            return Ok(false);
+        }
+        self.advance(system)?;
+        if !self.is(b"<") {
+            let r = self.cpp_range(start);
+            self.cpp_replay(system, r.start, r.end, self.cpp.instance)?;
+            return Ok(false);
+        }
+        self.cpp_stop();
+        let mut pat = Line::new();
+        self.cpp.arguments_of = primary;
+        self.template_arguments(system, super::state::PARAMETERS, &mut pat)?;
+        if self.is(b"=") {
+            self.advance(system)?;
+        } else if !self.is(b"{") {
+            return Err(self.expected(b"`=` or `{`"));
+        }
+        let first = self.cpp_record(system)?;
+        self.cpp_skip_until(system, b";", b";")?;
+        let init = self.cpp_range(first);
+        self.expect(system, b";")?;
+        let mut stp = Template::new(tp.token, self.cpp.namespace);
+        keep(&mut stp.name, &mut stp.length, &w[..n]);
+        stp.variable = true;
+        stp.primary = primary;
+        if !keep(&mut stp.pattern, &mut stp.pattern_length, pat.get()) {
+            return Err(self.cpp_long());
+        }
+        stp.signature = self.cpp_put(system, ty_line.get())?;
+        stp.tokens = init;
+        if self.cpp.push_template(&stp).is_none() {
+            return Err(Error::at(
+                b"R010",
+                &tp.token,
+                &[b"too many templates (TEMPLATES)"],
+            ));
+        }
+        Ok(true)
+    }
+
     pub fn function_template(
         &mut self,
         system: &mut System,
@@ -2006,6 +2107,17 @@ impl Parser {
     }
 
     pub(crate) fn cpp_read_signature(
+        &mut self,
+        system: &mut System,
+        tp: &mut Template,
+    ) -> Result<bool, Error> {
+        let saved_scope = self.scope.suspend(system)?;
+        let res = self.cpp_read_signature_inner(system, tp);
+        self.scope.resume(system, saved_scope)?;
+        res
+    }
+
+    fn cpp_read_signature_inner(
         &mut self,
         system: &mut System,
         tp: &mut Template,
@@ -2103,6 +2215,16 @@ impl Parser {
                     tp.length = 0;
                 }
                 return Ok(false);
+            }
+        }
+        if s.type_start > s.start {
+            let mut abuf = Line::new();
+            let alen = (s.type_start - s.start).min(super::support::LINE as u64);
+            let _ = self.cpp_copy(system, s.start, s.start + alen, &mut abuf);
+            if !abuf.overflow
+                && super::declarations::find(abuf.get(), b":always_inline").is_some()
+            {
+                tp.always_inline = true;
             }
         }
         let sig = self.cpp_keep(system, c)?;
@@ -2764,17 +2886,24 @@ impl Parser {
         ir.result = result;
         ir.signature = sig_kept;
         self.cpp.set_instance(row, &ir);
+        let is_auto = super::declarations::find(declare.get(), b"__auto_type").is_some();
+        let is_always_inline = !self.cpp.trial && !self.cpp.sfinae && tp.always_inline;
         if !self.cpp.generic
             && !self.cpp.dependent
             && tp.defined
-            && super::declarations::find(declare.get(), b"__auto_type").is_some()
+            && (is_auto || is_always_inline)
         {
-            self.hoist_function_instance(system, row)?;
+            self.hoist_function_instance(system, row, !is_auto)?;
         }
         Ok((row, true))
     }
 
-    fn hoist_function_instance(&mut self, system: &mut System, row: usize) -> Result<(), Error> {
+    fn hoist_function_instance(
+        &mut self,
+        system: &mut System,
+        row: usize,
+        retry_on_err: bool,
+    ) -> Result<(), Error> {
         if self.cpp.instance_at(row).done {
             return Ok(());
         }
@@ -2879,7 +3008,7 @@ impl Parser {
             self.hoist(system, m)?;
         } else {
             self.out.truncate(m);
-            if !self.cpp_in_header(&it.token) {
+            if retry_on_err || !self.cpp_in_header(&it.token) {
                 self.cpp.set_instance_done(row, false);
             }
         }
@@ -3753,6 +3882,7 @@ impl Parser {
             }
             if matched_sp != NONE {
                 let sp = self.cpp.template_at(matched_sp);
+                let saved_scope = self.scope.suspend(system)?;
                 let outer = self.cpp.instance;
                 let here = self.cpp.namespace;
                 let here_class = self.cpp.class;
@@ -3761,7 +3891,14 @@ impl Parser {
                 self.cpp.namespace = tp.namespace;
                 self.cpp.class = sp.owner;
                 self.cpp.result = sp.signature;
-                self.cpp_replay(system, sp.tokens.start, sp.tokens.end, i)?;
+                if let Err(e) = self.cpp_replay(system, sp.tokens.start, sp.tokens.end, i) {
+                    self.cpp.result = prev_result;
+                    self.cpp.namespace = here;
+                    self.cpp.class = here_class;
+                    self.cpp.instance = outer;
+                    let _ = self.scope.resume(system, saved_scope);
+                    return Err(e);
+                }
                 self.hold += 1;
                 let mut depth = 0u32;
                 while self.t.kind != Kind::End && !(depth == 0 && self.is(b"{")) {
@@ -3770,7 +3907,15 @@ impl Parser {
                     } else if self.is(b")") || self.is(b"]") {
                         depth = depth.saturating_sub(1);
                     }
-                    self.advance(system)?;
+                    if let Err(e) = self.advance(system) {
+                        self.hold -= 1;
+                        self.cpp.result = prev_result;
+                        self.cpp.namespace = here;
+                        self.cpp.class = here_class;
+                        self.cpp.instance = outer;
+                        let _ = self.scope.resume(system, saved_scope);
+                        return Err(e);
+                    }
                 }
                 let result = if self.is(b"{") {
                     let mut hdr = Line::new();
@@ -3794,10 +3939,12 @@ impl Parser {
                 self.cpp.namespace = here;
                 self.cpp.class = here_class;
                 self.cpp.instance = outer;
+                self.scope.resume(system, saved_scope)?;
                 result?;
                 return self.flush(system);
             }
         }
+        let saved_scope = self.scope.suspend(system)?;
         let outer = self.cpp.instance;
         self.cpp.instance = i;
         let here = self.cpp.namespace;
@@ -3806,7 +3953,14 @@ impl Parser {
         self.cpp.namespace = tp.namespace;
         self.cpp.class = tp.owner;
         self.cpp.c_linkage = false;
-        self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i)?;
+        if let Err(e) = self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i) {
+            self.cpp.c_linkage = saved_c_linkage;
+            self.cpp.namespace = here;
+            self.cpp.class = here_class;
+            self.cpp.instance = outer;
+            let _ = self.scope.resume(system, saved_scope);
+            return Err(e);
+        }
         self.hold += 1;
         let was_plain = self.cpp.plain;
         if !self.cpp_in_header(&it.token) {
@@ -3819,6 +3973,7 @@ impl Parser {
         self.cpp.namespace = here;
         self.cpp.class = here_class;
         self.cpp.instance = outer;
+        self.scope.resume(system, saved_scope)?;
         result?;
         self.flush(system)
     }
@@ -5753,8 +5908,14 @@ impl Parser {
         tp: &Template,
         row: usize,
     ) -> Result<(), Error> {
-        self.cpp_replay(system, tp.tokens.start, tp.tokens.end, row)?;
-        self.class_specifier(system)
+        let saved_scope = self.scope.suspend(system)?;
+        if let Err(e) = self.cpp_replay(system, tp.tokens.start, tp.tokens.end, row) {
+            let _ = self.scope.resume(system, saved_scope);
+            return Err(e);
+        }
+        let result = self.class_specifier(system);
+        self.scope.resume(system, saved_scope)?;
+        result
     }
 
     pub(crate) fn cpp_suspend(&mut self) -> (bool, u32, u64) {

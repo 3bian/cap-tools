@@ -508,6 +508,9 @@ impl Parser {
     }
 
     pub(crate) fn cpp_abandon(&mut self, system: &mut System, depth: usize) -> Result<(), Error> {
+        if self.cpp.frame_count < depth {
+            return Ok(());
+        }
         if self.cpp.frame_count > depth {
             self.cpp.frame_count = depth;
         }
