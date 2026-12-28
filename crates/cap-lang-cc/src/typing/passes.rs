@@ -219,6 +219,8 @@ fn run_infer(
     };
     let mut o = cap_infer::options::Options::new();
     o.ignore = c.options.infer.ignore;
+    o.strict_safety = c.options.infer.strict_safety;
+    o.defer_cross_tu_warnings = c.options.infer.defer_cross_tu_warnings;
     o.contracts = c.options.infer.contracts;
     o.contract_count = c.options.infer.contract_count;
     o.emit_signatures = c.options.infer.emit_signatures;
