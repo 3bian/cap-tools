@@ -358,3 +358,52 @@ fn qry_tst_003_cyclic_two_compartment_mutual_callback_bounded_graph() {
     );
     assert!(ireach.flag_reached);
 }
+
+#[test]
+fn whole_tree_manifest_queries_reachability_tier_and_callee_blame() {
+    let dir = scratch_dir("manifest-query");
+    let manifest = write(
+        &dir,
+        "app.build.lisp",
+        "(build-manifest {:version 1 :output \"app\" :units []})\n",
+    );
+    write(
+        &dir,
+        "app.facts",
+        r#"(relation unsafe_region [unit u64, node u64, function str, ignores sym] {:key [unit node ignores]})
+(relation reachability_tier [unit u64, node u64, function str, tier sym] {:key [unit node]})
+(relation callee_blame [unit u64, callee str, count u64, tier sym] {:key [unit callee]})
+(facts unsafe_region [0 10 "handle_packet" spatial] [0 20 "init_boot" spatial])
+(facts reachability_tier [0 10 "handle_packet" attack-surface] [0 20 "init_boot" init-only])
+(facts callee_blame [0 "ext_parse" 5 attack-surface] [0 "ext_init" 1 init-only])
+"#,
+    );
+
+    let out_surface = ok(
+        &dir,
+        &[
+            "--manifest",
+            &manifest,
+            "(select [function ignores tier] {:from unsafe_region, :join reachability_tier, :where (eq tier attack-surface)})",
+        ],
+    );
+    assert_eq!(
+        rows(&out_surface),
+        vec!["\"handle_packet\" spatial attack-surface"],
+        "{out_surface}"
+    );
+
+    let out_blame = ok(
+        &dir,
+        &[
+            "--manifest",
+            &manifest,
+            "(select [callee count tier] {:from callee_blame, :order-by count})",
+        ],
+    );
+    assert_eq!(
+        rows(&out_blame),
+        vec!["\"ext_init\" 1 init-only", "\"ext_parse\" 5 attack-surface"],
+        "{out_blame}"
+    );
+}

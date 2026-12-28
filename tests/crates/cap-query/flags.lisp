@@ -2,6 +2,7 @@
 ;; SPDX-License-Identifier: MIT
 
 (program cap-query "Query and edit code as facts (specification section 12).")
+(flag "--manifest" value "FILE" "load whole-tree <stem>.facts beside a .build.lisp manifest")
 (flag "--source" value "FILE" "a LISP source to query and edit (repeatable)")
 (flag "--fix" value "FILE" "apply the fixes in a file of LISP diagnostics")
 (flag "--facts" value "FILE" "after edits, write the sources' new facts to FILE")

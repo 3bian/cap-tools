@@ -61,6 +61,7 @@
   [cap-query code "Q003" 1 "edits.rs::derived_relations_are_read_only"]
   [cap-query code "Q004" 1 "edits.rs::an_edit_that_breaks_the_file_is_refused"]
   [cap-query flag "cap-query unknown-flag" 1 "generated/flag.lisp"]
+  [cap-query flag "cap-query --manifest" 1 "generated/flag.lisp"]
   [cap-query flag "cap-query --source" 1 "generated/flag.lisp"]
   [cap-query flag "cap-query --fix" 1 "generated/flag.lisp"]
   [cap-query flag "cap-query --facts" 1 "generated/flag.lisp"]

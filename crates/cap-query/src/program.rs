@@ -25,7 +25,13 @@ use cap_common::window::output::Output;
 use crate::problem::Problem;
 use crate::query::{Query, STATEMENT};
 
-static FLAGS: [Flag; 6] = [
+static FLAGS: [Flag; 7] = [
+    Flag::new(
+        b"--manifest",
+        Takes::Value,
+        b"FILE",
+        b"load whole-tree <stem>.facts beside a .build.lisp manifest",
+    ),
     Flag::new(
         b"--source",
         Takes::Value,
@@ -118,6 +124,7 @@ pub fn run(system: &mut System) -> i32 {
     );
     let mut common = Common::new();
     let mut facts = Paths::new();
+    let mut manifests = Paths::new();
     let mut sources = Paths::new();
     let mut fixes = Paths::new();
     let mut out_facts = [0u8; PATH];
@@ -149,7 +156,9 @@ pub fn run(system: &mut System) -> i32 {
             }
         }
         let v = arguments.value();
-        let ok = if arguments.is(b"--source") {
+        let ok = if arguments.is(b"--manifest") {
+            manifests.add(v)
+        } else if arguments.is(b"--source") {
             sources.add(v)
         } else if arguments.is(b"--fix") {
             fixes.add(v)
@@ -224,6 +233,7 @@ pub fn run(system: &mut System) -> i32 {
     let result = execute(
         system,
         &mut query,
+        &manifests,
         &facts,
         &sources,
         &fixes,
@@ -264,10 +274,29 @@ pub fn run(system: &mut System) -> i32 {
     status
 }
 
+fn manifest_facts_path(manifest: &[u8], out: &mut [u8; PATH]) -> usize {
+    let suffix = b".build.lisp";
+    let stem = if manifest.len() >= suffix.len()
+        && &manifest[manifest.len() - suffix.len()..] == suffix
+    {
+        &manifest[..manifest.len() - suffix.len()]
+    } else {
+        manifest
+    };
+    let ext = b".facts";
+    if stem.len() + ext.len() > PATH {
+        return 0;
+    }
+    out[..stem.len()].copy_from_slice(stem);
+    out[stem.len()..stem.len() + ext.len()].copy_from_slice(ext);
+    stem.len() + ext.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute(
     system: &mut System,
     query: &mut Query,
+    manifests: &Paths,
     facts: &Paths,
     sources: &Paths,
     fixes: &Paths,
@@ -276,6 +305,16 @@ fn execute(
     output: &mut Output,
 ) -> Result<(), Problem> {
     let mut i = 0;
+    while i < manifests.count {
+        let mut fpath = [0u8; PATH];
+        let fn_len = manifest_facts_path(manifests.get(i), &mut fpath);
+        if fn_len == 0 {
+            return Err(Problem::new(b"C006", &[b"manifest facts path too long"]));
+        }
+        query.facts.read(system, &fpath[..fn_len])?;
+        i += 1;
+    }
+    i = 0;
     while i < facts.count {
         query.facts.read(system, facts.get(i))?;
         i += 1;

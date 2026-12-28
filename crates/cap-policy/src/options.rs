@@ -54,12 +54,18 @@ impl Words {
     }
 }
 
-pub static FLAGS: [Flag; 11] = [
+pub static FLAGS: [Flag; 12] = [
     Flag::new(
         b"FILES",
         Takes::Position,
         b"",
         b"Cap LISP, .proof.lisp, .facts, or project.lisp files",
+    ),
+    Flag::new(
+        b"--manifest",
+        Takes::Value,
+        b"FILE",
+        b"audit Stage 5 whole-tree facts beside a .build.lisp manifest",
     ),
     Flag::new(
         b"--rules",
@@ -159,6 +165,8 @@ impl Usage {
 pub struct Options {
     pub common: Common,
     pub inputs: Words,
+    pub manifest: [u8; PATH],
+    pub manifest_length: usize,
     pub facts: [u8; PATH],
     pub facts_length: usize,
     pub specs_dir: [u8; PATH],
@@ -186,6 +194,8 @@ impl Options {
         Options {
             common: Common::new(),
             inputs: Words::new(),
+            manifest: [0; PATH],
+            manifest_length: 0,
             facts: [0; PATH],
             facts_length: 0,
             specs_dir: [0; PATH],
@@ -199,6 +209,10 @@ impl Options {
             no_semantic: false,
             strict: false,
         }
+    }
+
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest[..self.manifest_length]
     }
 
     pub fn facts(&self) -> &[u8] {
@@ -233,6 +247,14 @@ impl Options {
             let v = arguments.value();
             let ok = if flag.is_empty() {
                 self.inputs.add(v)
+            } else if flag == b"--manifest" {
+                match keep(&mut self.manifest, v) {
+                    Some(n) => {
+                        self.manifest_length = n;
+                        true
+                    }
+                    None => false,
+                }
             } else if flag == b"--facts" {
                 match keep(&mut self.facts, v) {
                     Some(n) => {

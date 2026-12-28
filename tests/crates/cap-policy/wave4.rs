@@ -256,3 +256,81 @@ fn sbom_sha256_pin_and_caps_budget_policy_audit() {
     );
     assert!(out_caps.contains("P010"), "{out_caps}");
 }
+
+#[test]
+fn manifest_stage5_policy_strict_gate() {
+    let dir = scratch("policy-manifest");
+    let man = dir.join("app.build.lisp");
+    let facts = dir.join("app.facts");
+    fs::write(&man, "(build-manifest {:version 1 :output \"app\" :units []})\n").unwrap();
+
+    // 1. Clean manifest (only init-only/unreachable unsafe regions) passes --strict.
+    fs::write(
+        &facts,
+        r#"(facts unsafe_region [0 10 "init_boot" spatial])
+(facts reachability_tier [0 10 "init_boot" init-only])
+"#,
+    )
+    .unwrap();
+    let r_clean = cap(&dir, &["--strict", "--manifest", man.to_str().unwrap()]);
+    assert!(
+        r_clean.status.success(),
+        "init-only unsafe_region must not fail --strict:\n{}",
+        combined(&r_clean)
+    );
+
+    // 2. Unwaived attack-surface unsafe_region fails --strict with P004.
+    fs::write(
+        &facts,
+        r#"(facts unsafe_region [0 10 "handle_pkt" spatial])
+(facts reachability_tier [0 10 "handle_pkt" attack-surface])
+"#,
+    )
+    .unwrap();
+    let r_surface = cap(&dir, &["--strict", "--manifest", man.to_str().unwrap()]);
+    let out_surface = combined(&r_surface);
+    assert!(
+        !r_surface.status.success(),
+        "unwaived attack-surface unsafe_region must fail --strict:\n{out_surface}"
+    );
+    assert!(out_surface.contains("P004"), "{out_surface}");
+
+    // 3. Explicitly waived (--allow P004) or hardware-cheri backed passes --strict.
+    let r_waived = cap(
+        &dir,
+        &["--strict", "--allow", "P004", "--manifest", man.to_str().unwrap()],
+    );
+    assert!(
+        r_waived.status.success(),
+        "waived attack-surface site must pass --strict:\n{}",
+        combined(&r_waived)
+    );
+    fs::write(
+        &facts,
+        r#"(facts unsafe_region [0 10 "handle_pkt" spatial])
+(facts reachability_tier [0 10 "handle_pkt" attack-surface])
+(facts enforced_by [0 10 "handle_pkt" spatial hardware-cheri])
+"#,
+    )
+    .unwrap();
+    let r_cheri = cap(&dir, &["--strict", "--manifest", man.to_str().unwrap()]);
+    assert!(
+        r_cheri.status.success(),
+        "hardware-cheri backed attack-surface site must pass --strict:\n{}",
+        combined(&r_cheri)
+    );
+
+    // 4. Cross-TU X001/X002 violation always fails even without --strict.
+    fs::write(
+        &facts,
+        "(facts verdict [0 5 \"main\" temporal violation used-after-free])\n",
+    )
+    .unwrap();
+    let r_viol = cap(&dir, &["--manifest", man.to_str().unwrap()]);
+    let out_viol = combined(&r_viol);
+    assert!(
+        !r_viol.status.success(),
+        "cross-TU violation must fail cap-policy --manifest:\n{out_viol}"
+    );
+    assert!(out_viol.contains("used-after-free"), "{out_viol}");
+}
