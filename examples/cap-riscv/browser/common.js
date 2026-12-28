@@ -44,7 +44,7 @@
     if (typeof item === "number" || typeof item === "bigint") {
       const big = BigInt(item);
       if (big < 0n || big >= 1n << 64n) throw new RangeError(`field ${field}: ${item} does not fit 64 unsigned bits`);
-      return "#x" + big.toString(16);
+      return "0x" + big.toString(16);
     }
     if (typeof item === "string") return quote(item);
     if (ArrayBuffer.isView(item) || Array.isArray(item)) {
@@ -87,12 +87,14 @@
     };
     const integer = () => {
       const text = token();
-      let match = /^#x([0-9a-fA-F]+)$/.exec(text);
+      let match = /^0[xX]([0-9a-fA-F]+)$/.exec(text);
       let big;
       if (match) big = BigInt("0x" + match[1]);
-      else if ((match = /^#b([01]+)$/.exec(text))) big = BigInt("0b" + match[1]);
-      else if ((match = /^#o([0-7]+)$/.exec(text))) big = BigInt("0o" + match[1]);
-      else if ((match = /^(?:#d)?\+?([0-9]+)$/.exec(text))) big = BigInt(match[1]);
+      else if ((match = /^2[rR]([01]+)$/.exec(text))) big = BigInt("0b" + match[1]);
+      else if ((match = /^8[rR]([0-7]+)$/.exec(text))) big = BigInt("0o" + match[1]);
+      else if ((match = /^16[rR]([0-9a-fA-F]+)$/.exec(text))) big = BigInt("0x" + match[1]);
+      else if ((match = /^0([0-7]+)$/.exec(text))) big = BigInt("0o" + match[1]);
+      else if ((match = /^\+?([0-9]+)$/.exec(text))) big = BigInt(match[1]);
       else fail(`\`${text}\` is not an unsigned integer`);
       if (big >= 1n << 64n) fail(`\`${text}\` does not fit 64 bits`);
       return big;
