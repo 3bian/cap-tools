@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: MIT
 
 (project cheriot-test-suite
-  {:include ["../cheriot-rtos.lisp"]})
+  {:include ["../cheriot-rtos.lisp"]
+   :include-dirs ["."]})
 
 (compartment test_runner
   {:needs [extra_compiles_test preflight_test global_constructors_test]
