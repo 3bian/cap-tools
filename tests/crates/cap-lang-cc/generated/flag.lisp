@@ -35,6 +35,7 @@
 (case flag "cap-lang-cc --ignore-spatial" accept "--ignore-spatial")
 (case flag "cap-lang-cc --contracts" accept "--contracts" value "FILE")
 (case flag "cap-lang-cc --emit-signatures" accept "--emit-signatures" value "FILE")
+(case flag "cap-lang-cc --defer-cross-tu-warnings" accept "--defer-cross-tu-warnings")
 (case flag "cap-lang-cc -h" accept "-h")
 (case flag "cap-lang-cc --help" accept "--help")
 (case flag "cap-lang-cc -V" accept "-V")

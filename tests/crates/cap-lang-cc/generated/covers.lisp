@@ -478,6 +478,7 @@
   [cap-lang-cc flag "cap-lang-cc --ignore-spatial" 1 "generated/flag.lisp"]
   [cap-lang-cc flag "cap-lang-cc --contracts" 1 "generated/flag.lisp"]
   [cap-lang-cc flag "cap-lang-cc --emit-signatures" 1 "generated/flag.lisp"]
+  [cap-lang-cc flag "cap-lang-cc --defer-cross-tu-warnings" 1 "generated/flag.lisp"]
   [cap-lang-cc flag "cap-lang-cc -h" 1 "generated/flag.lisp"]
   [cap-lang-cc flag "cap-lang-cc --help" 1 "generated/flag.lisp"]
   [cap-lang-cc flag "cap-lang-cc -V" 1 "generated/flag.lisp"]

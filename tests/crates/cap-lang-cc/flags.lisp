@@ -37,6 +37,7 @@
 (flag "--ignore-spatial" nothing "compile regions whose spatial safety is unproven, wrapped as (unsafe {:ignore :spatial})")
 (flag "--contracts" value "FILE" "extern contracts for functions defined elsewhere")
 (flag "--emit-signatures" value "FILE" "write this file's inferred signatures as extern contracts")
+(flag "--defer-cross-tu-warnings" nothing "defer unproven external-callee warnings to Stage 5 manifest inference")
 (flag "-h" nothing "show this help")
 (flag "--help" nothing "show this help")
 (flag "-V" nothing "print version")

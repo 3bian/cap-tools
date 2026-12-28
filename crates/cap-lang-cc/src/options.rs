@@ -11,7 +11,7 @@ use cap_common::target::target::{TARGET_FLAGS, Target};
 pub const PATH: usize = 1024;
 pub const DEFINES: usize = 16384;
 
-pub static FLAGS: [Flag; 35] = [
+pub static FLAGS: [Flag; 36] = [
     Flag::new(
         b"PASS",
         Takes::Position,
@@ -157,6 +157,7 @@ pub static FLAGS: [Flag; 35] = [
     cap_infer::options::FLAGS[1],
     cap_infer::options::FLAGS[2],
     cap_infer::options::FLAGS[3],
+    cap_infer::options::FLAGS[6],
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
