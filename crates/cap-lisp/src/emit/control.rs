@@ -709,9 +709,11 @@ impl Lower {
         let mark = self.scope.mark();
         self.loop_marks[self.loop_count] = (mark, mark);
         self.loop_count += 1;
+        self.valid_tag_count = 0;
         self.line(system, out, &[b"scope-push"])?;
         self.body_with(system, nodes, out, body, UNKNOWN, true, report)?;
         self.line(system, out, &[b"scope-pop"])?;
+        self.valid_tag_count = 0;
         self.loop_count -= 1;
         self.jump(system, out, top)?;
         self.put_label(system, out, end)?;
@@ -864,6 +866,7 @@ impl Lower {
         self.loop_marks[self.loop_count] = (mark, outer);
         self.loop_count += 1;
         let mut clause = nodes.get(system, head.next)?.next;
+        let vt_saved = self.valid_tag_count;
         let mut i = 0;
         while clause != NO_NODE {
             let c = nodes.get(system, clause)?;
@@ -881,6 +884,9 @@ impl Lower {
             } else {
                 self.body_with(system, nodes, out, body, UNKNOWN, true, report)?
             };
+            if self.valid_tag_count > vt_saved {
+                self.valid_tag_count = vt_saved;
+            }
             if value != Value::Never {
                 all_never = false;
             }
@@ -915,6 +921,7 @@ impl Lower {
         report: &mut Report,
     ) -> Result<Value, Error> {
         let head = nodes.get(system, node.first)?;
+        self.valid_tag_count = 0;
         let mark = self.tag_count;
         let mut at = head.next;
         while at != NO_NODE {
@@ -950,6 +957,356 @@ impl Lower {
         }
         self.tag_count = mark;
         Ok(Value::Unit)
+    }
+
+    fn eval_const_nullary_in(
+        &mut self,
+        system: &mut System,
+        store: &mut Nodes,
+        index: u32,
+        depth: u8,
+    ) -> Result<Option<i128>, Error> {
+        if index == NO_NODE || depth > 16 {
+            return Ok(None);
+        }
+        let n = store.get(system, index)?;
+        match n.kind {
+            Kind::Boolean => return Ok(Some(if n.value != 0 { 1 } else { 0 })),
+            Kind::Integer => {
+                let v = if n.negative {
+                    -(n.value as i128)
+                } else {
+                    n.value as i128
+                };
+                return Ok(Some(v));
+            }
+            Kind::List if n.first != NO_NODE && n.bracket == cap_common::lisp::node::Bracket::Round => {}
+            _ => return Ok(None),
+        }
+        let hd = store.get(system, n.first)?;
+        if hd.kind != Kind::Symbol {
+            return Ok(None);
+        }
+        let mut hb = [0u8; NAME_BYTES];
+        let hl = text(system, store, &hd, &mut hb)?;
+        let h = &hb[..hl];
+        match h {
+            b"the" | b"cast" => {
+                let e = if hd.next != NO_NODE {
+                    store.get(system, hd.next)?.next
+                } else {
+                    NO_NODE
+                };
+                self.eval_const_nullary_in(system, store, e, depth + 1)
+            }
+            b"meta" | b"unsafe" => {
+                let mut e = hd.next;
+                if e != NO_NODE {
+                    let en = store.get(system, e)?;
+                    if en.kind == Kind::List
+                        && en.bracket == cap_common::lisp::node::Bracket::Curly
+                    {
+                        e = en.next;
+                    }
+                }
+                self.eval_const_nullary_in(system, store, e, depth + 1)
+            }
+            b"begin" | b"return" => {
+                let mut last = NO_NODE;
+                let mut c = hd.next;
+                while c != NO_NODE {
+                    let cn = store.get(system, c)?;
+                    let is_loc = if cn.kind == Kind::List && cn.first != NO_NODE {
+                        let cf = store.get(system, cn.first)?;
+                        store.is(system, &cf, b"loc")?
+                    } else {
+                        false
+                    };
+                    if !is_loc {
+                        if last != NO_NODE {
+                            return Ok(None);
+                        }
+                        last = c;
+                    }
+                    c = cn.next;
+                }
+                self.eval_const_nullary_in(system, store, last, depth + 1)
+            }
+            b"add" | b"add.wrap" | b"sub" | b"sub.wrap" | b"mul" | b"mul.wrap" => {
+                let a = hd.next;
+                let b = if a != NO_NODE {
+                    store.get(system, a)?.next
+                } else {
+                    NO_NODE
+                };
+                if let Some(av) = self.eval_const_nullary_in(system, store, a, depth + 1)?
+                    && let Some(bv) = self.eval_const_nullary_in(system, store, b, depth + 1)?
+                {
+                    let res = match h {
+                        b"add" | b"add.wrap" => av.wrapping_add(bv),
+                        b"sub" | b"sub.wrap" => av.wrapping_sub(bv),
+                        _ => av.wrapping_mul(bv),
+                    };
+                    return Ok(Some(res));
+                }
+                Ok(None)
+            }
+            _ => {
+                if hd.next == NO_NODE
+                    && let Some((r, _)) = self.inline_root(system, h)?
+                    && r != NO_NODE
+                {
+                    return self.inline_const_nullary_in(system, store, r, depth + 1);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) fn inline_const_nullary_in(
+        &mut self,
+        system: &mut System,
+        store: &mut Nodes,
+        root: u32,
+        depth: u8,
+    ) -> Result<Option<i128>, Error> {
+        if depth > 16 {
+            return Ok(None);
+        }
+        let defun = store.get(system, root)?;
+        let name = store.get(system, defun.first)?.next;
+        let attrs = store.get(system, name)?.next;
+        let params_idx = store.get(system, attrs)?.next;
+        if store.get(system, params_idx)?.first != NO_NODE {
+            return Ok(None);
+        }
+        let result_idx = store.get(system, params_idx)?.next;
+        let rty = self.parse_type(system, store, result_idx)?;
+        if rty == UNKNOWN {
+            return Ok(None);
+        }
+        let rinfo = self.info(system, rty)?;
+        let is_int = rinfo.shape == Shape::Signed
+            || rinfo.shape == Shape::Unsigned
+            || rinfo.shape == Shape::Bool;
+        if !is_int || rinfo.size > self.xlen {
+            return Ok(None);
+        }
+        let body_first = store.get(system, result_idx)?.next;
+        let mut expr = NO_NODE;
+        let mut c = body_first;
+        while c != NO_NODE {
+            let cn = store.get(system, c)?;
+            let is_loc = if cn.kind == Kind::List && cn.first != NO_NODE {
+                let cf = store.get(system, cn.first)?;
+                store.is(system, &cf, b"loc")?
+            } else {
+                false
+            };
+            if !is_loc {
+                if expr != NO_NODE {
+                    return Ok(None);
+                }
+                expr = c;
+            }
+            c = cn.next;
+        }
+        self.eval_const_nullary_in(system, store, expr, depth + 1)
+    }
+
+    pub(super) fn inline_const_nullary(
+        &mut self,
+        system: &mut System,
+        root: u32,
+    ) -> Result<Option<i128>, Error> {
+        let mut store = match self.inlines.take() {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        let res = self.inline_const_nullary_in(system, &mut store, root, 0);
+        self.inlines = Some(store);
+        res
+    }
+
+    pub(super) fn valid_tag_invalidate(&mut self, si: u32) {
+        let mut i = 0usize;
+        while i < self.valid_tag_count {
+            if self.valid_tag_cache[i].0 == si {
+                self.valid_tag_cache[i].0 = u32::MAX;
+            }
+            i += 1;
+        }
+    }
+
+    pub(super) fn valid_tag_escape(&mut self, si: u32) {
+        let idx = (si >> 6) as usize;
+        if idx < self.valid_tag_escaped.len() {
+            self.valid_tag_escaped[idx] |= 1u64 << (si & 63);
+        }
+        self.valid_tag_invalidate(si);
+    }
+
+    pub(super) fn valid_tag_is_escaped(&self, si: u32) -> bool {
+        let idx = (si >> 6) as usize;
+        if idx < self.valid_tag_escaped.len() {
+            (self.valid_tag_escaped[idx] & (1u64 << (si & 63))) != 0
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn valid_tag_invalidate_place(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut idx: u32,
+    ) -> Result<(), Error> {
+        let mut depth = 0u8;
+        while idx != NO_NODE && depth < 12 {
+            depth += 1;
+            let n = nodes.get(system, idx)?;
+            if n.kind == Kind::Symbol {
+                let mut b = [0u8; NAME_BYTES];
+                let l = text(system, nodes, &n, &mut b)?;
+                if let Some((_, si)) = self.scope.find_slot(&b[..l]) {
+                    self.valid_tag_invalidate(si);
+                }
+                return Ok(());
+            }
+            if n.kind != Kind::List || n.first == NO_NODE {
+                return Ok(());
+            }
+            let h = nodes.get(system, n.first)?;
+            if nodes.is(system, &h, b"field")?
+                || nodes.is(system, &h, b"index")?
+                || nodes.is(system, &h, b"the")?
+            {
+                idx = h.next;
+                if nodes.is(system, &h, b"the")? && idx != NO_NODE {
+                    idx = nodes.get(system, idx)?.next;
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn valid_tag_lookup(&self, si: u32) -> Option<u32> {
+        if self.valid_tag_is_escaped(si) {
+            return None;
+        }
+        let mut i = self.valid_tag_count;
+        while i > 0 {
+            i -= 1;
+            if self.valid_tag_cache[i].0 == si {
+                return Some(self.valid_tag_cache[i].1);
+            }
+        }
+        None
+    }
+
+    fn valid_tag_record(&mut self, si: u32, reg: u32) {
+        if self.valid_tag_is_escaped(si) {
+            return;
+        }
+        if self.valid_tag_count < self.valid_tag_cache.len() {
+            self.valid_tag_cache[self.valid_tag_count] = (si, reg);
+            self.valid_tag_count += 1;
+        }
+    }
+
+    fn contains_slice(hay: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return false;
+        }
+        let last = hay.len() - needle.len();
+        let mut i = 0usize;
+        while i <= last {
+            if &hay[i..i + needle.len()] == needle {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_pure_cap_is_valid(h: &[u8]) -> bool {
+        let suffix = b"8is_validEv";
+        h.len() >= suffix.len()
+            && &h[h.len() - suffix.len()..] == suffix
+            && Self::contains_slice(h, b"10CapabilityI")
+            && !Self::contains_slice(h, b"10CapabilityIV")
+    }
+
+    fn cap_is_valid_target_slot(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        arg: u32,
+    ) -> Result<Option<u32>, Error> {
+        let an = nodes.get(system, arg)?;
+        if an.kind != Kind::List || an.first == NO_NODE {
+            return Ok(None);
+        }
+        let ah = nodes.get(system, an.first)?;
+        if !nodes.is(system, &ah, b"begin")? || ah.next == NO_NODE {
+            return Ok(None);
+        }
+        let ctor = ah.next;
+        let cn = nodes.get(system, ctor)?;
+        if cn.kind != Kind::List || cn.first == NO_NODE || cn.next == NO_NODE {
+            return Ok(None);
+        }
+        let ch = nodes.get(system, cn.first)?;
+        let mut chb = [0u8; NAME_BYTES];
+        let chl = text(system, nodes, &ch, &mut chb)?;
+        let chs = &chb[..chl];
+        if !Self::contains_slice(chs, b"10CapabilityI")
+            || (!Self::contains_slice(chs, b"C1E") && !Self::contains_slice(chs, b"C2E"))
+        {
+            return Ok(None);
+        }
+        let this_arg = ch.next;
+        if this_arg == NO_NODE {
+            return Ok(None);
+        }
+        let mut val = nodes.get(system, this_arg)?.next;
+        if val == NO_NODE || nodes.get(system, val)?.next != NO_NODE {
+            return Ok(None);
+        }
+        let mut depth = 0u8;
+        while val != NO_NODE && depth < 6 {
+            depth += 1;
+            let vn = nodes.get(system, val)?;
+            if vn.kind == Kind::Symbol {
+                let mut sb = [0u8; NAME_BYTES];
+                let sl = text(system, nodes, &vn, &mut sb)?;
+                if let Some((_, si)) = self.scope.find_slot(&sb[..sl])
+                    && !self.valid_tag_is_escaped(si)
+                {
+                    return Ok(Some(si));
+                }
+                return Ok(None);
+            }
+            if vn.kind != Kind::List || vn.first == NO_NODE {
+                return Ok(None);
+            }
+            let vh = nodes.get(system, vn.first)?;
+            if (nodes.is(system, &vh, b"cast")? || nodes.is(system, &vh, b"the")?)
+                && vh.next != NO_NODE
+            {
+                val = nodes.get(system, vh.next)?.next;
+            } else if nodes.is(system, &vh, b"copy")? && vh.next != NO_NODE {
+                val = vh.next;
+            } else if nodes.is(system, &vh, b"unsafe")? && vh.next != NO_NODE {
+                let after = nodes.get(system, vh.next)?.next;
+                val = after;
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn call(
@@ -994,6 +1351,24 @@ impl Lower {
             } else if let Some(ft) = self.resolve_fn_expr(system, nodes, node.first, 0)? {
                 fn_value = Some(ft);
             }
+        }
+        let valid_tag_slot = if fn_value.is_none()
+            && self.check.realisation == Realisation::Cheriot
+            && Self::is_pure_cap_is_valid(h)
+        {
+            let a0 = nodes.get(system, node.first)?.next;
+            if a0 != NO_NODE && nodes.get(system, a0)?.next == NO_NODE {
+                self.cap_is_valid_target_slot(system, nodes, a0)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(si) = valid_tag_slot
+            && let Some(cached) = self.valid_tag_lookup(si)
+        {
+            return Ok(Value::Reg(cached));
         }
         let mut cold_cond_guard = false;
         if fn_value.is_none()
@@ -1072,6 +1447,7 @@ impl Lower {
                     0
                 };
                 if why == 0
+                    && (flags & 128 == 0 || (self.inline_depth > 0 && self.current_always_inline))
                     && (flags & 16 == 0
                         || if self.inline_depth > 0 {
                             self.pre_inline_callees_ready_in(system, nodes, root, 0)?
@@ -1079,8 +1455,25 @@ impl Lower {
                             self.pre_inline_callees_ready(system, root)?
                         })
                 {
+                    if node.children == 1 {
+                        let cval = if self.inline_depth > 0 {
+                            self.inline_const_nullary_in(system, nodes, root, 0)?
+                        } else {
+                            self.inline_const_nullary(system, root)?
+                        };
+                        if let Some(val) = cval {
+                            let r = self.li(system, out, val)?;
+                            return Ok(Value::Reg(r));
+                        }
+                    }
                     self.sret_slot = saved_sret;
-                    return self.inline_call(system, nodes, out, index, node, root, report);
+                    let res = self.inline_call(system, nodes, out, index, node, root, report)?;
+                    if let Some(si) = valid_tag_slot
+                        && let Value::Reg(r) = res
+                    {
+                        self.valid_tag_record(si, r);
+                    }
+                    return Ok(res);
                 }
                 if explicit {
                     if self.inline_depth == 0 {
@@ -1184,6 +1577,8 @@ impl Lower {
             count = 1;
             counts.ints = 1;
         }
+        let mut cold_skip: Option<u32> = None;
+        let mut cold_scope = false;
         let mut at = head.next;
         let mut i = 0u64;
         while at != NO_NODE && count < 65 {
@@ -1305,6 +1700,33 @@ impl Lower {
             }
             values[count] = v;
             count += 1;
+            if cold_cond_guard
+                && result == UNIT
+                && count == 2
+                && cold_skip.is_none()
+                && let Value::Reg(cond_reg) = values[1]
+            {
+                let mut rem = nodes.get(system, at)?.next;
+                let mut all_pure = rem != NO_NODE;
+                while rem != NO_NODE {
+                    if !self.is_side_effect_free(system, nodes, rem, 0)? {
+                        all_pure = false;
+                        break;
+                    }
+                    rem = nodes.get(system, rem)?.next;
+                }
+                if all_pure {
+                    let skip = self.label();
+                    let mut ck = Key::new();
+                    rd(cond_reg, &mut ck);
+                    let mut lk = Key::new();
+                    self.label_text(skip, &mut lk);
+                    self.line(system, out, &[b"bne", ck.get(), b"zero", lk.get()])?;
+                    self.line(system, out, &[b"scope-push"])?;
+                    cold_skip = Some(skip);
+                    cold_scope = true;
+                }
+            }
             i += 1;
             at = nodes.get(system, at)?.next;
         }
@@ -1328,8 +1750,9 @@ impl Lower {
         } else {
             Value::Reg(self.vreg())
         };
-        let mut cold_skip: Option<u32> = None;
-        if cold_cond_guard
+        if cold_scope {
+            values[1] = Value::Reg(self.li(system, out, 0)?);
+        } else if cold_cond_guard
             && result == UNIT
             && count >= 2
             && let Value::Reg(cond_reg) = values[1]
@@ -1408,6 +1831,9 @@ impl Lower {
         }
         self.emitter.close(system, out)?;
         if let Some(skip) = cold_skip {
+            if cold_scope {
+                self.line(system, out, &[b"scope-pop"])?;
+            }
             self.put_label(system, out, skip)?;
         }
         if result == NEVER {
@@ -1419,6 +1845,16 @@ impl Lower {
         }
         if let Choice::Flat(flat) = result_choice {
             let info = self.info(system, result)?;
+            if let Some((si, sty)) = saved_sret
+                && sty == result
+            {
+                let mut sk = Key::new();
+                self.scope.slot_name(si, &mut sk);
+                let dst = self.slot_address_raw(system, out, sk.get())?;
+                self.flat_store_into(system, out, &flat, &flat_dest, dst)?;
+                self.sret_used = true;
+                return Ok(Value::Addr(dst));
+            }
             let t = self.flat_store(system, out, &flat, &flat_dest, info.size, info.align)?;
             return Ok(Value::Addr(t));
         }
@@ -1430,11 +1866,20 @@ impl Lower {
             } else {
                 self.xlen
             };
-            let t = self.temporary(system, out, words * self.xlen, align)?;
             let regs = match dest {
                 Value::Reg(r) => [r, 0],
                 Value::Pair(l, h) => [l, h],
                 _ => return Ok(Value::Unit),
+            };
+            let (t, used_slot) = if let Some((si, sty)) = saved_sret
+                && sty == result
+                && info.size >= words * self.xlen
+            {
+                let mut sk = Key::new();
+                self.scope.slot_name(si, &mut sk);
+                (self.slot_address_raw(system, out, sk.get())?, true)
+            } else {
+                (self.temporary(system, out, words * self.xlen, align)?, false)
             };
             let mut w = 0;
             while w < words {
@@ -1442,7 +1887,15 @@ impl Lower {
                 self.raw_store(system, out, unit, regs[w as usize], t, w * self.xlen)?;
                 w += 1;
             }
+            if used_slot {
+                self.sret_used = true;
+            }
             return Ok(Value::Addr(t));
+        }
+        if let Some(si) = valid_tag_slot
+            && let Value::Reg(r) = dest
+        {
+            self.valid_tag_record(si, r);
         }
         Ok(dest)
     }

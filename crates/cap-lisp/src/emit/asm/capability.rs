@@ -103,7 +103,15 @@ impl Emit {
     }
 
     pub(crate) fn capability_slot(&self, n: u32) -> u64 {
-        let k = if n == 0 { 0 } else { n as u64 - 1 };
+        let mapped = if n > 0
+            && (n as usize) < super::asm::CAP_REMAT_MAX
+            && self.cap_compact_map[n as usize] != 0
+        {
+            self.cap_compact_map[n as usize]
+        } else {
+            n
+        };
+        let k = if mapped == 0 { 0 } else { mapped as u64 - 1 };
         self.layout.capabilities + k * self.cap
     }
 
@@ -114,6 +122,28 @@ impl Emit {
         reg: Register,
         n: u32,
     ) -> Result<(), Error> {
+        if n > 0
+            && (n as usize) < super::asm::CAP_REMAT_MAX
+            && self.cap_remat_state[n as usize] == 1
+        {
+            let offset = self.layout.named as i128 + self.cap_remat_off[n as usize] as i128;
+            let base = self.frame_base();
+            let addi = self.pointer_addi();
+            let add = self.pointer_add();
+            let r = reg.name();
+            self.sp_cache_kill_reg(r);
+            if offset >= -2048 && offset <= 2047 {
+                self.immediate(system, out, addi, r, base, offset)?;
+            } else {
+                self.li(system, out, r, offset)?;
+                self.instruction(system, out, &[add, r, base, r])?;
+            }
+            let bounds = self.cap_remat_bounds[n as usize];
+            if bounds >= 0 {
+                self.immediate(system, out, b"csetboundsimm", r, r, bounds as i128)?;
+            }
+            return Ok(());
+        }
         let at = self.capability_slot(n);
         let op = self.cap_load();
         let base = self.frame_base();

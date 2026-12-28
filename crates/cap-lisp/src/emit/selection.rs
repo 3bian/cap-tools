@@ -80,6 +80,172 @@ impl Lower {
         Ok(false)
     }
 
+    fn is_one_masked_shift_lhs(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        lhs: u32,
+        amount: u32,
+    ) -> Result<bool, Error> {
+        let an = nodes.get(system, amount)?;
+        if an.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        let mut abuf = [0u8; NAME_BYTES];
+        let alen = text(system, nodes, &an, &mut abuf)?;
+        let ln = nodes.get(system, lhs)?;
+        if ln.kind != Kind::List
+            || ln.bracket != cap_common::lisp::node::Bracket::Round
+            || ln.children != 3
+            || ln.first == NO_NODE
+        {
+            return Ok(false);
+        }
+        let lh = nodes.get(system, ln.first)?;
+        if !nodes.is(system, &lh, b"and")? && !nodes.is(system, &lh, b"bit-and")? {
+            return Ok(false);
+        }
+        let op1 = lh.next;
+        let op2 = ln.last;
+        if !self.is_literal_one(system, nodes, op1)? {
+            return Ok(false);
+        }
+        let rn = nodes.get(system, op2)?;
+        if rn.kind != Kind::List
+            || rn.bracket != cap_common::lisp::node::Bracket::Round
+            || rn.children != 3
+            || rn.first == NO_NODE
+        {
+            return Ok(false);
+        }
+        let rh = nodes.get(system, rn.first)?;
+        if !nodes.is(system, &rh, b"shr.trap")? && !nodes.is(system, &rh, b"shr.wrap")? {
+            return Ok(false);
+        }
+        let not_node = rh.next;
+        let s2 = rn.last;
+        let s2n = nodes.get(system, s2)?;
+        if s2n.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        let mut s2buf = [0u8; NAME_BYTES];
+        let s2len = text(system, nodes, &s2n, &mut s2buf)?;
+        if &s2buf[..s2len] != &abuf[..alen] {
+            return Ok(false);
+        }
+        let nn = nodes.get(system, not_node)?;
+        if nn.kind != Kind::List
+            || nn.bracket != cap_common::lisp::node::Bracket::Round
+            || nn.children != 2
+            || nn.first == NO_NODE
+        {
+            return Ok(false);
+        }
+        let nh = nodes.get(system, nn.first)?;
+        if !nodes.is(system, &nh, b"not")? && !nodes.is(system, &nh, b"bit-not")? {
+            return Ok(false);
+        }
+        if let Some((v, _, _)) = self.const_operand_val(system, nodes, nh.next)? {
+            return Ok(v == 0);
+        }
+        Ok(false)
+    }
+
+    fn is_masked_shift_amount(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        bits: u32,
+    ) -> Result<bool, Error> {
+        let mut cur = index;
+        loop {
+            let n = nodes.get(system, cur)?;
+            if n.kind != Kind::List
+                || n.bracket != cap_common::lisp::node::Bracket::Round
+                || n.first == NO_NODE
+            {
+                return Ok(false);
+            }
+            let h = nodes.get(system, n.first)?;
+            if (nodes.is(system, &h, b"the")? || nodes.is(system, &h, b"cast")?) && n.children == 3
+            {
+                cur = n.last;
+                continue;
+            }
+            if (nodes.is(system, &h, b"and")? || nodes.is(system, &h, b"bit-and")?)
+                && n.children == 3
+            {
+                let a = h.next;
+                let b = n.last;
+                if let Some((v, nonneg, _)) = self.const_operand_val(system, nodes, a)?
+                    && nonneg
+                    && v >= 0
+                    && v < bits as i128
+                {
+                    return Ok(true);
+                }
+                if let Some((v, nonneg, _)) = self.const_operand_val(system, nodes, b)?
+                    && nonneg
+                    && v >= 0
+                    && v < bits as i128
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    }
+
+    fn const_operand_val(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<Option<(i128, bool, i128)>, Error> {
+        let mut cur = index;
+        loop {
+            let node = nodes.get(system, cur)?;
+            if node.kind == Kind::Integer {
+                let signed = if node.negative {
+                    (node.value as i128).wrapping_neg()
+                } else {
+                    node.value as i128
+                };
+                return Ok(Some((signed, !node.negative, node.value as i128)));
+            }
+            if node.kind == Kind::List
+                && node.bracket == cap_common::lisp::node::Bracket::Round
+                && node.first != NO_NODE
+            {
+                let hd = nodes.get(system, node.first)?;
+                if hd.kind == Kind::Symbol {
+                    let mut hb = [0u8; NAME_BYTES];
+                    let hl = text(system, nodes, &hd, &mut hb)?;
+                    let h = &hb[..hl];
+                    if (h == b"the" || h == b"cast") && node.children == 3 {
+                        cur = node.last;
+                        continue;
+                    }
+                    if node.children == 1
+                        && let Some((r, _)) = self.inline_root(system, h)?
+                        && r != NO_NODE
+                    {
+                        let cval = if self.inline_depth > 0 {
+                            self.inline_const_nullary_in(system, nodes, r, 0)?
+                        } else {
+                            self.inline_const_nullary(system, r)?
+                        };
+                        if let Some(v) = cval {
+                            return Ok(Some((v, v >= 0, v)));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+
     pub(super) fn operation(
         &mut self,
         system: &mut System,
@@ -211,13 +377,77 @@ impl Lower {
             }
         }
         let mut amount = NO_NODE;
+        let mut effective_op = op;
         if op.len() > 3 && (&op[..3] == b"shl" || &op[..3] == b"shr" || &op[..3] == b"sar") {
             let first = nodes.get(system, node.first)?.next;
             if first != NO_NODE {
                 amount = nodes.get(system, first)?.next;
             }
+            if (op == b"shr.trap" || op == b"shr.mask" || op == b"sar.trap" || op == b"sar.mask")
+                && operand != UNKNOWN
+                && !by_address
+                && first != NO_NODE
+                && amount != NO_NODE
+            {
+                let info = self.info(system, operand)?;
+                if (info.shape == Shape::Unsigned || info.shape == Shape::Signed)
+                    && info.bits == (self.xlen * 8) as u32
+                    && let Some((_, nonneg, raw)) =
+                        self.const_operand_val(system, nodes, amount)?
+                    && nonneg
+                    && raw >= 0
+                    && raw < info.bits as i128
+                {
+                    let lhs = self.expression(system, nodes, out, first, operand, report)?;
+                    if let Value::Reg(xr) = lhs {
+                        let dst = self.vreg();
+                        let mut dk = Key::new();
+                        rd(dst, &mut dk);
+                        let mut xk = Key::new();
+                        rd(xr, &mut xk);
+                        let mut ik = Key::new();
+                        ik.number(raw as u128, false);
+                        let mnem: &[u8] = if &op[..3] == b"shr" { b"srli" } else { b"srai" };
+                        self.line(system, out, &[mnem, dk.get(), xk.get(), ik.get()])?;
+                        return Ok(Value::Reg(dst));
+                    }
+                    return Ok(lhs);
+                }
+            }
+            if op == b"shl.trap"
+                && operand != UNKNOWN
+                && !by_address
+                && first != NO_NODE
+                && amount != NO_NODE
+            {
+                let info = self.info(system, operand)?;
+                if info.shape == Shape::Unsigned && info.bits == (self.xlen * 8) as u32 {
+                    if self.is_literal_one(system, nodes, first)?
+                        && self.is_masked_shift_amount(system, nodes, amount, info.bits)?
+                    {
+                        effective_op = b"shl.wrap";
+                    } else if self.is_one_masked_shift_lhs(system, nodes, first, amount)? {
+                        let amt = self.expression(system, nodes, out, amount, operand, report)?;
+                        if let Value::Reg(sr) = amt {
+                            let lim = self.li(system, out, info.bits as i128)?;
+                            let mut sk = Key::new();
+                            rd(sr, &mut sk);
+                            let mut lk = Key::new();
+                            rd(lim, &mut lk);
+                            let mut tl = Key::new();
+                            self.trap_label(crate::emit::trap::Trap::T05, &mut tl);
+                            self.traps |= 1 << (crate::emit::trap::Trap::T05.number() - 1);
+                            self.line(system, out, &[b"bgeu", sk.get(), lk.get(), tl.get()])?;
+                            let one = self.li(system, out, 1)?;
+                            let dst = self.register_op(system, out, b"sll", one, sr)?;
+                            return Ok(Value::Reg(dst));
+                        }
+                        return Ok(amt);
+                    }
+                }
+            }
         }
-        let mut r = self.rules.first(system, op)?;
+        let mut r = self.rules.first(system, effective_op)?;
         while r != u32::MAX {
             let rule = self.rules.rule(system, r)?;
             let mut e = Expansion {
@@ -232,7 +462,8 @@ impl Lower {
                 operand,
                 result,
                 amount,
-                amount_trap: op.len() > 5 && &op[op.len() - 5..] == b".trap",
+                amount_trap: effective_op.len() > 5
+                    && &effective_op[effective_op.len() - 5..] == b".trap",
                 addresses: by_address,
                 authority: 0,
                 soft: soft && cap_operand,
@@ -655,17 +886,23 @@ impl Lower {
                 if e.bindings[i].name == constraint.variable {
                     found = true;
                     let node = nodes.get(system, e.bindings[i].node)?;
-                    if node.kind != Kind::Integer {
-                        return Ok(false);
-                    }
                     let operand = e.operand;
-                    let v = self.canonical(system, &node, operand)?;
+                    let (v, nonneg, raw) = if node.kind == Kind::Integer {
+                        let cv = self.canonical(system, &node, operand)?;
+                        (cv, !node.negative, node.value as i128)
+                    } else if let Some(cv) =
+                        self.const_operand_val(system, nodes, e.bindings[i].node)?
+                    {
+                        cv
+                    } else {
+                        return Ok(false);
+                    };
                     let ok = if constraint.kind == IMMEDIATE {
                         let half = 1i128 << (constraint.bits - 1);
                         v >= -half && v < half
                     } else if constraint.kind == SHIFT {
                         let bits = self.info(system, operand)?.bits as i128;
-                        !node.negative && (node.value as i128) < bits
+                        nonneg && raw >= 0 && raw < bits
                     } else {
                         false
                     };
@@ -673,11 +910,7 @@ impl Lower {
                         return Ok(false);
                     }
                     e.bindings[i].immediate = true;
-                    e.bindings[i].value = if constraint.kind == SHIFT {
-                        node.value as i128
-                    } else {
-                        v
-                    };
+                    e.bindings[i].value = if constraint.kind == SHIFT { raw } else { v };
                 }
                 i += 1;
             }

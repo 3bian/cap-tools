@@ -55,7 +55,9 @@ fn inline_always_is_obeyed() {
     let h = lowered_function(source, "h");
     assert!(!h.iter().any(|l| l.starts_with("(call ")), "{h:#?}");
     assert_eq!(
-        h.iter().filter(|l| l.starts_with("(addw ")).count(),
+        h.iter()
+            .filter(|l| l.starts_with("(addw ") || l.starts_with("(addiw "))
+            .count(),
         4,
         "{h:#?}"
     );

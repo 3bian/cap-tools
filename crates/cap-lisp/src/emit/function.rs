@@ -3,7 +3,7 @@
 
 use cap_common::lisp::error::Error;
 use cap_common::lisp::kind::Kind;
-use cap_common::lisp::node::{NO_NODE, Node};
+use cap_common::lisp::node::{Bracket, NO_NODE, Node};
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
@@ -54,6 +54,7 @@ impl Lower {
             self.own_link_name(system, nodes, &raw_name[..raw_len], attrs, &mut link_name)?;
         self.name[..link_len].copy_from_slice(&link_name[..link_len]);
         self.name_length = link_len;
+        self.current_always_inline = self.inline_always(system, nodes)?;
         self.vregs = 0;
         self.sret_slot = None;
         self.sret_used = false;
@@ -67,6 +68,8 @@ impl Lower {
         self.scope.clear();
         self.slots_full = false;
         self.literal_count = 0;
+        self.valid_tag_count = 0;
+        self.valid_tag_escaped = [0; 32];
         let params = nodes.get(system, attrs)?.next;
         let result_index = nodes.get(system, params)?.next;
         let fname = self.name;
@@ -275,6 +278,30 @@ impl Lower {
         Ok(())
     }
 
+    pub(super) fn has_noop_destructor(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+    ) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == UNIT || ty == NEVER {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        if info.shape != Shape::Record {
+            return Ok(false);
+        }
+        let mut d = [0u8; NAME_BYTES];
+        let n = self.check.types.destructor(system, ty, &mut d)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.check_destructor(system, ty, &d[..n])?;
+        match self.inline_root(system, &d[..n])? {
+            Some((_, flags)) => Ok(flags & 2 != 0),
+            None => Ok(false),
+        }
+    }
+
     pub(crate) fn destroy(
         &mut self,
         system: &mut System,
@@ -289,6 +316,11 @@ impl Lower {
         let n = self.check.types.destructor(system, pointee, &mut d)?;
         if n > 0 {
             self.check_destructor(system, pointee, &d[..n])?;
+            if let Some((_, flags)) = self.inline_root(system, &d[..n])?
+                && flags & 2 != 0
+            {
+                return Ok(());
+            }
             self.helper_call(system, out, linker(&d[..n]), &[v], Value::Unit)?;
         }
         Ok(())
@@ -578,6 +610,7 @@ impl Lower {
             let mut slot = Key::new();
             if let Some(ty) = self.scope.entry(i, &mut slot)
                 && self.check.types.holds_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?
             {
                 let mut flag = Key::new();
                 let skip = if self.scope.flag(i, &mut flag) {
@@ -610,6 +643,7 @@ impl Lower {
             let mut slot = Key::new();
             if let Some(ty) = self.scope.entry(i, &mut slot)
                 && self.check.types.holds_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?
             {
                 return Ok(true);
             }
@@ -721,6 +755,20 @@ impl Lower {
     ) -> Result<(), Error> {
         let mut v = v;
         if self.scope_owns(system, 0)? {
+            if let (Choice::Flat(flat), Value::Addr(src)) = (self.result_choice, v) {
+                let fields = self.flat_values(system, out, &flat, src)?;
+                self.release_scope(system, out, 0)?;
+                let mut k = Key::new();
+                let mut i = 0;
+                while i < flat.count {
+                    value_text(fields[i], &mut k);
+                    i += 1;
+                }
+                self.emitter.open(system, out)?;
+                self.emitter.atom(system, out, b"return")?;
+                self.emitter.wrap(system, out, &k.get()[1..])?;
+                return self.emitter.close(system, out);
+            }
             let result = self.result;
             v = self.kept(system, out, v, result)?;
             self.release_scope(system, out, 0)?;
@@ -951,41 +999,6 @@ impl Lower {
         CAP_BASE + self.cap_vregs
     }
 
-    fn is_cap_ref_let(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        at: u32,
-    ) -> Result<bool, Error> {
-        let node = nodes.get(system, at)?;
-        if node.kind != Kind::List || node.first == NO_NODE {
-            return Ok(false);
-        }
-        let head = nodes.get(system, node.first)?;
-        let mut h = [0u8; NAME_BYTES];
-        let hl = text(system, nodes, &head, &mut h)?;
-        if &h[..hl] != b"let" {
-            return Ok(false);
-        }
-        let bindings_at = head.next;
-        if bindings_at == NO_NODE {
-            return Ok(false);
-        }
-        let bindings = nodes.get(system, bindings_at)?;
-        let mut scan = bindings.first;
-        while scan != NO_NODE {
-            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, scan)?;
-            let name = nodes.get(system, name_at)?;
-            let mut t = [0u8; NAME_BYTES];
-            let l = text(system, nodes, &name, &mut t)?;
-            if l >= 9 && &t[..9] == b"__cap_ref" {
-                return Ok(true);
-            }
-            scan = crate::shape::shape::next_pair(system, nodes, scan)?;
-        }
-        Ok(false)
-    }
-
     pub(super) fn body(
         &mut self,
         system: &mut System,
@@ -996,6 +1009,69 @@ impl Lower {
         report: &mut Report,
     ) -> Result<Value, Error> {
         self.body_with(system, nodes, out, index, want, false, report)
+    }
+
+    fn has_cap_ref_let(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u8,
+    ) -> Result<bool, Error> {
+        if index == NO_NODE || depth > 8 {
+            return Ok(false);
+        }
+        let n = nodes.get(system, index)?;
+        if n.kind != Kind::List || n.first == NO_NODE {
+            return Ok(false);
+        }
+        let h = nodes.get(system, n.first)?;
+        let mut t = [0u8; NAME_BYTES];
+        let l = text(system, nodes, &h, &mut t)?;
+        let hs = &t[..l];
+        if hs == b"let" && h.next != NO_NODE {
+            let binds = nodes.get(system, h.next)?;
+            let mut scan = binds.first;
+            while scan != NO_NODE {
+                let (name_at, _, is_ghost) =
+                    crate::shape::shape::binding_name_any(system, nodes, scan)?;
+                if !is_ghost {
+                    let nn = nodes.get(system, name_at)?;
+                    let nl = text(system, nodes, &nn, &mut t)?;
+                    if nl >= 9 && &t[..9] == b"__cap_ref" {
+                        return Ok(true);
+                    }
+                }
+                scan = crate::shape::shape::next_pair(system, nodes, scan)?;
+            }
+            return Ok(false);
+        }
+        if hs == b"unsafe" || hs == b"meta" {
+            let mut ch = h.next;
+            if ch != NO_NODE {
+                let cn = nodes.get(system, ch)?;
+                if cn.kind == Kind::List && cn.bracket == Bracket::Curly {
+                    ch = cn.next;
+                }
+            }
+            while ch != NO_NODE {
+                if self.has_cap_ref_let(system, nodes, ch, depth + 1)? {
+                    return Ok(true);
+                }
+                ch = nodes.get(system, ch)?.next;
+            }
+            return Ok(false);
+        }
+        if hs == b"begin" {
+            let mut ch = h.next;
+            while ch != NO_NODE {
+                if self.has_cap_ref_let(system, nodes, ch, depth + 1)? {
+                    return Ok(true);
+                }
+                ch = nodes.get(system, ch)?.next;
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1016,7 +1092,7 @@ impl Lower {
             let next = nodes.get(system, at)?.next;
             let w = if next == NO_NODE { want } else { UNKNOWN };
             let scope_wrap = (next != NO_NODE || discard_last || want == UNIT)
-                && !self.is_cap_ref_let(system, nodes, at)?;
+                && !self.has_cap_ref_let(system, nodes, at, 0)?;
             if scope_wrap {
                 self.line(system, out, &[b"scope-push"])?;
             }

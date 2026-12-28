@@ -24,6 +24,23 @@ impl Lower {
         size: u64,
         align: u64,
     ) -> Result<(), Error> {
+        if self.check.realisation == crate::emit::realisation::Realisation::Cheriot
+            && align >= 8
+            && size >= 8
+            && size <= 128
+            && size % 8 == 0
+        {
+            let mut at = 0u64;
+            while at < size {
+                let mut mk = Key::new();
+                mk.put(b"(mem ");
+                rd(base, &mut mk);
+                mk.put(b" ").number(at as u128, false).put(b")");
+                self.line(system, out, &[b"sc", b"zero", mk.get()])?;
+                at += 8;
+            }
+            return Ok(());
+        }
         let zero = self.li(system, out, 0)?;
         let mut unit = if align < self.xlen { align } else { self.xlen };
         if unit < 1 {

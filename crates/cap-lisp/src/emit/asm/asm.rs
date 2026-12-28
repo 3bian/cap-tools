@@ -162,6 +162,8 @@ pub struct Emitting {
     ncr: NoCapRelocs,
 }
 
+pub(crate) const CAP_REMAT_MAX: usize = 256;
+
 pub struct Emit {
     pub emitter: Emitter,
     pub(crate) xlen: u64,
@@ -198,11 +200,33 @@ pub struct Emit {
     pub no_cap_table_relocs: bool,
     pub save_restore: bool,
     module_seen: bool,
+    tail_call_next: bool,
     sources: usize,
     result_class: Class,
     result_size: u64,
     result_fields: Fields,
     pub(crate) sp_cache: [(i128, u8, [u8; 8], u8); 4],
+    pub(crate) cap_remat_state: [u8; CAP_REMAT_MAX],
+    pub(crate) cap_remat_slot: [u16; CAP_REMAT_MAX],
+    pub(crate) cap_remat_off: [i64; CAP_REMAT_MAX],
+    pub(crate) cap_remat_bounds: [i32; CAP_REMAT_MAX],
+    pub(crate) cap_compact_map: [u32; CAP_REMAT_MAX],
+    cap_write_count: [u16; CAP_REMAT_MAX],
+    cap_alias_src: [u8; CAP_REMAT_MAX],
+    cap_def_bb: [u32; CAP_REMAT_MAX],
+    cap_def_pos: [u32; CAP_REMAT_MAX],
+    cap_first_use: [u32; CAP_REMAT_MAX],
+    cap_scan_pos: u32,
+    cap_scan_bb: u32,
+    last_slot_addr_reg: [u8; 12],
+    last_slot_addr_len: usize,
+    last_slot_addr_slot: u16,
+    last_slot_addr_off: i64,
+    note_line: u32,
+    note_labels: [(u64, u32); 512],
+    note_label_count: usize,
+    note_loops: [(u32, u32); 256],
+    note_loop_count: usize,
     vararg_first_reg: usize,
     vararg_fixed_stack: u64,
 }
@@ -388,6 +412,24 @@ impl Emitting {
                 }
                 e.note_function_compartment();
                 e.frame.clear();
+                e.cap_remat_state = [0; CAP_REMAT_MAX];
+                e.cap_remat_slot = [u16::MAX; CAP_REMAT_MAX];
+                e.cap_remat_off = [0; CAP_REMAT_MAX];
+                e.cap_remat_bounds = [-1; CAP_REMAT_MAX];
+                e.cap_compact_map = [0; CAP_REMAT_MAX];
+                e.cap_write_count = [0; CAP_REMAT_MAX];
+                e.cap_alias_src = [0; CAP_REMAT_MAX];
+                e.cap_def_bb = [0; CAP_REMAT_MAX];
+                e.cap_def_pos = [0; CAP_REMAT_MAX];
+                e.cap_first_use = [u32::MAX; CAP_REMAT_MAX];
+                e.cap_scan_pos = 0;
+                e.cap_scan_bb = 0;
+                e.last_slot_addr_len = 0;
+                e.last_slot_addr_slot = u16::MAX;
+                e.last_slot_addr_off = 0;
+                e.note_line = 0;
+                e.note_label_count = 0;
+                e.note_loop_count = 0;
                 e.param_count = 0;
                 self.lines.truncate(0);
             }
@@ -666,11 +708,41 @@ impl Emitting {
         self.emit.far = bound * 4 > FAR_REACH;
         self.emit.begin_body(system, out, report)?;
         let mut record = 0;
+        let mut peek = Line::new();
         while record < total {
             if self.line.load(system, &mut self.lines, &mut record)? {
                 let is_last = record >= total;
+                self.emit.tail_call_next = false;
+                if self.line.head() == b"call"
+                    && self.emit.cheriot
+                    && self.emit.current_compartment().1 > 0
+                    && self.emit.frame.named_max() == 0
+                    && self.emit.frame.outgoing == 0
+                    && !self.emit.attrs.naked
+                    && !self.emit.attrs.entry
+                    && self.emit.attrs.interrupts == 0
+                    && self.emit.layout.millicode_bytes == 0
+                {
+                    let res = self.line.child(0, 3);
+                    let void_res =
+                        self.line.is_list(res) && self.line.is_end(self.line.child(res, 0));
+                    let cname = self.line.text(self.line.child(0, 1));
+                    if void_res
+                        && virtual_register(cname).is_none()
+                        && Emitting::followed_by_void_return(
+                            system,
+                            &mut self.lines,
+                            record,
+                            total,
+                            &mut peek,
+                        )?
+                    {
+                        self.emit.tail_call_next = true;
+                    }
+                }
                 self.emit
                     .statement(system, out, report, &self.line, is_last)?;
+                self.emit.tail_call_next = false;
             } else {
                 report.bare(system, b"F004", b"not emitted: a malformed lowered line");
             }
@@ -678,6 +750,48 @@ impl Emitting {
         self.emit.end_body(system, out)?;
         let registers = self.emit.entry_registers;
         self.emit.export_entry(system, out, report, registers)
+    }
+
+    fn followed_by_void_return(
+        system: &mut System,
+        lines: &mut Store,
+        start: u64,
+        total: u64,
+        peek: &mut Line,
+    ) -> Result<bool, Error> {
+        let mut pos = start;
+        let mut target_lbl = [0u8; NAME_BYTES];
+        let mut target_len = 0usize;
+        let mut steps = 0usize;
+        while pos < total && steps < 64 {
+            steps += 1;
+            if !peek.load(system, lines, &mut pos)? {
+                return Ok(false);
+            }
+            let h = peek.head();
+            if target_len > 0 {
+                if h == b"label" && peek.text(peek.child(0, 1)) == &target_lbl[..target_len] {
+                    target_len = 0;
+                }
+                continue;
+            }
+            if h == b"loc" || h == b"label" || h == b"scope-push" || h == b"scope-pop" {
+                continue;
+            }
+            if h == b"return" {
+                return Ok(peek.is_end(peek.child(0, 1)));
+            }
+            if (h == b"jal" || h == b"cjal") && peek.text(peek.child(0, 1)) == b"zero" {
+                let lbl = peek.text(peek.child(0, 2));
+                if !lbl.is_empty() && lbl.len() <= NAME_BYTES {
+                    target_lbl[..lbl.len()].copy_from_slice(lbl);
+                    target_len = lbl.len();
+                    continue;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(false)
     }
 }
 
@@ -735,6 +849,27 @@ impl Emit {
             result_size: 0,
             result_fields: Fields::new(),
             sp_cache: [(0, 0, [0; 8], 0); 4],
+            cap_remat_state: [0; CAP_REMAT_MAX],
+            cap_remat_slot: [u16::MAX; CAP_REMAT_MAX],
+            cap_remat_off: [0; CAP_REMAT_MAX],
+            cap_remat_bounds: [-1; CAP_REMAT_MAX],
+            cap_compact_map: [0; CAP_REMAT_MAX],
+            cap_write_count: [0; CAP_REMAT_MAX],
+            cap_alias_src: [0; CAP_REMAT_MAX],
+            cap_def_bb: [0; CAP_REMAT_MAX],
+            cap_def_pos: [0; CAP_REMAT_MAX],
+            cap_first_use: [u32::MAX; CAP_REMAT_MAX],
+            cap_scan_pos: 0,
+            cap_scan_bb: 0,
+            last_slot_addr_reg: [0; 12],
+            last_slot_addr_len: 0,
+            last_slot_addr_slot: u16::MAX,
+            last_slot_addr_off: 0,
+            note_line: 0,
+            note_labels: [(0, 0); 512],
+            note_label_count: 0,
+            note_loops: [(0, 0); 256],
+            note_loop_count: 0,
             vararg_first_reg: arguments,
             vararg_fixed_stack: 0,
             param_count: 0,
@@ -758,6 +893,7 @@ impl Emit {
             module_seen: false,
             compartments: super::compartment::Compartments::new(),
             entry_registers: 0,
+            tail_call_next: false,
             sources: 0,
         }
     }
@@ -768,16 +904,60 @@ impl Emit {
         nodes: &mut Nodes,
         report: &mut Report,
     ) -> Result<(), Error> {
-        self.scan(system, nodes, 0)?;
+        self.note_line = self.note_line.saturating_add(1);
         let root = nodes.get(system, 0)?;
         let h = nodes.get(system, root.first)?;
+        let line_is_addr = nodes.is(system, &h, b"addr")?;
+        self.scan(system, nodes, 0, line_is_addr)?;
         if nodes.is(system, &h, b"scope-push")? {
             self.frame.push_scope();
             return Ok(());
         }
         if nodes.is(system, &h, b"scope-pop")? {
-            self.frame.pop_scope();
+            self.frame.pop_scope(self.note_line);
             return Ok(());
+        }
+        if nodes.is(system, &h, b"label")? && h.next != NO_NODE {
+            let ln = nodes.get(system, h.next)?;
+            if ln.text_length <= NAME_BYTES as u64 {
+                let mut lb = [0u8; NAME_BYTES];
+                let ll = nodes.text(system, &ln, &mut lb)?;
+                if self.note_label_count < self.note_labels.len() {
+                    self.note_labels[self.note_label_count] =
+                        (fnv1a_name(&lb[..ll]), self.note_line);
+                    self.note_label_count += 1;
+                } else {
+                    self.frame.disable_scopes();
+                }
+            }
+        } else if h.text_length <= 24 {
+            let mut ht = [0u8; 24];
+            let hl = nodes.text(system, &h, &mut ht)?;
+            let hw = &ht[..hl];
+            if (is_branch(hw) || hw == b"jal" || hw == b"j" || hw == b"cjal")
+                && root.last != NO_NODE
+            {
+                let ln = nodes.get(system, root.last)?;
+                if ln.kind == Kind::Symbol && ln.text_length <= NAME_BYTES as u64 {
+                    let mut lb = [0u8; NAME_BYTES];
+                    let ll = nodes.text(system, &ln, &mut lb)?;
+                    let lh = fnv1a_name(&lb[..ll]);
+                    let mut li = 0usize;
+                    while li < self.note_label_count {
+                        if self.note_labels[li].0 == lh && self.note_labels[li].1 <= self.note_line {
+                            if self.note_loop_count < self.note_loops.len() {
+                                self.note_loops[self.note_loop_count] =
+                                    (self.note_labels[li].1, self.note_line);
+                                self.note_loop_count += 1;
+                            } else {
+                                self.frame.disable_scopes();
+                            }
+                            break;
+                        }
+                        li += 1;
+                    }
+                }
+            }
         }
         if nodes.is(system, &h, b"tagbody")? || nodes.is(system, &h, b"label-address")? {
             self.frame.disable_scopes();
@@ -802,7 +982,7 @@ impl Emit {
                 slot_align = self.cap;
             }
             if !(is_param && words[0] == 0 && words[1] == 0)
-                && (n > SLOT_NAME || !self.frame.add(&name[..n], words[0], slot_align))
+                && (n > SLOT_NAME || !self.frame.add(&name[..n], words[0], slot_align, is_param))
             {
                 report.error(
                     system,
@@ -893,6 +1073,344 @@ impl Emit {
                 self.frame.outgoing = stack;
             }
         }
+        if self.cheriot {
+            self.note_cap_remat(system, nodes, &h)?;
+        }
+        Ok(())
+    }
+
+    fn mark_cap_written_in(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<(), Error> {
+        if index == NO_NODE {
+            return Ok(());
+        }
+        let node = nodes.get(system, index)?;
+        if node.kind == Kind::List {
+            let mut at = node.first;
+            while at != NO_NODE {
+                self.mark_cap_written_in(system, nodes, at)?;
+                at = nodes.get(system, at)?.next;
+            }
+            return Ok(());
+        }
+        if node.kind != Kind::Symbol || node.text_length > 12 {
+            return Ok(());
+        }
+        let mut t = [0u8; 12];
+        let n = nodes.text(system, &node, &mut t)?;
+        if let Some(Virtual::Capability(r)) = virtual_register(&t[..n])
+            && r > 0
+            && (r as usize) < CAP_REMAT_MAX
+        {
+            let ri = r as usize;
+            self.cap_remat_state[ri] = 2;
+            self.cap_write_count[ri] = self.cap_write_count[ri].saturating_add(1);
+            self.cap_def_pos[ri] = self.cap_scan_pos;
+            self.cap_def_bb[ri] = self.cap_scan_bb;
+        }
+        Ok(())
+    }
+
+    fn mark_cap_read_in(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<(), Error> {
+        if index == NO_NODE {
+            return Ok(());
+        }
+        let node = nodes.get(system, index)?;
+        if node.kind == Kind::List {
+            let mut at = node.first;
+            while at != NO_NODE {
+                self.mark_cap_read_in(system, nodes, at)?;
+                at = nodes.get(system, at)?.next;
+            }
+            return Ok(());
+        }
+        if node.kind != Kind::Symbol || node.text_length > 12 {
+            return Ok(());
+        }
+        let mut t = [0u8; 12];
+        let n = nodes.text(system, &node, &mut t)?;
+        if let Some(Virtual::Capability(r)) = virtual_register(&t[..n])
+            && r > 0
+            && (r as usize) < CAP_REMAT_MAX
+        {
+            let ri = r as usize;
+            if self.cap_scan_pos < self.cap_first_use[ri] {
+                self.cap_first_use[ri] = self.cap_scan_pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_cap_read_list(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        mut at: u32,
+    ) -> Result<(), Error> {
+        while at != NO_NODE {
+            self.mark_cap_read_in(system, nodes, at)?;
+            at = nodes.get(system, at)?.next;
+        }
+        Ok(())
+    }
+
+    fn note_cap_remat(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        h: &cap_common::lisp::node::Node,
+    ) -> Result<(), Error> {
+        if h.text_length > 24 {
+            return Ok(());
+        }
+        let mut ht = [0u8; 24];
+        let hl = nodes.text(system, h, &mut ht)?;
+        let head = &ht[..hl];
+        if head == b"loc" {
+            return Ok(());
+        }
+        self.cap_scan_pos = self.cap_scan_pos.saturating_add(1);
+        if head == b"label" {
+            self.last_slot_addr_len = 0;
+            self.cap_scan_bb = self.cap_scan_bb.saturating_add(1);
+            return Ok(());
+        }
+        if head == b"addr" {
+            self.last_slot_addr_len = 0;
+            let dest_idx = h.next;
+            if dest_idx == NO_NODE {
+                return Ok(());
+            }
+            let dest = nodes.get(system, dest_idx)?;
+            if dest.kind != Kind::Symbol || dest.text_length > 12 {
+                return Ok(());
+            }
+            let mut dt = [0u8; 12];
+            let dn = nodes.text(system, &dest, &mut dt)?;
+            let place_idx = dest.next;
+            self.mark_cap_read_list(system, nodes, place_idx)?;
+            let mut ok_slot = false;
+            let mut slot_idx = u16::MAX;
+            let mut slot_off = 0i64;
+            if place_idx != NO_NODE {
+                let place = nodes.get(system, place_idx)?;
+                if place.kind == Kind::List && place.first != NO_NODE {
+                    let pk = nodes.get(system, place.first)?;
+                    if nodes.is(system, &pk, b"slot")? && pk.next != NO_NODE {
+                        let sname_n = nodes.get(system, pk.next)?;
+                        if sname_n.text_length <= SLOT_NAME as u64 {
+                            let mut sn = [0u8; SLOT_NAME];
+                            let sl = nodes.text(system, &sname_n, &mut sn)?;
+                            if let Some(si) = self.frame.find_index(&sn[..sl]) {
+                                let extra = if sname_n.next != NO_NODE {
+                                    let en = nodes.get(system, sname_n.next)?;
+                                    if en.kind == Kind::Integer {
+                                        en.value as i64
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                };
+                                ok_slot = true;
+                                slot_idx = si;
+                                slot_off = extra;
+                            }
+                        }
+                    }
+                }
+            }
+            match virtual_register(&dt[..dn]) {
+                Some(Virtual::Capability(v)) if v > 0 && (v as usize) < CAP_REMAT_MAX => {
+                    let r = v as usize;
+                    self.cap_write_count[r] = self.cap_write_count[r].saturating_add(1);
+                    self.cap_def_pos[r] = self.cap_scan_pos;
+                    self.cap_def_bb[r] = self.cap_scan_bb;
+                    if ok_slot && self.cap_remat_state[r] == 0 {
+                        self.cap_remat_state[r] = 1;
+                        self.cap_remat_slot[r] = slot_idx;
+                        self.cap_remat_off[r] = slot_off;
+                        self.cap_remat_bounds[r] = -1;
+                        if dn <= 12 {
+                            self.last_slot_addr_reg[..dn].copy_from_slice(&dt[..dn]);
+                            self.last_slot_addr_len = dn;
+                            self.last_slot_addr_slot = slot_idx;
+                            self.last_slot_addr_off = slot_off;
+                        }
+                    } else {
+                        self.cap_remat_state[r] = 2;
+                    }
+                }
+                None if ok_slot && dn <= 12 => {
+                    self.last_slot_addr_reg[..dn].copy_from_slice(&dt[..dn]);
+                    self.last_slot_addr_len = dn;
+                    self.last_slot_addr_slot = slot_idx;
+                    self.last_slot_addr_off = slot_off;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if head == b"csetboundsimm" && self.last_slot_addr_len > 0 {
+            let prev_len = self.last_slot_addr_len;
+            let prev_reg = self.last_slot_addr_reg;
+            let prev_slot = self.last_slot_addr_slot;
+            let prev_off = self.last_slot_addr_off;
+            self.last_slot_addr_len = 0;
+            let dest_idx = h.next;
+            if dest_idx != NO_NODE {
+                let dest = nodes.get(system, dest_idx)?;
+                if dest.kind == Kind::Symbol && dest.text_length <= 12 {
+                    let mut dt = [0u8; 12];
+                    let dn = nodes.text(system, &dest, &mut dt)?;
+                    if let Some(Virtual::Capability(v)) = virtual_register(&dt[..dn])
+                        && v > 0
+                        && (v as usize) < CAP_REMAT_MAX
+                    {
+                        let r = v as usize;
+                        let src_idx = dest.next;
+                        self.mark_cap_read_list(system, nodes, src_idx)?;
+                        let mut matched = false;
+                        let mut bounds = -1i32;
+                        if src_idx != NO_NODE {
+                            let src = nodes.get(system, src_idx)?;
+                            if src.kind == Kind::Symbol
+                                && src.text_length as usize == prev_len
+                                && src.next != NO_NODE
+                            {
+                                let mut st = [0u8; 12];
+                                let sn = nodes.text(system, &src, &mut st)?;
+                                let imm = nodes.get(system, src.next)?;
+                                if sn == prev_len
+                                    && st[..sn] == prev_reg[..prev_len]
+                                    && imm.kind == Kind::Integer
+                                    && imm.value <= 2047
+                                {
+                                    matched = true;
+                                    bounds = imm.value as i32;
+                                }
+                            }
+                        }
+                        self.cap_write_count[r] = self.cap_write_count[r].saturating_add(1);
+                        self.cap_def_pos[r] = self.cap_scan_pos;
+                        self.cap_def_bb[r] = self.cap_scan_bb;
+                        if matched && self.cap_remat_state[r] == 0 {
+                            self.cap_remat_state[r] = 1;
+                            self.cap_remat_slot[r] = prev_slot;
+                            self.cap_remat_off[r] = prev_off;
+                            self.cap_remat_bounds[r] = bounds;
+                        } else {
+                            self.cap_remat_state[r] = 2;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.last_slot_addr_len = 0;
+        if head == b"cmove" && h.next != NO_NODE {
+            let dest_idx = h.next;
+            let src_idx = nodes.get(system, dest_idx)?.next;
+            if src_idx != NO_NODE && nodes.get(system, src_idx)?.next == NO_NODE {
+                let dest = nodes.get(system, dest_idx)?;
+                let src = nodes.get(system, src_idx)?;
+                if dest.kind == Kind::Symbol
+                    && dest.text_length <= 12
+                    && src.kind == Kind::Symbol
+                    && src.text_length <= 12
+                {
+                    let mut dt = [0u8; 12];
+                    let dn = nodes.text(system, &dest, &mut dt)?;
+                    let mut st = [0u8; 12];
+                    let sn = nodes.text(system, &src, &mut st)?;
+                    self.mark_cap_read_in(system, nodes, src_idx)?;
+                    if let (Some(Virtual::Capability(bv)), Some(Virtual::Capability(av))) =
+                        (virtual_register(&dt[..dn]), virtual_register(&st[..sn]))
+                        && bv > 0
+                        && (bv as usize) < CAP_REMAT_MAX
+                        && av > 0
+                        && (av as usize) < CAP_REMAT_MAX
+                        && bv != av
+                    {
+                        let b = bv as usize;
+                        let a = av as usize;
+                        if self.cap_write_count[b] == 0 && self.cap_write_count[a] == 1 {
+                            self.cap_alias_src[b] = a as u8;
+                        }
+                        self.cap_remat_state[b] = 2;
+                        self.cap_write_count[b] = self.cap_write_count[b].saturating_add(1);
+                        self.cap_def_pos[b] = self.cap_scan_pos;
+                        self.cap_def_bb[b] = self.cap_scan_bb;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if head == b"call" {
+            let name_idx = h.next;
+            if name_idx != NO_NODE {
+                self.mark_cap_read_in(system, nodes, name_idx)?;
+                let args_idx = nodes.get(system, name_idx)?.next;
+                if args_idx != NO_NODE {
+                    self.mark_cap_read_in(system, nodes, args_idx)?;
+                    let res_idx = nodes.get(system, args_idx)?.next;
+                    if res_idx != NO_NODE {
+                        self.mark_cap_written_in(system, nodes, res_idx)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if head == b"asm-operands" || head == b"asm-text" {
+            self.mark_cap_read_list(system, nodes, h.next)?;
+            return self.mark_cap_written_in(system, nodes, 0);
+        }
+        let is_ctrl = head == b"jal"
+            || head == b"cjal"
+            || head == b"jalr"
+            || head == b"cjalr"
+            || head == b"cjr"
+            || head == b"jr"
+            || head == b"return"
+            || head == b"jump-table"
+            || head == b"trap"
+            || head.starts_with(b"b");
+        if head == b"sc"
+            || head == b"sd"
+            || head == b"sw"
+            || head == b"sh"
+            || head == b"sb"
+            || head == b"sy"
+            || head == b"fsd"
+            || head == b"fsw"
+            || is_ctrl
+            || head == b"param"
+            || head == b"slot"
+            || head == b"result"
+            || head == b"scope-push"
+            || head == b"scope-pop"
+            || head == b"tagbody"
+        {
+            self.mark_cap_read_list(system, nodes, h.next)?;
+            if is_ctrl {
+                self.cap_scan_bb = self.cap_scan_bb.saturating_add(1);
+            }
+            return Ok(());
+        }
+        if h.next != NO_NODE {
+            let rest = nodes.get(system, h.next)?.next;
+            self.mark_cap_read_list(system, nodes, rest)?;
+            self.mark_cap_written_in(system, nodes, h.next)?;
+        }
         Ok(())
     }
 
@@ -925,12 +1443,29 @@ impl Emit {
         Ok(())
     }
 
-    fn scan(&mut self, system: &mut System, nodes: &mut Nodes, index: u32) -> Result<(), Error> {
+    fn scan(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        line_is_addr: bool,
+    ) -> Result<(), Error> {
         let node = nodes.get(system, index)?;
         if node.kind == Kind::List {
+            if index != 0 && node.first != NO_NODE {
+                let first = nodes.get(system, node.first)?;
+                if nodes.is(system, &first, b"slot")? && first.next != NO_NODE {
+                    let sname_n = nodes.get(system, first.next)?;
+                    if sname_n.kind == Kind::Symbol && sname_n.text_length <= SLOT_NAME as u64 {
+                        let mut sn = [0u8; SLOT_NAME];
+                        let sl = nodes.text(system, &sname_n, &mut sn)?;
+                        self.frame.note_use(&sn[..sl], self.note_line, line_is_addr);
+                    }
+                }
+            }
             let mut at = node.first;
             while at != NO_NODE {
-                self.scan(system, nodes, at)?;
+                self.scan(system, nodes, at, line_is_addr)?;
                 at = nodes.get(system, at)?.next;
             }
             return Ok(());
@@ -1075,6 +1610,16 @@ impl Emit {
         report: &mut Report,
     ) -> Result<(), Error> {
         self.prepare_varargs();
+        self.frame
+            .pack_slots(&self.note_loops[..self.note_loop_count], self.note_line);
+        let mut rr = 1usize;
+        while rr < CAP_REMAT_MAX {
+            if self.cap_remat_state[rr] == 1 && self.cap_remat_slot[rr] != u16::MAX {
+                self.cap_remat_off[rr] =
+                    self.frame.offset_of(self.cap_remat_slot[rr]) as i64 + self.cap_remat_off[rr];
+            }
+            rr += 1;
+        }
         let emit_kcov = self.sanitize_cov_trace_pc
             && !self.attrs.naked
             && !self.attrs.no_sanitize
@@ -1091,6 +1636,74 @@ impl Emit {
             && !self.attrs.entry
             && !self.attrs.callback
             && !self.attrs.libcall;
+        let align_check = if self.cap > self.frame.align {
+            self.cap
+        } else {
+            self.frame.align
+        };
+        let realigned_check = align_check > self.entry;
+        if self.cheriot
+            && !self.frame.dynamic_sp
+            && !realigned_check
+            && self.frame.capabilities > 0
+            && (self.frame.capabilities as usize) < CAP_REMAT_MAX
+        {
+            let mut pass = 0u8;
+            while pass < 4 {
+                let mut r = 1usize;
+                while r <= self.frame.capabilities as usize {
+                    if self.cap_remat_state[r] == 2
+                        && self.cap_write_count[r] == 1
+                        && self.cap_alias_src[r] != 0
+                    {
+                        let s = self.cap_alias_src[r] as usize;
+                        let same_bb_ok = self.cap_def_bb[s] == self.cap_def_bb[r]
+                            && self.cap_def_pos[s] < self.cap_def_pos[r]
+                            && self.cap_first_use[r] > self.cap_def_pos[r];
+                        let entry_ok =
+                            self.cap_def_bb[s] == 0 && self.cap_def_pos[s] < self.cap_def_pos[r];
+                        if self.cap_write_count[s] == 1 && (entry_ok || same_bb_ok) {
+                            if self.cap_remat_state[s] == 1 {
+                                self.cap_remat_state[r] = 1;
+                                self.cap_remat_off[r] = self.cap_remat_off[s];
+                                self.cap_remat_bounds[r] = self.cap_remat_bounds[s];
+                            } else if self.cap_remat_state[s] == 3 {
+                                self.cap_alias_src[r] = self.cap_alias_src[s];
+                                self.cap_remat_state[r] = 3;
+                            } else if self.cap_remat_state[s] == 2 {
+                                self.cap_remat_state[r] = 3;
+                            }
+                        }
+                    }
+                    r += 1;
+                }
+                pass += 1;
+            }
+            let mut new_caps = 0u32;
+            let mut r = 1u32;
+            while r <= self.frame.capabilities {
+                let st = self.cap_remat_state[r as usize];
+                if st == 1 || st == 3 {
+                    self.cap_compact_map[r as usize] = 0;
+                } else {
+                    new_caps += 1;
+                    self.cap_compact_map[r as usize] = new_caps;
+                }
+                r += 1;
+            }
+            r = 1;
+            while r <= self.frame.capabilities {
+                if self.cap_remat_state[r as usize] == 3 {
+                    let s = self.cap_alias_src[r as usize] as usize;
+                    self.cap_compact_map[r as usize] = self.cap_compact_map[s];
+                }
+                r += 1;
+            }
+            self.frame.capabilities = new_caps;
+        } else {
+            self.cap_remat_state = [0; CAP_REMAT_MAX];
+            self.cap_compact_map = [0; CAP_REMAT_MAX];
+        }
         self.layout = self
             .frame
             .size(self.xlen, self.cap, saved, self.flen, self.entry);
@@ -1462,18 +2075,8 @@ impl Emit {
         Ok(())
     }
 
-    fn epilogue(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+    fn epilogue_no_ret(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
         let l = self.layout;
-        if l.millicode_bytes > 0 && l.millicode_id != u8::MAX {
-            if l.extra_frame > 0 {
-                self.move_sp(system, out, l.extra_frame as i128)?;
-            }
-            let jal = self.flavoured(b"jal");
-            let mut sym = Key::new();
-            sym.put(b"__riscv_restore_")
-                .number(l.millicode_id as u128, false);
-            return self.instruction(system, out, &[jal, b"zero", sym.get()]);
-        }
         if l.size > 0 {
             let load = self.save_load();
             if l.dynamic_sp && !l.realigned {
@@ -1503,6 +2106,22 @@ impl Emit {
             self.memory(system, out, load, b"ra", b"gp", -step)?;
             self.immediate(system, out, addi, b"gp", b"gp", -step)?;
         }
+        Ok(())
+    }
+
+    fn epilogue(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        let l = self.layout;
+        if l.millicode_bytes > 0 && l.millicode_id != u8::MAX {
+            if l.extra_frame > 0 {
+                self.move_sp(system, out, l.extra_frame as i128)?;
+            }
+            let jal = self.flavoured(b"jal");
+            let mut sym = Key::new();
+            sym.put(b"__riscv_restore_")
+                .number(l.millicode_id as u128, false);
+            return self.instruction(system, out, &[jal, b"zero", sym.get()]);
+        }
+        self.epilogue_no_ret(system, out)?;
         let jalr = self.flavoured(b"jalr");
         self.immediate(system, out, jalr, b"zero", b"ra", 0)
     }
@@ -1561,20 +2180,26 @@ impl Emit {
                         let f = p.fields.field[k];
                         if f.float {
                             let fa = float_register(c.float());
-                            let op = Emit::float_store(f.size);
-                            let to = at + f.offset;
-                            let base = self.frame_base();
-                            self.frame_access(system, out, op, fa, base, to, Register::SPARE)?;
+                            if p.size != 0 {
+                                let op = Emit::float_store(f.size);
+                                let to = at + f.offset;
+                                let base = self.frame_base();
+                                self.frame_access(system, out, op, fa, base, to, Register::SPARE)?;
+                            }
                         } else if f.cap {
                             let place = c.capability(self.cap);
-                            let op = self.cap_store();
-                            let load = self.cap_load();
-                            self.take_word(system, out, place, load, op, at + f.offset)?;
+                            if p.size != 0 {
+                                let op = self.cap_store();
+                                let load = self.cap_load();
+                                self.take_word(system, out, place, load, op, at + f.offset)?;
+                            }
                         } else {
                             let place = c.argument();
-                            let op = self.store_sized(f.size);
-                            let load = self.load_word();
-                            self.take_word(system, out, place, load, op, at + f.offset)?;
+                            if p.size != 0 {
+                                let op = self.store_sized(f.size);
+                                let load = self.load_word();
+                                self.take_word(system, out, place, load, op, at + f.offset)?;
+                            }
                         }
                         k += 1;
                     }
@@ -1847,6 +2472,13 @@ impl Emit {
             }
             None => (0, self.purecap, dest),
         };
+        if capability
+            && n > 0
+            && (n as usize) < CAP_REMAT_MAX
+            && self.cap_remat_state[n as usize] == 1
+        {
+            return Ok(());
+        }
         let place = line.child(0, 2);
         let kind = line.text(line.child(place, 0));
         let (addi, add) = if capability {
@@ -2055,6 +2687,15 @@ impl Emit {
             }
             _ => {
                 if !self.compartment_call(system, out, report, name, stack)? {
+                    if self.tail_call_next
+                        && self.cheriot
+                        && self.current_compartment().1 > 0
+                        && self.layout.millicode_bytes == 0
+                    {
+                        self.epilogue_no_ret(system, out)?;
+                        self.sp_cache_clear();
+                        return self.instruction(system, out, &[b"cjal", b"zero", name]);
+                    }
                     self.call(system, out, name)?;
                 }
             }
@@ -2433,6 +3074,27 @@ impl Emit {
         line: &Line,
     ) -> Result<(), Error> {
         let h = line.head();
+        if h == b"cmove" && line.children(0) == 3 {
+            let dst = line.text(line.child(0, 1));
+            if let Some(Virtual::Capability(v)) = virtual_register(dst)
+                && v > 0
+                && (v as usize) < CAP_REMAT_MAX
+                && (self.cap_remat_state[v as usize] == 1 || self.cap_remat_state[v as usize] == 3)
+            {
+                return Ok(());
+            }
+        }
+        if h == b"csetboundsimm" && line.children(0) == 4 {
+            let dst = line.text(line.child(0, 1));
+            if let Some(Virtual::Capability(v)) = virtual_register(dst)
+                && v > 0
+                && (v as usize) < CAP_REMAT_MAX
+                && self.cap_remat_state[v as usize] == 1
+                && self.cap_remat_bounds[v as usize] >= 0
+            {
+                return Ok(());
+            }
+        }
         let no_result = is_store(h) || is_branch(h) || h == b"jalr";
         let mut words: [Key; 8] = [
             Key::new(),
@@ -2515,6 +3177,15 @@ impl Emit {
             return self.instruction(system, out, &[b"label", skip.get()]);
         }
         let head = self.flavoured(h);
+        if result_capability
+            && result > 0
+            && (result as usize) < CAP_REMAT_MAX
+            && head == b"csetboundsimm"
+            && self.cap_remat_state[result as usize] == 1
+            && self.cap_remat_bounds[result as usize] >= 0
+        {
+            return Ok(());
+        }
         if result == 0
             && head == b"addi"
             && count == 3

@@ -407,14 +407,16 @@ fn purecap_psabi_aggregates_pass_in_capability_registers() {
         "CHERIoT pair-cap must arrive in capability registers a0 and a1:\n{fwd_c:#?}"
     );
     assert!(
-        fwd_c.iter().any(|l| l.starts_with("(lc a0 "))
-            && fwd_c.iter().any(|l| l.starts_with("(lc a1 ")),
+        (fwd_c.iter().any(|l| l.starts_with("(lc a0 "))
+            && fwd_c.iter().any(|l| l.starts_with("(lc a1 ")))
+            || (fwd_c.iter().any(|l| l.starts_with("(cmove a0 "))
+                && fwd_c.iter().any(|l| l.starts_with("(cmove a1 "))),
         "CHERIoT pair-cap must pass/return in capability registers a0 and a1:\n{fwd_c:#?}"
     );
     let third_c = function(&cheriot, "get-third");
     assert!(
-        third_c.iter().any(|l| l.contains(" 16))"))
-            && !third_c.iter().any(|l| l.starts_with("(sc a1 ")),
+        third_c.iter().any(|l| l.contains("(mem a0 16))"))
+            && !third_c.iter().any(|l| l.contains("(mem a1 ")),
         "CHERIoT triple-cap (> 2*CAP) must pass by reference in a0:\n{third_c:#?}"
     );
 }

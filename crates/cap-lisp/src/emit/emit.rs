@@ -204,6 +204,7 @@ pub struct Lower {
     out_of_line: [u32; 4096],
     out_of_line_full: bool,
     inline_depth: u32,
+    current_always_inline: bool,
     inline_stack: [u32; 32],
     depth: u32,
     too_deep: bool,
@@ -238,6 +239,9 @@ pub struct Lower {
     pub(super) const_bool_count: usize,
     pub(crate) written: written::Written,
     pub(crate) bounds_elision: bounds_elision::BoundsElision,
+    pub(super) valid_tag_cache: [(u32, u32); 16],
+    pub(super) valid_tag_count: usize,
+    pub(super) valid_tag_escaped: [u64; 32],
 }
 
 const RENAMED: usize = 256;
@@ -358,6 +362,9 @@ impl Lower {
             const_bool_count: 0,
             written: written::Written::new(),
             bounds_elision: bounds_elision::BoundsElision::new(),
+            valid_tag_cache: [(u32::MAX, 0); 16],
+            valid_tag_count: 0,
+            valid_tag_escaped: [0; 32],
             check,
             rules,
             emitter: Emitter::new(),
@@ -392,6 +399,7 @@ impl Lower {
             out_of_line: [0; 4096],
             out_of_line_full: false,
             inline_depth: 0,
+            current_always_inline: false,
             inline_stack: [NO_NODE; 32],
             depth: 0,
             too_deep: false,
@@ -418,26 +426,47 @@ impl Lower {
     }
 
     pub fn scan_writes(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
-        if self.unit_compartment_length == 0 {
-            let root = nodes.get(system, 0)?;
-            if root.kind == Kind::List && root.first != NO_NODE {
-                let h = nodes.get(system, root.first)?;
-                if h.kind == Kind::Symbol && nodes.is(system, &h, b"defn")? {
-                    let name_at = h.next;
-                    if name_at != NO_NODE {
-                        let attrs = nodes.get(system, name_at)?.next;
-                        if attrs != NO_NODE {
-                            let mut comp = [0u8; NAME_BYTES];
-                            if let Some(n) = crate::shape::shape::attr_text(
-                                system,
-                                nodes,
-                                attrs,
-                                b":compartment",
-                                &mut comp,
-                            )? {
-                                self.unit_compartment[..n].copy_from_slice(&comp[..n]);
-                                self.unit_compartment_length = n;
-                            }
+        let root = nodes.get(system, 0)?;
+        if root.kind == Kind::List && root.first != NO_NODE {
+            let h = nodes.get(system, root.first)?;
+            if h.kind == Kind::Symbol && nodes.is(system, &h, b"ns")? {
+                let name_at = h.next;
+                if name_at != NO_NODE {
+                    let attrs = nodes.get(system, name_at)?.next;
+                    if attrs != NO_NODE {
+                        let mut lang = [0u8; NAME_BYTES];
+                        if let Some(n) = crate::shape::shape::attr_text(
+                            system,
+                            nodes,
+                            attrs,
+                            b":language",
+                            &mut lang,
+                        )? {
+                            let v = &lang[..n];
+                            self.c_or_cpp =
+                                v == b"c" || v == b"c++" || v == b":c" || v == b":c++";
+                            self.is_cpp = v == b"c++" || v == b":c++";
+                        }
+                    }
+                }
+            } else if self.unit_compartment_length == 0
+                && h.kind == Kind::Symbol
+                && nodes.is(system, &h, b"defn")?
+            {
+                let name_at = h.next;
+                if name_at != NO_NODE {
+                    let attrs = nodes.get(system, name_at)?.next;
+                    if attrs != NO_NODE {
+                        let mut comp = [0u8; NAME_BYTES];
+                        if let Some(n) = crate::shape::shape::attr_text(
+                            system,
+                            nodes,
+                            attrs,
+                            b":compartment",
+                            &mut comp,
+                        )? {
+                            self.unit_compartment[..n].copy_from_slice(&comp[..n]);
+                            self.unit_compartment_length = n;
                         }
                     }
                 }

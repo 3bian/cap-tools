@@ -62,11 +62,15 @@ const OWNED: u32 = 2;
 const USED_FIRST: u32 = 4;
 const FLOAT_SEEN: u32 = 8;
 const NON_FLOAT: u32 = 16;
+const CAP_REMAT_OK: u32 = FLOAT_SEEN;
+const CAP_REMAT_NO: u32 = NON_FLOAT;
+const CAP_REMAT_SLOT_MAX: u32 = 255;
 const FLOAT_DOUBLE: u32 = 32;
 const FLOAT_SINGLE: u32 = 64;
 const IS_FLOAT_ALLOC: u32 = 128;
 const IS_CALLER_ALLOC: u32 = 256;
 const IS_SLOT_REMAP: u32 = 512;
+const LAST_REUSABLE: u32 = 1024;
 const MIN_ARG_SHIFT: u32 = 12;
 const MIN_ARG_MASK: u32 = 7 << MIN_ARG_SHIFT;
 const SINGLE_CALL_ARG: u32 = 2048;
@@ -149,6 +153,43 @@ fn is_root_global(name: &[u8], line: &[u8]) -> bool {
         return false;
     }
     true
+}
+
+fn is_reusable_use_op(head: &[u8]) -> bool {
+    one_of(
+        head,
+        &[
+            b"add",
+            b"sub",
+            b"and",
+            b"or",
+            b"xor",
+            b"sll",
+            b"srl",
+            b"sra",
+            b"slt",
+            b"sltu",
+            b"mul",
+            b"div",
+            b"divu",
+            b"rem",
+            b"remu",
+            b"addi",
+            b"andi",
+            b"ori",
+            b"xori",
+            b"slli",
+            b"srli",
+            b"srai",
+            b"slti",
+            b"sltiu",
+            b"cincaddr",
+            b"cincaddrimm",
+            b"csetbounds",
+            b"csetboundsimm",
+            b"cmove",
+        ],
+    )
 }
 
 fn is_clobber_head(head: &[u8]) -> bool {
@@ -894,6 +935,539 @@ impl Allocate {
         }
     }
 
+    fn parse_nonneg_u32(tok: &[u8]) -> Option<u32> {
+        if tok.is_empty() {
+            return None;
+        }
+        let mut v = 0u64;
+        let mut i = 0usize;
+        while i < tok.len() {
+            let b = tok[i];
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+            if v > u32::MAX as u64 {
+                return None;
+            }
+            i += 1;
+        }
+        Some(v as u32)
+    }
+
+    fn fold_slot_addrs(&mut self, system: &mut System) -> Result<(), Error> {
+        const MAX_SLOTS: usize = 512;
+        const SNAME: usize = 64;
+        const VMAX: usize = 2048;
+        let w = Error::Window;
+        let cap_size = (self.xlen * 2) as u32;
+        let count = self.lines.length();
+        let mut names = [[0u8; SNAME]; MAX_SLOTS];
+        let mut lens = [0u8; MAX_SLOTS];
+        let mut ssizes = [0u32; MAX_SLOTS];
+        let mut scount = 0usize;
+
+        let mut cap_defs = [0u16; VMAX];
+        let mut def_kind = [0u8; VMAX];
+        let mut def_slot = [u16::MAX; VMAX];
+        let mut def_src = [0u16; VMAX];
+        let mut def_off = [0u32; VMAX];
+        let mut def_line = [u32::MAX; VMAX];
+
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut i = 0u64;
+        while i < count {
+            let n = match self.load(system, i)? {
+                Some(n) => n,
+                None => return Ok(()),
+            };
+            let line = self.line;
+            let line = &line[..n];
+            tokens(line, &mut t);
+            if t.count == 0 || t.count == TOKENS {
+                if t.count == TOKENS {
+                    return Ok(());
+                }
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            if one_of(head, &ABORT) || head == b"asm-text" || head == b"asm-operands" {
+                return Ok(());
+            }
+            if t.count >= 2
+                && &line[t.start[1] as usize..t.end[1] as usize] == b"sp"
+                && (head == b"add"
+                    || head == b"addi"
+                    || head == b"sub"
+                    || head == b"cincaddr"
+                    || head == b"cincaddrimm"
+                    || head == b"cmove"
+                    || head == b"yadd"
+                    || head == b"yaddi"
+                    || head == b"ymv")
+            {
+                return Ok(());
+            }
+            if (head == b"slot" || head == b"param") && t.count >= 4 {
+                let sw = &line[t.start[1] as usize..t.end[1] as usize];
+                let sz = match Allocate::parse_nonneg_u32(
+                    &line[t.start[2] as usize..t.end[2] as usize],
+                ) {
+                    Some(v) => v,
+                    None => 0,
+                };
+                if sw.len() <= SNAME {
+                    let mut dup = false;
+                    let mut si = 0;
+                    while si < scount {
+                        if lens[si] as usize == sw.len() && &names[si][..sw.len()] == sw {
+                            ssizes[si] = 0;
+                            dup = true;
+                            break;
+                        }
+                        si += 1;
+                    }
+                    if !dup && scount < MAX_SLOTS {
+                        names[scount][..sw.len()].copy_from_slice(sw);
+                        lens[scount] = sw.len() as u8;
+                        ssizes[scount] = sz;
+                        scount += 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if head == b"loc"
+                || head == b"label"
+                || head == b"function"
+                || head == b"result"
+                || head == b"scope-push"
+                || head == b"scope-pop"
+            {
+                i += 1;
+                continue;
+            }
+            if head == b"call" {
+                let mut bracket_end = n;
+                let mut bpos = 0usize;
+                while bpos < n {
+                    if line[bpos] == b']' {
+                        bracket_end = bpos;
+                        break;
+                    }
+                    bpos += 1;
+                }
+                let mut k = 1usize;
+                while k < t.count {
+                    let s = t.start[k] as usize;
+                    if s > bracket_end {
+                        let tok = &line[s..t.end[k] as usize];
+                        if let Some(v) = capability_register(tok)
+                            && (v as usize) < VMAX
+                        {
+                            cap_defs[v as usize] = cap_defs[v as usize].saturating_add(1);
+                        }
+                    }
+                    k += 1;
+                }
+                i += 1;
+                continue;
+            }
+            let is_ctrl = head == b"jal"
+                || head == b"cjal"
+                || head == b"return"
+                || head == b"jump-table"
+                || head == b"trap"
+                || head.starts_with(b"b");
+            let defines = !is_ctrl
+                && head != b"sc"
+                && head != b"sd"
+                && head != b"sw"
+                && head != b"sh"
+                && head != b"sb"
+                && head != b"sy"
+                && head != b"fsd"
+                && head != b"fsw";
+            if defines && t.count >= 2 {
+                let dtok = &line[t.start[1] as usize..t.end[1] as usize];
+                if let Some(v) = capability_register(dtok)
+                    && v > 0
+                    && (v as usize) < VMAX
+                {
+                    let vi = v as usize;
+                    cap_defs[vi] = cap_defs[vi].saturating_add(1);
+                    if cap_defs[vi] == 1 {
+                        if head == b"addr"
+                            && t.count == 5
+                            && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
+                            && let Some(off) = Allocate::parse_nonneg_u32(
+                                &line[t.start[4] as usize..t.end[4] as usize],
+                            )
+                        {
+                            let sname = &line[t.start[3] as usize..t.end[3] as usize];
+                            let mut si = 0usize;
+                            while si < scount {
+                                if lens[si] as usize == sname.len()
+                                    && &names[si][..sname.len()] == sname
+                                {
+                                    if ssizes[si] > 0 {
+                                        def_kind[vi] = 1;
+                                        def_slot[vi] = si as u16;
+                                        def_off[vi] = off;
+                                        def_line[vi] = i as u32;
+                                    }
+                                    break;
+                                }
+                                si += 1;
+                            }
+                        } else if head == b"csetboundsimm"
+                            && t.count == 4
+                            && let Some(a) = capability_register(
+                                &line[t.start[2] as usize..t.end[2] as usize],
+                            )
+                            && a > 0
+                            && (a as usize) < VMAX
+                            && a != v
+                            && let Some(imm) = Allocate::parse_nonneg_u32(
+                                &line[t.start[3] as usize..t.end[3] as usize],
+                            )
+                        {
+                            def_kind[vi] = 2;
+                            def_src[vi] = a as u16;
+                            def_off[vi] = imm;
+                            def_line[vi] = i as u32;
+                        } else if head == b"cmove"
+                            && t.count == 3
+                            && let Some(a) = capability_register(
+                                &line[t.start[2] as usize..t.end[2] as usize],
+                            )
+                            && a > 0
+                            && (a as usize) < VMAX
+                            && a != v
+                        {
+                            def_kind[vi] = 3;
+                            def_src[vi] = a as u16;
+                            def_line[vi] = i as u32;
+                        } else if head == b"cincaddrimm"
+                            && t.count == 4
+                            && let Some(a) = capability_register(
+                                &line[t.start[2] as usize..t.end[2] as usize],
+                            )
+                            && a > 0
+                            && (a as usize) < VMAX
+                            && a != v
+                            && let Some(delta) = Allocate::parse_nonneg_u32(
+                                &line[t.start[3] as usize..t.end[3] as usize],
+                            )
+                        {
+                            def_kind[vi] = 4;
+                            def_src[vi] = a as u16;
+                            def_off[vi] = delta;
+                            def_line[vi] = i as u32;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if scount == 0 {
+            return Ok(());
+        }
+
+        let mut r_slot = [u16::MAX; VMAX];
+        let mut r_off = [0u32; VMAX];
+        let mut r_bnd = [u32::MAX; VMAX];
+        let mut any_resolved = false;
+        let mut v = 1usize;
+        while v < VMAX {
+            if cap_defs[v] == 1 && def_kind[v] == 1 && def_slot[v] != u16::MAX {
+                let si = def_slot[v] as usize;
+                if ssizes[si] > 0 {
+                    r_slot[v] = def_slot[v];
+                    r_off[v] = def_off[v];
+                    r_bnd[v] = u32::MAX;
+                    any_resolved = true;
+                }
+            }
+            v += 1;
+        }
+        if !any_resolved {
+            return Ok(());
+        }
+        let mut pass = 0u8;
+        while pass < 6 {
+            let mut progress = false;
+            let mut v = 1usize;
+            while v < VMAX {
+                if cap_defs[v] == 1 && r_slot[v] == u16::MAX && def_kind[v] >= 2 {
+                    let a = def_src[v] as usize;
+                    if a < VMAX
+                        && cap_defs[a] == 1
+                        && r_slot[a] != u16::MAX
+                        && def_line[a] < def_line[v]
+                    {
+                        if def_kind[v] == 2 {
+                            r_slot[v] = r_slot[a];
+                            r_off[v] = r_off[a];
+                            r_bnd[v] = if def_off[v] < r_bnd[a] {
+                                def_off[v]
+                            } else {
+                                r_bnd[a]
+                            };
+                            progress = true;
+                        } else if def_kind[v] == 3 {
+                            r_slot[v] = r_slot[a];
+                            r_off[v] = r_off[a];
+                            r_bnd[v] = r_bnd[a];
+                            progress = true;
+                        } else if def_kind[v] == 4 {
+                            let delta = def_off[v];
+                            if let Some(new_off) = r_off[a].checked_add(delta)
+                                && (r_bnd[a] == u32::MAX || delta <= r_bnd[a])
+                            {
+                                r_slot[v] = r_slot[a];
+                                r_off[v] = new_off;
+                                r_bnd[v] = if r_bnd[a] == u32::MAX {
+                                    u32::MAX
+                                } else {
+                                    r_bnd[a] - delta
+                                };
+                                progress = true;
+                            }
+                        }
+                    }
+                }
+                v += 1;
+            }
+            if !progress {
+                break;
+            }
+            pass += 1;
+        }
+
+        let mut rewrote = false;
+        i = 0;
+        while i < count {
+            let n = match self.load(system, i)? {
+                Some(n) => n,
+                None => return Ok(()),
+            };
+            let line = self.line;
+            let line = &line[..n];
+            tokens(line, &mut t);
+            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"mem" {
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                let acc_sz = if head == b"lc" || head == b"sc" {
+                    cap_size
+                } else if head == b"ld" || head == b"sd" {
+                    8
+                } else if head == b"lw" || head == b"lwu" || head == b"sw" {
+                    4
+                } else if head == b"lh" || head == b"lhu" || head == b"sh" {
+                    2
+                } else if head == b"lb" || head == b"lbu" || head == b"sb" {
+                    1
+                } else {
+                    0
+                };
+                if acc_sz > 0
+                    && let Some(bv) = capability_register(
+                        &line[t.start[3] as usize..t.end[3] as usize],
+                    )
+                    && (bv as usize) < VMAX
+                    && r_slot[bv as usize] != u16::MAX
+                    && let Some(off2) = Allocate::parse_nonneg_u32(
+                        &line[t.start[4] as usize..t.end[4] as usize],
+                    )
+                {
+                    let si = r_slot[bv as usize] as usize;
+                    let total_off = r_off[bv as usize].saturating_add(off2);
+                    let in_bnd = off2.saturating_add(acc_sz) <= r_bnd[bv as usize];
+                    let in_slot = total_off.saturating_add(acc_sz) <= ssizes[si];
+                    if in_bnd && in_slot {
+                        let rw = &line[t.start[1] as usize..t.end[1] as usize];
+                        let sname = &names[si][..lens[si] as usize];
+                        let mut obuf = [0u8; 16];
+                        let olen = cap_common::text::number::decimal(total_off as u64, &mut obuf);
+                        let mut out = [0u8; LINE];
+                        let mut ol = 0usize;
+                        let need = 1 + head.len() + 1 + rw.len() + 7 + sname.len() + 1 + olen + 2;
+                        if need <= LINE {
+                            out[ol] = b'(';
+                            ol += 1;
+                            out[ol..ol + head.len()].copy_from_slice(head);
+                            ol += head.len();
+                            out[ol] = b' ';
+                            ol += 1;
+                            out[ol..ol + rw.len()].copy_from_slice(rw);
+                            ol += rw.len();
+                            out[ol..ol + 7].copy_from_slice(b" (slot ");
+                            ol += 7;
+                            out[ol..ol + sname.len()].copy_from_slice(sname);
+                            ol += sname.len();
+                            out[ol] = b' ';
+                            ol += 1;
+                            out[ol..ol + olen].copy_from_slice(&obuf[..olen]);
+                            ol += olen;
+                            out[ol..ol + 2].copy_from_slice(b"))");
+                            ol += 2;
+                            let new_at = self.text.length();
+                            self.text.add(system, &out[..ol]).map_err(w)?;
+                            let mut rec = [0u8; 8];
+                            Field::put32(&mut rec, 0, new_at as u32);
+                            Field::put32(&mut rec, 4, ol as u32);
+                            self.lines.set(system, i, &rec).map_err(w)?;
+                            rewrote = true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !rewrote {
+            return Ok(());
+        }
+
+        let mut dce_round = 0u8;
+        while dce_round < 5 {
+            let mut uses = [0u16; VMAX];
+            i = 0;
+            while i < count {
+                let mut record = [0u8; 8];
+                self.lines.get(system, i, &mut record).map_err(w)?;
+                let at = Field::get32(&record, 0) as u64;
+                let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+                if n == 0 || n > LINE {
+                    i += 1;
+                    continue;
+                }
+                let mut line = [0u8; LINE];
+                let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+                tokens(&line[..n], &mut t);
+                if t.count == 0 {
+                    i += 1;
+                    continue;
+                }
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                if head == b"loc" || head == b"label" || head == b"slot" || head == b"param" {
+                    i += 1;
+                    continue;
+                }
+                let skip_first = head == b"addr"
+                    || head == b"csetboundsimm"
+                    || head == b"cmove"
+                    || head == b"cincaddrimm";
+                let mut k = if skip_first { 2 } else { 1 };
+                while k < t.count {
+                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                    if let Some(bv) = capability_register(tok)
+                        && (bv as usize) < VMAX
+                    {
+                        uses[bv as usize] = uses[bv as usize].saturating_add(1);
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+            let mut deleted = false;
+            let mut v = 1usize;
+            while v < VMAX {
+                if r_slot[v] != u16::MAX && uses[v] == 0 && def_line[v] != u32::MAX {
+                    let z = [0u8; 8];
+                    self.lines.set(system, def_line[v] as u64, &z).map_err(w)?;
+                    def_line[v] = u32::MAX;
+                    deleted = true;
+                }
+                v += 1;
+            }
+            if !deleted {
+                break;
+            }
+            dce_round += 1;
+        }
+
+        // Same-block dead zero-store elimination: (sc zero (slot S OFF)) immediately
+        // overwritten by (sc VAL (slot S OFF)) before any load/addr/call/control-flow.
+        let mut z_line = [u32::MAX; MAX_SLOTS];
+        let mut z_off = [0u32; MAX_SLOTS];
+        i = 0;
+        while i < count {
+            let mut record = [0u8; 8];
+            self.lines.get(system, i, &mut record).map_err(w)?;
+            let at = Field::get32(&record, 0) as u64;
+            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+            if n == 0 || n > LINE {
+                i += 1;
+                continue;
+            }
+            let mut line = [0u8; LINE];
+            let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+            tokens(&line[..n], &mut t);
+            if t.count == 0 {
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            if head == b"loc" || head == b"scope-push" || head == b"scope-pop" {
+                i += 1;
+                continue;
+            }
+            if head == b"label"
+                || head == b"call"
+                || head == b"jal"
+                || head == b"cjal"
+                || head == b"return"
+                || head == b"jump-table"
+                || head == b"trap"
+                || head.starts_with(b"b")
+            {
+                let mut si = 0usize;
+                while si < scount {
+                    z_line[si] = u32::MAX;
+                    si += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"slot" {
+                let sname = &line[t.start[3] as usize..t.end[3] as usize];
+                let mut si = 0usize;
+                while si < scount {
+                    if lens[si] as usize == sname.len() && &names[si][..sname.len()] == sname {
+                        let off = Allocate::parse_nonneg_u32(
+                            &line[t.start[4] as usize..t.end[4] as usize],
+                        );
+                        if head == b"sc" && let Some(ov) = off {
+                            let rw = &line[t.start[1] as usize..t.end[1] as usize];
+                            if z_line[si] != u32::MAX && z_off[si] == ov {
+                                let z = [0u8; 8];
+                                self.lines.set(system, z_line[si] as u64, &z).map_err(w)?;
+                                z_line[si] = u32::MAX;
+                            }
+                            if rw == b"zero" {
+                                z_line[si] = i as u32;
+                                z_off[si] = ov;
+                            } else {
+                                z_line[si] = u32::MAX;
+                            }
+                        } else {
+                            z_line[si] = u32::MAX;
+                        }
+                        break;
+                    }
+                    si += 1;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn promote_slots(&mut self, system: &mut System) -> Result<(u32, u32, [u64; 6]), Error> {
         const MAX_SLOTS: usize = 256;
         const SNAME: usize = 64;
@@ -904,15 +1478,21 @@ impl Allocate {
         let mut lens = [0u8; MAX_SLOTS];
         let mut sizes = [0u8; MAX_SLOTS];
         let mut kinds = [0u8; MAX_SLOTS];
+        let mut kinds_hi = [0u8; MAX_SLOTS];
         let mut param_reg = [255u8; MAX_SLOTS];
         let mut param_cls = [0u8; MAX_SLOTS];
         let mut stores = [0u16; MAX_SLOTS];
         let mut loads = [0u16; MAX_SLOTS];
+        let mut stores_hi = [0u16; MAX_SLOTS];
+        let mut loads_hi = [0u16; MAX_SLOTS];
         let mut refs = [0u16; MAX_SLOTS];
         let mut decl_line = [0u32; MAX_SLOTS];
         let mut first_store = [u32::MAX; MAX_SLOTS];
         let mut first_load = [u32::MAX; MAX_SLOTS];
+        let mut first_store_hi = [u32::MAX; MAX_SLOTS];
+        let mut first_load_hi = [u32::MAX; MAX_SLOTS];
         let mut vregs = [0u32; MAX_SLOTS];
+        let mut vregs_hi = [0u32; MAX_SLOTS];
         let mut scount = 0usize;
         let mut overflow = false;
         let mut allow_params = true;
@@ -1038,18 +1618,55 @@ impl Allocate {
                     } else if cw == b"nothing" || cw == b"none" || cw == b"float" {
                         0
                     } else if !param_stopped && cw == b"flat" {
+                        let first_r = next_arg_reg;
+                        let mut field_cnt = 0u8;
+                        let mut only_kind = 0u8;
                         let mut fk = 5;
                         while fk < t.count {
                             let fw = &line[t.start[fk] as usize..t.end[fk] as usize];
-                            if fw == b"int" || fw == b"cap" {
-                                next_arg_reg = next_arg_reg.saturating_add(1);
+                            if fw == b"int" || fw == b"cap" || fw == b"float" {
+                                field_cnt = field_cnt.saturating_add(1);
+                                if fw == b"int" {
+                                    only_kind = 1;
+                                    next_arg_reg = next_arg_reg.saturating_add(1);
+                                } else if fw == b"cap" {
+                                    only_kind = 2;
+                                    next_arg_reg = next_arg_reg.saturating_add(1);
+                                } else {
+                                    only_kind = 0;
+                                }
                             }
                             fk += 1;
                         }
                         if next_arg_reg >= 6 {
                             param_stopped = true;
                         }
-                        0
+                        if field_cnt == 1
+                            && first_r < 6
+                            && t.count == 8
+                            && &line[t.start[6] as usize..t.end[6] as usize] == b"0"
+                        {
+                            let fsz = &line[t.start[7] as usize..t.end[7] as usize];
+                            if only_kind == 2
+                                && ((szw == b"8" && fsz == b"8" && cap_size == 8)
+                                    || (szw == b"16" && fsz == b"16" && cap_size == 16))
+                            {
+                                preg = first_r;
+                                pcls = 2;
+                                cap_size
+                            } else if only_kind == 1
+                                && ((szw == b"4" && fsz == b"4" && self.xlen == 4)
+                                    || (szw == b"8" && fsz == b"8" && self.xlen == 8))
+                            {
+                                preg = first_r;
+                                pcls = 1;
+                                self.xlen as u8
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
                     } else {
                         param_stopped = true;
                         0
@@ -1144,10 +1761,19 @@ impl Allocate {
                     while si < scount {
                         if lens[si] as usize == sname.len() && &names[si][..sname.len()] == sname {
                             refs[si] = refs[si].saturating_add(1);
-                            if kinds[si] != 255 {
-                                let ok_shape = t.count == 5
+                            if kinds[si] != 255 && kinds_hi[si] != 255 {
+                                let offw = if t.count == 5 && k == 2 {
+                                    &line[t.start[4] as usize..t.end[4] as usize]
+                                } else {
+                                    b""
+                                };
+                                let is_off0 = t.count == 5 && k == 2 && offw == b"0";
+                                let is_pair_hi = t.count == 5
                                     && k == 2
-                                    && &line[t.start[4] as usize..t.end[4] as usize] == b"0";
+                                    && param_reg[si] == 255
+                                    && ((sizes[si] == 16 && cap_size == 8 && offw == b"8")
+                                        || (sizes[si] == 8 && self.xlen == 4 && offw == b"4"));
+                                let ok_shape = is_off0 || is_pair_hi;
                                 let rw = if ok_shape {
                                     &line[t.start[1] as usize..t.end[1] as usize]
                                 } else {
@@ -1156,80 +1782,93 @@ impl Allocate {
                                 let ok_int_load = ok_shape && integer_register(rw).is_some();
                                 let ok_int_store =
                                     ok_shape && (integer_register(rw).is_some() || rw == b"zero");
-                                let ok_cap = ok_shape && capability_register(rw).is_some();
+                                let ok_cap_load = ok_shape && capability_register(rw).is_some();
+                                let ok_cap_store = ok_shape
+                                    && (capability_register(rw).is_some() || rw == b"zero");
+                                let allow_int32 = self.xlen == 4
+                                    && (sizes[si] == 4
+                                        || (param_reg[si] == 255
+                                            && (sizes[si] == 8 || (sizes[si] == 16 && cap_size == 8))));
+                                let allow_cap = (sizes[si] == cap_size
+                                    || (param_reg[si] == 255 && sizes[si] == 16 && cap_size == 8))
+                                    && !(is_pair_hi && sizes[si] == 8);
+                                let k_cur = if is_pair_hi {
+                                    kinds_hi[si]
+                                } else {
+                                    kinds[si]
+                                };
+                                let mut matched_kind = 0u8;
+                                let mut is_st = false;
                                 if ((head == b"lw" && ok_int_load)
                                     || (head == b"sw" && ok_int_store))
-                                    && sizes[si] == 4
-                                    && self.xlen == 4
+                                    && allow_int32
                                     && (param_reg[si] == 255 || param_cls[si] == 1)
-                                    && (kinds[si] == 0 || kinds[si] == 1)
+                                    && (k_cur == 0 || k_cur == 1)
                                 {
-                                    kinds[si] = 1;
-                                    if head == b"sw" {
-                                        if stores[si] == 0 {
-                                            first_store[si] = i as u32;
-                                        }
-                                        stores[si] = stores[si].saturating_add(1);
-                                    } else {
-                                        if loads[si] == 0 {
-                                            first_load[si] = i as u32;
-                                        }
-                                        loads[si] = loads[si].saturating_add(1);
-                                    }
+                                    matched_kind = 1;
+                                    is_st = head == b"sw";
                                 } else if ((head == b"ld" && ok_int_load)
                                     || (head == b"sd" && ok_int_store))
+                                    && is_off0
                                     && sizes[si] == 8
                                     && self.xlen == 8
                                     && (param_reg[si] == 255 || param_cls[si] == 1)
-                                    && (kinds[si] == 0 || kinds[si] == 3)
+                                    && (k_cur == 0 || k_cur == 3)
                                 {
-                                    kinds[si] = 3;
-                                    if head == b"sd" {
-                                        if stores[si] == 0 {
-                                            first_store[si] = i as u32;
-                                        }
-                                        stores[si] = stores[si].saturating_add(1);
-                                    } else {
-                                        if loads[si] == 0 {
-                                            first_load[si] = i as u32;
-                                        }
-                                        loads[si] = loads[si].saturating_add(1);
-                                    }
+                                    matched_kind = 3;
+                                    is_st = head == b"sd";
                                 } else if ((head == b"lbu" && ok_int_load)
                                     || (head == b"sb" && ok_int_store))
+                                    && is_off0
                                     && sizes[si] == 1
                                     && (param_reg[si] == 255 || param_cls[si] == 1)
-                                    && (kinds[si] == 0 || kinds[si] == 4)
+                                    && (k_cur == 0 || k_cur == 4)
                                 {
-                                    kinds[si] = 4;
-                                    if head == b"sb" {
-                                        if stores[si] == 0 {
-                                            first_store[si] = i as u32;
-                                        }
-                                        stores[si] = stores[si].saturating_add(1);
-                                    } else {
-                                        if loads[si] == 0 {
-                                            first_load[si] = i as u32;
-                                        }
-                                        loads[si] = loads[si].saturating_add(1);
-                                    }
-                                } else if ok_cap
-                                    && (head == b"lc" || head == b"sc")
-                                    && sizes[si] == cap_size
+                                    matched_kind = 4;
+                                    is_st = head == b"sb";
+                                } else if ((head == b"lc" && ok_cap_load)
+                                    || (head == b"sc" && ok_cap_store))
+                                    && allow_cap
                                     && (param_reg[si] == 255 || param_cls[si] == 2)
-                                    && (kinds[si] == 0 || kinds[si] == 2)
+                                    && (k_cur == 0 || k_cur == 2)
                                 {
-                                    kinds[si] = 2;
-                                    if head == b"sc" {
-                                        if stores[si] == 0 {
-                                            first_store[si] = i as u32;
+                                    matched_kind = 2;
+                                    is_st = head == b"sc";
+                                }
+                                if matched_kind != 0 {
+                                    if is_pair_hi {
+                                        kinds_hi[si] = matched_kind;
+                                        if is_st {
+                                            if stores_hi[si] == 0 {
+                                                first_store_hi[si] = i as u32;
+                                            }
+                                            stores_hi[si] = stores_hi[si].saturating_add(1);
+                                        } else {
+                                            if loads_hi[si] == 0 {
+                                                first_load_hi[si] = i as u32;
+                                            }
+                                            loads_hi[si] = loads_hi[si].saturating_add(1);
                                         }
-                                        stores[si] = stores[si].saturating_add(1);
                                     } else {
-                                        if loads[si] == 0 {
-                                            first_load[si] = i as u32;
+                                        kinds[si] = matched_kind;
+                                        if is_st {
+                                            if stores[si] == 0 {
+                                                first_store[si] = i as u32;
+                                            }
+                                            stores[si] = stores[si].saturating_add(1);
+                                        } else {
+                                            if loads[si] == 0 {
+                                                first_load[si] = i as u32;
+                                            }
+                                            loads[si] = loads[si].saturating_add(1);
                                         }
-                                        loads[si] = loads[si].saturating_add(1);
+                                    }
+                                    if sizes[si] == 8
+                                        && self.xlen == 4
+                                        && kinds[si] == 2
+                                        && kinds_hi[si] != 0
+                                    {
+                                        kinds[si] = 255;
                                     }
                                 } else {
                                     kinds[si] = 255;
@@ -1287,9 +1926,12 @@ impl Allocate {
             } else if refs[si] == 0 {
                 kinds[si] = 254;
                 unused_slots += 1;
-            } else if (kinds[si] == 1 || kinds[si] == 2 || kinds[si] == 3 || kinds[si] == 4)
-                && stores[si] == 1
-                && first_store[si] < first_load[si]
+            } else if kinds[si] != 255
+                && kinds_hi[si] != 255
+                && (kinds[si] == 0 || (stores[si] == 1 && first_store[si] < first_load[si]))
+                && (kinds_hi[si] == 0
+                    || (stores_hi[si] == 1 && first_store_hi[si] < first_load_hi[si]))
+                && (kinds[si] != 0 || kinds_hi[si] != 0)
             {
                 let mut crosses_loop_head = false;
                 let mut li = 0u64;
@@ -1297,29 +1939,56 @@ impl Allocate {
                     let mut lr = [0u8; 8];
                     self.loops.get(system, li, &mut lr).map_err(w)?;
                     let top = Field::get32(&lr, 0);
-                    if decl_line[si] < top && top <= first_store[si] {
+                    if (kinds[si] != 0 && decl_line[si] < top && top <= first_store[si])
+                        || (kinds_hi[si] != 0 && decl_line[si] < top && top <= first_store_hi[si])
+                    {
                         crosses_loop_head = true;
                         break;
                     }
                     li += 1;
                 }
                 if !crosses_loop_head {
-                    if kinds[si] == 2 {
-                        max_cap += 1;
-                        if max_cap < MOST {
-                            vregs[si] = max_cap;
-                            promoted += 1;
+                    let mut ok = true;
+                    if kinds[si] != 0 {
+                        if kinds[si] == 2 {
+                            max_cap += 1;
+                            if max_cap < MOST {
+                                vregs[si] = max_cap;
+                            } else {
+                                ok = false;
+                            }
                         } else {
-                            kinds[si] = 255;
+                            max_int += 1;
+                            if max_int < MOST {
+                                vregs[si] = max_int;
+                            } else {
+                                ok = false;
+                            }
                         }
+                    }
+                    if ok && kinds_hi[si] != 0 {
+                        if kinds_hi[si] == 2 {
+                            max_cap += 1;
+                            if max_cap < MOST {
+                                vregs_hi[si] = max_cap;
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            max_int += 1;
+                            if max_int < MOST {
+                                vregs_hi[si] = max_int;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        promoted += 1;
                     } else {
-                        max_int += 1;
-                        if max_int < MOST {
-                            vregs[si] = max_int;
-                            promoted += 1;
-                        } else {
-                            kinds[si] = 255;
-                        }
+                        vregs[si] = 0;
+                        vregs_hi[si] = 0;
+                        kinds[si] = 255;
                     }
                 }
             }
@@ -1329,26 +1998,56 @@ impl Allocate {
         let ssa_max_cap = max_cap;
         si = 0;
         while si < scount {
-            if param_reg[si] == 255 && vregs[si] == 0 && kinds[si] != 254 {
-                if (kinds[si] == 1 || kinds[si] == 2 || kinds[si] == 3 || kinds[si] == 4)
-                    && stores[si] > 0
+            if param_reg[si] == 255 && vregs[si] == 0 && vregs_hi[si] == 0 && kinds[si] != 254 {
+                let lo_ok = kinds[si] == 0 || (kinds[si] <= 4 && stores[si] > 0);
+                let hi_ok = kinds_hi[si] == 0 || (kinds_hi[si] <= 4 && stores_hi[si] > 0);
+                if kinds[si] != 255
+                    && kinds_hi[si] != 255
+                    && lo_ok
+                    && hi_ok
+                    && (kinds[si] != 0 || kinds_hi[si] != 0)
                 {
-                    if kinds[si] == 2 {
-                        max_cap += 1;
-                        if max_cap < MOST {
-                            vregs[si] = max_cap;
-                            promoted += 1;
+                    let mut ok = true;
+                    if kinds[si] != 0 {
+                        if kinds[si] == 2 {
+                            max_cap += 1;
+                            if max_cap < MOST {
+                                vregs[si] = max_cap;
+                            } else {
+                                ok = false;
+                            }
                         } else {
-                            kinds[si] = 255;
+                            max_int += 1;
+                            if max_int < MOST {
+                                vregs[si] = max_int;
+                            } else {
+                                ok = false;
+                            }
                         }
+                    }
+                    if ok && kinds_hi[si] != 0 {
+                        if kinds_hi[si] == 2 {
+                            max_cap += 1;
+                            if max_cap < MOST {
+                                vregs_hi[si] = max_cap;
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            max_int += 1;
+                            if max_int < MOST {
+                                vregs_hi[si] = max_int;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        promoted += 1;
                     } else {
-                        max_int += 1;
-                        if max_int < MOST {
-                            vregs[si] = max_int;
-                            promoted += 1;
-                        } else {
-                            kinds[si] = 255;
-                        }
+                        vregs[si] = 0;
+                        vregs_hi[si] = 0;
+                        kinds[si] = 255;
                     }
                 } else {
                     kinds[si] = 255;
@@ -1379,7 +2078,7 @@ impl Allocate {
                 let mut si = 0;
                 while si < scount {
                     if param_reg[si] == 255
-                        && (vregs[si] != 0 || kinds[si] == 254)
+                        && (vregs[si] != 0 || vregs_hi[si] != 0 || kinds[si] == 254)
                         && lens[si] as usize == sw.len()
                         && &names[si][..sw.len()] == sw
                     {
@@ -1401,7 +2100,13 @@ impl Allocate {
                         && &names[si][..sw.len()] == sw
                     {
                         let cw = &line[t.start[4] as usize..t.end[4] as usize];
-                        let mut out = [0u8; 128];
+                        let tail_start = if cw == b"flat" && t.start[4] > 0 {
+                            t.start[4] as usize - 1
+                        } else {
+                            t.start[4] as usize
+                        };
+                        let tail = &line[tail_start..n];
+                        let mut out = [0u8; 160];
                         let mut ol = 0usize;
                         let pfx = b"(param ";
                         out[ol..ol + pfx.len()].copy_from_slice(pfx);
@@ -1411,10 +2116,10 @@ impl Allocate {
                         let mid = b" 0 0 ";
                         out[ol..ol + mid.len()].copy_from_slice(mid);
                         ol += mid.len();
-                        out[ol..ol + cw.len()].copy_from_slice(cw);
-                        ol += cw.len();
-                        out[ol] = b')';
-                        ol += 1;
+                        if ol + tail.len() <= out.len() {
+                            out[ol..ol + tail.len()].copy_from_slice(tail);
+                            ol += tail.len();
+                        }
                         let new_at = self.text.length();
                         self.text.add(system, &out[..ol]).map_err(w)?;
                         let mut rec = [0u8; 8];
@@ -1427,21 +2132,28 @@ impl Allocate {
                 }
             } else if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"slot" {
                 let sname = &line[t.start[3] as usize..t.end[3] as usize];
+                let offw = &line[t.start[4] as usize..t.end[4] as usize];
                 let mut si = 0;
                 while si < scount {
-                    if vregs[si] != 0
+                    if (vregs[si] != 0 || vregs_hi[si] != 0)
                         && lens[si] as usize == sname.len()
                         && &names[si][..sname.len()] == sname
                     {
+                        let use_hi = offw != b"0";
+                        let vr = if use_hi { vregs_hi[si] } else { vregs[si] };
+                        let vk = if use_hi { kinds_hi[si] } else { kinds[si] };
+                        if vr == 0 {
+                            break;
+                        }
                         let rw = &line[t.start[1] as usize..t.end[1] as usize];
                         let mut vbuf = [0u8; 16];
-                        let vlen = format_slot(kinds[si] == 2, vregs[si], &mut vbuf);
+                        let vlen = format_slot(vk == 2, vr, &mut vbuf);
                         let mut out = [0u8; 128];
                         let mut ol = 0usize;
                         let is_store_op =
                             head == b"sw" || head == b"sd" || head == b"sc" || head == b"sb";
                         let is_byte_store = head == b"sb";
-                        let op: &[u8] = if kinds[si] == 2 {
+                        let op: &[u8] = if vk == 2 {
                             b"(cmove "
                         } else if is_byte_store {
                             b"(andi "
@@ -1468,7 +2180,7 @@ impl Allocate {
                         if is_byte_store {
                             out[ol..ol + 5].copy_from_slice(b" 255)");
                             ol += 5;
-                        } else if kinds[si] != 2 {
+                        } else if vk != 2 {
                             out[ol..ol + 3].copy_from_slice(b" 0)");
                             ol += 3;
                         } else {
@@ -1557,6 +2269,405 @@ impl Allocate {
         Ok((ssa_max_int, ssa_max_cap, init_caller_busy))
     }
 
+    fn propagate_copies(&mut self, system: &mut System) -> Result<(), Error> {
+        const COPY_MAX: usize = 2048;
+        let w = Error::Window;
+        let count = self.lines.length();
+        let mut int_defs = [0u16; COPY_MAX];
+        let mut cap_defs = [0u16; COPY_MAX];
+        let mut int_def_line = [0u32; COPY_MAX];
+        let mut cap_def_line = [0u32; COPY_MAX];
+        let mut int_def_bb = [0u32; COPY_MAX];
+        let mut cap_def_bb = [0u32; COPY_MAX];
+        let mut int_first_use = [u32::MAX; COPY_MAX];
+        let mut cap_first_use = [u32::MAX; COPY_MAX];
+        let mut int_copy_src = [0u32; COPY_MAX];
+        let mut cap_copy_src = [0u32; COPY_MAX];
+        let mut int_copy_line = [u32::MAX; COPY_MAX];
+        let mut cap_copy_line = [u32::MAX; COPY_MAX];
+        let mut bb = 0u32;
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut i = 0u64;
+        while i < count {
+            let mut record = [0u8; 8];
+            self.lines.get(system, i, &mut record).map_err(w)?;
+            let at = Field::get32(&record, 0) as u64;
+            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+            if n == 0 || n > LINE {
+                i += 1;
+                continue;
+            }
+            let mut line = [0u8; LINE];
+            let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+            tokens(&line[..n], &mut t);
+            if t.count == 0 {
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            if head == b"loc" {
+                i += 1;
+                continue;
+            }
+            if head == b"label" {
+                bb = bb.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            let li = i as u32;
+            let is_ctrl = head == b"jal"
+                || head == b"cjal"
+                || head == b"jalr"
+                || head == b"cjalr"
+                || head == b"cjr"
+                || head == b"jr"
+                || head == b"return"
+                || head == b"jump-table"
+                || head == b"trap"
+                || head.starts_with(b"b");
+            if head == b"call" {
+                let mut bracket_end = n;
+                let mut bpos = 0usize;
+                while bpos < n {
+                    if line[bpos] == b']' {
+                        bracket_end = bpos;
+                        break;
+                    }
+                    bpos += 1;
+                }
+                let mut k = 1usize;
+                while k < t.count {
+                    let s = t.start[k] as usize;
+                    let e = t.end[k] as usize;
+                    let tok = &line[s..e];
+                    if s > bracket_end {
+                        if let Some(v) = integer_register(tok)
+                            && (v as usize) < COPY_MAX
+                        {
+                            let vi = v as usize;
+                            int_defs[vi] = int_defs[vi].saturating_add(1);
+                            int_def_line[vi] = li;
+                            int_def_bb[vi] = bb;
+                        } else if let Some(v) = capability_register(tok)
+                            && (v as usize) < COPY_MAX
+                        {
+                            let vi = v as usize;
+                            cap_defs[vi] = cap_defs[vi].saturating_add(1);
+                            cap_def_line[vi] = li;
+                            cap_def_bb[vi] = bb;
+                        }
+                    } else if let Some(v) = integer_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < int_first_use[v as usize] {
+                            int_first_use[v as usize] = li;
+                        }
+                    } else if let Some(v) = capability_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < cap_first_use[v as usize] {
+                            cap_first_use[v as usize] = li;
+                        }
+                    }
+                    k += 1;
+                }
+            } else if head == b"asm-text" || head == b"asm-operands" {
+                let mut k = 1usize;
+                while k < t.count {
+                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                    if let Some(v) = integer_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        let vi = v as usize;
+                        int_defs[vi] = int_defs[vi].saturating_add(2);
+                        if li < int_first_use[vi] {
+                            int_first_use[vi] = li;
+                        }
+                    } else if let Some(v) = capability_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        let vi = v as usize;
+                        cap_defs[vi] = cap_defs[vi].saturating_add(2);
+                        if li < cap_first_use[vi] {
+                            cap_first_use[vi] = li;
+                        }
+                    }
+                    k += 1;
+                }
+            } else if is_ctrl
+                || head == b"sc"
+                || head == b"sd"
+                || head == b"sw"
+                || head == b"sh"
+                || head == b"sb"
+                || head == b"sy"
+                || head == b"fsd"
+                || head == b"fsw"
+                || head == b"param"
+                || head == b"slot"
+                || head == b"result"
+                || head == b"scope-push"
+                || head == b"scope-pop"
+            {
+                let mut k = 1usize;
+                while k < t.count {
+                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                    if let Some(v) = integer_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < int_first_use[v as usize] {
+                            int_first_use[v as usize] = li;
+                        }
+                    } else if let Some(v) = capability_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < cap_first_use[v as usize] {
+                            cap_first_use[v as usize] = li;
+                        }
+                    }
+                    k += 1;
+                }
+                if is_ctrl {
+                    bb = bb.saturating_add(1);
+                }
+            } else if t.count >= 2 {
+                let dtok = &line[t.start[1] as usize..t.end[1] as usize];
+                let mut k = 2usize;
+                while k < t.count {
+                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                    if let Some(v) = integer_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < int_first_use[v as usize] {
+                            int_first_use[v as usize] = li;
+                        }
+                    } else if let Some(v) = capability_register(tok)
+                        && (v as usize) < COPY_MAX
+                    {
+                        if li < cap_first_use[v as usize] {
+                            cap_first_use[v as usize] = li;
+                        }
+                    }
+                    k += 1;
+                }
+                if head == b"cmove" && t.count == 3 {
+                    let stok = &line[t.start[2] as usize..t.end[2] as usize];
+                    if let (Some(bv), Some(av)) =
+                        (capability_register(dtok), capability_register(stok))
+                        && bv != av
+                        && (bv as usize) < COPY_MAX
+                        && (av as usize) < COPY_MAX
+                        && cap_defs[bv as usize] == 0
+                        && cap_defs[av as usize] == 1
+                    {
+                        cap_copy_src[bv as usize] = av;
+                        cap_copy_line[bv as usize] = li;
+                    }
+                } else if head == b"addi" && t.count == 4 {
+                    let stok = &line[t.start[2] as usize..t.end[2] as usize];
+                    let itok = &line[t.start[3] as usize..t.end[3] as usize];
+                    if itok == b"0"
+                        && let (Some(bv), Some(av)) =
+                            (integer_register(dtok), integer_register(stok))
+                        && bv != av
+                        && (bv as usize) < COPY_MAX
+                        && (av as usize) < COPY_MAX
+                        && int_defs[bv as usize] == 0
+                        && int_defs[av as usize] == 1
+                    {
+                        int_copy_src[bv as usize] = av;
+                        int_copy_line[bv as usize] = li;
+                    }
+                }
+                if let Some(v) = integer_register(dtok)
+                    && (v as usize) < COPY_MAX
+                {
+                    let vi = v as usize;
+                    int_defs[vi] = int_defs[vi].saturating_add(1);
+                    int_def_line[vi] = li;
+                    int_def_bb[vi] = bb;
+                } else if let Some(v) = capability_register(dtok)
+                    && (v as usize) < COPY_MAX
+                {
+                    let vi = v as usize;
+                    cap_defs[vi] = cap_defs[vi].saturating_add(1);
+                    cap_def_line[vi] = li;
+                    cap_def_bb[vi] = bb;
+                }
+            }
+            i += 1;
+        }
+
+        let mut int_map = [0u32; COPY_MAX];
+        let mut cap_map = [0u32; COPY_MAX];
+        let mut any = false;
+        let mut v = 1usize;
+        while v < COPY_MAX {
+            if int_defs[v] == 1 && int_copy_src[v] != 0 {
+                let s = int_copy_src[v] as usize;
+                let entry_ok = int_def_bb[s] == 0 && int_def_line[s] < int_def_line[v];
+                let same_bb_ok = int_def_bb[s] == int_def_bb[v]
+                    && int_def_line[s] < int_def_line[v]
+                    && int_first_use[v] > int_def_line[v];
+                if int_defs[s] == 1 && (entry_ok || same_bb_ok) {
+                    int_map[v] = s as u32;
+                    any = true;
+                }
+            }
+            if cap_defs[v] == 1 && cap_copy_src[v] != 0 {
+                let s = cap_copy_src[v] as usize;
+                let entry_ok = cap_def_bb[s] == 0 && cap_def_line[s] < cap_def_line[v];
+                let same_bb_ok = cap_def_bb[s] == cap_def_bb[v]
+                    && cap_def_line[s] < cap_def_line[v]
+                    && cap_first_use[v] > cap_def_line[v];
+                if cap_defs[s] == 1 && (entry_ok || same_bb_ok) {
+                    cap_map[v] = s as u32;
+                    any = true;
+                }
+            }
+            v += 1;
+        }
+        if !any {
+            return Ok(());
+        }
+        let mut pass = 0u8;
+        while pass < 8 {
+            let mut r = 1usize;
+            while r < COPY_MAX {
+                let m = int_map[r] as usize;
+                if m != 0 && int_map[m] != 0 && int_map[m] as usize != r {
+                    int_map[r] = int_map[m];
+                }
+                let cm = cap_map[r] as usize;
+                if cm != 0 && cap_map[cm] != 0 && cap_map[cm] as usize != r {
+                    cap_map[r] = cap_map[cm];
+                }
+                r += 1;
+            }
+            pass += 1;
+        }
+
+        i = 0;
+        while i < count {
+            let mut record = [0u8; 8];
+            self.lines.get(system, i, &mut record).map_err(w)?;
+            let at = Field::get32(&record, 0) as u64;
+            let raw_len = Field::get32(&record, 4);
+            let hi_flag = raw_len & (1 << 31);
+            let n = (raw_len & !(1 << 31)) as usize;
+            if n == 0 || n > LINE {
+                i += 1;
+                continue;
+            }
+            let mut line = [0u8; LINE];
+            let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+            tokens(&line[..n], &mut t);
+            if t.count >= 2 {
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                let dtok = &line[t.start[1] as usize..t.end[1] as usize];
+                let drop = if head == b"cmove" && t.count == 3 {
+                    match capability_register(dtok) {
+                        Some(bv) if (bv as usize) < COPY_MAX => {
+                            cap_map[bv as usize] != 0 && cap_copy_line[bv as usize] == i as u32
+                        }
+                        _ => false,
+                    }
+                } else if head == b"addi" && t.count == 4 {
+                    match integer_register(dtok) {
+                        Some(bv) if (bv as usize) < COPY_MAX => {
+                            int_map[bv as usize] != 0 && int_copy_line[bv as usize] == i as u32
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if drop {
+                    let mut z = [0u8; 8];
+                    Field::put32(&mut z, 0, 0);
+                    Field::put32(&mut z, 4, 0);
+                    self.lines.set(system, i, &z).map_err(w)?;
+                    i += 1;
+                    continue;
+                }
+            }
+            let mut changed = false;
+            let mut k = 0usize;
+            while k < t.count {
+                let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                if let Some(v) = integer_register(tok)
+                    && (v as usize) < COPY_MAX
+                    && int_map[v as usize] != 0
+                {
+                    changed = true;
+                    break;
+                }
+                if let Some(v) = capability_register(tok)
+                    && (v as usize) < COPY_MAX
+                    && cap_map[v as usize] != 0
+                {
+                    changed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if changed {
+                let mut out = [0u8; LINE];
+                let mut ol = 0usize;
+                let mut from = 0usize;
+                let mut k = 0usize;
+                while k < t.count {
+                    let s = t.start[k] as usize;
+                    let e = t.end[k] as usize;
+                    let tok = &line[s..e];
+                    let rep = if let Some(v) = integer_register(tok)
+                        && (v as usize) < COPY_MAX
+                        && int_map[v as usize] != 0
+                    {
+                        Some((false, int_map[v as usize]))
+                    } else if let Some(v) = capability_register(tok)
+                        && (v as usize) < COPY_MAX
+                        && cap_map[v as usize] != 0
+                    {
+                        Some((true, cap_map[v as usize]))
+                    } else {
+                        None
+                    };
+                    if let Some((is_cap, target)) = rep {
+                        let pre = s - from;
+                        let mut vbuf = [0u8; 16];
+                        let vlen = format_slot(is_cap, target, &mut vbuf);
+                        if ol + pre + vlen <= LINE {
+                            out[ol..ol + pre].copy_from_slice(&line[from..s]);
+                            ol += pre;
+                            out[ol..ol + vlen].copy_from_slice(&vbuf[..vlen]);
+                            ol += vlen;
+                            from = e;
+                        }
+                    }
+                    k += 1;
+                }
+                let tail = n - from;
+                if ol + tail <= LINE {
+                    out[ol..ol + tail].copy_from_slice(&line[from..n]);
+                    ol += tail;
+                    let new_at = self.text.length();
+                    self.text.add(system, &out[..ol]).map_err(w)?;
+                    let mut rec = [0u8; 8];
+                    Field::put32(&mut rec, 0, new_at as u32);
+                    Field::put32(&mut rec, 4, (ol as u32) | hi_flag);
+                    self.lines.set(system, i, &rec).map_err(w)?;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn write_function(
         &mut self,
         system: &mut System,
@@ -1564,7 +2675,32 @@ impl Allocate {
         allocate: bool,
     ) -> Result<(), Error> {
         let (orig_max_int, orig_max_cap, init_caller_busy) = if allocate && self.registers > 0 {
-            self.promote_slots(system)?
+            if self.xlen == 4 && self.registers <= 2 {
+                self.fold_slot_addrs(system)?;
+                let (mi1, mc1, icb1) = self.promote_slots(system)?;
+                self.propagate_copies(system)?;
+                self.fold_slot_addrs(system)?;
+                let before_r2 = self.lines.length();
+                let (mi2, mc2, icb2) = self.promote_slots(system)?;
+                let shift_r2 = self.lines.length().saturating_sub(before_r2);
+                self.propagate_copies(system)?;
+                let mut icb = icb1;
+                let mut ri = 0usize;
+                while ri < 6 {
+                    if icb[ri] > 0 {
+                        icb[ri] += shift_r2;
+                    }
+                    if icb2[ri] > icb[ri] {
+                        icb[ri] = icb2[ri];
+                    }
+                    ri += 1;
+                }
+                let mi = if mi2 != u32::MAX { mi2 } else { mi1 };
+                let mc = if mc2 != u32::MAX { mc2 } else { mc1 };
+                (mi, mc, icb)
+            } else {
+                self.promote_slots(system)?
+            }
         } else {
             (u32::MAX, u32::MAX, [0u64; 6])
         };
@@ -1743,6 +2879,8 @@ impl Allocate {
         let mut has_asm = false;
         let mut has_dynamic_sp = false;
         let mut max_slot_align = 1u64;
+        let mut prev_addr_tok = [0u8; 24];
+        let mut prev_addr_len = 0usize;
         let mut i = 0u64;
         while i < count {
             let n = match self.load(system, i)? {
@@ -1812,11 +2950,15 @@ impl Allocate {
                 self.clobber_count += 1;
             }
             let owned = one_of(head, &OWN) || head.starts_with(b".");
-            let ret_unowned = head == b"return" && !has_float_result && t.count == 2;
+            let cheriot_pair_ok = self.xlen == 4 && self.registers <= 2;
+            let ret_unowned = head == b"return"
+                && !has_float_result
+                && (t.count == 2 || (cheriot_pair_ok && t.count == 3));
             let mut call_arg_k = usize::MAX;
             let mut call_multi_args = false;
             let mut call_bracket_end = 0usize;
             let mut call_res_k = usize::MAX;
+            let mut call_multi_res = false;
             if head == b"call" && t.count >= 2 {
                 let mut bracket_end = line.len();
                 let mut bi = t.end[1] as usize;
@@ -1883,6 +3025,8 @@ impl Allocate {
                         if prev == b"int" || prev == b"cap" {
                             call_res_k = res_idx;
                         }
+                    } else if !bad_res && res_regs == 2 && cheriot_pair_ok {
+                        call_multi_res = true;
                     }
                 }
             }
@@ -1914,6 +3058,7 @@ impl Allocate {
             };
             let mut k = 1;
             let mut multi_arg_pos = 0u32;
+            let mut multi_res_pos = 0u32;
             while k < t.count {
                 let word = &line[t.start[k] as usize..t.end[k] as usize];
                 let is_multi_arg =
@@ -1921,16 +3066,29 @@ impl Allocate {
                         let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
                         prev == b"int" || prev == b"cap"
                     };
+                let is_multi_res =
+                    call_multi_res && k > 2 && (t.start[k] as usize) > call_bracket_end && {
+                        let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
+                        prev == b"int" || prev == b"cap"
+                    };
+                let is_ret_second = ret_unowned && t.count == 3 && k == 2;
                 let arg_min_g = if is_multi_arg {
                     let pos = if multi_arg_pos >= 5 { 5 } else { multi_arg_pos };
                     multi_arg_pos += 1;
                     pos
+                } else if is_multi_res {
+                    let pos = if multi_res_pos == 0 { 2 } else { 3 };
+                    multi_res_pos += 1;
+                    pos
+                } else if is_ret_second {
+                    1
                 } else {
                     0
                 };
                 let tok_owned = owned
-                    && !(ret_unowned && k == 1)
-                    && !(head == b"call" && (k == call_arg_k || k == call_res_k || is_multi_arg));
+                    && !(ret_unowned && (k == 1 || (t.count == 3 && k == 2)))
+                    && !(head == b"call"
+                        && (k == call_arg_k || k == call_res_k || is_multi_arg || is_multi_res));
                 let asm_out_def = head == b"asm-operands" && k >= 3 && {
                     let prev2 = &line[t.start[k - 2] as usize..t.end[k - 2] as usize];
                     let prev3 = &line[t.start[k - 3] as usize..t.end[k - 3] as usize];
@@ -1956,7 +3114,7 @@ impl Allocate {
                     if tok_owned {
                         flags |= OWNED;
                     }
-                    if is_multi_arg {
+                    if is_multi_arg || is_multi_res || is_ret_second {
                         let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
                         if arg_min_g > cur_min {
                             flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
@@ -1966,6 +3124,11 @@ impl Allocate {
                         flags |= SINGLE_CALL_ARG;
                     } else {
                         flags &= !SINGLE_CALL_ARG;
+                    }
+                    if !tok_defines && is_reusable_use_op(head) {
+                        flags |= LAST_REUSABLE;
+                    } else {
+                        flags &= !LAST_REUSABLE;
                     }
                     match fmv_kind {
                         Some(is_double) => {
@@ -2002,7 +3165,7 @@ impl Allocate {
                     if tok_owned {
                         flags |= OWNED;
                     }
-                    if is_multi_arg {
+                    if is_multi_arg || is_multi_res || is_ret_second {
                         let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
                         if arg_min_g > cur_min {
                             flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
@@ -2013,6 +3176,50 @@ impl Allocate {
                     } else {
                         flags &= !SINGLE_CALL_ARG;
                     }
+                    if !tok_defines && is_reusable_use_op(head) {
+                        flags |= LAST_REUSABLE;
+                    } else {
+                        flags &= !LAST_REUSABLE;
+                    }
+                    if tok_defines {
+                        let is_remat_def = if head == b"addr"
+                            && k == 1
+                            && t.count >= 4
+                            && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
+                        {
+                            true
+                        } else if head == b"csetboundsimm"
+                            && k == 1
+                            && t.count == 4
+                            && prev_addr_len > 0
+                            && &line[t.start[2] as usize..t.end[2] as usize]
+                                == &prev_addr_tok[..prev_addr_len]
+                        {
+                            let iw = &line[t.start[3] as usize..t.end[3] as usize];
+                            let mut iv = 0u64;
+                            let mut ii = 0usize;
+                            let mut iok = !iw.is_empty();
+                            while ii < iw.len() {
+                                if iw[ii].is_ascii_digit() {
+                                    iv = iv
+                                        .saturating_mul(10)
+                                        .saturating_add((iw[ii] - b'0') as u64);
+                                } else {
+                                    iok = false;
+                                    break;
+                                }
+                                ii += 1;
+                            }
+                            iok && iv <= 2047
+                        } else {
+                            false
+                        };
+                        if is_remat_def && (flags & (CAP_REMAT_OK | CAP_REMAT_NO) == 0) {
+                            flags |= CAP_REMAT_OK;
+                        } else {
+                            flags = (flags & !CAP_REMAT_OK) | CAP_REMAT_NO;
+                        }
+                    }
                     Field::put32(&mut r, 8, flags);
                     self.set_cap_interval(system, v, &r)?;
                     if v > most_cap {
@@ -2020,6 +3227,20 @@ impl Allocate {
                     }
                 }
                 k += 1;
+            }
+            if head == b"addr"
+                && t.count >= 4
+                && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
+            {
+                let dst = &line[t.start[1] as usize..t.end[1] as usize];
+                if dst.len() <= prev_addr_tok.len() {
+                    prev_addr_tok[..dst.len()].copy_from_slice(dst);
+                    prev_addr_len = dst.len();
+                } else {
+                    prev_addr_len = 0;
+                }
+            } else if head != b"loc" {
+                prev_addr_len = 0;
             }
             i += 1;
         }
@@ -2159,6 +3380,7 @@ impl Allocate {
                         if bottom > last {
                             last = bottom;
                             changed = true;
+                            Field::put32(&mut r, 8, flags & !LAST_REUSABLE);
                         }
                     }
                     l += 1;
@@ -2275,6 +3497,7 @@ impl Allocate {
             v += 1;
         }
         let mut caller_busy = init_caller_busy;
+        let mut caller_reusable_at = [u64::MAX; 6];
         let mut int_busy = [0u64; 12];
         let max_callee = if allow_s0 {
             self.registers + 1
@@ -2286,6 +3509,9 @@ impl Allocate {
         let mut cap_slot_busy = [0u64; SLOT_POOL];
         let mut next_int_slot = SLOT_POOL as u32;
         let mut next_cap_slot = SLOT_POOL as u32;
+        let mut max_real_cap_slot = 0u32;
+        let mut remat_vregs = [0u32; 192];
+        let mut remat_count = 0usize;
         let clobber_len = self.clobber_count;
         let mut clobber_cursor = 0usize;
         k = 0;
@@ -2304,6 +3530,13 @@ impl Allocate {
             }
             let crosses_clobber =
                 clobber_cursor < clobber_len && (self.clobbers[clobber_cursor] as u64) < last;
+            let is_cap_remat = allow_s0
+                && self.xlen == 4
+                && self.registers <= 2
+                && is_cap
+                && (flags & CAP_REMAT_OK != 0)
+                && (flags & CAP_REMAT_NO == 0)
+                && remat_count < remat_vregs.len();
             let mut assigned = false;
             *steps += 1;
             if *steps < REGALLOC_STEP_CAP && flags & OWNED == 0 {
@@ -2332,12 +3565,32 @@ impl Allocate {
                         }
                         g += 1;
                     }
+                    if g == 6 && self.xlen == 4 && self.registers <= 2 {
+                        g = start_g;
+                        while g < 6 {
+                            if caller_reusable_at[g] == first {
+                                break;
+                            }
+                            g += 1;
+                        }
+                    }
                     if g < 6 {
-                        caller_busy[g] = if g == 0 && (flags & SINGLE_CALL_ARG != 0) && first < last
+                        caller_busy[g] = if (flags & USED_FIRST == 0)
+                            && first < last
+                            && g == 0
+                            && (flags & SINGLE_CALL_ARG != 0)
                         {
                             last
                         } else {
                             last + 1
+                        };
+                        caller_reusable_at[g] = if (flags & USED_FIRST == 0)
+                            && first < last
+                            && (flags & LAST_REUSABLE != 0)
+                        {
+                            last
+                        } else {
+                            u64::MAX
                         };
                         let new_flags = flags | IS_CALLER_ALLOC | ((g as u32 + 1) << GIVEN);
                         Field::put32(&mut r, 8, new_flags);
@@ -2345,7 +3598,7 @@ impl Allocate {
                         assigned = true;
                     }
                 }
-                if !assigned && !has_asm {
+                if !assigned && !has_asm && !is_cap_remat {
                     let mut g = 0;
                     while g < max_callee {
                         if int_busy[g] <= first {
@@ -2363,40 +3616,88 @@ impl Allocate {
                 }
             }
             if !assigned {
-                let pool = if is_cap {
-                    &mut cap_slot_busy
+                if is_cap_remat {
+                    remat_vregs[remat_count] = v;
+                    remat_count += 1;
                 } else {
-                    &mut int_slot_busy
-                };
+                    let pool = if is_cap {
+                        &mut cap_slot_busy
+                    } else {
+                        &mut int_slot_busy
+                    };
+                    let mut s = 0;
+                    while s < SLOT_POOL {
+                        let free = if pool[s] == 0 {
+                            true
+                        } else if flags & USED_FIRST != 0 {
+                            pool[s] < first
+                        } else {
+                            pool[s] <= first
+                        };
+                        if free {
+                            break;
+                        }
+                        s += 1;
+                    }
+                    let slot_num = if s < SLOT_POOL {
+                        pool[s] = if first < last { last } else { last + 1 };
+                        s as u32 + 1
+                    } else if is_cap {
+                        next_cap_slot += 1;
+                        next_cap_slot
+                    } else {
+                        next_int_slot += 1;
+                        next_int_slot
+                    };
+                    if is_cap && slot_num > max_real_cap_slot {
+                        max_real_cap_slot = slot_num;
+                    }
+                    let new_flags = flags | IS_SLOT_REMAP | (slot_num << GIVEN);
+                    Field::put32(&mut r, 8, new_flags);
+                    self.set_any_interval(system, is_cap, v, &r)?;
+                }
+            }
+            k += 1;
+        }
+        let mut next_remat_slot = max_real_cap_slot + 1;
+        let mut ri = 0usize;
+        while ri < remat_count {
+            let v = remat_vregs[ri];
+            let mut r = self.cap_interval(system, v)?;
+            let first = Field::get32(&r, 0) as u64;
+            let last = Field::get32(&r, 4) as u64;
+            let flags = Field::get32(&r, 8);
+            let slot_num = if next_remat_slot <= CAP_REMAT_SLOT_MAX {
+                let s = next_remat_slot;
+                next_remat_slot += 1;
+                s
+            } else {
                 let mut s = 0;
                 while s < SLOT_POOL {
-                    let free = if pool[s] == 0 {
+                    let free = if cap_slot_busy[s] == 0 {
                         true
                     } else if flags & USED_FIRST != 0 {
-                        pool[s] < first
+                        cap_slot_busy[s] < first
                     } else {
-                        pool[s] <= first
+                        cap_slot_busy[s] <= first
                     };
                     if free {
                         break;
                     }
                     s += 1;
                 }
-                let slot_num = if s < SLOT_POOL {
-                    pool[s] = if first < last { last } else { last + 1 };
+                if s < SLOT_POOL {
+                    cap_slot_busy[s] = if first < last { last } else { last + 1 };
                     s as u32 + 1
-                } else if is_cap {
+                } else {
                     next_cap_slot += 1;
                     next_cap_slot
-                } else {
-                    next_int_slot += 1;
-                    next_int_slot
-                };
-                let new_flags = flags | IS_SLOT_REMAP | (slot_num << GIVEN);
-                Field::put32(&mut r, 8, new_flags);
-                self.set_any_interval(system, is_cap, v, &r)?;
-            }
-            k += 1;
+                }
+            };
+            let new_flags = flags | IS_SLOT_REMAP | (slot_num << GIVEN);
+            Field::put32(&mut r, 8, new_flags);
+            self.set_cap_interval(system, v, &r)?;
+            ri += 1;
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ use cap_common::window::output::Output;
 use super::{INLINES, InlineReturn, Lower, Value};
 use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
-use crate::types::info::UNKNOWN;
+use crate::types::info::{Shape, UNKNOWN};
 use crate::types::key::Key;
 use crate::types::types::{NEVER, UNIT, text};
 
@@ -215,7 +215,8 @@ impl Lower {
         if self.inline_count >= INLINES {
             return Ok(());
         }
-        if self.inline_always(system, nodes)? {
+        let is_always = self.inline_always(system, nodes)?;
+        if is_always && !self.c_or_cpp {
             return Ok(());
         }
         let name_at = h.next;
@@ -280,11 +281,14 @@ impl Lower {
         let is_const_nullary = is_const
             && params_node0 != NO_NODE
             && nodes.get(system, params_node0)?.first == NO_NODE;
-        if !is_priv
+        let is_const_cpp = is_const && self.c_or_cpp;
+        if !is_always
+            && !is_priv
             && !is_in_class
             && !is_cpp_inline
             && !is_cpp_template
             && !is_const_nullary
+            && !is_const_cpp
             && !is_std_move_fwd
         {
             return Ok(());
@@ -368,14 +372,17 @@ impl Lower {
             pcount,
             &own_name[..own_len],
         )?;
-        let mut flags = if kind == 2 { 16 } else { 0 };
+        let mut cname = [0u8; NAME_BYTES];
+        let is_cap_value_ctor = is_cap_method
+            && Lower::pure_value_ctor_callee(system, nodes, body_first, &mut cname)?.is_some();
+        let mut flags = if (kind & 3) == 2 { 16 } else { 0 };
+        if (kind & 4) != 0 && !is_always && !is_cap_value_ctor {
+            flags |= 128;
+        }
         if is_cap_method && Lower::is_pure_this_ctor(system, nodes, params_at, body_first)? {
             flags |= 8;
         }
-        let mut cname = [0u8; NAME_BYTES];
-        if is_cap_method
-            && Lower::pure_value_ctor_callee(system, nodes, body_first, &mut cname)?.is_some()
-        {
+        if is_cap_value_ctor {
             flags |= 20;
         }
         if kind != 0 || flags != 0 {
@@ -677,12 +684,16 @@ impl Lower {
         }
         let mut count = 0usize;
         let mut cxx_calls = 0usize;
+        let mut has_global = false;
+        let mut lnames = [[0u8; NAME_BYTES]; 4];
+        let mut llens = [0usize; 4];
+        let mut lcount = 0usize;
         let mut t = [0u8; NAME_BYTES];
         while sp > 0 {
             sp -= 1;
             let idx = stack[sp];
             count += 1;
-            if count > 32 {
+            if count > 48 {
                 return Ok(0);
             }
             let n = nodes.get(system, idx)?;
@@ -702,7 +713,17 @@ impl Lower {
                     pi += 1;
                 }
                 if !found {
-                    return Ok(0);
+                    let mut li = 0;
+                    while li < lcount {
+                        if sym == &lnames[li][..llens[li]] {
+                            found = true;
+                            break;
+                        }
+                        li += 1;
+                    }
+                }
+                if !found {
+                    has_global = true;
                 }
                 continue;
             }
@@ -785,11 +806,48 @@ impl Lower {
                 | b"cap-is-equal-exact"
                 | b"cap-equal-exact"
                 | b"representable-mask"
-                | b"representable-length" => true,
-                b"make"
-                    if own_name.starts_with(b"cxx/_ZNK5CHERI10Capability")
-                        || own_name.starts_with(b"cxx/_ZN5CHERI10Capability") =>
-                {
+                | b"representable-length"
+                | b"unreachable" => true,
+                b"uninit" | b"sizeof" => {
+                    continue;
+                }
+                b"let" => {
+                    if ch == NO_NODE {
+                        return Ok(0);
+                    }
+                    let bn = nodes.get(system, ch)?;
+                    if bn.kind != Kind::List || bn.bracket != Bracket::Square {
+                        return Ok(0);
+                    }
+                    let mut bat = bn.first;
+                    while bat != NO_NODE {
+                        let val_at = nodes.get(system, bat)?.next;
+                        if val_at == NO_NODE {
+                            return Ok(0);
+                        }
+                        let (name_at, _, is_ghost) =
+                            crate::shape::shape::binding_name_any(system, nodes, bat)?;
+                        if !is_ghost {
+                            if lcount >= lnames.len() {
+                                return Ok(0);
+                            }
+                            let nm = nodes.get(system, name_at)?;
+                            let nl = text(system, nodes, &nm, &mut t)?;
+                            lnames[lcount][..nl].copy_from_slice(&t[..nl]);
+                            llens[lcount] = nl;
+                            lcount += 1;
+                            if sp >= stack.len() {
+                                return Ok(0);
+                            }
+                            stack[sp] = val_at;
+                            sp += 1;
+                        }
+                        bat = crate::shape::shape::next_pair(system, nodes, bat)?;
+                    }
+                    ch = bn.next;
+                    true
+                }
+                b"make" => {
                     if ch != NO_NODE {
                         let mut arg = nodes.get(system, ch)?.next;
                         while arg != NO_NODE {
@@ -868,10 +926,9 @@ impl Lower {
         }
         if count == 0 {
             Ok(0)
-        } else if cxx_calls > 0 {
-            Ok(2)
         } else {
-            Ok(1)
+            let base = if cxx_calls > 0 || has_global { 2 } else { 1 };
+            Ok(if lcount > 0 { base | 4 } else { base })
         }
     }
 
@@ -889,6 +946,43 @@ impl Lower {
         res
     }
 
+    fn inline_sig_known(
+        &mut self,
+        system: &mut System,
+        store: &mut Nodes,
+        root: u32,
+        rflags: u8,
+    ) -> Result<bool, Error> {
+        if rflags & 128 != 0 {
+            return Ok(false);
+        }
+        let defun = store.get(system, root)?;
+        let name = store.get(system, defun.first)?.next;
+        let attrs = store.get(system, name)?.next;
+        let params_idx = store.get(system, attrs)?.next;
+        let result_idx = store.get(system, params_idx)?.next;
+        let rty = self.parse_type(system, store, result_idx)?;
+        if rty == UNKNOWN || self.info(system, rty)?.shape == Shape::Lease {
+            return Ok(false);
+        }
+        let mut at = store.get(system, params_idx)?.first;
+        if rty != UNIT && at != NO_NODE && (rflags & 16 != 0) && (rflags & 4 == 0) {
+            return Ok(false);
+        }
+        while at != NO_NODE {
+            let ty_idx = store.get(system, at)?.next;
+            if ty_idx == NO_NODE {
+                return Ok(false);
+            }
+            let pty = self.parse_type(system, store, ty_idx)?;
+            if pty == UNKNOWN || (rty != UNIT && self.info(system, pty)?.shape == Shape::Lease) {
+                return Ok(false);
+            }
+            at = crate::shape::shape::next_field(system, store, at)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn pre_inline_callees_ready_in(
         &mut self,
         system: &mut System,
@@ -896,7 +990,7 @@ impl Lower {
         root: u32,
         depth: u8,
     ) -> Result<bool, Error> {
-        if depth > 4 {
+        if depth > 6 {
             return Ok(false);
         }
         let rn = store.get(system, root)?;
@@ -905,6 +999,22 @@ impl Lower {
         let params_at = store.get(system, attrs_at)?.next;
         let result_at = store.get(system, params_at)?.next;
         let body_first = store.get(system, result_at)?.next;
+        let mut pnames = [[0u8; NAME_BYTES]; 6];
+        let mut plens = [0usize; 6];
+        let mut pcount = 0usize;
+        let mut lnames = [[0u8; NAME_BYTES]; 4];
+        let mut llens = [0usize; 4];
+        let mut lcount = 0usize;
+        let mut t = [0u8; NAME_BYTES];
+        let mut pat = store.get(system, params_at)?.first;
+        while pat != NO_NODE && pcount < 6 {
+            let pn = store.get(system, pat)?;
+            let pl = text(system, store, &pn, &mut t)?;
+            pnames[pcount][..pl].copy_from_slice(&t[..pl]);
+            plens[pcount] = pl;
+            pcount += 1;
+            pat = crate::shape::shape::next_field(system, store, pat)?;
+        }
         let mut stack = [0u32; 64];
         let mut sp = 0usize;
         let mut cur = body_first;
@@ -913,36 +1023,189 @@ impl Lower {
             sp += 1;
             cur = store.get(system, cur)?.next;
         }
-        let mut t = [0u8; NAME_BYTES];
         while sp > 0 {
             sp -= 1;
             let idx = stack[sp];
             let n = store.get(system, idx)?;
-            if n.kind != Kind::List || n.first == NO_NODE || n.bracket != Bracket::Round {
-                continue;
-            }
-            let hd = store.get(system, n.first)?;
-            if hd.kind == Kind::Symbol {
-                let hl = text(system, store, &hd, &mut t)?;
-                let h = &t[..hl];
-                if h.starts_with(b"cxx/") {
-                    let declared = match self.check.declarations.find(system, h) {
+            if n.kind == Kind::Symbol {
+                let l = text(system, store, &n, &mut t)?;
+                let sym = &t[..l];
+                if sym == b"nil" || sym == b"true" || sym == b"false" {
+                    continue;
+                }
+                let mut is_param = false;
+                let mut pi = 0;
+                while pi < pcount {
+                    if sym == &pnames[pi][..plens[pi]] {
+                        is_param = true;
+                        break;
+                    }
+                    pi += 1;
+                }
+                if !is_param {
+                    let mut li = 0;
+                    while li < lcount {
+                        if sym == &lnames[li][..llens[li]] {
+                            is_param = true;
+                            break;
+                        }
+                        li += 1;
+                    }
+                }
+                if !is_param {
+                    let declared = match self.check.declarations.find(system, sym) {
                         Ok(Some(_)) => true,
                         _ => false,
                     };
                     if !declared {
                         return Ok(false);
                     }
-                    if let Some((r, _)) = self.inline_root(system, h)?
+                }
+                continue;
+            }
+            if n.kind != Kind::List || n.first == NO_NODE || n.bracket != Bracket::Round {
+                continue;
+            }
+            let hd = store.get(system, n.first)?;
+            let mut ch = hd.next;
+            if hd.kind == Kind::Symbol {
+                let hl = text(system, store, &hd, &mut t)?;
+                let h = &t[..hl];
+                if h == b"loc" || h == b"unreachable" {
+                    continue;
+                }
+                if h == b"uninit" || h == b"sizeof" {
+                    if ch == NO_NODE || self.parse_type(system, store, ch)? == UNKNOWN {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if h == b"let" {
+                    if ch == NO_NODE {
+                        return Ok(false);
+                    }
+                    let bn = store.get(system, ch)?;
+                    if bn.kind != Kind::List || bn.bracket != Bracket::Square {
+                        return Ok(false);
+                    }
+                    let mut bat = bn.first;
+                    while bat != NO_NODE {
+                        let val_at = store.get(system, bat)?.next;
+                        if val_at == NO_NODE {
+                            return Ok(false);
+                        }
+                        let (name_at, _, is_ghost) =
+                            crate::shape::shape::binding_name_any(system, store, bat)?;
+                        if !is_ghost {
+                            if lcount >= lnames.len() {
+                                return Ok(false);
+                            }
+                            let nm = store.get(system, name_at)?;
+                            let nl = text(system, store, &nm, &mut t)?;
+                            lnames[lcount][..nl].copy_from_slice(&t[..nl]);
+                            llens[lcount] = nl;
+                            lcount += 1;
+                            if sp < stack.len() {
+                                stack[sp] = val_at;
+                                sp += 1;
+                            }
+                        }
+                        bat = crate::shape::shape::next_pair(system, store, bat)?;
+                    }
+                    ch = bn.next;
+                } else if h == b"the" || h == b"cast" {
+                    if ch != NO_NODE {
+                        if self.parse_type(system, store, ch)? == UNKNOWN {
+                            return Ok(false);
+                        }
+                        ch = store.get(system, ch)?.next;
+                    }
+                } else if h == b"make" {
+                    if ch != NO_NODE {
+                        let mut arg = store.get(system, ch)?.next;
+                        while arg != NO_NODE {
+                            let an = store.get(system, arg)?;
+                            if an.kind == Kind::List && an.bracket == Bracket::Curly {
+                                let mut mk = an.first;
+                                while mk != NO_NODE {
+                                    let mv = store.get(system, mk)?.next;
+                                    if mv == NO_NODE {
+                                        break;
+                                    }
+                                    if sp < stack.len() {
+                                        stack[sp] = mv;
+                                        sp += 1;
+                                    }
+                                    mk = store.get(system, mv)?.next;
+                                }
+                            } else if sp < stack.len() {
+                                stack[sp] = arg;
+                                sp += 1;
+                            }
+                            arg = an.next;
+                        }
+                    }
+                    continue;
+                } else if h == b"unsafe" || h == b"meta" {
+                    if ch != NO_NODE {
+                        let cn = store.get(system, ch)?;
+                        if cn.kind == Kind::List && cn.bracket == Bracket::Curly {
+                            ch = cn.next;
+                        }
+                    }
+                } else if h == b"field" || h == b"index" || h == b"deref" || h == b"addr-of" {
+                    let is_field = h == b"field";
+                    if ch != NO_NODE {
+                        let cn = store.get(system, ch)?;
+                        if cn.kind == Kind::List && cn.first != NO_NODE && cn.bracket == Bracket::Round {
+                            let chd = store.get(system, cn.first)?;
+                            if chd.kind == Kind::Symbol {
+                                let chl = text(system, store, &chd, &mut t)?;
+                                let chs = &t[..chl];
+                                if chs.starts_with(b"cxx/") {
+                                    let declared = match self.check.declarations.find(system, chs) {
+                                        Ok(Some(_)) => true,
+                                        _ => false,
+                                    };
+                                    if !declared {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        if sp < stack.len() {
+                            stack[sp] = ch;
+                            sp += 1;
+                        }
+                    }
+                    if is_field {
+                        continue;
+                    }
+                    if ch != NO_NODE {
+                        ch = store.get(system, ch)?.next;
+                    }
+                } else if h.starts_with(b"cxx/") {
+                    let declared = match self.check.declarations.find(system, h) {
+                        Ok(Some(_)) => true,
+                        _ => false,
+                    };
+                    if let Some((r, rflags)) = self.inline_root(system, h)?
                         && r != NO_NODE
                         && r != root
-                        && !self.pre_inline_callees_ready_in(system, store, r, depth + 1)?
                     {
+                        if !declared && !self.inline_sig_known(system, store, r, rflags)? {
+                            return Ok(false);
+                        }
+                        if (rflags & 16 != 0 || !declared)
+                            && !self.pre_inline_callees_ready_in(system, store, r, depth + 1)?
+                        {
+                            return Ok(false);
+                        }
+                    } else if !declared {
                         return Ok(false);
                     }
                 }
             }
-            let mut ch = hd.next;
             while ch != NO_NODE && sp < stack.len() {
                 stack[sp] = ch;
                 sp += 1;
@@ -1010,7 +1273,12 @@ impl Lower {
             Some(n) => &t[..n] == b"true",
             None => false,
         };
-        if !is_priv && !is_in_class && !is_cpp_inline && !is_cpp_template {
+        let is_const_cpp = self.c_or_cpp
+            && match crate::shape::shape::attr_text(system, nodes, attrs_at, b":const", &mut t)? {
+                Some(n) => &t[..n] == b"true",
+                None => false,
+            };
+        if !is_priv && !is_in_class && !is_cpp_inline && !is_cpp_template && !is_const_cpp {
             return Ok(0);
         }
         let forbidden: [&[u8]; 10] = [
@@ -1070,18 +1338,13 @@ impl Lower {
             pa = crate::shape::shape::next_field(system, nodes, pa)?;
         }
         if pcount <= 5
-            && Lower::is_tiny_inline_body(system, nodes, body_first, self_name, pcount <= 2, false)?
-        {
-            return Ok(1);
-        }
-        if pcount <= 3
-            && Lower::is_tiny_inline_body(system, nodes, body_first, self_name, false, true)?
+            && self.is_tiny_inline_body(system, nodes, body_first, self_name, pcount <= 2, false)?
         {
             return Ok(1);
         }
         if result_ty == UNIT
             && pcount <= 12
-            && Lower::is_tiny_inline_body_with(
+            && self.is_tiny_inline_body_with(
                 system, nodes, body_first, self_name, false, true, true,
             )?
         {
@@ -1330,6 +1593,7 @@ impl Lower {
     }
 
     fn is_tiny_inline_body(
+        &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         first: u32,
@@ -1337,10 +1601,11 @@ impl Lower {
         allow_let: bool,
         allow_if: bool,
     ) -> Result<bool, Error> {
-        Lower::is_tiny_inline_body_with(system, nodes, first, self_name, allow_let, allow_if, false)
+        self.is_tiny_inline_body_with(system, nodes, first, self_name, allow_let, allow_if, false)
     }
 
     fn is_tiny_inline_body_with(
+        &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         first: u32,
@@ -1394,6 +1659,14 @@ impl Lower {
                     count -= 1;
                     continue;
                 }
+                if !trap_only
+                    && h.starts_with(b"cxx/")
+                    && let Some((_, flags)) = self.inline_root(system, h)?
+                    && flags & 2 != 0
+                {
+                    count -= 1;
+                    continue;
+                }
                 if !self_name.is_empty() && h == self_name {
                     return Ok(false);
                 }
@@ -1432,11 +1705,17 @@ impl Lower {
                     return Ok(false);
                 }
                 let mut ch = hd.next;
-                if h == b"unsafe" && ch != NO_NODE {
+                if h == b"begin" || h == b"return" {
+                    count -= 1;
+                } else if (h == b"unsafe" || h == b"meta") && ch != NO_NODE {
+                    count -= 1;
                     let cn = nodes.get(system, ch)?;
                     if cn.kind == Kind::List && cn.bracket == Bracket::Curly {
                         ch = cn.next;
                     }
+                } else if (h == b"the" || h == b"cast" || h == b"make") && ch != NO_NODE {
+                    count -= 1;
+                    ch = nodes.get(system, ch)?.next;
                 }
                 while ch != NO_NODE {
                     if sp >= stack.len() {
@@ -2133,6 +2412,9 @@ impl Lower {
         if (self.inline_depth as usize) < self.inline_stack.len() {
             self.inline_stack[self.inline_depth as usize] = root;
         }
+        let saved_vt_cache = self.valid_tag_cache;
+        let saved_vt_count = self.valid_tag_count;
+        self.valid_tag_count = 0;
         self.inline_depth += 1;
         if let Some(si) = dest_slot {
             self.sret_slot = Some((si, ty));
@@ -2142,6 +2424,8 @@ impl Lower {
         let body_wrote_dest = dest_slot.is_some() && self.sret_used;
         self.sret_slot = None;
         self.inline_depth -= 1;
+        self.valid_tag_cache = saved_vt_cache;
+        self.valid_tag_count = saved_vt_count;
         self.inline_return = saved;
         let mut v = v?;
         if v != Value::Never {

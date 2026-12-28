@@ -455,7 +455,7 @@ fn cheriot_without_a_atoms_are_library_calls() {
         (
             "i8",
             "i8 (deref (deref p))",
-            "(call __atomic_load_1 [(cap a1) (int a2)]",
+            "(call __atomic_load_1 ",
         ),
         ("u16", "u16 (reset! p v)", "(call __atomic_store_2 "),
         ("u32", "u32 (reset-vals! p v)", "(call __atomic_exchange_4 "),
@@ -517,8 +517,20 @@ fn cheriot_without_a_atoms_are_library_calls() {
          (compare-and-set-vals! p e n))\n",
     );
     assert_eq!(r.status, 0, "{}", r.stderr);
-    let h = heads(&r.stdout, "f");
-    assert!(has_run(&h, &["sw", "call", "lw"]), "{h:?}");
+    let f = function(&r.stdout, "f");
+    let sw_pos = f
+        .iter()
+        .position(|l| l.starts_with("(sw "))
+        .expect("expected sw before __atomic_compare_exchange_4");
+    let call_pos = f
+        .iter()
+        .position(|l| l.starts_with("(call __atomic_compare_exchange_4 "))
+        .expect("expected __atomic_compare_exchange_4 call");
+    let lw_pos = f
+        .iter()
+        .rposition(|l| l.starts_with("(lw "))
+        .expect("expected lw after __atomic_compare_exchange_4");
+    assert!(sw_pos < call_pos && call_pos < lw_pos, "{f:#?}");
     let r = lowered(
         &t,
         "(ns m)\n(defn g [a u32, b u32] u32 (add.wrap a b))\n\

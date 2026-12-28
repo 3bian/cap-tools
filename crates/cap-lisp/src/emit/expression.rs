@@ -942,10 +942,14 @@ impl Lower {
                 }
             }
             let ty = self.type_of(system, nodes, value_at, UNKNOWN, report)?;
-            if ty == outer_ty && !self.check.types.holds_value_owner(system, ty)? {
+            if ty == outer_ty
+                && !(self.check.types.holds_value_owner(system, ty)?
+                    && !self.has_noop_destructor(system, ty)?)
+            {
                 let info = self.info(system, ty)?;
                 if self.wide_uninit(system, nodes, inner, &info)? {
                     let mut tail = bindings.next;
+                    let mut derefed = 0u32;
                     let mut unwrap_steps = 0;
                     while unwrap_steps < 16 {
                         unwrap_steps += 1;
@@ -971,6 +975,19 @@ impl Lower {
                                 tail = th0.next;
                                 continue;
                             }
+                            if nodes.is(system, &th0, b"deref")? && th0.next != NO_NODE {
+                                derefed += 1;
+                                tail = th0.next;
+                                continue;
+                            }
+                            if derefed > 0
+                                && nodes.is(system, &th0, b"addr-of")?
+                                && th0.next != NO_NODE
+                            {
+                                derefed -= 1;
+                                tail = th0.next;
+                                continue;
+                            }
                             if nodes.is(system, &th0, b"unsafe")? && th0.next != NO_NODE {
                                 let after_attrs = nodes.get(system, th0.next)?.next;
                                 if after_attrs != NO_NODE {
@@ -982,7 +999,7 @@ impl Lower {
                         break;
                     }
                     let tn = nodes.get(system, tail)?;
-                    if tn.kind == Kind::Symbol {
+                    if derefed == 0 && tn.kind == Kind::Symbol {
                         let mut tt = [0u8; NAME_BYTES];
                         let tl = text(system, nodes, &tn, &mut tt)?;
                         if tl == l && tt[..tl] == t[..l] {
@@ -1017,7 +1034,8 @@ impl Lower {
             Some((_, sty)) => sty == let_ty,
             None => false,
         };
-        let mut pop_let = if sret_matches || let_ty == UNIT || let_ty == NEVER {
+        let mut pop_let =
+            if want == UNIT || sret_matches || let_ty == UNIT || let_ty == NEVER {
             true
         } else if let_ty != UNKNOWN && let_ty != LITERAL {
             match self.info(system, let_ty)?.shape {
@@ -1048,7 +1066,7 @@ impl Lower {
             if l >= 9 && &t[..9] == b"__cap_ref" {
                 pop_let = false;
             }
-            if !(l >= 10 && &t[..10] == b"__cap_copy") {
+            if !(l >= 10 && &t[..10] == b"__cap_copy") && !(l >= 9 && &t[..9] == b"__cap_il.") {
                 all_cap_copy = false;
             }
             scan = crate::shape::shape::next_pair(system, nodes, scan)?;
@@ -1108,7 +1126,8 @@ impl Lower {
                 continue;
             }
             let info = self.info(system, ty)?;
-            let has_owner_flag = self.check.types.holds_value_owner(system, ty)?;
+            let has_owner_flag = self.check.types.holds_value_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?;
             if self.c_or_cpp && !has_owner_flag {
                 let in_node = nodes.get(system, inner)?;
                 if in_node.kind == Kind::Symbol {
@@ -1126,17 +1145,6 @@ impl Lower {
             if reserved.is_none() {
                 self.slots_full = true;
             }
-            self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
-            let mut flag = Key::new();
-            let mut flag_idx = None;
-            if has_owner_flag {
-                flag_idx = self.scope.reserve(b"drop", &mut flag);
-                if flag_idx.is_none() {
-                    self.slots_full = true;
-                } else {
-                    self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
-                }
-            }
             let pop_init = if info.shape == crate::types::info::Shape::Lease
                 || info.shape == crate::types::info::Shape::Slice
             {
@@ -1146,9 +1154,6 @@ impl Lower {
             } else {
                 true
             };
-            if pop_init {
-                self.line(system, out, &[b"scope-push"])?;
-            }
             let mut direct_make = false;
             if info.size > 0
                 && (info.shape == crate::types::info::Shape::Record
@@ -1166,8 +1171,31 @@ impl Lower {
                     }
                 }
             }
+            let wide_uninit = self.wide_uninit(system, nodes, inner, &info)?;
+            let can_sret = !direct_make
+                && !wide_uninit
+                && info.size > 0
+                && reserved.is_some()
+                && self.class(system, ty)? == b"memory";
+            let defer_slot = self.c_or_cpp && pop_init && !direct_make && !wide_uninit && !can_sret;
+            let mut flag = Key::new();
+            let mut flag_idx = None;
+            if !defer_slot {
+                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                if has_owner_flag {
+                    flag_idx = self.scope.reserve(b"drop", &mut flag);
+                    if flag_idx.is_none() {
+                        self.slots_full = true;
+                    } else {
+                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                    }
+                }
+            }
+            if pop_init {
+                self.line(system, out, &[b"scope-push"])?;
+            }
             let mut init_wrote_slot = false;
-            let value = if self.wide_uninit(system, nodes, inner, &info)? {
+            let value = if wide_uninit {
                 Value::Unit
             } else if direct_make {
                 let in_node = nodes.get(system, inner)?;
@@ -1179,8 +1207,6 @@ impl Lower {
                     Value::Never
                 }
             } else {
-                let can_sret =
-                    info.size > 0 && reserved.is_some() && self.class(system, ty)? == b"memory";
                 if let Some(ri) = reserved
                     && can_sret
                 {
@@ -1194,6 +1220,36 @@ impl Lower {
                 self.sret_slot = None;
                 self.sret_used = false;
                 r
+            };
+            let value_is_addr = match value {
+                Value::Addr(_) => true,
+                _ => false,
+            };
+            let popped_early = if defer_slot && !value_is_addr {
+                self.line(system, out, &[b"scope-pop"])?;
+                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                if has_owner_flag {
+                    flag_idx = self.scope.reserve(b"drop", &mut flag);
+                    if flag_idx.is_none() {
+                        self.slots_full = true;
+                    } else {
+                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                    }
+                }
+                true
+            } else {
+                if defer_slot {
+                    self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                    if has_owner_flag {
+                        flag_idx = self.scope.reserve(b"drop", &mut flag);
+                        if flag_idx.is_none() {
+                            self.slots_full = true;
+                        } else {
+                            self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                        }
+                    }
+                }
+                false
             };
             if let Some(ri) = reserved
                 && !self.scope.bind_reserved(&t[..l], ty, ri)
@@ -1215,11 +1271,12 @@ impl Lower {
                 && !init_wrote_slot
                 && value == Value::Unit
                 && self.check.types.holds_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?
             {
                 let a = self.slot_address_raw(system, out, slot.get())?;
                 self.owners(system, out, a, 0, ty, false)?;
             }
-            if pop_init {
+            if pop_init && !popped_early {
                 self.line(system, out, &[b"scope-pop"])?;
             }
             self.check.typed.bind_typed(&t[..l], ty);
@@ -1453,8 +1510,12 @@ impl Lower {
         };
         let mut slot = Key::new();
         let local = if place.kind == Kind::Symbol {
+            if let Some((_, si)) = self.scope.find_slot(&t[..l]) {
+                self.valid_tag_invalidate(si);
+            }
             self.scope.find(&t[..l], &mut slot)
         } else {
+            self.valid_tag_invalidate_place(system, nodes, head.next)?;
             None
         };
         let ty = match local {
@@ -1688,6 +1749,7 @@ impl Lower {
         self.label_text(other, &mut lk);
         self.line(system, out, &[b"beq", ck.get(), b"zero", lk.get()])?;
         let then = nodes.get(system, head.next)?.next;
+        let vt_saved = self.valid_tag_count;
         if !has_value {
             self.line(system, out, &[b"scope-push"])?;
         }
@@ -1695,6 +1757,9 @@ impl Lower {
         if !has_value {
             self.discard(system, nodes, out, then, a, report)?;
             self.line(system, out, &[b"scope-pop"])?;
+        }
+        if self.valid_tag_count > vt_saved {
+            self.valid_tag_count = vt_saved;
         }
         self.copy_to(system, out, dest, a, ty)?;
         if a != Value::Never {
@@ -1716,6 +1781,9 @@ impl Lower {
             if !has_value {
                 self.discard(system, nodes, out, otherwise, bv, report)?;
                 self.line(system, out, &[b"scope-pop"])?;
+            }
+            if self.valid_tag_count > vt_saved {
+                self.valid_tag_count = vt_saved;
             }
             bv
         };

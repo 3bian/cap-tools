@@ -342,6 +342,35 @@ impl Lower {
         values
     }
 
+    pub(crate) fn flat_store_into(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        flat: &Flat,
+        values: &[Value; 2],
+        dst: u32,
+    ) -> Result<(), Error> {
+        let mut i = 0;
+        while i < flat.count {
+            match values[i] {
+                Value::Reg(r) if flat.cap[i] => {
+                    self.unit_store(system, out, true, flat.size[i], r, dst, flat.offset[i])?;
+                }
+                Value::Reg(r) => {
+                    self.raw_store(system, out, flat.size[i], r, dst, flat.offset[i])?;
+                }
+                Value::Pair(l, h) => {
+                    let x = self.xlen;
+                    self.raw_store(system, out, x, l, dst, flat.offset[i])?;
+                    self.raw_store(system, out, x, h, dst, flat.offset[i] + x)?;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     pub(crate) fn flat_store(
         &mut self,
         system: &mut System,
@@ -352,24 +381,7 @@ impl Lower {
         align: u64,
     ) -> Result<u32, Error> {
         let t = self.temporary(system, out, size, align)?;
-        let mut i = 0;
-        while i < flat.count {
-            match values[i] {
-                Value::Reg(r) if flat.cap[i] => {
-                    self.unit_store(system, out, true, flat.size[i], r, t, flat.offset[i])?;
-                }
-                Value::Reg(r) => {
-                    self.raw_store(system, out, flat.size[i], r, t, flat.offset[i])?;
-                }
-                Value::Pair(l, h) => {
-                    let x = self.xlen;
-                    self.raw_store(system, out, x, l, t, flat.offset[i])?;
-                    self.raw_store(system, out, x, h, t, flat.offset[i] + x)?;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        self.flat_store_into(system, out, flat, values, t)?;
         Ok(t)
     }
 

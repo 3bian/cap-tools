@@ -717,6 +717,11 @@ impl Lower {
             let l = text(system, nodes, &node, &mut t)?;
             let mut slot = Key::new();
             if let Some(ty) = self.scope.find(&t[..l], &mut slot) {
+                if self.place_addressed
+                    && let Some((_, si)) = self.scope.find_slot(&t[..l])
+                {
+                    self.valid_tag_escape(si);
+                }
                 let must_bound = self.bounds_elision.must_bound(&t[..l]);
                 let base = if (self.place_unbounded && !must_bound)
                     || (!self.place_addressed && self.bounds_elision.can_elide(&t[..l]))

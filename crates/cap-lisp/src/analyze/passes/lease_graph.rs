@@ -2719,11 +2719,15 @@ impl Check {
                 let mut r = [0u32; REGIONS];
                 let (pn, _) = self.types.lease_regions(system, f.ty, &mut r)?;
                 let mut flows = n == 0;
+                let mut explicit_from = false;
                 let mut k = 0;
                 while k < n {
                     let w = wanted[k];
                     if w & FROM != 0 {
-                        flows = flows || f.name == w & !FROM;
+                        if f.name == w & !FROM {
+                            flows = true;
+                            explicit_from = true;
+                        }
                     } else {
                         let mut j = 0;
                         while j < pn {
@@ -2739,7 +2743,19 @@ impl Check {
                     let ret_read = (ret_info.shape == Shape::Slice
                         || ret_info.shape == Shape::Lease)
                         && ret_info.mode != crate::types::info::WRITE;
+                    let ret_write = (ret_info.shape == Shape::Slice
+                        || ret_info.shape == Shape::Lease)
+                        && ret_info.mode == crate::types::info::WRITE;
                     let param_info = self.types.info(system, f.ty)?;
+                    if !explicit_from
+                        && ret_write
+                        && param_info.shape == Shape::Lease
+                        && param_info.mode != crate::types::info::WRITE
+                        && !self.types.holds_lease(system, param_info.element)?
+                    {
+                        i += 1;
+                        continue;
+                    }
                     if ret_read
                         && param_info.shape == Shape::Lease
                         && param_info.mode == crate::types::info::WRITE

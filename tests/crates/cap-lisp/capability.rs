@@ -342,7 +342,13 @@ fn each_scenario_lowers_on_each_flavour() {
     assert!(body(&soft, "big").contains(&"(li a1 1000448)"));
     assert!(body(&hybrid, "big").contains(&"(call fill [(int a0)] [])"));
     assert!(body(&rvy, "widen").contains(&"(ybndsw a0 a1 a2)"));
-    assert!(body(&cheriot, "widen").contains(&"(csetboundsexact a1 a2 a0)"));
+    assert!(
+        body(&cheriot, "widen")
+            .iter()
+            .any(|l| l.starts_with("(csetboundsexact ")),
+        "{:#?}",
+        body(&cheriot, "widen")
+    );
     let w = body(&soft, "widen");
     assert!(
         w.contains(&"(call __cap_soft_mask [(int %3)] (int a0))"),
@@ -362,7 +368,13 @@ fn each_scenario_lowers_on_each_flavour() {
         assert!(p.contains(&line), "{line} {p:#?}");
     }
     assert!(body(&rvy, "keep-load").contains(&"(li a1 -262145)"));
-    assert!(body(&cheriot, "keep-load").contains(&"(li a0 32)"));
+    assert!(
+        body(&cheriot, "keep-load")
+            .iter()
+            .any(|l| l.starts_with("(li ") && l.ends_with(" 32)")),
+        "{:#?}",
+        body(&cheriot, "keep-load")
+    );
     let b = body(&cheriot, "big");
     assert!(b.contains(&"(slot a 1001472 2048)"), "{b:#?}");
     assert!(body(&soft, "big").contains(&"(slot a 1000448 1024)"));
@@ -385,7 +397,13 @@ fn each_scenario_lowers_on_each_flavour() {
     );
     assert!(body(&rvy, "same?").contains(&"(mv a1 a0)"));
     assert!(body(&rvy, "exact?").contains(&"(yeq a2 a0 a1)"));
-    assert!(body(&cheriot, "exact?").contains(&"(cseqx a1 a2 a0)"));
+    assert!(
+        body(&cheriot, "exact?")
+            .iter()
+            .any(|l| l.starts_with("(cseqx ")),
+        "{:#?}",
+        body(&cheriot, "exact?")
+    );
     let soft_same = body(&soft, "same?");
     let xors: Vec<&&str> = soft_same
         .iter()
@@ -429,9 +447,20 @@ fn devices_and_allocation_lower() {
             .contains("(call __cap_alloc [(int a0) (int a1)] (cap a2))")
     );
     let f = body(&r.stdout, "f");
-    assert!(f.contains(&"(lc a1 (mem a0 0))"), "{f:#?}");
-    assert!(f.contains(&"(sw a2 (mem a0 0))"), "{f:#?}");
-    assert!(f.contains(&"(call __cap_free [(cap a1)] [])"), "{f:#?}");
+    assert!(
+        f.iter().any(|l| l.starts_with("(lc ") && l.contains("(slot o 0))"))
+            || f.contains(&"(lc a1 (mem a0 0))"),
+        "{f:#?}"
+    );
+    assert!(
+        f.iter().any(|l| l.starts_with("(sw ") && l.contains("(slot o 0))"))
+            || f.contains(&"(sw a2 (mem a0 0))"),
+        "{f:#?}"
+    );
+    assert!(
+        f.iter().any(|l| l.starts_with("(call __cap_free [(cap ")),
+        "{f:#?}"
+    );
     let r = crate::lower::lower_with(&SOFT[1..], source);
     assert_eq!(r.status, 0, "{}", r.stderr);
     assert!(

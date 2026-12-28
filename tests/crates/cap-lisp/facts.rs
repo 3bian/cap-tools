@@ -223,7 +223,10 @@ fn without_facts_loc_lines_name_source_lines() {
     };
     let (four, five) = (at("(.loc \"a.c\" 4 5)"), at("(.loc \"a.c\" 5 5)"));
     at("(.loc \"a.c\" 3 1)");
-    let add = lines.iter().position(|l| l.starts_with("(addw ")).unwrap();
+    let add = lines
+        .iter()
+        .position(|l| l.starts_with("(addw ") || l.starts_with("(addiw "))
+        .unwrap();
     let mul = lines.iter().position(|l| l.starts_with("(mulw ")).unwrap();
     assert!(four < add && add < five && five < mul, "{lines:#?}");
 }

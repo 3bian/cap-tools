@@ -2655,8 +2655,10 @@ fn static_stack_bounds_elision_preserves_escaping_dynamic_and_uninit_locals() {
             "uninit_conditional_local",
         ] {
             let lines = function(&r.stdout, kept);
+            let promoted_no_slot =
+                kept == "uninit_conditional_local" && !lines.iter().any(|l| l.starts_with("(slot "));
             assert!(
-                lines.iter().any(|l| l.contains(bound_op)),
+                promoted_no_slot || lines.iter().any(|l| l.contains(bound_op)),
                 "{target} unsafely elided bounds in {kept}:\n{lines:#?}"
             );
         }
@@ -2716,4 +2718,466 @@ fn cpp_const_pointer_globals_stay_writable_for_cap_relocs_while_scalars_stay_rod
             r.stdout
         );
     }
+}
+
+#[test]
+fn empty_destructor_omits_drop_flag_and_call() {
+    let source = "(ns m {:language :c++})\n\
+        (record Guard {:repr :c, :destructor Guard.dtor} [])\n\
+        (declare Guard.dtor [this (ptr Guard)] unit)\n\
+        (defn Guard.dtor {:private true} [this (ptr Guard)] unit (begin))\n\
+        (defn run [] i32 (let [^:mut g (the Guard (uninit Guard))] 42))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "run");
+    assert!(
+        !body.iter().any(|l| l.contains("Guard.dtor")),
+        "empty destructor must not emit a call: {body:#?}"
+    );
+    assert!(
+        !body.iter().any(|l| l.starts_with("(beq ")),
+        "empty destructor must not emit a drop-flag guard: {body:#?}"
+    );
+}
+
+#[test]
+fn cpp_leaf_always_inline_defined_after_caller_is_inlined() {
+    let source = "(ns m {:language :c++})\n\
+        (declare helper [p (ptr u32)] unit)\n\
+        (defn caller [p (ptr u32)] unit (helper p))\n\
+        (defn helper {:cpp/in-class true, :inline :always} [p (ptr u32)] unit (set! (deref p) (the u32 0)))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "caller");
+    assert!(
+        !body.iter().any(|l| l.contains("(call helper")),
+        "C++ leaf :inline :always defined after caller must be inlined: {body:#?}"
+    );
+}
+
+#[test]
+fn let_scalar_slot_reuses_popped_initializer_temp_space() {
+    let source = "(ns m {:language :c++})\n\
+        (record Big [a u32, b u32, c u32, d u32])\n\
+        (declare take_big [p (lease read Big)] u32)\n\
+        (declare use_ptr [p (ptr u32)] u32)\n\
+        (defn run [] u32\n\
+          (let [^:mut x (let [tmp (make Big {:a 1, :b 2, :c 3, :d 4})] (take_big (borrow tmp)))]\n\
+            (use_ptr (addr-of x))))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "run");
+    let slot_x = body
+        .iter()
+        .position(|l| l.starts_with("(slot x"))
+        .expect("expected slot for x");
+    let pop_pos = body
+        .iter()
+        .position(|l| *l == "(scope-pop)")
+        .expect("expected scope-pop for initializer");
+    assert!(
+        pop_pos < slot_x,
+        "scalar let slot x must be emitted after initializer scope-pop so it reuses temp stack space: {body:#?}"
+    );
+}
+
+#[test]
+fn pre_inline_chained_constexpr_defined_after_caller() {
+    let source = "(ns m {:language :c++})\n\
+        (declare cxx/_Z4log2ILj4EEjv [] usize)\n\
+        (defn caller [x usize] usize (shr.mask x (cxx/_Z4log2ILj4EEjv)))\n\
+        (declare cxx/_Z4log2ILj2EEjv [] usize)\n\
+        (defn cxx/_Z4log2ILj4EEjv {:cpp/template true, :const true} [] usize\n\
+          (return (add.wrap (the usize 1) (cxx/_Z4log2ILj2EEjv))))\n\
+        (declare cxx/_Z4log2ILj1EEjv [] usize)\n\
+        (defn cxx/_Z4log2ILj2EEjv {:cpp/template true, :const true} [] usize\n\
+          (return (add.wrap (the usize 1) (cxx/_Z4log2ILj1EEjv))))\n\
+        (defn cxx/_Z4log2ILj1EEjv {:cpp/template true, :const true} [] usize\n\
+          (return (the usize 0)))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "caller");
+    assert!(
+        !body.iter().any(|l| l.contains("(call _Z4log2")),
+        "chained constexpr templates defined after caller must be pre-inlined: {body:#?}"
+    );
+}
+
+#[test]
+fn nrvo_elides_cpp_constructor_deref_addr_of_temp_slot() {
+    let source = "(ns m {:language :c++})\n\
+        (record Cap {:repr :c} [p (ptr u8)])\n\
+        (declare Cap.init [this (ptr Cap) {:initializes true}, p (ptr u8)] unit)\n\
+        (declare use_cap [c (ptr Cap)] unit)\n\
+        (defn run [p (ptr u8)] unit\n\
+          (let [^:mut dst (the Cap (begin\n\
+            (let [^:mut __cap_tmp.1 (the Cap (uninit Cap))]\n\
+              (deref (begin (Cap.init (addr-of __cap_tmp.1) p) (addr-of __cap_tmp.1))))))]\n\
+            (use_cap (addr-of dst))))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "run");
+    assert!(
+        !body.iter().any(|l| l.starts_with("(slot __cap_tmp.1")),
+        "NRVO must construct directly into dst without allocating __cap_tmp.1: {body:#?}"
+    );
+}
+
+#[test]
+fn pre_inline_chained_member_ctor_calling_undeclared_always_inline_clear() {
+    let source = "(ns m {:language :c++})\n\
+        (record Hdr {:repr :c} [val u32, flag bool])\n\
+        (declare cxx/_ZN3HdrC1Eb [this (ptr Hdr), f bool] unit)\n\
+        (defn make_hdr [p (ptr Hdr)] unit\n\
+          (cxx/_ZN3HdrC1Eb p true))\n\
+        (declare cxx/_ZN3Hdr5clearEv [this (ptr Hdr)] unit)\n\
+        (defn cxx/_ZN3HdrC1Eb {:cpp/in-class true} [this (ptr Hdr), f bool] unit\n\
+          (begin (cxx/_ZN3Hdr5clearEv this) (set! (field (deref this) flag) f)))\n\
+        (defn cxx/_ZN3Hdr5clearEv {:cpp/in-class true, :inline :always} [this (ptr Hdr)] unit\n\
+          (set! (field (deref this) val) (the u32 0)))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "make_hdr");
+    assert!(
+        !body.iter().any(|l| l.contains("(call _ZN3Hdr")),
+        "Hdr(bool) calling forward-defined always_inline clear() must be pre-inlined into make_hdr: {body:#?}"
+    );
+}
+
+#[test]
+fn unsigned_bit_mask_shift_and_const_call_shift_avoid_extra_spills() {
+    let source = "(ns m {:language :c++})\n\
+        (declare cxx/_Z4log2ILj8EEjv [] usize)\n\
+        (defn mask_and_shift [x u32] u32\n\
+          (let [s (and (shr.trap x (cxx/_Z4log2ILj8EEjv)) (the u32 31))]\n\
+            (shl.trap (and (the u32 1) (shr.trap (not (the u32 0)) s)) s)))\n\
+        (defn cxx/_Z4log2ILj8EEjv {:cpp/template true, :const true} [] usize\n\
+          (return (the usize 3)))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "mask_and_shift");
+    assert!(
+        body.iter().any(|l| l.starts_with("(srli ") && l.ends_with(" 3)")),
+        "expected const nullary shift amount to fold into srli 3: {body:#?}"
+    );
+    assert!(
+        !body.iter().any(|l| l.starts_with("(xori ")),
+        "expected unsigned 1u << s mask pattern to skip redundant ~0 >> s: {body:#?}"
+    );
+}
+
+#[test]
+fn cheriot_void_tail_call_frees_frame_before_jump() {
+    let source = "(ns m {:compartment \"alloc\"})\n\
+        (declare small [p (ptr u8), s usize] unit)\n\
+        (declare large [p (ptr u8), s usize] unit)\n\
+        (defn dispatch [p (ptr u8), s usize] unit\n\
+          (if (lt s (the usize 64)) (small p s) (large p s)))\n";
+    let r = crate::cap_lisp(&["--target", "rv32emc_xcheriot"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(cjal zero small)") && r.stdout.contains("(cjal zero large)"),
+        "expected CHERIoT same-compartment void tail calls to emit cjal zero:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn pre_inline_let_uninit_proxy_and_skip_undeclared_nonvoid() {
+    let source = "(ns m {:language :c++})\n\
+        (record Proxy {:repr :c} [p (ptr u32)])\n\
+        (declare cxx/_ZN3Box5proxyEv [this (ptr u32)] Proxy)\n\
+        (defn cxx/_ZN3Box6helperEv {:cpp/in-class true, :inline :always} [this (ptr u32)] Proxy\n\
+          (return (cxx/_ZN3Box5proxyEv this)))\n\
+        (defn use_proxy {:inline :always} [p (ptr u32)] Proxy\n\
+          (return (cxx/_ZN3Box6helperEv p)))\n\
+        (declare cxx/_ZN5ProxyC1EPj [this (ptr Proxy) {:initializes true}, p (ptr u32)] unit)\n\
+        (defn cxx/_ZN3Box5proxyEv {:cpp/in-class true} [this (ptr u32)] Proxy\n\
+          (return (begin\n\
+            (let [^:mut tmp (the Proxy (uninit Proxy))]\n\
+              (cxx/_ZN5ProxyC1EPj (addr-of tmp) this)\n\
+              (move tmp)))))\n\
+        (defn cxx/_ZN5ProxyC1EPj {:cpp/in-class true} [this (ptr Proxy) {:initializes true}, p (ptr u32)] unit\n\
+          (set! (field (deref this) p) p))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "use_proxy");
+    assert!(
+        !body.iter().any(|l| l.contains("(call _ZN3Box5proxyEv")),
+        "expected let+uninit proxy getter to pre-inline into use_proxy: {body:#?}"
+    );
+
+    let fwd_nonvoid = "(ns m {:language :c++})\n\
+        (record Arr {:repr :c} [elems (array u8 10)])\n\
+        (declare cxx/_ZN3Arr3endEv [this (ptr Arr)] (ptr u8))\n\
+        (defn caller [a (ptr Arr)] (ptr u8)\n\
+          (return (cxx/_ZN3Arr3endEv a)))\n\
+        (declare cxx/_ZN3Arr4dataEv [this (ptr Arr)] (ptr u8))\n\
+        (defn cxx/_ZN3Arr3endEv {:cpp/in-class true} [this (ptr Arr)] (ptr u8)\n\
+          (return (addr-of (index (cxx/_ZN3Arr4dataEv this) (the u32 10)))))\n\
+        (defn cxx/_ZN3Arr4dataEv {:cpp/in-class true} [this (ptr Arr)] (ptr u8)\n\
+          (return (addr-of (index (field (deref this) elems) 0))))\n";
+    let r2 = lower("rv32emc_xcheriot", fwd_nonvoid);
+    assert_eq!(r2.status, 0, "{}", r2.stderr);
+
+    let always_let = "(ns m {:language :c++})\n\
+        (record Wrap {:repr :c} [p (ptr u32)])\n\
+        (declare cxx/_ZN3Box4bodyEv [this (ptr u32)] Wrap)\n\
+        (defn outer [p (ptr u32)] Wrap\n\
+          (return (cxx/_ZN3Box4bodyEv p)))\n\
+        (declare cxx/_ZN3Box3getEv [this (ptr u32)] (ptr u32))\n\
+        (defn cxx/_ZN3Box4bodyEv {:cpp/in-class true, :inline :always} [this (ptr u32)] Wrap\n\
+          (return (begin\n\
+            (let [^:mut tmp (the Wrap (uninit Wrap))]\n\
+              (set! (field tmp p) (cxx/_ZN3Box3getEv this))\n\
+              (move tmp)))))\n\
+        (defn cxx/_ZN3Box3getEv {:cpp/in-class true} [this (ptr u32)] (ptr u32)\n\
+          (return this))\n";
+    let r3 = lower("rv32emc_xcheriot", always_let);
+    assert_eq!(r3.status, 0, "{}", r3.stderr);
+    let body3 = function(&r3.stdout, "outer");
+    assert!(
+        !body3.iter().any(|l| l.contains("(call _ZN3Box4bodyEv")),
+        "expected :inline :always let+uninit body calling undeclared getter to pre-inline into outer: {body3:#?}"
+    );
+}
+
+#[test]
+fn write_lease_return_does_not_alias_read_lease_param_in_shared_region() {
+    let source = "(ns m {:language :c++})\n\
+        (record Box {:repr :c} [v u32])\n\
+        (declare assign [dst (lease write Box :region r0), src (lease read Box :region r0)] (lease write Box :region r0))\n\
+        (defn run [dst (lease write Box)] unit\n\
+          (let [^:mut tmp (the Box (make Box {:v (the u32 7)}))]\n\
+            (deref (assign dst (borrow tmp))))\n\
+          unit)\n";
+    let r = cap_lisp(&["check", "--target", "rv32emc_xcheriot"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+}
+
+#[test]
+fn cheriot_rematerializes_spilled_slot_address_without_stack_spill() {
+    let lowered = "(ns remat {:stage :lowered})\n\
+        (declare sink [a (ptr u8) b (ptr u8) c (ptr u8)] unit)\n\
+        (declare side [] unit)\n\
+        (function f {})\n\
+        (result none 0)\n\
+        (slot x 8 8)\n\
+        (addr %c1 (slot x 0))\n\
+        (call side [] [])\n\
+        (call sink [(cap %c1) (cap %c1) (cap %c1)] [])\n\
+        (return)\n\
+        (end-function f)\n";
+    let r = cap_lisp(&["emit", "--target", "rv32emc_xcheriot"], lowered);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(cincaddrimm sp sp -16)"),
+        "expected 16B frame (8B ra + 8B slot x, 0B cap spill) when %c1 is rematerialized:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("(sc a0 (mem sp 16))"),
+        "spilled slot address %c1 should not be stored to a cap spill slot:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn cap_ref_let_inside_begin_keeps_slot_alive_for_enclosing_call() {
+    let source = "(ns m {:language :c++})\n\
+        (record Lam {:repr :c} [p (ptr u8)])\n\
+        (record Wrap {:repr :c, :regions [a]} [v (ptr u8), f (lease write Lam :region a)])\n\
+        (declare init_wrap [w (ptr Wrap) {:initializes true}, l (lease write Lam)] unit)\n\
+        (declare use_wrap [w Wrap] i32)\n\
+        (defn f [s (ptr u8)] i32\n\
+          (let [^:mut __cap_tmp.1 (the Wrap (uninit Wrap))]\n\
+            (return (use_wrap (deref (begin\n\
+              (let [^:mut __cap_ref.1 (make Lam {:p s})]\n\
+                (init_wrap (addr-of __cap_tmp.1) (borrow-mut __cap_ref.1)))\n\
+              (addr-of __cap_tmp.1)))))))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "f");
+    let init_call = position(&body, "(call init_wrap ");
+    let use_call = position(&body, "(call use_wrap ");
+    assert!(
+        !body[init_call..use_call].iter().any(|l| *l == "(scope-pop)"),
+        "__cap_ref.1 slot must not be popped between init_wrap and enclosing call use_wrap: {body:#?}"
+    );
+}
+
+#[test]
+fn cap_value_ctor_proxy_pre_inlines_before_definition() {
+    let source = "(ns m {:language :c++})\n\
+        (record CHERI.Capability<cLb0E> {:repr :c} [ptr (ptr u8)])\n\
+        (record CHERI.Capability<cLb0E>.AddressProxy {:repr :c} [cap (ptr CHERI.Capability<cLb0E>)])\n\
+        (declare cxx/_ZN5CHERI10CapabilityIcLb0EE7addressEv [this (ptr CHERI.Capability<cLb0E>)] CHERI.Capability<cLb0E>.AddressProxy)\n\
+        (defn caller [p (ptr u8)] (ptr CHERI.Capability<cLb0E>)\n\
+          (let [^:mut c (make CHERI.Capability<cLb0E> {:ptr p})]\n\
+            (let [^:mut px (cxx/_ZN5CHERI10CapabilityIcLb0EE7addressEv (addr-of c))]\n\
+              (return (field px cap)))))\n\
+        (defn cxx/_ZN5CHERI10CapabilityIcLb0EE12AddressProxyC1ERS1_ {:cpp/in-class true} [this (ptr CHERI.Capability<cLb0E>.AddressProxy) {:initializes true}, c (lease write CHERI.Capability<cLb0E>)] unit\n\
+          (set! (field (deref this) cap) (addr-of (deref c))))\n\
+        (defn cxx/_ZN5CHERI10CapabilityIcLb0EE7addressEv {:cpp/in-class true} [this (ptr CHERI.Capability<cLb0E>)] CHERI.Capability<cLb0E>.AddressProxy\n\
+          (return (begin\n\
+            (let [^:mut __cap_tmp.1 (the CHERI.Capability<cLb0E>.AddressProxy (uninit CHERI.Capability<cLb0E>.AddressProxy))]\n\
+              (cxx/_ZN5CHERI10CapabilityIcLb0EE12AddressProxyC1ERS1_ (addr-of __cap_tmp.1) (borrow-mut (deref this)))\n\
+              (move __cap_tmp.1)))))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "caller");
+    assert!(
+        !body
+            .iter()
+            .any(|l| l.contains("(call _ZN5CHERI10CapabilityIcLb0EE7addressEv")),
+        "expected Capability::address() proxy ctor to pre-inline into caller: {body:#?}"
+    );
+}
+
+#[test]
+fn cpp_constexpr_single_arg_function_auto_inlines() {
+    let source = "(ns m {:language :c++})\n\
+        (defn cxx/_ZN5utils13bytes_to_bitsEj {:cpp/name \"utils.bytes_to_bits\", :const true} [in usize] usize\n\
+          (return (mul.wrap in (the usize 8))))\n\
+        (defn caller [n usize] usize\n\
+          (return (cxx/_ZN5utils13bytes_to_bitsEj n)))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "caller");
+    assert!(
+        !body
+            .iter()
+            .any(|l| l.contains("(call _ZN5utils13bytes_to_bitsEj")),
+        "expected C++ constexpr bytes_to_bits to auto-inline into caller: {body:#?}"
+    );
+}
+
+#[test]
+fn cheriot_aliases_single_def_spilled_cap_cmove_without_extra_spill() {
+    let lowered = "(ns alias {:stage :lowered})\n\
+        (declare mk [] (ptr u8))\n\
+        (declare sink [a (ptr u8) b (ptr u8)] unit)\n\
+        (function f {})\n\
+        (result none 0)\n\
+        (call mk [] [(cap %c1)])\n\
+        (cmove %c2 %c1)\n\
+        (call sink [(cap %c1) (cap %c2)] [])\n\
+        (return)\n\
+        (end-function f)\n";
+    let r = cap_lisp(&["emit", "--target", "rv32emc_xcheriot"], lowered);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(cincaddrimm sp sp -16)"),
+        "expected 16B frame (8B ra + 8B shared cap spill, 0B duplicate spill) when %c2 aliases %c1:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("(mem sp 16)"),
+        "aliased %c2 should reuse %c1 spill slot at sp+8 instead of sp+16:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn cheriot_propagates_single_def_cap_and_int_copies_before_regalloc() {
+    let source = "(ns m {:language :c++})\n\
+        (declare mk [] (ptr u8))\n\
+        (declare sink [a (ptr u8), b (ptr u8)] unit)\n\
+        (defn f [] unit\n\
+          (let [^:mut p (mk)]\n\
+            (let [^:mut q p]\n\
+              (sink p q)))\n\
+          unit)\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "f");
+    assert!(
+        !body.iter().any(|l| l.contains("%c2")),
+        "copy q = p should propagate to a single capability virtual register:\n{body:#?}"
+    );
+}
+
+#[test]
+fn cheriot_folds_nonescaping_cap_slot_addrs_and_promotes_to_vreg() {
+    let source = "(ns m {:language :c++})\n\
+        (record CapWrap {:repr :c} [p (ptr u8)])\n\
+        (declare mk [] (ptr u8))\n\
+        (declare sink [a (ptr u8)] unit)\n\
+        (defn f [] unit\n\
+          (let [^:mut w (make CapWrap {:p (mk)})]\n\
+            (sink (field w p)))\n\
+          unit)\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let body = function(&r.stdout, "f");
+    assert!(
+        !body.iter().any(|l| l.starts_with("(slot w ")),
+        "non-escaping 8B capability wrapper slot w should fold & promote to vreg:\n{body:#?}"
+    );
+}
+
+#[test]
+fn cheriot_packs_nonoverlapping_stack_slots_by_live_range() {
+    let lowered = "(ns pack {:stage :lowered})\n\
+        (declare sink [p (ptr u8)] unit)\n\
+        (function f {})\n\
+        (result none 0)\n\
+        (slot a 16 8)\n\
+        (slot b 16 8)\n\
+        (lc a0 (slot a 0))\n\
+        (sc a0 (slot a 8))\n\
+        (lc a0 (slot b 0))\n\
+        (sc a0 (slot b 8))\n\
+        (return)\n\
+        (end-function f)\n";
+    let r = cap_lisp(&["emit", "--target", "rv32emc_xcheriot"], lowered);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("(cincaddrimm sp sp -16)"),
+        "two non-overlapping 16B slots a and b should color to the same 16B frame:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn cheriot_cse_pure_capability_is_valid_but_not_is_valid_temporal() {
+    let source = "(ns m {:language :c++})\n\
+        (record CHERI.Capability<PvLb0E> {:repr :c} [ptr (ptr u8)])\n\
+        (declare side [p (ptr u8)] unit)\n\
+        (defn cxx/_ZN5CHERI10CapabilityIPvLb0EEC1ES1_ {:cpp/in-class true} [this (lease write CHERI.Capability<PvLb0E>) {:initializes true}, p (ptr u8)] unit\n\
+          (set! (field (deref this) ptr) p))\n\
+        (defn cxx/_ZNK5CHERI10CapabilityIPvLb0EE8is_validEv {:cpp/in-class true} [this (ptr CHERI.Capability<PvLb0E>)] bool\n\
+          (return (cap-valid? (field (deref this) ptr))))\n\
+        (defn cxx/_ZNK5CHERI10CapabilityIPvLb0EE17is_valid_temporalEv {:cpp/in-class true} [this (ptr CHERI.Capability<PvLb0E>)] bool\n\
+          (return (cap-valid? (field (deref this) ptr))))\n\
+        (defn check_pure [p (ptr u8)] bool\n\
+          (let [^:mut child p]\n\
+            (let [^:mut t1 (let [^:mut __cap_tmp.1 (the CHERI.Capability<PvLb0E> (uninit CHERI.Capability<PvLb0E>))]\n\
+              (cxx/_ZNK5CHERI10CapabilityIPvLb0EE8is_validEv (begin (cxx/_ZN5CHERI10CapabilityIPvLb0EEC1ES1_ (borrow-mut __cap_tmp.1) child) (addr-of __cap_tmp.1))))]\n\
+              (side child)\n\
+              (let [^:mut t2 (let [^:mut __cap_tmp.2 (the CHERI.Capability<PvLb0E> (uninit CHERI.Capability<PvLb0E>))]\n\
+                (cxx/_ZNK5CHERI10CapabilityIPvLb0EE8is_validEv (begin (cxx/_ZN5CHERI10CapabilityIPvLb0EEC1ES1_ (borrow-mut __cap_tmp.2) child) (addr-of __cap_tmp.2))))]\n\
+                (return (and t1 t2))))))\n\
+        (defn check_temporal [p (ptr u8)] bool\n\
+          (let [^:mut child p]\n\
+            (let [^:mut t1 (let [^:mut __cap_tmp.3 (the CHERI.Capability<PvLb0E> (uninit CHERI.Capability<PvLb0E>))]\n\
+              (cxx/_ZNK5CHERI10CapabilityIPvLb0EE17is_valid_temporalEv (begin (cxx/_ZN5CHERI10CapabilityIPvLb0EEC1ES1_ (borrow-mut __cap_tmp.3) child) (addr-of __cap_tmp.3))))]\n\
+              (side child)\n\
+              (let [^:mut t2 (let [^:mut __cap_tmp.4 (the CHERI.Capability<PvLb0E> (uninit CHERI.Capability<PvLb0E>))]\n\
+                (cxx/_ZNK5CHERI10CapabilityIPvLb0EE17is_valid_temporalEv (begin (cxx/_ZN5CHERI10CapabilityIPvLb0EEC1ES1_ (borrow-mut __cap_tmp.4) child) (addr-of __cap_tmp.4))))]\n\
+                (return (and t1 t2))))))\n";
+    let r = lower("rv32emc_xcheriot", source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let pure = function(&r.stdout, "check_pure");
+    let pure_tags = pure.iter().filter(|l| l.starts_with("(cgettag ")).count();
+    assert_eq!(
+        pure_tags, 1,
+        "pure Capability::is_valid() on unmodified local should CSE to 1 cgettag:\n{pure:#?}"
+    );
+    let temp = function(&r.stdout, "check_temporal");
+    let temp_tags = temp.iter().filter(|l| l.starts_with("(cgettag ")).count();
+    assert_eq!(
+        temp_tags, 2,
+        "Capability::is_valid_temporal() must NOT be CSE'd:\n{temp:#?}"
+    );
 }
