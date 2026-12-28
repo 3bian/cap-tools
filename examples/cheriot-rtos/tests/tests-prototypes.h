@@ -7,9 +7,11 @@
 
 __BEGIN_DECLS
 
-static const int TestEnabled_ccompile = 1;
-static const int TestEnabled_extra_compiles = 1;
-static const int TestEnabled_preflight = 1;
+enum {
+	TestEnabled_ccompile = 1,
+	TestEnabled_extra_compiles = 1,
+	TestEnabled_preflight = 1,
+};
 __cheri_compartment("debug_cxx_test") int test_debug_cxx();
 __cheri_compartment("debug_c_test") int test_debug_c();
 __cheri_compartment("mmio_test") int test_mmio();

@@ -14,5 +14,5 @@
     :devices {:clint  {:address 0x2000000, :size 0x10000}
       :shadow {:address 0x83000000, :size 0x4000}
       :uart   {:address 0x10000000, :size 0x100}}
-    :memory {:ram {:origin 0x80000000, :size 0x80000}}
+    :memory {:ram {:origin 0x80000000, :size 0x100000}}
     :run {:options ["--core" "plain"]}})

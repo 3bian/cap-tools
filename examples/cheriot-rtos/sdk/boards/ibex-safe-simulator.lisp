@@ -19,4 +19,4 @@
       :uart {:address 0x8f00b000, :size 0x100}
       :shadow {:address 0x200fe000, :size 0x2000}}
     :memory {:ram {:origin 0x20040000, :size 0x40000}}
-    :run {:options ["--core" "ibex"]}})
+    :run {:options ["--core" "plain" "--board" "ibex-safe-simulator" "--clock" "100000" "--timebase" "100000"]}})
