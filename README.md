@@ -1,29 +1,36 @@
 # Compilation Analysis and Proof (CAP)
 
-CAP is a capability-aware RISC-V (**RV32**, **RV64**, **CHERI RV64Y**, **CHERIoT**) compiler, safety verifier, firmware builder, and simulator toolchain written in Base Rust with zero external Cargo dependencies.
+CAP is a capability-aware RISC-V (**RV32**, **RV64**, **CHERI RV64Y**, **CHERIoT**) compiler, safety verifier, firmware builder, and simulator toolchain written in Base Rust (a restricted, zero-`unsafe`, zero-dependency Rust subset).
 
 ```text
 C / C++ / Rust / Asm -> CAP LISP (.lisp) -> cap-infer & cap-prove -> cap-lisp & cap-opt -> cap-as & cap-ld -> cap-riscv
                                                  (checked by cap-kernel & cap-policy)
 ```
 
-## Build & Install
+## Build and Install
+
+Requires **Rust 1.85+** (edition 2024).
 
 ```sh
+mkdir -p ~/git
+git clone https://github.com/3bian/cap-tools.git ~/git/cap-tools
+cd ~/git/cap-tools
 CARGO_BUILD_JOBS=2 cargo build --workspace --release
 mkdir -p ~/cap-tools
 ./target/release/cap install ~/cap-tools
 ```
 
-`cap install` installs each binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` for full flags.
+`cap install` installs each binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-compat-*`). Verify the installation (or run the full workspace test suite):
+
+```sh
+~/cap-tools/cap --help
+~/cap-tools/cap targets
+cargo test --workspace
+```
 
 ## Demos
 
-Run from the CAP repository root after installing `~/cap-tools`. Upstream checkouts live in `~/git`:
-
-```sh
-mkdir -p ~/git
-```
+Run from `~/git/cap-tools` after installing `~/cap-tools`. Upstream checkouts also live in `~/git`. In any interactive `cap-riscv` console, type `poweroff` or `exit` to shut down cleanly, or press `Ctrl-A X` (`Ctrl-A` then `x`) to quit `cap-riscv` immediately.
 
 ### 1. Live Memory Map (Browser)
 
@@ -48,7 +55,7 @@ Streams live heap allocations, frees, and hardware faults (RV32 PMP, CHERIoT, or
 python3 -m http.server 8000 --directory examples/cap-riscv/browser
 ```
 
-### 2. CHERIoT RTOS & CHERIoT Rust
+### 2. CHERIoT RTOS and CHERIoT Rust
 
 Builds and runs upstream CHERIoT RTOS and a mixed Base Rust + C++ firmware (`hello-rust`) on `cap-riscv` (more Rust examples live in `examples/cheriot-rtos/examples/`):
 
@@ -65,7 +72,7 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
 
 ### 3. CHERIoT RTOS Network Stack (`01.SNTP`)
 
-Builds and boots the upstream CHERIoT network stack with VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2; pass `--local-sntp` for offline DNS/NTP):
+Builds and boots the upstream CHERIoT network stack with VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2; pass `--local-sntp` to `net-bridge.py` for offline DNS/NTP):
 
 ```sh
 git clone --depth 1 --recurse-submodules --shallow-submodules \
@@ -104,6 +111,7 @@ Builds an RV64Y purecap CheriABI userspace binary and S-mode CheriBSD kernel aga
 git clone --depth 1 --branch cheri-rv64y-0910 \
   https://github.com/CTSRD-CHERI/cheribsd.git ~/git/cheribsd
 
+# Build the standalone CheriABI userspace binary, then the S-mode kernel
 ~/cap-tools/cap make build --sdk ~/git/cheribsd --jobs 2 \
   examples/cheribsd/project.lisp
 ~/cap-tools/cap make build --sdk ~/git/cheribsd --build-dir /tmp/cap-cheribsd-build --jobs 2 \
@@ -180,7 +188,7 @@ Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test in
 
 | Concept | Summary |
 | --- | --- |
-| **LISP-First IR** | C, C++, Rust, and GNU assembly lower to Clojure-parseable `.lisp`, `.opt.lisp`, `.s.lisp`, and `.s.opt.lisp` artifacts emitted beside `.o` files (`--no-lisp` disables), indexed by `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms`. |
+| **LISP-First IR** | C, C++, Rust, and GNU assembly lower to Clojure-parseable `.lisp`, `.opt.lisp`, `.s.lisp`, and `.s.opt.lisp` artefacts emitted beside `.o` files (`--no-lisp` disables), indexed by `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms`. |
 | **Inference & Proofs** | `cap-infer` infers RAII ownership, temporal lifetimes, and spatial bounds on CAP LISP; `cap-prove` discharges contracts, erases proved overflow traps, and validates ELF `.o` code. |
 | **Small TCB (`cap-kernel`)** | Zero-search trusted checker (`cap-common`, `cap-common-elf`, `cap-common-riscv` only) that independently verifies `.proof.lisp` and `rv64-refines` certificates; `cap-policy` audits contracts and trust boundaries (see `THREAT_MODEL.md`). |
 | **Facts & Origins** | Source origins flow through lowering and optimisation into `--facts` / `--facts-dir` relational streams queried or refactored via `cap-query`. |
@@ -204,7 +212,7 @@ Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test in
 
 ## Common Commands
 
-### `cap` - Build, Check & Convert
+### Build, Check, and Convert (`cap`)
 
 ```sh
 ~/cap-tools/cap build --release main.c util.rs --target rv64imac --abi lp64 -o prog
@@ -214,38 +222,41 @@ Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test in
 ~/cap-tools/cap lint main.lisp
 ```
 
-### `cap-cc`, `cap-rustc` & `cap-compat` - Drop-in Compilation
+### Drop-in Compilation (`cap-cc`, `cap-rustc`, `cap-compat`)
 
 ```sh
 ~/cap-tools/cap-cc -O2 -c main.c -o main.o
-~/cap-tools/cap-c++ --emit-lisp app.cc -o app.lisp
+~/cap-tools/cap-c++ --emit-lisp app.cc -o app.lisp      # stop after emitting .lisp
 ~/cap-tools/cap-rustc --target riscv64imac-unknown-none-elf --emit-lisp util.rs -o util.lisp
 ~/cap-tools/cap-compat-gcc --facts-dir build/facts -c main.c -o main.o
 ~/cap-tools/cap-compat-ar rcs libfoo.a main.o
 ```
 
-### `cap-infer`, `cap-prove` & `cap-kernel` - Safety & Proofs
+### Safety and Proofs (`cap-infer`, `cap-prove`, `cap-kernel`)
 
 ```sh
 ~/cap-tools/cap-infer main.checked.lisp -o main.inferred.lisp
+~/cap-tools/cap-infer --manifest prog.build.lisp
 ~/cap-tools/cap-prove main.lisp --emit-proofs main.proof.lisp
 ~/cap-tools/cap-prove upgrade --erase-traps main.inferred.lisp -o main.proven.lisp
 ~/cap-tools/cap-prove validate --isa rv64imc main.lisp main.o
 ~/cap-tools/cap-kernel main.proof.lisp
 ```
 
-### `cap-policy`
+### Policy Auditing (`cap-policy`)
 
 ```sh
 ~/cap-tools/cap-policy main.lisp main.proof.lisp
+~/cap-tools/cap-policy --manifest --strict prog.build.lisp
 ~/cap-tools/cap-policy --strict --rules rules.lisp project.lisp
 ```
 
-### `cap-inspect`, `cap-query` & `cap-riscv` - Inspection & Simulation
+### Inspection and Simulation (`cap-inspect`, `cap-query`, `cap-riscv`)
 
 ```sh
 ~/cap-tools/cap-inspect explain L002
 ~/cap-tools/cap-inspect inspect prog.build.lisp
+~/cap-tools/cap-query --manifest prog.build.lisp '(select [f c k] (callee_blame f c k))'
 ~/cap-tools/cap-query build.facts '(select [id tool command] {:from compilation})'
 ~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB kernel.elf
 ```
@@ -256,7 +267,7 @@ CAP is licensed under the **MIT License** - Copyright (c) 2026 3bian Limited and
 
 Components, tables, and patches derived from third-party works are attributed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (which must accompany source and binary distributions): **CHERI-Zephyr** (Apache-2.0), **CHERIoT RTOS** (MIT), **CHERIoT Sail** & **Sail RISC-V** (BSD-2-Clause), **CHERIoT-LLVM** (Apache-2.0 WITH LLVM-exception), **lowRISC CVA6-CHERI** (Solderpad / Apache-2.0), **RISC-V CHERI** & **ELF psABI** specs (CC-BY-4.0), **RISC-V Opcodes** (BSD-3-Clause), and the **Rust Standard Library / Compiler Runtime** linked into host binaries (MIT OR Apache-2.0). CAP is an independent project and is not affiliated with or endorsed by the Rust Foundation, RISC-V International, FSF, LLVM Foundation, or Linux Foundation.
 
-## Papers & Source Map
+## Papers and Source Map
 
 | Area & Sources | Key References |
 | --- | --- |

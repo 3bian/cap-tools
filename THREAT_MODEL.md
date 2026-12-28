@@ -1,4 +1,4 @@
-# CAP Threat Model & Trust Boundaries
+# CAP Threat Model and Trust Boundaries
 
 This document defines the Trusted Computing Base (TCB), verification perimeter, and explicit trust assumptions of **Compilation Analysis and Proof (CAP)** (`3bian/cap-tools`).
 
@@ -23,7 +23,7 @@ The following tools are **outside** the TCB; bugs in them cannot forge a valid p
 - **Compiler Pipeline & Frontends:** `cap-lisp`, `cap-as`, `cap-ld`, `cap-lang-cc`, `cap-lang-rustc`, `cap-lang-asm`, `cap-make`, `cap-compat`.
 - **Policy, Lint & Inspection:** `cap-policy`, `cap-lint`, `cap-fmt`, `cap-query`, `cap-inspect`, `cap-lsp`, `cap-riscv`.
 
-## 3. Trust Boundaries & Controls
+## 3. Trust Boundaries and Controls
 
 | Boundary | Control / Mechanism | Failure Mode Caught |
 | :--- | :--- | :--- |

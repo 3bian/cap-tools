@@ -311,7 +311,7 @@ Software.
 
 ---
 
-## 7. Specifications & Hardware References - CC-BY-4.0 / Solderpad
+## 7. Specifications and Hardware References - CC-BY-4.0 / Solderpad
 
 - **RISC-V CHERI Specification (`riscv/riscv-cheri`, commit `717e468ba43a6fd6c770d8246b486fc2479c6c5f`)** - Creative Commons Attribution 4.0 International (`CC-BY-4.0`, `https://creativecommons.org/licenses/by/4.0/`).
   Used as specification reference and adapted into Cap LISP format in `tables/semantics/riscv.lisp`, `tables/capability/operations.lisp`, and `crates/cap-common-riscv/src/capability/y.rs`. Modifications: transcribed and condensed into Cap's S-expression semantics and Rust capability representation.
@@ -319,15 +319,15 @@ Software.
   Referenced for relocation numbers and ABI definitions in `tables/relocations.lisp`.
 - **lowRISC CVA6-CHERI (`lowRISC/cva6-cheri`, commit `c1eda9b54e7684c2c39926118405f5b1b93e4f17`)** - Solderpad Hardware License / Apache-2.0.
   Referenced for RVY `0.9.10-draft` instruction encodings decoded by CVA6-CHERI in `tables/rvy.lisp`.
-- **External Demo Upstream References & Standalone Patches (not bundled in CAP binaries):**
-  - `CHERIoT-Platform/network-stack` (MIT) — external demo checkout referenced by `examples/cheriot-network-stack/` and `examples/cheriot-rtos/examples/rust-net/`.
-  - `CTSRD-CHERI/cheribsd` (BSD-2-Clause, commit `bfaee654f98b2b68ffe550434c1153e8ac972712`) — external demo checkout referenced by `examples/cheribsd/`.
-  - `CHERI-Alliance/linux` (GPL-2.0-only, commit `1acbb0573a75ca3ad89af618057053cb80daf691`) — external demo checkout referenced by `examples/cheri-linux/` and `examples/linux/`.
-  - Alpine Linux distfiles `musl-1.2.6.tar.gz` (`v3.25`, MIT) and `busybox-1.37.0.tar.bz2` (`v3.24`, GPL-2.0-only) — fetched out-of-tree by users; minimal standalone purecap RV64Y adaptation patches live in `examples/cheri-linux/musl-1.2.6.patch` and `examples/cheri-linux/busybox-1.37.0.patch`.
+- **External demo upstream references and standalone patches (not bundled in CAP binaries):**
+  - `CHERIoT-Platform/network-stack` (MIT) - external demo checkout referenced by `examples/cheriot-network-stack/` and `examples/cheriot-rtos/examples/rust-net/`.
+  - `CTSRD-CHERI/cheribsd` (BSD-2-Clause, commit `bfaee654f98b2b68ffe550434c1153e8ac972712`) - external demo checkout referenced by `examples/cheribsd/`.
+  - `CHERI-Alliance/linux` (GPL-2.0-only, commit `1acbb0573a75ca3ad89af618057053cb80daf691`) - external demo checkout referenced by `examples/cheri-linux/` and `examples/linux/`.
+  - Alpine Linux distfiles `musl-1.2.6.tar.gz` (`v3.25`, MIT) and `busybox-1.37.0.tar.bz2` (`v3.24`, GPL-2.0-only) - fetched out-of-tree by users; minimal standalone purecap RV64Y adaptation patches live in `examples/cheri-linux/musl-1.2.6.patch` and `examples/cheri-linux/busybox-1.37.0.patch`.
 
 ---
 
-## 8. Rust Standard Library & Compiler Runtime (`rust-lang/rust`) - MIT OR Apache-2.0
+## 8. Rust Standard Library and Compiler Runtime (`rust-lang/rust`) - MIT OR Apache-2.0
 
 **Used in:**
 - Compiled host binaries of Cap link the Rust standard library (`std`, `alloc`, `core`, `compiler_builtins`) through `crates/cap-common/src/system/`. (Cap has zero external Cargo crate dependencies in `Cargo.lock`.)
@@ -547,7 +547,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-## 10. Trademark & Non-Endorsement Notice
+## 10. Trademark and Non-Endorsement Notice
 
 Compilation Analysis and Proof (CAP) is an independent project by 3bian Limited and Contributors. It is
 not affiliated with, sponsored by, or endorsed by any of the following
