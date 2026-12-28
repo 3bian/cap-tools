@@ -1,21 +1,11 @@
-# Compilation Analysis and Proof
+# Compilation Analysis and Proof (CAP)
 
-CAP is a capability-aware RISC-V (RV32, RV64, RVY, CHERIoT) compiler, safety verifier, firmware builder, and simulator toolchain written in Base Rust with zero external crate dependencies.
+CAP is a capability-aware RISC-V (**RV32**, **RV64**, **CHERI RV64Y**, **CHERIoT**) compiler, safety verifier, firmware builder, and simulator toolchain written in Base Rust with zero external Cargo dependencies.
 
-## Core Concepts
-
-| Term | Description |
-| --- | --- |
-| CAP LISP and Assembly LISP | Canonical Clojure-parseable `.lisp`, `.opt.lisp`, `.s.lisp`, and `.s.opt.lisp` IR lowered from C, C++, Rust, and GNU assembly. Compilers emit all 4 stages into the build folder alongside `.o` files by default (`--no-lisp` disables), with entry-point `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms` manifests. |
-| Deterministic CLI | Core programs read no dotfiles or environment variables; the command line and named inputs define the build. |
-| Facts | Relational `.facts` records (`file`, `compilation`, `origin`, `node`, `verdict`, `enforced_by`, `unsafe_region`, `policy_finding`) emitted with `--facts FILE` (or `--facts-dir DIR` for parallel builds) and queried or refactored with `cap-query`. |
-| Formatting & Linting | `cap-fmt` (`cap fmt`) formats CAP LISP into canonical / Clojure-compatible layout; `cap-lint` (`cap lint`) checks CAP LISP (`W001`-`W015`) and Base Rust (`W016`) rules. |
-| Kernel | `cap-kernel` is the small, zero-search trusted checker that independently verifies `.proof.lisp` certificates and `rv64-refines` ELF proofs so neither `cap-prove` nor the compiler has to be trusted. |
-| Origins | Source-location metadata carried through parsing, lowering, and optimisation so diagnostics, facts, and emitted instructions map back to source lines. |
-| Policy | `cap-policy` (also `cap policy`) audits contracts and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules) so proofs cannot be bypassed with vacuous `:post`, contradictory `:pre`, `(axiom ...)`, `(unsafe {:ignore ...})`, unverified `extern`/`asm`, or missing ELF proofs. |
-| Proofs | `cap-prove` searches for proofs of `:pre`, `:post`, and `:total` contracts, upgrades unproven sites, erases proved overflow traps, and writes `.proof.lisp` certificates for `cap-kernel` to check. |
-| Safety Inference | `cap-infer` infers RAII ownership, temporal lifetimes, and spatial pointer bounds on CAP LISP and marks remaining sites as `unsafe` regions. |
-| Targets | `--target`, `--abi`, and `--environment` select RV32, RV64, CHERI RV64Y (`y`), CHERIoT (`xcheriot`), or software capabilities (`-softcaps`), driven by the data tables under `tables/`. |
+```text
+C / C++ / Rust / Asm -> CAP LISP (.lisp) -> cap-infer & cap-prove -> cap-lisp & cap-opt -> cap-as & cap-ld -> cap-riscv
+                                                 (checked by cap-kernel & cap-policy)
+```
 
 ## Build & Install
 
@@ -25,21 +15,22 @@ mkdir -p ~/cap-tools
 ./target/release/cap install ~/cap-tools
 ```
 
-`cap install` copies each distinct binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` on any binary for full options.
+`cap install` installs each binary once into `~/cap-tools` and creates relative symlinks for multi-call aliases (`cap-cc`, `cap-c++`, `cap-rustc`, `cap-lang-c++`, `cap-compat-*`). Run `~/cap-tools/<tool> --help` for full flags.
 
-## Get Started
+## Demos
 
-Run these from the CAP repository root after installing `~/cap-tools`. External OS repositories live under `~/git`:
+Run from the CAP repository root after installing `~/cap-tools`. Upstream checkouts live in `~/git`:
 
 ```sh
 mkdir -p ~/git
 ```
 
-### 1. Live Memory Map Demos
+### 1. Live Memory Map (Browser)
 
-Streams live heap allocations, frees, and hardware protection faults (RV32 PMP, CHERIoT, or CHERI RV64Y) to a browser grid. Start one simulator in one terminal (RV32 PMP, CHERIoT, or CHERI RV64Y), serve the browser page in another, and open `http://127.0.0.1:8000/memory-map.html`:
+Streams live heap allocations, frees, and hardware faults (RV32 PMP, CHERIoT, or RV64Y) to a browser grid. Start one simulator below, serve the page, and open `http://127.0.0.1:8000/memory-map.html`:
 
 ```sh
+# Pick one target: RV32 PMP, CHERIoT, or CHERI RV64Y
 ~/cap-tools/cap-riscv --privileges mu \
   --device uart,at=0x10001000,io=websocket-listen:9104 \
   examples/cap-riscv/asm/memory-map/main.elf
@@ -57,9 +48,9 @@ Streams live heap allocations, frees, and hardware protection faults (RV32 PMP, 
 python3 -m http.server 8000 --directory examples/cap-riscv/browser
 ```
 
-### 2. CHERIoT RTOS & CHERIoT Rust Demos
+### 2. CHERIoT RTOS & CHERIoT Rust
 
-Builds and runs upstream CHERIoT RTOS and a mixed Base Rust + C++ example (`hello-rust`) on `cap-riscv`.
+Builds and runs upstream CHERIoT RTOS and a mixed Base Rust + C++ firmware (`hello-rust`) on `cap-riscv` (more Rust examples live in `examples/cheriot-rtos/examples/`):
 
 ```sh
 git clone --depth 1 --recurse-submodules --shallow-submodules \
@@ -72,11 +63,9 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
   examples/cheriot-rtos/examples/hello-rust/project.lisp
 ```
 
-Additional CHERIoT Rust demos live under `examples/cheriot-rtos/examples/` (`rust-entry`, `rust-compartments`, `rust-safety`, `rust-net`).
+### 3. CHERIoT RTOS Network Stack (`01.SNTP`)
 
-### 3. CHERIoT RTOS Network Stack Demo
-
-Builds and boots the upstream CHERIoT RTOS network stack (`01.SNTP`) on `cap-riscv` using VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2).
+Builds and boots the upstream CHERIoT network stack with VirtIO-net and the userspace NAT bridge (`examples/cap-riscv/net-bridge.py`, no root/TAP needed; requires `~/git/cheriot-rtos` from Demo 2; pass `--local-sntp` for offline DNS/NTP):
 
 ```sh
 git clone --depth 1 --recurse-submodules --shallow-submodules \
@@ -86,11 +75,9 @@ git clone --depth 1 --recurse-submodules --shallow-submodules \
   examples/cheriot-network-stack/examples/01.SNTP/project.lisp
 ```
 
-Pass `--local-sntp` to `net-bridge.py` for offline DNS/NTP replies.
+### 4. CHERI-Zephyr
 
-### 4. CHERI-Zephyr Demo
-
-Builds and runs CHERI-Zephyr samples, RV64Y purecap self-tests, and VirtIO-net networking on `cap-riscv`.
+Builds and runs CHERI-Zephyr samples, RV64Y purecap self-tests, and VirtIO-net DHCP/ping on `cap-riscv`:
 
 ```sh
 git clone --depth 1 --branch collab-cheri-v0.5.0 \
@@ -109,9 +96,9 @@ git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
   /tmp/cap-zephyr-cheri-net/zephyr_cheri_net.elf
 ```
 
-### 5. CheriBSD Demo
+### 5. Purecap CheriBSD
 
-Builds an RV64Y purecap CheriABI userspace binary and S-mode CheriBSD kernel linked against upstream `CTSRD-CHERI/cheribsd`, then boots it in `cap-riscv --sbi` with a CPIO rootfs and VirtIO-net networking.
+Builds an RV64Y purecap CheriABI userspace binary and S-mode CheriBSD kernel against `CTSRD-CHERI/cheribsd`, then boots in `cap-riscv --sbi` with a CPIO rootfs and VirtIO-net networking (add `cap.selftest=1` to `--cmdline` to exit after the self-test instead of entering the interactive `cheribsd#` console):
 
 ```sh
 git clone --depth 1 --branch cheri-rv64y-0910 \
@@ -132,9 +119,7 @@ git clone --depth 1 --branch cheri-rv64y-0910 \
   /tmp/cap-cheribsd-build/cheribsd_kernel.elf
 ```
 
-Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test instead of entering the interactive `cheribsd#` console.
-
-### 6. Purecap CHERI-Linux 7.1 + BusyBox Demo
+### 6. Purecap CHERI-Linux 7.1 + BusyBox
 
 Install the host packages needed for Kbuild generators and archive unpacking; all target compilation, assembly, and linking uses `cap-tools`.
 
@@ -183,239 +168,102 @@ make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
   Image
 
 ~/cap-tools/cap-riscv --sbi --target rv64imafdcy_zyhybrid_zicsr_zifencei --memory 256MiB \
-  --cmdline "earlycon=sbi console=ttyS0 pty.legacy_count=0 cap.selftest=1" \
+  --cmdline "earlycon=sbi console=ttyS0 pty.legacy_count=0" \
   --initrd /tmp/cap-os-build/cheri-linux/initramfs.cpio \
   --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 examples/cap-riscv/net-bridge.py" \
   /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image
 ```
 
-Omit `cap.selftest=1` from `--cmdline` for an interactive BusyBox `ash` shell.
+Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test instead of entering the interactive BusyBox `ash` console.
 
-## Binaries & Common Examples
+## Architecture at a Glance
 
-### `cap`
-Drives mixed-language builds, checks, conversions, formatting, linting, diagnostics, and forwards `cap <name>` to `cap-<name>` (such as `cap policy`, `cap make`, `cap prove`, `cap query`). Intermediate LISP files from `build`/`check` are kept in `.cap-build/` (override with `--build-dir DIR`).
+| Concept | Summary |
+| --- | --- |
+| **LISP-First IR** | C, C++, Rust, and GNU assembly lower to Clojure-parseable `.lisp`, `.opt.lisp`, `.s.lisp`, and `.s.opt.lisp` artifacts emitted beside `.o` files (`--no-lisp` disables), indexed by `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms`. |
+| **Inference & Proofs** | `cap-infer` infers RAII ownership, temporal lifetimes, and spatial bounds on CAP LISP; `cap-prove` discharges contracts, erases proved overflow traps, and validates ELF `.o` code. |
+| **Small TCB (`cap-kernel`)** | Zero-search trusted checker (`cap-common`, `cap-common-elf`, `cap-common-riscv` only) that independently verifies `.proof.lisp` and `rv64-refines` certificates; `cap-policy` audits contracts and trust boundaries (see `THREAT_MODEL.md`). |
+| **Facts & Origins** | Source origins flow through lowering and optimisation into `--facts` / `--facts-dir` relational streams queried or refactored via `cap-query`. |
+| **Deterministic CLI** | Core tools read no dotfiles or hidden environment variables; `--target`, `--abi`, and `--environment` select RV32/RV64/RV64Y/CHERIoT/`-softcaps` from `tables/`. |
+
+## Toolchain Reference
+
+| Binary | Role |
+| --- | --- |
+| `cap` | Front-end router for builds, checks, conversions, formatting, linting, and `cap <tool>` dispatch (`cap-<tool>`). |
+| `cap-cc`, `cap-c++`, `cap-rustc` | Unified GCC/Clang/rustc-compatible drivers with direct `--emit-lisp` support. |
+| `cap-compat` | Multi-call drop-in shim (`gcc`, `g++`, `clang`, `as`, `ld`, `ar`, `ranlib`, `nm`, `objcopy`, `objdump`, `readelf`, `strip`, `rustc`, `cargo`). |
+| `cap-make` | Declarative CAP LISP builder for CHERIoT RTOS, CHERI-Zephyr, and CheriBSD (`cap make`). |
+| `cap-lisp`, `cap-opt` | Type/lease checker + lowerer (`cap-lisp`) and source/assembly/LTO optimiser (`cap-opt`). |
+| `cap-infer`, `cap-prove`, `cap-kernel` | Safety inference, proof search + ELF translation validation, and standalone zero-search proof checker. |
+| `cap-policy`, `cap-fmt`, `cap-lint` | Trust-boundary auditor (`P001`-`P012`), Clojure-compatible formatter, and CAP LISP / Base Rust linter. |
+| `cap-as`, `cap-ld` | RISC-V / RV64Y / CHERIoT assembler (and disassembler) and ELF / firmware / `.so` linker. |
+| `cap-lang-cc` (`cap-lang-c++`), `cap-lang-rustc`, `cap-lang-asm` | Direct language importers and exporters between C/C++23, Base Rust, GNU assembly, and CAP LISP. |
+| `cap-riscv` | RV32/RV64/RV64Y/CHERIoT simulator (`--sbi`, Sv39-Sv57, PMP, GDB/DAP, WebSocket devices, `cap-riscv bridge`). |
+| `cap-inspect`, `cap-query`, `cap-lsp`, `cap-test` | ELF/manifest/code inspector (`cap explain`, `cap targets`), `.facts`/AST query tool, stdio LSP server, and test/fuzz runner. |
+
+## Common Commands
+
+### `cap` - Build, Check & Convert
 
 ```sh
-~/cap-tools/cap build main.c util.rs --target rv64imac --abi lp64 -o prog
-~/cap-tools/cap build --release --build-dir out-lisp main.c -o prog
+~/cap-tools/cap build --release main.c util.rs --target rv64imac --abi lp64 -o prog
 ~/cap-tools/cap check main.c util.rs
 ~/cap-tools/cap convert --to lisp main.c -o main.lisp
-~/cap-tools/cap convert --to c util.rs -o util.c
-~/cap-tools/cap fmt main.lisp
 ~/cap-tools/cap fmt --pretty --clojure main.lisp
 ~/cap-tools/cap lint main.lisp
-~/cap-tools/cap explain L002
-~/cap-tools/cap targets
-~/cap-tools/cap install ~/cap-tools
 ```
 
-### `cap-as`
-Assembles CAP Assembly LISP (or GNU assembly with `--gnu`) into ELF objects, or disassembles objects back to assembly LISP.
-
-```sh
-~/cap-tools/cap-as --target rv64imac main.s.lisp -o main.o
-~/cap-tools/cap-as --gnu --target rv64imac start.S -o start.o
-~/cap-tools/cap-as --disassemble main.o -o main.dis.s.lisp
-```
-
-### `cap-cc`
-Unified GCC/Clang-compatible C and C++ compiler driver (`cap-cc -x c++` or `cap-c++`) supporting direct CAP LISP emission via `--emit-lisp`.
+### `cap-cc`, `cap-rustc` & `cap-compat` - Drop-in Compilation
 
 ```sh
 ~/cap-tools/cap-cc -O2 -c main.c -o main.o
-~/cap-tools/cap-cc --emit-lisp main.c -o main.lisp
 ~/cap-tools/cap-c++ --emit-lisp app.cc -o app.lisp
-```
-
-### `cap-compat`
-Multi-call driver emulating `gcc`, `cc`, `g++`, `c++`, `clang`, `clang++`, `as`, `ld`, `ld.bfd`, `ld.lld`, `ar`, `llvm-ar`, `ranlib`, `llvm-ranlib`, `nm`, `llvm-nm`, `objcopy`, `llvm-objcopy`, `objdump`, `llvm-objdump`, `readelf`, `llvm-readelf`, `strip`, `llvm-strip`, `rustc`, and `cargo` (also runnable as `~/cap-tools/cap-compat <tool> ...`), including `--emit-lisp` on compiler/assembler aliases.
-
-```sh
-~/cap-tools/cap-compat-gcc -c main.c -o main.o
+~/cap-tools/cap-rustc --target riscv64imac-unknown-none-elf --emit-lisp util.rs -o util.lisp
 ~/cap-tools/cap-compat-gcc --facts-dir build/facts -c main.c -o main.o
-~/cap-tools/cap-compat-clang++ -c app.cc -o app.o
 ~/cap-tools/cap-compat-ar rcs libfoo.a main.o
-~/cap-tools/cap-compat-cargo build
 ```
 
-### `cap-inspect`
-Explains diagnostic codes (`cap explain`), lists supported targets (`cap targets`), and inspects ELF objects/executables, thin and regular `.a` archives, `.cap.lisp` sections, `<output>.build.lisp`, `<output>.sbom.lisp`, and `<output>.verdict.axioms` manifests.
-
-```sh
-~/cap-tools/cap-inspect explain L002
-~/cap-tools/cap-inspect targets
-~/cap-tools/cap-inspect inspect prog.build.lisp
-```
-
-### `cap-lsp`
-Language Server Protocol (`stdio` JSON-RPC) server backed by paged `LineIndex` and `FormIndex` for live CAP LISP syntax/contract diagnostics, hover, and go-to-definition (`~/cap-tools/cap lsp`).
-
-```sh
-~/cap-tools/cap-lsp
-```
-
-### `cap-infer`
-Infers RAII ownership, temporal lifetimes, and spatial pointer bounds over checked CAP LISP.
+### `cap-infer`, `cap-prove` & `cap-kernel` - Safety & Proofs
 
 ```sh
 ~/cap-tools/cap-infer main.checked.lisp -o main.inferred.lisp
-~/cap-tools/cap-infer --facts infer.facts main.checked.lisp -o main.inferred.lisp
-```
-
-### `cap-kernel`
-Small zero-search checker that independently verifies `.proof.lisp` certificates emitted by `cap-prove` or written by hand.
-
-```sh
+~/cap-tools/cap-prove main.lisp --emit-proofs main.proof.lisp
+~/cap-tools/cap-prove upgrade --erase-traps main.inferred.lisp -o main.proven.lisp
+~/cap-tools/cap-prove validate --isa rv64imc main.lisp main.o
 ~/cap-tools/cap-kernel main.proof.lisp
 ```
 
-### `cap-lang-asm`
-Imports GNU RISC-V / RVY / CHERIoT assembly (`.s`/`.S`) into CAP Assembly LISP and exports back to GNU assembly.
-
-```sh
-~/cap-tools/cap-lang-asm import start.S -o start.s.lisp
-~/cap-tools/cap-lang-asm export start.s.lisp -o start.out.s
-```
-
-### `cap-lang-cc`
-Imports C or C++23 into CAP LISP (with automatic safety inference) and exports CAP LISP back to C or C++ (alias: `cap-lang-c++`, or pass `--language c++`).
-
-```sh
-~/cap-tools/cap-lang-cc import main.c -o main.lisp
-~/cap-tools/cap-lang-c++ import app.cc -o app.lisp
-~/cap-tools/cap-lang-cc export main.lisp -o main.out.c
-~/cap-tools/cap-lang-c++ export app.lisp -o app.out.cc
-```
-
-### `cap-lang-rustc`
-Imports Base Rust (2021/2024) into CAP LISP and exports CAP LISP back to Rust.
-
-```sh
-~/cap-tools/cap-lang-rustc import util.rs -o util.lisp
-~/cap-tools/cap-lang-rustc export util.lisp -o util.out.rs
-```
-
-### `cap-ld`
-Links RISC-V / RVY / CHERIoT ELF objects and archives into static executables, shared objects, raw binaries, or CHERIoT firmware images.
-
-```sh
-~/cap-tools/cap-ld main.o util.o -o prog
-~/cap-tools/cap-ld --raw start.o main.o -o firmware.bin
-```
-
-### `cap-lisp`
-Type-checks, lease-checks, lowers, and emits assembly LISP (`.s.lisp`) from CAP LISP (`.lisp`).
-
-```sh
-~/cap-tools/cap-lisp check --target rv64imac main.lisp -o main.checked.lisp
-~/cap-tools/cap-lisp --target rv64imac main.lisp -o main.s.lisp
-```
-
-### `cap-make`
-Builds and runs CHERIoT RTOS, CHERI-Zephyr, and CheriBSD firmware directly from CAP LISP project files (no CMake/Ninja/awk/linker scripts). Also available as `~/cap-tools/cap make`.
-
-```sh
-~/cap-tools/cap-make check project.lisp
-~/cap-tools/cap-make build --jobs 2 project.lisp
-~/cap-tools/cap-make run --sdk ~/git/cheriot-rtos/sdk --jobs 2 project.lisp
-~/cap-tools/cap-make size project.lisp
-```
-
-### `cap-opt`
-Optimises source, lowered, or assembly LISP (automatically run by `~/cap-tools/cap build --release`).
-
-```sh
-~/cap-tools/cap-opt --target rv64imac main.lisp -o main.opt.lisp
-~/cap-tools/cap-opt --target rv64imac main.s.lisp -o main.s.opt.lisp
-```
-
-### `cap-fmt` & `cap-lint`
-Standalone CAP LISP formatter (`~/cap-tools/cap fmt`) and CAP LISP / Base Rust linter (`~/cap-tools/cap lint`).
-
-```sh
-~/cap-tools/cap-fmt --pretty --clojure main.lisp
-~/cap-tools/cap-lint main.lisp
-~/cap-tools/cap-lint --rust crates/cap/src/main.rs
-```
-
 ### `cap-policy`
-Audits CAP LISP contracts, proofs, and trust boundaries (`P001`-`P012` plus custom `--rules FILE` rules), emitting diagnostics and optional `.facts` records. Also available as `~/cap-tools/cap policy`.
 
 ```sh
 ~/cap-tools/cap-policy main.lisp main.proof.lisp
 ~/cap-tools/cap-policy --strict --rules rules.lisp project.lisp
-~/cap-tools/cap-policy --facts policy.facts main.lisp
 ```
 
-### `cap-prove`
-Proves `:pre`/`:post`/`:total` contracts, discharges `cap-infer` `:unproven` sites (`upgrade`), erases proved overflow traps (`--erase-traps`), and validates compiled ELF `.o` machine code (`validate`).
+### `cap-inspect`, `cap-query` & `cap-riscv` - Inspection & Simulation
 
 ```sh
-~/cap-tools/cap-prove main.lisp --emit-proofs main.proof.lisp
-~/cap-tools/cap-prove upgrade --erase-traps main.inferred.lisp -o main.proven.lisp
-~/cap-tools/cap-prove validate --isa rv64imc main.lisp main.o
-```
-
-### `cap-query`
-Queries `.facts` streams or `.lisp` ASTs (`--source`), runs structural edits, and applies diagnostic auto-fixes (`--fix`).
-
-```sh
+~/cap-tools/cap-inspect explain L002
+~/cap-tools/cap-inspect inspect prog.build.lisp
 ~/cap-tools/cap-query build.facts '(select [id tool command] {:from compilation})'
-~/cap-tools/cap-query --source main.lisp '(select [id head] {:from node, :where (eq head "defn")})'
-```
-
-### `cap-rustc`
-Unified `rustc`-compatible Base Rust compiler driver supporting direct CAP LISP emission via `--emit-lisp` or `--emit=lisp`.
-
-```sh
-~/cap-tools/cap-rustc --target riscv64imac-unknown-none-elf --emit-lisp util.rs -o util.lisp
-```
-
-### `cap-riscv`
-Simulates RV32/RV64/RVY/CHERIoT ELF binaries and S-mode OS kernels (`--sbi`) with Sv39/Sv48/Sv57 + CHERI PTEs, PMP, UART, timers, traces, GDB/DAP capability debugging, WebSocket/socket devices, and host GPIO/I2C/SPI bridging (`cap-riscv bridge`).
-
-```sh
-~/cap-tools/cap-riscv --target rv64imacy_zicsr_zifencei --privileges m firmware.elf
 ~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB kernel.elf
-~/cap-tools/cap-riscv --dry-run --privileges mu examples/cap-riscv/asm/memory-map/main.elf
-~/cap-tools/cap-riscv bridge gpio gpiochip0 --out 0=17 --channel leds
-```
-
-### `cap-test`
-Generates coverage tests, tables, runtime sources, and runs acid/bootstrap checks.
-
-```sh
-~/cap-tools/cap-test check --root . tests/crates/cap-common/coverage.lisp tests/crates/cap-common/generated/covers.lisp
-~/cap-tools/cap-test tables .
 ```
 
 ## Licences
 
-Compilation Analysis and Proof (CAP) is licensed under the **MIT License** - Copyright (c) 2026 3bian Limited and Contributors (see `LICENSE`). CAP has zero external Cargo crate dependencies.
+CAP is licensed under the **MIT License** - Copyright (c) 2026 3bian Limited and Contributors ([LICENSE](LICENSE)). CAP has zero external Cargo dependencies.
 
-This repository and compiled host binaries include, link, adapt, or embed components, tables, and patches derived from third-party works (full license texts, copyright holders, and attribution notices are in `THIRD_PARTY_NOTICES.md`, which must accompany source and binary distributions):
-
-- **CHERI-Zephyr** (`CHERI-Alliance/CHERI-zephyr`, `examples/zephyr/rvy-0.9.10.patch`) - Apache-2.0
-- **CHERIoT RTOS** (`CHERIoT-Platform/cheriot-rtos`, firmware loader table, example manifests & patches) - MIT
-- **CHERIoT Sail Model** (`CHERIoT-Platform/cheriot-sail`, embedded CHERIoT encodings & semantics) - BSD-2-Clause
-- **CHERIoT-LLVM** (`CHERIoT-Platform/llvm-project`, CHERIoT atomic encodings, attributes & C/C++ preprocessor tables) - Apache-2.0 WITH LLVM-exception
-- **lowRISC CVA6-CHERI** (`lowRISC/cva6-cheri`, RVY 0.9.10-draft encoding reference) - Solderpad Hardware License / Apache-2.0
-- **RISC-V CHERI Specification** (`riscv/riscv-cheri`, RVY capability & semantics reference) - CC-BY-4.0
-- **RISC-V ELF psABI Specification** (`riscv-non-isa/riscv-elf-psabi-doc`, relocations & ABI reference) - CC-BY-4.0
-- **RISC-V Opcodes** (`riscv/riscv-opcodes`, embedded instruction/operand/CSR tables) - BSD-3-Clause
-- **Rust Standard Library & Compiler Runtime** (`rust-lang/rust`: `std`, `alloc`, `core`, `compiler_builtins`, linked into compiled host binaries) - MIT OR Apache-2.0 (LLVM runtime components under Apache-2.0 WITH LLVM-exception)
-- **Sail RISC-V Model** (`riscv/sail-riscv`, embedded instruction semantics) - BSD-2-Clause
-
-CAP is an independent project by 3bian Limited and Contributors and is not affiliated with, sponsored by, or endorsed by the Rust Foundation, RISC-V International, the Free Software Foundation, the LLVM Foundation, or the Linux Foundation.
+Components, tables, and patches derived from third-party works are attributed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (which must accompany source and binary distributions): **CHERI-Zephyr** (Apache-2.0), **CHERIoT RTOS** (MIT), **CHERIoT Sail** & **Sail RISC-V** (BSD-2-Clause), **CHERIoT-LLVM** (Apache-2.0 WITH LLVM-exception), **lowRISC CVA6-CHERI** (Solderpad / Apache-2.0), **RISC-V CHERI** & **ELF psABI** specs (CC-BY-4.0), **RISC-V Opcodes** (BSD-3-Clause), and the **Rust Standard Library / Compiler Runtime** linked into host binaries (MIT OR Apache-2.0). CAP is an independent project and is not affiliated with or endorsed by the Rust Foundation, RISC-V International, FSF, LLVM Foundation, or Linux Foundation.
 
 ## Papers & Source Map
 
-- `crates/cap-common-riscv/src/capability/{cheriot.rs,y.rs}` - CHERIoT 64-bit and RVY 128-bit compressed bounds, exponents, and representability (*CHERI Concentrate*, IEEE TC 2019; *CHERI ISA v9*; *CHERIoT*, MICRO 2023).
-- `crates/cap-riscv/` - Cycle/instruction simulator with tagged memory, CHERIoT revocation shadow, and PMP (*CHERI*, ISCA 2014; *Cornucopia* / *Cornucopia Reloaded*, S&P 2020 / ASPLOS 2024).
-- `tables/semantics/riscv.lisp`, `tables/riscv/`, `tables/{cheriot,rvy}.lisp` - Sail-derived declarative ISA encodings and operational semantics (*Sail*, POPL 2019).
-- `crates/cap-ld/src/{cheriot.rs,firmware.rs}`, `crates/cap-lisp/src/emit/asm/compartment.rs`, `crates/cap-make/` - Sealed compartment ABI, export/import tables, and declarative firmware linking (*CHERI Compartmentalization*, S&P 2015; *CHERIoT RTOS*, SOSP 2025).
-- `crates/cap-lang-cc/`, `crates/cap-lisp/src/emit/capabilities.rs` - Purecap C/C++ pointer provenance, subobject bounds, and psABI lowering (*CheriABI*, ASPLOS 2019; *CHERI C/C++ Programming Guide*; *Cerberus*, POPL 2019).
-- `crates/cap-infer/`, `tables/contracts/` - Automated spatial/temporal/RAII inference, `:counted-by` bounds, and `unsafe_region` blame tracking (*Checked C*, SecDev 2018 / CSF 2022; *RefinedC*, PLDI 2021).
-- `crates/cap-lisp/src/analyze/` - Ownership, mutable/shared lease checking, and `unsafe` boundary isolation (*RustBelt*, POPL 2018).
-- `crates/cap-prove/`, `crates/cap-kernel/`, `crates/cap-opt/` - Proof-carrying contracts, zero-search certificate checking, and machine-code translation validation (*Proof-Carrying Code*, POPL 1997; *CompCert*, CACM 2009; *seL4 Translation Validation*, PLDI 2013).
+| Area & Sources | Key References |
+| --- | --- |
+| `crates/cap-common-riscv/src/capability/{cheriot.rs,y.rs}` | *CHERI Concentrate* (IEEE TC 2019), *CHERI ISA v9*, *CHERIoT* (MICRO 2023) |
+| `crates/cap-riscv/` | *CHERI* (ISCA 2014), *Cornucopia* / *Cornucopia Reloaded* (S&P 2020 / ASPLOS 2024) |
+| `tables/semantics/riscv.lisp`, `tables/{riscv,cheriot,rvy}*` | *Sail* (POPL 2019) |
+| `crates/cap-ld/src/{cheriot.rs,firmware.rs}`, `crates/cap-make/` | *CHERI Compartmentalization* (S&P 2015), *CHERIoT RTOS* (SOSP 2025) |
+| `crates/cap-lang-cc/`, `crates/cap-lisp/src/emit/capabilities.rs` | *CheriABI* (ASPLOS 2019), *CHERI C/C++ Guide*, *Cerberus* (POPL 2019) |
+| `crates/cap-infer/`, `crates/cap-lisp/src/analyze/`, `tables/contracts/` | *Checked C* (SecDev 2018 / CSF 2022), *RefinedC* (PLDI 2021), *RustBelt* (POPL 2018) |
+| `crates/cap-prove/`, `crates/cap-kernel/`, `crates/cap-opt/` | *Proof-Carrying Code* (POPL 1997), *CompCert* (CACM 2009), *seL4 Translation Validation* (PLDI 2013) |
