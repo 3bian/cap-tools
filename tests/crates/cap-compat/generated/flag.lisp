@@ -49,6 +49,7 @@
 (case flag "cap-compat-gcc -P" accept "-P")
 (case flag "cap-compat-gcc --ignore-temporal" accept "--ignore-temporal")
 (case flag "cap-compat-gcc --ignore-spatial" accept "--ignore-spatial")
+(case flag "cap-compat-gcc --defer-cross-tu-warnings" accept "--defer-cross-tu-warnings")
 (case flag "cap-compat-gcc --temp-dir" accept "--temp-dir" value "DIR")
 (case flag "cap-compat-gcc --facts" accept "--facts" value "FILE")
 (case flag "cap-compat-gcc --facts-dir" accept "--facts-dir" value "DIR")

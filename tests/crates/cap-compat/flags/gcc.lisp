@@ -49,6 +49,7 @@
 (flag "-P" nothing "with -E, no line markers")
 (flag "--ignore-temporal" nothing "compile regions not proven temporally safe")
 (flag "--ignore-spatial" nothing "compile regions not proven spatially safe")
+(flag "--defer-cross-tu-warnings" nothing "defer unproven external-callee warnings to Stage 5")
 (flag "--temp-dir" value "DIR" "where intermediate files go")
 (flag "--facts" value "FILE" "write relational compilation and inference facts to FILE")
 (flag "--facts-dir" value "DIR" "write one .facts file per compilation unit into DIR")

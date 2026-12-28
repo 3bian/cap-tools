@@ -104,8 +104,9 @@ const EMIT_LISP_STAGE: u8 = 75;
 const EMIT_LISP_DIR: u8 = 76;
 const EMIT_BUILD_MANIFEST: u8 = 77;
 const NO_LISP: u8 = 78;
+const DEFER_CROSS_TU_WARNINGS: u8 = 79;
 
-pub static FLAGS: [Flag; 95] = [
+pub static FLAGS: [Flag; 96] = [
     Flag::new(b"-c", Style::Single, COMPILE),
     Flag::new(b"-S", Style::Single, ASSEMBLY),
     Flag::new(b"-E", Style::Single, PREPROCESS),
@@ -153,6 +154,11 @@ pub static FLAGS: [Flag; 95] = [
     Flag::new(b"-P", Style::Single, NO_LINE_MARKERS),
     Flag::new(b"--ignore-temporal", Style::Single, IGNORE_TEMPORAL),
     Flag::new(b"--ignore-spatial", Style::Single, IGNORE_SPATIAL),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Style::Single,
+        DEFER_CROSS_TU_WARNINGS,
+    ),
     Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
     Flag::new(b"--facts", Style::Separate, FACTS),
     Flag::new(b"--facts-dir", Style::Separate, FACTS_DIR),
@@ -380,6 +386,7 @@ pub struct Options {
     pub no_save_restore: bool,
     pub ignore_temporal: bool,
     pub ignore_spatial: bool,
+    pub defer_cross_tu_warnings: bool,
     pub function_sections: bool,
     pub data_sections: bool,
     pub min_function_alignment: Option<Value>,
@@ -480,6 +487,7 @@ impl Options {
             no_save_restore: false,
             ignore_temporal: false,
             ignore_spatial: false,
+            defer_cross_tu_warnings: false,
             function_sections: false,
             data_sections: false,
             min_function_alignment: None,
@@ -1040,6 +1048,10 @@ impl Options {
                 self.ignore_spatial = true;
                 true
             }
+            DEFER_CROSS_TU_WARNINGS => {
+                self.defer_cross_tu_warnings = true;
+                true
+            }
             TEMP_DIR => {
                 self.temp_dir = Some(at);
                 true
@@ -1455,6 +1467,9 @@ fn converter(
     }
     if o.ignore_spatial {
         c.arg(b"--ignore-spatial");
+    }
+    if o.defer_cross_tu_warnings {
+        c.arg(b"--defer-cross-tu-warnings");
     }
     if let Some(t) = given(line, o.triple)
         && let Ok(ct) = clang_triple(t)
