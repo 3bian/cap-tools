@@ -1,44 +1,26 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod flag;
+pub mod found;
+pub mod refusal;
+
 use cap_common::report::color::{BOLD, CYAN, Color, GREEN, RED, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
+pub use flag::Flag;
+pub use found::Found;
+pub use refusal::Refusal;
 use crate::commands::Commands;
 use crate::style::Style;
 use crate::tool::Tool;
 use crate::words::Words;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Flag {
-    pub name: &'static [u8],
-    pub style: Style,
-    pub id: u8,
-}
-
-impl Flag {
-    pub const fn new(name: &'static [u8], style: Style, id: u8) -> Flag {
-        Flag { name, style, id }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Found {
-    pub flag: Flag,
-    pub at: usize,
-    pub next: bool,
-}
 
 pub struct Flags {
     pub table: &'static [Flag],
 }
 
 impl Flags {
-    pub const fn new(table: &'static [Flag]) -> Flags {
-        Flags { table }
-    }
-
     pub fn find(&self, argument: &[u8]) -> Option<Found> {
         let mut best: Option<Found> = None;
         let mut k = 0;
@@ -81,12 +63,10 @@ impl Flags {
         }
         best
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Refusal {
-    pub argument: usize,
-    pub reason: &'static [u8],
+    pub const fn new(table: &'static [Flag]) -> Flags {
+        Flags { table }
+    }
 }
 
 pub fn parse_diagnostics_color(v: &[u8]) -> Option<Color> {
@@ -100,6 +80,59 @@ pub fn parse_diagnostics_color(v: &[u8]) -> Option<Color> {
         return Some(Color::Automatic);
     }
     None
+}
+
+pub fn push_color(system: &System, color: Color, c: &mut Commands) {
+    match color {
+        Color::Always => {
+            c.arg(b"--color");
+            c.arg(b"always");
+        }
+        Color::Never => {
+            c.arg(b"--color");
+            c.arg(b"never");
+        }
+        Color::Automatic => {
+            if system.is_terminal(File::ERROR) {
+                c.arg(b"--color");
+                c.arg(b"always");
+            }
+        }
+    }
+}
+
+pub fn refuse(system: &mut System, tool: Tool, line: &Words, r: &Refusal) -> i32 {
+    refuse_as(system, tool.name(), scan_color(line), line, r)
+}
+
+pub fn refuse_as(system: &mut System, name: &[u8], color: Color, line: &Words, r: &Refusal) -> i32 {
+    if r.reason.is_empty() {
+        write_error_parts(
+            system,
+            name,
+            color,
+            b"C001",
+            &[
+                b"unrecognized command-line option '",
+                line.get(r.argument),
+                b"'",
+            ],
+        );
+    } else {
+        write_error_parts(
+            system,
+            name,
+            color,
+            b"C001",
+            &[
+                b"unrecognized command-line option '",
+                line.get(r.argument),
+                b"': ",
+                r.reason,
+            ],
+        );
+    }
+    1
 }
 
 pub fn scan_color(line: &Words) -> Color {
@@ -136,25 +169,6 @@ pub fn scan_color(line: &Words) -> Color {
         }
     }
     color
-}
-
-pub fn push_color(system: &System, color: Color, c: &mut Commands) {
-    match color {
-        Color::Always => {
-            c.arg(b"--color");
-            c.arg(b"always");
-        }
-        Color::Never => {
-            c.arg(b"--color");
-            c.arg(b"never");
-        }
-        Color::Automatic => {
-            if system.is_terminal(File::ERROR) {
-                c.arg(b"--color");
-                c.arg(b"always");
-            }
-        }
-    }
 }
 
 pub fn write_error_parts(
@@ -263,38 +277,4 @@ pub fn write_help_colored(system: &mut System, color: Color, text: &[u8]) {
         }
         start = end + 1;
     }
-}
-
-pub fn refuse_as(system: &mut System, name: &[u8], color: Color, line: &Words, r: &Refusal) -> i32 {
-    if r.reason.is_empty() {
-        write_error_parts(
-            system,
-            name,
-            color,
-            b"C001",
-            &[
-                b"unrecognized command-line option '",
-                line.get(r.argument),
-                b"'",
-            ],
-        );
-    } else {
-        write_error_parts(
-            system,
-            name,
-            color,
-            b"C001",
-            &[
-                b"unrecognized command-line option '",
-                line.get(r.argument),
-                b"': ",
-                r.reason,
-            ],
-        );
-    }
-    1
-}
-
-pub fn refuse(system: &mut System, tool: Tool, line: &Words, r: &Refusal) -> i32 {
-    refuse_as(system, tool.name(), scan_color(line), line, r)
 }

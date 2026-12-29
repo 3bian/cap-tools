@@ -5,103 +5,99 @@ use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-use cap_common::text::number::decimal;
 use cap_common::window::input::Input;
-use cap_common_elf::reader::Reader;
+use cap_common_elf::binding::Binding;
 use cap_common_elf::relocation::Relocation;
 use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
-
+use cap_obj::elf_inspector::ElfInspector;
+use cap_obj::out_buf::OutBuf;
 use crate::flags::{Flag, Flags as Table, Refusal, refuse, write_error_parts, write_help_colored};
 use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
-use crate::nm::options::Out;
 use crate::style::Style;
 use crate::tool::Tool;
 use crate::words::Words;
 
-const RELOCS: u8 = 1;
-const HEADERS: u8 = 2;
-const SECTIONS: u8 = 3;
-const SEGMENTS: u8 = 4;
-const SYMS: u8 = 5;
-const WIDE: u8 = 6;
-const VERSION: u8 = 7;
-const HELP: u8 = 8;
 const ALL: u8 = 9;
-const NOTHING: u8 = 10;
 const COLOR: u8 = 11;
 
 static FLAGS: [Flag; 24] = [
-    Flag::new(b"-r", Style::Single, RELOCS),
-    Flag::new(b"--relocs", Style::Single, RELOCS),
-    Flag::new(b"-h", Style::Single, HEADERS),
+    Flag::new(b"--all", Style::Single, ALL),
+    Flag::new(b"--color", Style::Separate, COLOR),
+    Flag::new(b"--color=", Style::Joined, COLOR),
     Flag::new(b"--file-header", Style::Single, HEADERS),
-    Flag::new(b"-S", Style::Single, SECTIONS),
+    Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--program-headers", Style::Single, SEGMENTS),
+    Flag::new(b"--relocs", Style::Single, RELOCS),
     Flag::new(b"--section-headers", Style::Single, SECTIONS),
     Flag::new(b"--sections", Style::Single, SECTIONS),
-    Flag::new(b"-l", Style::Single, SEGMENTS),
-    Flag::new(b"--program-headers", Style::Single, SEGMENTS),
     Flag::new(b"--segments", Style::Single, SEGMENTS),
-    Flag::new(b"-s", Style::Single, SYMS),
-    Flag::new(b"--syms", Style::Single, SYMS),
     Flag::new(b"--symbols", Style::Single, SYMS),
-    Flag::new(b"-W", Style::Single, WIDE),
-    Flag::new(b"--wide", Style::Single, WIDE),
-    Flag::new(b"-a", Style::Single, ALL),
-    Flag::new(b"--all", Style::Single, ALL),
-    Flag::new(b"-v", Style::Single, VERSION),
+    Flag::new(b"--syms", Style::Single, SYMS),
     Flag::new(b"--version", Style::Single, VERSION),
+    Flag::new(b"--wide", Style::Single, WIDE),
     Flag::new(b"-H", Style::Single, HELP),
-    Flag::new(b"--help", Style::Single, HELP),
-    Flag::new(b"--color=", Style::Joined, COLOR),
-    Flag::new(b"--color", Style::Separate, COLOR),
+    Flag::new(b"-S", Style::Single, SECTIONS),
+    Flag::new(b"-W", Style::Single, WIDE),
+    Flag::new(b"-a", Style::Single, ALL),
     Flag::new(b"-d", Style::Single, NOTHING),
+    Flag::new(b"-h", Style::Single, HEADERS),
+    Flag::new(b"-l", Style::Single, SEGMENTS),
+    Flag::new(b"-r", Style::Single, RELOCS),
+    Flag::new(b"-s", Style::Single, SYMS),
+    Flag::new(b"-v", Style::Single, VERSION),
 ];
 
+const HEADERS: u8 = 2;
+const HELP: u8 = 8;
+
+const HELP_TEXT: &[u8] = b"\
+Usage: cap-compat-readelf [options] elf-file...
+Cap readelf-compatible ELF inspector.
+Options:
+  -a, --all                Display all ELF information
+  -h, --file-header        Display the ELF file header
+  -l, --program-headers    Display the program headers
+  -S, --section-headers    Display the section headers
+  -s, --syms               Display the symbol table
+  -r, --relocs             Display the relocations
+  -W, --wide               Allow output width to exceed 80 characters
+  -v, --version            Print version information
+  -H, --help               Show this usage summary
+";
+
+const NOTHING: u8 = 10;
+const RELOCS: u8 = 1;
+const SECTIONS: u8 = 3;
+const SEGMENTS: u8 = 4;
+const SYMS: u8 = 5;
+const VERSION: u8 = 7;
+const WIDE: u8 = 6;
+
 struct Options {
-    relocs: bool,
+    color: Color,
     headers: bool,
+    help: bool,
+    relocs: bool,
     sections: bool,
     segments: bool,
     syms: bool,
     version: bool,
-    help: bool,
-    color: Color,
 }
 
 impl Options {
     fn new() -> Options {
         Options {
-            relocs: false,
+            color: Color::Automatic,
             headers: false,
+            help: false,
+            relocs: false,
             sections: false,
             segments: false,
             syms: false,
             version: false,
-            help: false,
-            color: Color::Automatic,
-        }
-    }
-
-    fn set(&mut self, id: u8) {
-        match id {
-            RELOCS => self.relocs = true,
-            HEADERS => self.headers = true,
-            SECTIONS => self.sections = true,
-            SEGMENTS => self.segments = true,
-            SYMS => self.syms = true,
-            ALL => {
-                self.headers = true;
-                self.sections = true;
-                self.segments = true;
-                self.syms = true;
-                self.relocs = true;
-            }
-            VERSION => self.version = true,
-            HELP => self.help = true,
-            _ => {}
         }
     }
 
@@ -162,35 +158,47 @@ impl Options {
         }
         Ok(())
     }
+
+    fn set(&mut self, id: u8) {
+        match id {
+            RELOCS => self.relocs = true,
+            HEADERS => self.headers = true,
+            SECTIONS => self.sections = true,
+            SEGMENTS => self.segments = true,
+            SYMS => self.syms = true,
+            ALL => {
+                self.headers = true;
+                self.sections = true;
+                self.segments = true;
+                self.syms = true;
+                self.relocs = true;
+            }
+            VERSION => self.version = true,
+            HELP => self.help = true,
+            _ => {}
+        }
+    }
 }
 
-const HELP_TEXT: &[u8] = b"\
-Usage: cap-compat-readelf [options] elf-file...
-Cap readelf-compatible ELF inspector.
-Options:
-  -a, --all                Display all ELF information
-  -h, --file-header        Display the ELF file header
-  -l, --program-headers    Display the program headers
-  -S, --section-headers    Display the section headers
-  -s, --syms               Display the symbol table
-  -r, --relocs             Display the relocations
-  -W, --wide               Allow output width to exceed 80 characters
-  -v, --version            Print version information
-  -H, --help               Show this usage summary
-";
+fn print_headers(system: &mut System, elf: &ElfInspector, out: &mut OutBuf) {
+    let h = elf.header();
+    out.put(
+        system,
+        b"ELF Header:\n  Class:                             ",
+    );
+    out.put(system, if h.bits == 64 { b"ELF64\n" } else { b"ELF32\n" });
+    out.put(system, b"  Entry point address:               0x");
+    out.hex(system, h.entry, if h.bits == 64 { 16 } else { 8 });
+    out.put(system, b"\n");
+}
 
-fn print_relocs(system: &mut System, input: &mut Input, reader: &Reader, out: &mut Out) {
-    let header = reader.header();
-    let bits = header.bits;
-    let digits = if bits == 64 { 16 } else { 8 };
-    let names = match reader.section(system, input, header.names) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+fn print_relocs(system: &mut System, input: &mut Input, elf: &ElfInspector, out: &mut OutBuf) {
+    let header = elf.header();
+    let digits = if header.bits == 64 { 16 } else { 8 };
     let mut found_any = false;
     let mut k = 1u32;
     while k < header.section_count {
-        let sec = match reader.section(system, input, k) {
+        let sec = match elf.section(system, input, k) {
             Ok(s) => s,
             Err(_) => {
                 k += 1;
@@ -198,26 +206,21 @@ fn print_relocs(system: &mut System, input: &mut Input, reader: &Reader, out: &m
             }
         };
         if sec.kind == SectionType::Rela {
-            let size = Relocation::size(bits) as u64;
-            let count = sec.size.checked_div(size).unwrap_or(0);
+            let count = elf.relocation_count(&sec);
             found_any = true;
             let mut sname = [0u8; 256];
-            let sn = reader
-                .name(system, input, &names, sec.name, &mut sname)
-                .unwrap_or(0);
+            let sn = elf.section_name(system, input, &sec, &mut sname).unwrap_or(0);
             out.put(system, b"\nRelocation section '");
             out.put(system, &sname[..sn]);
             out.put(system, b"' at offset 0x");
             out.hex(system, sec.offset, 8);
             out.put(system, b" contains ");
-            let mut dbuf = [0u8; 24];
-            let dn = decimal(count, &mut dbuf);
-            out.put(system, &dbuf[..dn]);
+            out.decimal(system, count);
             out.put(system, b" entries:\n");
             let mut rels = [Relocation::new(0, 0, RelocationType::None, 0); 64];
             let mut i = 0u64;
             while i < count {
-                let got = match reader.relocations(system, input, &sec, i, &mut rels) {
+                let got = match elf.relocations(system, input, &sec, i, &mut rels) {
                     Ok(n) => n,
                     Err(_) => break,
                 };
@@ -245,36 +248,16 @@ fn print_relocs(system: &mut System, input: &mut Input, reader: &Reader, out: &m
     }
 }
 
-fn print_headers(system: &mut System, reader: &Reader, out: &mut Out) {
-    let h = reader.header();
-    out.put(
-        system,
-        b"ELF Header:\n  Class:                             ",
-    );
-    out.put(system, if h.bits == 64 { b"ELF64\n" } else { b"ELF32\n" });
-    out.put(system, b"  Entry point address:               0x");
-    out.hex(system, h.entry, if h.bits == 64 { 16 } else { 8 });
-    out.put(system, b"\n");
-}
-
-fn print_sections(system: &mut System, input: &mut Input, reader: &Reader, out: &mut Out) {
-    let h = reader.header();
-    let names = match reader.section(system, input, h.names) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+fn print_sections(system: &mut System, input: &mut Input, elf: &ElfInspector, out: &mut OutBuf) {
+    let h = elf.header();
     out.put(system, b"Section Headers:\n");
     let mut k = 0u32;
     while k < h.section_count {
-        if let Ok(sec) = reader.section(system, input, k) {
+        if let Ok(sec) = elf.section(system, input, k) {
             let mut sname = [0u8; 256];
-            let sn = reader
-                .name(system, input, &names, sec.name, &mut sname)
-                .unwrap_or(0);
-            let mut dbuf = [0u8; 16];
-            let dn = decimal(k as u64, &mut dbuf);
+            let sn = elf.section_name(system, input, &sec, &mut sname).unwrap_or(0);
             out.put(system, b"  [");
-            out.put(system, &dbuf[..dn]);
+            out.decimal(system, k as u64);
             out.put(system, b"] ");
             out.put(system, &sname[..sn]);
             out.put(system, b" 0x");
@@ -287,16 +270,14 @@ fn print_sections(system: &mut System, input: &mut Input, reader: &Reader, out: 
     }
 }
 
-fn print_segments(system: &mut System, input: &mut Input, reader: &Reader, out: &mut Out) {
-    let h = reader.header();
+fn print_segments(system: &mut System, input: &mut Input, elf: &ElfInspector, out: &mut OutBuf) {
+    let h = elf.header();
     out.put(system, b"Program Headers:\n");
     let mut k = 0u32;
     while k < h.segment_count {
-        if let Ok(seg) = reader.segment(system, input, k) {
+        if let Ok(seg) = elf.segment(system, input, k) {
             out.put(system, b"  TYPE=");
-            let mut dbuf = [0u8; 16];
-            let dn = decimal(seg.kind as u64, &mut dbuf);
-            out.put(system, &dbuf[..dn]);
+            out.decimal(system, seg.kind as u64);
             out.put(system, b" vaddr=0x");
             out.hex(system, seg.address, if h.bits == 64 { 16 } else { 8 });
             out.put(system, b" paddr=0x");
@@ -311,23 +292,16 @@ fn print_segments(system: &mut System, input: &mut Input, reader: &Reader, out: 
     }
 }
 
-fn print_syms(system: &mut System, input: &mut Input, reader: &Reader, out: &mut Out) {
-    let h = reader.header();
-    let bits = h.bits;
-    let digits = if bits == 64 { 16 } else { 8 };
+fn print_syms(system: &mut System, input: &mut Input, elf: &ElfInspector, out: &mut OutBuf) {
+    let h = elf.header();
+    let digits = if h.bits == 64 { 16 } else { 8 };
     let mut k = 1u32;
     while k < h.section_count {
-        if let Ok(sec) = reader.section(system, input, k)
-            && (sec.kind == SectionType::Symtab || sec.kind == SectionType::Dynsym)
-            && sec.link < h.section_count
-            && let Ok(strs) = reader.section(system, input, sec.link)
-        {
-            let size = Symbol::size(bits) as u64;
-            let count = sec.size.checked_div(size).unwrap_or(0);
-            let mut syms = [Symbol::new(0, cap_common_elf::binding::Binding::Local, 0, 0, 0); 64];
+        if let Ok(Some((sec, strs, count))) = elf.symbol_table(system, input, k) {
+            let mut syms = [Symbol::new(0, Binding::Local, 0, 0, 0); 64];
             let mut i = 0u64;
             while i < count {
-                let got = match reader.symbols(system, input, &sec, i, &mut syms) {
+                let got = match elf.symbols(system, input, &sec, i, &mut syms) {
                     Ok(n) => n,
                     Err(_) => break,
                 };
@@ -338,9 +312,7 @@ fn print_syms(system: &mut System, input: &mut Input, reader: &Reader, out: &mut
                 while j < got {
                     let s = syms[j];
                     let mut nbuf = [0u8; 256];
-                    let nn = reader
-                        .name(system, input, &strs, s.name, &mut nbuf)
-                        .unwrap_or(0);
+                    let nn = elf.name(system, input, &strs, s.name, &mut nbuf).unwrap_or(0);
                     out.hex(system, s.value, digits);
                     out.put(system, b" ");
                     out.put(system, &nbuf[..nn]);
@@ -380,7 +352,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         );
         return 1;
     }
-    let mut out = Out::new();
+    let mut out = OutBuf::new();
     let mut i = 0;
     while i < inputs.count() {
         let path = inputs.get(i);
@@ -401,7 +373,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
                 return 1;
             }
         };
-        let reader = match Reader::new(system, &mut input, 0) {
+        let elf = match ElfInspector::open(system, &mut input, 0) {
             Ok(r) => r,
             Err(_) => {
                 input.finish();
@@ -413,19 +385,19 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
             }
         };
         if o.headers {
-            print_headers(system, &reader, &mut out);
+            print_headers(system, &elf, &mut out);
         }
         if o.segments {
-            print_segments(system, &mut input, &reader, &mut out);
+            print_segments(system, &mut input, &elf, &mut out);
         }
         if o.sections {
-            print_sections(system, &mut input, &reader, &mut out);
+            print_sections(system, &mut input, &elf, &mut out);
         }
         if o.relocs {
-            print_relocs(system, &mut input, &reader, &mut out);
+            print_relocs(system, &mut input, &elf, &mut out);
         }
         if o.syms {
-            print_syms(system, &mut input, &reader, &mut out);
+            print_syms(system, &mut input, &elf, &mut out);
         }
         input.finish();
         system.close(file);
@@ -520,7 +492,7 @@ pub fn run_objdump(system: &mut System, line: &Words) -> i32 {
         let _ = system.write(File::OUTPUT, b"\n");
         return 0;
     }
-    let mut out = Out::new();
+    let mut out = OutBuf::new();
     let mut k = 0;
     while k < inputs.count() {
         let path = inputs.get(k);
@@ -541,7 +513,7 @@ pub fn run_objdump(system: &mut System, line: &Words) -> i32 {
                 return 1;
             }
         };
-        let reader = match Reader::new(system, &mut input, 0) {
+        let elf = match ElfInspector::open(system, &mut input, 0) {
             Ok(r) => r,
             Err(_) => {
                 input.finish();
@@ -550,16 +522,16 @@ pub fn run_objdump(system: &mut System, line: &Words) -> i32 {
             }
         };
         if headers {
-            print_headers(system, &reader, &mut out);
+            print_headers(system, &elf, &mut out);
         }
         if sections {
-            print_sections(system, &mut input, &reader, &mut out);
+            print_sections(system, &mut input, &elf, &mut out);
         }
         if relocs {
-            print_relocs(system, &mut input, &reader, &mut out);
+            print_relocs(system, &mut input, &elf, &mut out);
         }
         if syms {
-            print_syms(system, &mut input, &reader, &mut out);
+            print_syms(system, &mut input, &elf, &mut out);
         }
         input.finish();
         system.close(file);

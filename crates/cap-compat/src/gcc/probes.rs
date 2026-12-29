@@ -4,85 +4,24 @@
 use cap_common::report::color::{CYAN, Color, GREEN, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
 use crate::tool::Tool;
+
+pub const BINUTILS: &[u8] = b"2.42";
 
 pub struct Probes {
     version: [u8; 64],
     length: usize,
 }
 
-pub const BINUTILS: &[u8] = b"2.42";
-
 impl Probes {
-    pub const DEFAULT: &'static [u8] = b"13.2.0";
     pub const CLANG: &'static [u8] = b"18.1.8";
 
-    pub fn new(version: &[u8]) -> Probes {
-        let mut p = Probes {
-            version: [0; 64],
-            length: 0,
-        };
-        let n = if version.len() > 64 {
-            64
-        } else {
-            version.len()
-        };
-        p.version[..n].copy_from_slice(&version[..n]);
-        p.length = n;
-        p
-    }
-
-    pub fn version(&self, system: &mut System, tool: Tool, name: &[u8]) {
-        if tool.is_clang() {
-            let _ = system.write(File::OUTPUT, b"clang version ");
-            let _ = system.write(File::OUTPUT, &self.version[..self.length]);
-            let _ = system.write(File::OUTPUT, b" (Cap ");
-            let _ = system.write(File::OUTPUT, name);
-            let _ = system.write(File::OUTPUT, b")\n");
-        } else {
-            let _ = system.write(File::OUTPUT, if tool.is_cxx() { b"g++" } else { b"gcc" });
-            let _ = system.write(File::OUTPUT, b" (Cap ");
-            let _ = system.write(File::OUTPUT, name);
-            let _ = system.write(File::OUTPUT, b") ");
-            let _ = system.write(File::OUTPUT, &self.version[..self.length]);
-            let _ = system.write(File::OUTPUT, b"\n");
-        }
-        let _ = system.write(File::OUTPUT, name);
-        let _ = system.write(
-            File::OUTPUT,
-            if tool.is_clang() {
-                b": Cap's Clang-compatible driver; runs cap-lang-cc, cap-lisp, cap-as, and cap-ld.\n"
-            } else {
-                b": Cap's GCC-compatible driver; runs cap-lang-cc, cap-lisp, cap-as, and cap-ld.\n"
-            },
-        );
-    }
+    pub const DEFAULT: &'static [u8] = b"13.2.0";
 
     pub fn assembler_version(system: &mut System) {
         let _ = system.write(File::OUTPUT, b"GNU assembler (Cap cap-compat-as) ");
         let _ = system.write(File::OUTPUT, BINUTILS);
         let _ = system.write(File::OUTPUT, b"\n");
-    }
-
-    pub fn verbose_version(&self, system: &mut System, tool: Tool, name: &[u8], machine: &[u8]) {
-        if tool.is_clang() {
-            let _ = system.write(File::ERROR, b"clang version ");
-            let _ = system.write(File::ERROR, &self.version[..self.length]);
-            let _ = system.write(File::ERROR, b" (");
-            let _ = system.write(File::ERROR, name);
-            let _ = system.write(File::ERROR, b")\nTarget: ");
-            let _ = system.write(File::ERROR, machine);
-            let _ = system.write(File::ERROR, b"\nThread model: posix\n");
-        } else {
-            let _ = system.write(File::ERROR, b"Target: ");
-            let _ = system.write(File::ERROR, machine);
-            let _ = system.write(File::ERROR, b"\nThread model: posix\ngcc version ");
-            let _ = system.write(File::ERROR, &self.version[..self.length]);
-            let _ = system.write(File::ERROR, b" (");
-            let _ = system.write(File::ERROR, name);
-            let _ = system.write(File::ERROR, b")\n");
-        }
     }
 
     pub fn help(system: &mut System, tool: Tool) {
@@ -164,6 +103,67 @@ impl Probes {
   -nostdlib, -nostartfiles Omit Cap default runtime libraries or startup code.\n\
   --color <when>           Colouring: auto, always, never.\n\
   --print                  Show translated Cap commands without executing.\n",
+        );
+    }
+
+    pub fn new(version: &[u8]) -> Probes {
+        let mut p = Probes {
+            version: [0; 64],
+            length: 0,
+        };
+        let n = if version.len() > 64 {
+            64
+        } else {
+            version.len()
+        };
+        p.version[..n].copy_from_slice(&version[..n]);
+        p.length = n;
+        p
+    }
+
+    pub fn verbose_version(&self, system: &mut System, tool: Tool, name: &[u8], machine: &[u8]) {
+        if tool.is_clang() {
+            let _ = system.write(File::ERROR, b"clang version ");
+            let _ = system.write(File::ERROR, &self.version[..self.length]);
+            let _ = system.write(File::ERROR, b" (");
+            let _ = system.write(File::ERROR, name);
+            let _ = system.write(File::ERROR, b")\nTarget: ");
+            let _ = system.write(File::ERROR, machine);
+            let _ = system.write(File::ERROR, b"\nThread model: posix\n");
+        } else {
+            let _ = system.write(File::ERROR, b"Target: ");
+            let _ = system.write(File::ERROR, machine);
+            let _ = system.write(File::ERROR, b"\nThread model: posix\ngcc version ");
+            let _ = system.write(File::ERROR, &self.version[..self.length]);
+            let _ = system.write(File::ERROR, b" (");
+            let _ = system.write(File::ERROR, name);
+            let _ = system.write(File::ERROR, b")\n");
+        }
+    }
+
+    pub fn version(&self, system: &mut System, tool: Tool, name: &[u8]) {
+        if tool.is_clang() {
+            let _ = system.write(File::OUTPUT, b"clang version ");
+            let _ = system.write(File::OUTPUT, &self.version[..self.length]);
+            let _ = system.write(File::OUTPUT, b" (Cap ");
+            let _ = system.write(File::OUTPUT, name);
+            let _ = system.write(File::OUTPUT, b")\n");
+        } else {
+            let _ = system.write(File::OUTPUT, if tool.is_cxx() { b"g++" } else { b"gcc" });
+            let _ = system.write(File::OUTPUT, b" (Cap ");
+            let _ = system.write(File::OUTPUT, name);
+            let _ = system.write(File::OUTPUT, b") ");
+            let _ = system.write(File::OUTPUT, &self.version[..self.length]);
+            let _ = system.write(File::OUTPUT, b"\n");
+        }
+        let _ = system.write(File::OUTPUT, name);
+        let _ = system.write(
+            File::OUTPUT,
+            if tool.is_clang() {
+                b": Cap's Clang-compatible driver; runs cap-lang-cc, cap-lisp, cap-as, and cap-ld.\n"
+            } else {
+                b": Cap's GCC-compatible driver; runs cap-lang-cc, cap-lisp, cap-as, and cap-ld.\n"
+            },
         );
     }
 }

@@ -244,9 +244,7 @@ fn a_vmlinux_style_script_links_where_it_says() {
     );
     assert_eq!(
         r.stdout.trim(),
-        "cap-ld --temp-dir . -o vmlinux --entry _start --define jiffies=jiffies_64 \
-         --keep .head.text --section-start .head.text=0x80200000 --align .rodata=4096 \
-         --order .head.text,.text,.rodata,.data k.o"
+        "cap-ld --temp-dir . -o vmlinux --script vmlinux.lds k.o"
     );
     let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "vmlinux", "k.o"]);
     assert_eq!(r.status, 0, "{}", r.stderr);
@@ -517,6 +515,39 @@ fn linux_vmlinux_and_vdso_linker_scripts_link_end_to_end() {
         !r.stdout.contains("R_RISCV_JUMP_SLOT"),
         "VERSION local:* should bind internal calls locally:\n{}",
         r.stdout
+    );
+}
+
+#[test]
+fn bit_for_bit_parity_between_cap_ld_and_cap_compat_ld_scripts() {
+    let dir = scratch("ld-script-parity");
+    std::fs::write(dir.join("k.s"), KERNEL).unwrap();
+    std::fs::write(dir.join("vmlinux.lds"), SCRIPT).unwrap();
+    let r = compat(&dir, "as", &["-o", "k.o", "k.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+
+    let r = compat(&dir, "ld", &["-T", "vmlinux.lds", "-o", "via-compat", "k.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+
+    let cap_ld = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cap-compat"))
+        .parent()
+        .unwrap()
+        .join("cap-ld");
+    let direct = std::process::Command::new(&cap_ld)
+        .args(["-T", "vmlinux.lds", "-o", "via-cap-ld", "k.o"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        direct.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("via-compat")).unwrap(),
+        std::fs::read(dir.join("via-cap-ld")).unwrap(),
+        "cap-compat-ld -T and cap-ld -T must produce bit-for-bit identical ELF outputs"
     );
 }
 

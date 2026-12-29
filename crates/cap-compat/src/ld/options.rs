@@ -5,154 +5,48 @@ use cap_common::report::color::Color;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
+use cap_common::text::path::concat;
+use cap_common::text::words::one_of;
 use crate::commands::Commands;
-use crate::flags::{
-    Flag, Flags, Refusal, push_color, refuse, write_error_parts, write_help_colored,
-};
+use crate::flags::{Flag, Flags, Refusal, push_color, refuse, write_help_colored};
 use crate::gcc::options::{Value, value};
 use crate::gcc::probes::BINUTILS;
-use crate::ld::script::{Script, Unsupported};
 use crate::style::Style;
 use crate::tool::Tool;
 use crate::words::Words;
-use cap_common::text::number::decimal;
-use cap_common::text::path::concat;
-use cap_common::text::words::one_of;
 
-const OUTPUT: u8 = 1;
-const SCRIPT: u8 = 2;
-const ENTRY: u8 = 3;
-const TEXT: u8 = 4;
-const SECTION_START: u8 = 5;
-const GC: u8 = 6;
-const NO_GC: u8 = 7;
-const RELOCATABLE: u8 = 8;
-const SHARED: u8 = 9;
-const SYMBOLIC: u8 = 10;
-const PIE: u8 = 11;
-const NO_PIE: u8 = 12;
-const Z: u8 = 13;
-const DEFSYM: u8 = 14;
-const LIBRARY_DIR: u8 = 15;
-const LIBRARY: u8 = 16;
-const EMULATION: u8 = 17;
-const STRIP: u8 = 18;
 const BINARY: u8 = 19;
-const VERSION: u8 = 20;
-const PRINT: u8 = 21;
-const TEMP_DIR: u8 = 22;
-const NOTHING: u8 = 23;
 const BUILD_ID: u8 = 24;
-const WHOLE: u8 = 25;
-const NO_WHOLE: u8 = 26;
-const NO_RELAX: u8 = 27;
-const NO_RELAX_GP: u8 = 28;
-const COMPARTMENT: u8 = 29;
-const MAP: u8 = 30;
-const HELP: u8 = 31;
 const BUILD_ID_DEFAULT: u8 = 32;
-const SONAME_OR_HELP: u8 = 33;
-const ICF: u8 = 34;
 const COLOR: u8 = 35;
 const COLOR_DIAG: u8 = 36;
+const COMPARTMENT: u8 = 29;
+const DEFSYM: u8 = 14;
 const EMIT_BUILD_MANIFEST: u8 = 37;
-const LISP_DIR: u8 = 38;
-const NO_LISP: u8 = 39;
-const LTO: u8 = 40;
 const EMIT_VERDICT_AXIOMS: u8 = 41;
+const EMULATION: u8 = 17;
+static EMULATIONS: [&[u8]; 2] = [b"elf64lriscv", b"elf32lriscv"];
+const ENTRY: u8 = 3;
 
-pub static FLAGS: [Flag; 99] = [
-    Flag::new(b"-o", Style::Separate, OUTPUT),
-    Flag::new(b"--output=", Style::Joined, OUTPUT),
-    Flag::new(b"-T", Style::Separate, SCRIPT),
-    Flag::new(b"--script=", Style::Joined, SCRIPT),
-    Flag::new(b"-e", Style::Separate, ENTRY),
-    Flag::new(b"--entry=", Style::Joined, ENTRY),
-    Flag::new(b"-Ttext", Style::Separate, TEXT),
-    Flag::new(b"-Ttext=", Style::Joined, TEXT),
-    Flag::new(b"--section-start=", Style::Joined, SECTION_START),
-    Flag::new(b"--gc-sections", Style::Single, GC),
-    Flag::new(b"--no-gc-sections", Style::Single, NO_GC),
-    Flag::new(b"-r", Style::Single, RELOCATABLE),
-    Flag::new(b"--relocatable", Style::Single, RELOCATABLE),
-    Flag::new(b"-shared", Style::Single, SHARED),
-    Flag::new(b"--shared", Style::Single, SHARED),
-    Flag::new(b"-Bsymbolic", Style::Single, SYMBOLIC),
-    Flag::new(b"-pie", Style::Single, PIE),
-    Flag::new(b"--pie", Style::Single, PIE),
-    Flag::new(b"--no-pie", Style::Single, NO_PIE),
-    Flag::new(b"-z", Style::Separate, Z),
-    Flag::new(b"--defsym=", Style::Joined, DEFSYM),
-    Flag::new(b"--defsym", Style::Separate, DEFSYM),
-    Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
-    Flag::new(b"-l", Style::Separate, LIBRARY),
-    Flag::new(b"-m", Style::Separate, EMULATION),
-    Flag::new(b"-s", Style::Single, STRIP),
-    Flag::new(b"--strip-all", Style::Single, STRIP),
-    Flag::new(b"--oformat=", Style::Joined, BINARY),
-    Flag::new(b"--build-id=", Style::Joined, BUILD_ID),
-    Flag::new(b"--whole-archive", Style::Single, WHOLE),
-    Flag::new(b"--no-whole-archive", Style::Single, NO_WHOLE),
-    Flag::new(b"--version", Style::Single, VERSION),
-    Flag::new(b"-v", Style::Single, VERSION),
-    Flag::new(b"--print", Style::Single, PRINT),
-    Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
-    Flag::new(b"--no-relax", Style::Single, NO_RELAX),
-    Flag::new(b"--no-relax-gp", Style::Single, NO_RELAX_GP),
-    Flag::new(b"--compartment", Style::Single, COMPARTMENT),
-    Flag::new(b"-EL", Style::Single, NOTHING),
-    Flag::new(b"-u", Style::Separate, NOTHING),
-    Flag::new(b"--undefined=", Style::Joined, NOTHING),
-    Flag::new(b"-Map", Style::Separate, MAP),
-    Flag::new(b"-Map=", Style::Joined, MAP),
-    Flag::new(b"--help", Style::Single, HELP),
-    Flag::new(b"-V", Style::Single, VERSION),
-    Flag::new(b"--build-id", Style::Single, BUILD_ID_DEFAULT),
-    Flag::new(b"--start-group", Style::Single, NOTHING),
-    Flag::new(b"--end-group", Style::Single, NOTHING),
+pub static FLAGS: [Flag; 104] = [
     Flag::new(b"-(", Style::Single, NOTHING),
     Flag::new(b"-)", Style::Single, NOTHING),
-    Flag::new(b"--as-needed", Style::Single, NOTHING),
-    Flag::new(b"--no-as-needed", Style::Single, NOTHING),
-    Flag::new(b"-static", Style::Single, NOTHING),
-    Flag::new(b"-Bstatic", Style::Single, NOTHING),
-    Flag::new(b"-Bdynamic", Style::Single, NOTHING),
-    Flag::new(b"-dn", Style::Single, NOTHING),
-    Flag::new(b"-dy", Style::Single, NOTHING),
-    Flag::new(b"--eh-frame-hdr", Style::Single, NOTHING),
-    Flag::new(b"--hash-style=", Style::Joined, NOTHING),
-    Flag::new(b"--dynamic-linker=", Style::Joined, NOTHING),
-    Flag::new(b"--dynamic-linker", Style::Separate, NOTHING),
-    Flag::new(b"-rpath=", Style::Joined, NOTHING),
-    Flag::new(b"-rpath", Style::Separate, NOTHING),
-    Flag::new(b"-R", Style::Separate, NOTHING),
-    Flag::new(b"-soname=", Style::Joined, NOTHING),
-    Flag::new(b"-soname", Style::Separate, NOTHING),
-    Flag::new(b"-h", Style::Separate, SONAME_OR_HELP),
-    Flag::new(b"--export-dynamic", Style::Single, NOTHING),
-    Flag::new(b"-E", Style::Single, NOTHING),
     Flag::new(b"--allow-multiple-definition", Style::Single, NOTHING),
-    Flag::new(b"--fatal-warnings", Style::Single, NOTHING),
-    Flag::new(b"--no-undefined", Style::Single, NOTHING),
-    Flag::new(b"-S", Style::Single, NOTHING),
-    Flag::new(b"--strip-debug", Style::Single, NOTHING),
-    Flag::new(b"-x", Style::Single, NOTHING),
-    Flag::new(b"--discard-all", Style::Single, NOTHING),
-    Flag::new(b"-X", Style::Single, NOTHING),
-    Flag::new(b"--discard-locals", Style::Single, NOTHING),
+    Flag::new(b"--as-needed", Style::Single, NOTHING),
+    Flag::new(b"--build-id", Style::Single, BUILD_ID_DEFAULT),
+    Flag::new(b"--build-id=", Style::Joined, BUILD_ID),
+    Flag::new(b"--color", Style::Separate, COLOR),
     Flag::new(b"--color-diagnostics", Style::Single, COLOR_DIAG),
     Flag::new(b"--color=", Style::Joined, COLOR),
-    Flag::new(b"--color", Style::Separate, COLOR),
-    Flag::new(b"--threads=", Style::Joined, NOTHING),
-    Flag::new(b"--print-memory-usage", Style::Single, NOTHING),
-    Flag::new(b"--relax", Style::Single, NOTHING),
-    Flag::new(b"--oformat", Style::Separate, BINARY),
-    Flag::new(b"--emit-relocs", Style::Single, NOTHING),
-    Flag::new(b"-q", Style::Single, NOTHING),
+    Flag::new(b"--compartment", Style::Single, COMPARTMENT),
+    Flag::new(b"--defsym", Style::Separate, DEFSYM),
+    Flag::new(b"--defsym=", Style::Joined, DEFSYM),
+    Flag::new(b"--discard-all", Style::Single, NOTHING),
+    Flag::new(b"--discard-locals", Style::Single, NOTHING),
     Flag::new(b"--discard-none", Style::Single, NOTHING),
-    Flag::new(b"--icf=", Style::Joined, ICF),
-    Flag::new(b"--print-gc-sections", Style::Single, NOTHING),
+    Flag::new(b"--dynamic-linker", Style::Separate, NOTHING),
+    Flag::new(b"--dynamic-linker=", Style::Joined, NOTHING),
+    Flag::new(b"--eh-frame-hdr", Style::Single, NOTHING),
     Flag::new(
         b"--emit-build-manifest",
         Style::Separate,
@@ -163,11 +57,7 @@ pub static FLAGS: [Flag; 99] = [
         Style::Joined,
         EMIT_BUILD_MANIFEST,
     ),
-    Flag::new(b"--lisp-dir", Style::Separate, LISP_DIR),
-    Flag::new(b"--lisp-dir=", Style::Joined, LISP_DIR),
-    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
-    Flag::new(b"--lto", Style::Single, LTO),
-    Flag::new(b"-flto", Style::Single, LTO),
+    Flag::new(b"--emit-relocs", Style::Single, NOTHING),
     Flag::new(
         b"--emit-verdict-axioms",
         Style::Separate,
@@ -178,7 +68,161 @@ pub static FLAGS: [Flag; 99] = [
         Style::Joined,
         EMIT_VERDICT_AXIOMS,
     ),
+    Flag::new(b"--end-group", Style::Single, NOTHING),
+    Flag::new(b"--entry=", Style::Joined, ENTRY),
+    Flag::new(b"--export-dynamic", Style::Single, NOTHING),
+    Flag::new(b"--fatal-warnings", Style::Single, NOTHING),
+    Flag::new(b"--gc-sections", Style::Single, GC),
+    Flag::new(b"--hash-style=", Style::Joined, NOTHING),
+    Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--icf=", Style::Joined, ICF),
+    Flag::new(b"--lisp-dir", Style::Separate, LISP_DIR),
+    Flag::new(b"--lisp-dir=", Style::Joined, LISP_DIR),
+    Flag::new(b"--lto", Style::Single, LTO),
+    Flag::new(b"--no-as-needed", Style::Single, NOTHING),
+    Flag::new(b"--no-gc-sections", Style::Single, NO_GC),
+    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
+    Flag::new(b"--no-pie", Style::Single, NO_PIE),
+    Flag::new(b"--no-relax", Style::Single, NO_RELAX),
+    Flag::new(b"--no-relax-gp", Style::Single, NO_RELAX_GP),
+    Flag::new(b"--no-undefined", Style::Single, NOTHING),
+    Flag::new(b"--no-whole-archive", Style::Single, NO_WHOLE),
+    Flag::new(b"--oformat", Style::Separate, BINARY),
+    Flag::new(b"--oformat=", Style::Joined, BINARY),
+    Flag::new(b"--output=", Style::Joined, OUTPUT),
+    Flag::new(b"--pie", Style::Single, PIE),
+    Flag::new(b"--print", Style::Single, PRINT),
+    Flag::new(b"--print-gc-sections", Style::Single, NOTHING),
+    Flag::new(b"--print-memory-usage", Style::Single, NOTHING),
+    Flag::new(b"--relax", Style::Single, NOTHING),
+    Flag::new(b"--relocatable", Style::Single, RELOCATABLE),
+    Flag::new(b"--script=", Style::Joined, SCRIPT),
+    Flag::new(b"--section-start=", Style::Joined, SECTION_START),
+    Flag::new(b"--shared", Style::Single, SHARED),
+    Flag::new(b"--sort-common", Style::Single, NOTHING),
+    Flag::new(b"--sort-section", Style::Separate, NOTHING),
+    Flag::new(b"--sort-section=", Style::Joined, NOTHING),
+    Flag::new(b"--start-group", Style::Single, NOTHING),
+    Flag::new(b"--strip-all", Style::Single, STRIP),
+    Flag::new(b"--strip-debug", Style::Single, NOTHING),
+    Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
+    Flag::new(b"--threads=", Style::Joined, NOTHING),
+    Flag::new(b"--undefined=", Style::Joined, NOTHING),
+    Flag::new(b"--verbose", Style::Single, NOTHING),
+    Flag::new(b"--version", Style::Single, VERSION),
+    Flag::new(b"--warn-common", Style::Single, NOTHING),
+    Flag::new(b"--whole-archive", Style::Single, WHOLE),
+    Flag::new(b"-Bdynamic", Style::Single, NOTHING),
+    Flag::new(b"-Bstatic", Style::Single, NOTHING),
+    Flag::new(b"-Bsymbolic", Style::Single, SYMBOLIC),
+    Flag::new(b"-E", Style::Single, NOTHING),
+    Flag::new(b"-EL", Style::Single, NOTHING),
+    Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
+    Flag::new(b"-Map", Style::Separate, MAP),
+    Flag::new(b"-Map=", Style::Joined, MAP),
+    Flag::new(b"-R", Style::Separate, NOTHING),
+    Flag::new(b"-S", Style::Single, NOTHING),
+    Flag::new(b"-T", Style::Separate, SCRIPT),
+    Flag::new(b"-Ttext", Style::Separate, TEXT),
+    Flag::new(b"-Ttext=", Style::Joined, TEXT),
+    Flag::new(b"-V", Style::Single, VERSION),
+    Flag::new(b"-X", Style::Single, NOTHING),
+    Flag::new(b"-dn", Style::Single, NOTHING),
+    Flag::new(b"-dy", Style::Single, NOTHING),
+    Flag::new(b"-e", Style::Separate, ENTRY),
+    Flag::new(b"-flto", Style::Single, LTO),
+    Flag::new(b"-h", Style::Separate, SONAME_OR_HELP),
+    Flag::new(b"-l", Style::Separate, LIBRARY),
+    Flag::new(b"-m", Style::Separate, EMULATION),
+    Flag::new(b"-o", Style::Separate, OUTPUT),
+    Flag::new(b"-pie", Style::Single, PIE),
+    Flag::new(b"-q", Style::Single, NOTHING),
+    Flag::new(b"-r", Style::Single, RELOCATABLE),
+    Flag::new(b"-rpath", Style::Separate, NOTHING),
+    Flag::new(b"-rpath=", Style::Joined, NOTHING),
+    Flag::new(b"-s", Style::Single, STRIP),
+    Flag::new(b"-shared", Style::Single, SHARED),
+    Flag::new(b"-soname", Style::Separate, NOTHING),
+    Flag::new(b"-soname=", Style::Joined, NOTHING),
+    Flag::new(b"-static", Style::Single, NOTHING),
+    Flag::new(b"-u", Style::Separate, NOTHING),
+    Flag::new(b"-v", Style::Single, VERSION),
+    Flag::new(b"-x", Style::Single, NOTHING),
+    Flag::new(b"-z", Style::Separate, Z),
 ];
+
+const GC: u8 = 6;
+const HELP: u8 = 31;
+
+const HELP_TEXT_1: &[u8] = b"\
+Usage: cap-compat-ld [options] file...
+Cap GNU ld-compatible RISC-V linker driver.
+Options:
+  --help                   Show this usage summary
+  -v, -V, --version        Print version information
+  -o FILE, --output=FILE   Output file path (default a.out)
+  -T FILE, --script=FILE   Linker script path
+  -e SYM, --entry=SYM      Entry point symbol
+  -Ttext ADDRESS           Base address for .text
+  --section-start=SEC=ADDR Base address for section SEC
+  -L DIR                   Add library search directory
+  -l LIB                   Link archive libLIB.a
+  -m EMULATION             Target emulation (elf64lriscv, elf32lriscv)
+  -r, --relocatable        Emit relocatable object output
+  -shared, --shared        Emit shared library output
+  -Bsymbolic               Bind global definitions locally
+  -pie, --pie, --no-pie    Enable or disable position-independent executable
+  --gc-sections            Discard unreferenced sections (--no-gc-sections)
+";
+
+const HELP_TEXT_2: &[u8] = b"\
+  --whole-archive          Link all members of following archives (--no-whole-archive)
+  --start-group, --end-group  Rescan archive group until resolved (-(, -))
+  --defsym SYM=EXPR        Define symbol SYM to EXPR
+  -u SYM, --undefined=SYM  Force undefined reference to SYM
+  -s, --strip-all          Omit symbol tables
+  -S, --strip-debug        Omit debug sections
+  --build-id[=STYLE]       Emit build-id note (sha1, none)
+  --oformat FORMAT         Select output format (binary)
+  -z KEYWORD               Linker -z option (max-page-size=N, noexecstack, ...)
+  --relax, --no-relax      Enable or disable RISC-V relaxation (--no-relax-gp)
+  -Map FILE                Write link map to FILE
+  -static, -Bstatic        Link statically
+  -h NAME, -soname NAME    Set DT_SONAME for shared output
+  --compartment            Link a CHERIoT compartment
+  --print                  Show translated cap-ld command without running
+  --temp-dir DIR           Directory for scratch files
+";
+
+const ICF: u8 = 34;
+pub const LIBRARIES: usize = 32;
+const LIBRARY: u8 = 16;
+const LIBRARY_DIR: u8 = 15;
+const LISP_DIR: u8 = 38;
+const LTO: u8 = 40;
+const MAP: u8 = 30;
+const NOTHING: u8 = 23;
+const NO_GC: u8 = 7;
+const NO_LISP: u8 = 39;
+const NO_PIE: u8 = 12;
+const NO_RELAX: u8 = 27;
+const NO_RELAX_GP: u8 = 28;
+const NO_WHOLE: u8 = 26;
+const OUTPUT: u8 = 1;
+const PIE: u8 = 11;
+const PRINT: u8 = 21;
+const RELOCATABLE: u8 = 8;
+const SCRIPT: u8 = 2;
+const SECTION_START: u8 = 5;
+const SHARED: u8 = 9;
+const SONAME_OR_HELP: u8 = 33;
+const STRIP: u8 = 18;
+const SYMBOLIC: u8 = 10;
+const TEMP_DIR: u8 = 22;
+const TEXT: u8 = 4;
+const VERSION: u8 = 20;
+const WHOLE: u8 = 25;
+const Z: u8 = 13;
 
 static Z_TRUE: [&[u8]; 11] = [
     b"notext",
@@ -193,10 +237,6 @@ static Z_TRUE: [&[u8]; 11] = [
     b"common-page-size=4096",
     b"common-page-size=0x1000",
 ];
-
-static EMULATIONS: [&[u8]; 2] = [b"elf64lriscv", b"elf32lriscv"];
-
-pub const LIBRARIES: usize = 32;
 
 pub struct Options {
     pub output: Option<Value>,
@@ -217,6 +257,28 @@ pub struct Options {
 }
 
 impl Options {
+    fn library(&mut self, system: &mut System, line: &Words, name: &[u8]) -> bool {
+        let mut path = [0u8; 4096];
+        let mut k = 0;
+        while k < self.dir_count {
+            let dir = value(line, self.dirs[k]);
+            k += 1;
+            let n = if !name.is_empty() && name[0] == b':' {
+                concat(&[dir, b"/", &name[1..]], &mut path).unwrap_or(0)
+            } else {
+                concat(&[dir, b"/lib", name, b".a"], &mut path).unwrap_or(0)
+            };
+            if n == 0 {
+                continue;
+            }
+            if let Ok(file) = system.open(&path[..n], Access::Read) {
+                system.close(file);
+                return self.inputs.add(&path[..n]);
+            }
+        }
+        false
+    }
+
     pub fn new() -> Options {
         Options {
             output: None,
@@ -446,28 +508,6 @@ impl Options {
         }
         Ok(())
     }
-
-    fn library(&mut self, system: &mut System, line: &Words, name: &[u8]) -> bool {
-        let mut path = [0u8; 4096];
-        let mut k = 0;
-        while k < self.dir_count {
-            let dir = value(line, self.dirs[k]);
-            k += 1;
-            let n = if !name.is_empty() && name[0] == b':' {
-                concat(&[dir, b"/", &name[1..]], &mut path).unwrap_or(0)
-            } else {
-                concat(&[dir, b"/lib", name, b".a"], &mut path).unwrap_or(0)
-            };
-            if n == 0 {
-                continue;
-            }
-            if let Ok(file) = system.open(&path[..n], Access::Read) {
-                system.close(file);
-                return self.inputs.add(&path[..n]);
-            }
-        }
-        false
-    }
 }
 
 pub fn linker_version(system: &mut System) {
@@ -475,90 +515,6 @@ pub fn linker_version(system: &mut System) {
     let _ = system.write(File::OUTPUT, BINUTILS);
     let _ = system.write(File::OUTPUT, b"\n");
 }
-
-fn unsupported(
-    system: &mut System,
-    color: Color,
-    file: &[u8],
-    script: &Script,
-    u: &Unsupported,
-) -> i32 {
-    let mut digits = [0u8; 10];
-    let n = decimal(u.line as u64, &mut digits);
-    if u.end > u.start {
-        write_error_parts(
-            system,
-            b"cap-compat-ld",
-            color,
-            b"C001",
-            &[
-                file,
-                b":",
-                &digits[..n],
-                b": unsupported linker script feature: ",
-                u.feature,
-                b" ('",
-                script.slice(u.start, u.end),
-                b"')",
-            ],
-        );
-    } else {
-        write_error_parts(
-            system,
-            b"cap-compat-ld",
-            color,
-            b"C001",
-            &[
-                file,
-                b":",
-                &digits[..n],
-                b": unsupported linker script feature: ",
-                u.feature,
-            ],
-        );
-    }
-    1
-}
-
-const HELP_TEXT_1: &[u8] = b"\
-Usage: cap-compat-ld [options] file...
-Cap GNU ld-compatible RISC-V linker driver.
-Options:
-  --help                   Show this usage summary
-  -v, -V, --version        Print version information
-  -o FILE, --output=FILE   Output file path (default a.out)
-  -T FILE, --script=FILE   Linker script path
-  -e SYM, --entry=SYM      Entry point symbol
-  -Ttext ADDRESS           Base address for .text
-  --section-start=SEC=ADDR Base address for section SEC
-  -L DIR                   Add library search directory
-  -l LIB                   Link archive libLIB.a
-  -m EMULATION             Target emulation (elf64lriscv, elf32lriscv)
-  -r, --relocatable        Emit relocatable object output
-  -shared, --shared        Emit shared library output
-  -Bsymbolic               Bind global definitions locally
-  -pie, --pie, --no-pie    Enable or disable position-independent executable
-  --gc-sections            Discard unreferenced sections (--no-gc-sections)
-";
-
-const HELP_TEXT_2: &[u8] = b"\
-  --whole-archive          Link all members of following archives (--no-whole-archive)
-  --start-group, --end-group  Rescan archive group until resolved (-(, -))
-  --defsym SYM=EXPR        Define symbol SYM to EXPR
-  -u SYM, --undefined=SYM  Force undefined reference to SYM
-  -s, --strip-all          Omit symbol tables
-  -S, --strip-debug        Omit debug sections
-  --build-id[=STYLE]       Emit build-id note (sha1, none)
-  --oformat FORMAT         Select output format (binary)
-  -z KEYWORD               Linker -z option (max-page-size=N, noexecstack, ...)
-  --relax, --no-relax      Enable or disable RISC-V relaxation (--no-relax-gp)
-  -Map FILE                Write link map to FILE
-  -static, -Bstatic        Link statically
-  -h NAME, -soname NAME    Set DT_SONAME for shared output
-  --compartment            Link a CHERIoT compartment
-  --print                  Show translated cap-ld command without running
-  --temp-dir DIR           Directory for scratch files
-";
 
 pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     let mut o = Options::new();
@@ -603,49 +559,8 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         other => other,
     };
     if let Some(s) = script_file {
-        let file = value(line, s);
-        let mut script = Script::new();
-        let opened = match system.open(file, Access::Read) {
-            Ok(f) => f,
-            Err(_) => {
-                write_error_parts(
-                    system,
-                    b"cap-compat-ld",
-                    o.color,
-                    b"C006",
-                    &[b"cannot read the linker script ", file],
-                );
-                return 1;
-            }
-        };
-        let mut length = 0;
-        loop {
-            let buffer = script.buffer();
-            match system.read(opened, &mut buffer[length..]) {
-                Ok(0) => break,
-                Ok(n) => length += n,
-                Err(_) => break,
-            }
-            if length == buffer.len() {
-                system.close(opened);
-                write_error_parts(
-                    system,
-                    b"cap-compat-ld",
-                    o.color,
-                    b"",
-                    &[b"the linker script is over 1 MiB"],
-                );
-                return 1;
-            }
-        }
-        system.close(opened);
-        script.set_length(length);
-        if let Err(u) = script.script(&mut c) {
-            return unsupported(system, o.color, file, &script, &u);
-        }
-        if script.version_local && o.shared.is_some() && !o.symbolic {
-            c.arg(b"-Bsymbolic");
-        }
+        c.arg(b"--script");
+        c.arg(value(line, s));
     }
     k = 0;
     while k < o.inputs.count() {

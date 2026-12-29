@@ -1,27 +1,126 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod clang_triple;
+pub mod translated;
+
 use cap_common::system::file::File;
 use cap_common::system::system::System;
+pub use clang_triple::ClangTriple;
+pub use translated::Translated;
 
+const CHERIOT: &[u8] = b"rv32emc";
+const DEFAULT_RV64: &[u8] = b"rv64imac";
 pub const TARGET: usize = 512;
+
+#[allow(clippy::type_complexity)]
+static TRIPLES: [(&[u8], Option<&[u8]>, Option<&[u8]>, Option<&[u8]>, &[u8]); 14] = [
+    (
+        b"riscv64gc-unknown-linux-gnu",
+        Some(b"rv64gc"),
+        Some(b"lp64d"),
+        None,
+        b"hosted",
+    ),
+    (
+        b"riscv64gc-unknown-linux-musl",
+        Some(b"rv64gc"),
+        Some(b"lp64d"),
+        None,
+        b"hosted",
+    ),
+    (
+        b"riscv64gc-unknown-none-elf",
+        Some(b"rv64gc"),
+        Some(b"lp64d"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv64imac-unknown-none-elf",
+        Some(b"rv64imac"),
+        Some(b"lp64"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32gc-unknown-linux-gnu",
+        Some(b"rv32gc"),
+        Some(b"ilp32d"),
+        None,
+        b"hosted",
+    ),
+    (
+        b"riscv32imac-unknown-none-elf",
+        Some(b"rv32imac"),
+        Some(b"ilp32"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32imafc-unknown-none-elf",
+        Some(b"rv32imafc"),
+        Some(b"ilp32f"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32imc-unknown-none-elf",
+        Some(b"rv32imc"),
+        Some(b"ilp32"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32im-unknown-none-elf",
+        Some(b"rv32im"),
+        Some(b"ilp32"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32i-unknown-none-elf",
+        Some(b"rv32i"),
+        Some(b"ilp32"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32e-unknown-none-elf",
+        Some(b"rv32e"),
+        Some(b"ilp32e"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32em-unknown-none-elf",
+        Some(b"rv32em"),
+        Some(b"ilp32e"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32emc-unknown-none-elf",
+        Some(b"rv32emc"),
+        Some(b"ilp32e"),
+        None,
+        b"freestanding",
+    ),
+    (
+        b"riscv32cheriot-unknown-cheriotrtos",
+        None,
+        None,
+        Some(b"cheriot"),
+        b"freestanding",
+    ),
+];
 
 pub const Y_DRAFT: &[u8] = b"y=0.9.10";
 
-const DEFAULT_RV64: &[u8] = b"rv64imac";
-const CHERIOT: &[u8] = b"rv32emc";
-
-pub struct Translated {
-    name: [u8; TARGET],
+struct Out {
+    bytes: [u8; TARGET],
     length: usize,
-    pub abi: Option<&'static [u8]>,
-    pub allow_draft: Option<&'static [u8]>,
-}
-
-impl Translated {
-    pub fn target(&self) -> &[u8] {
-        &self.name[..self.length]
-    }
+    full: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +129,17 @@ enum Pointers {
     Integer,
     Capability,
     Cheriot,
+}
+
+impl Out {
+    fn put(&mut self, text: &[u8]) {
+        if self.length + text.len() > TARGET {
+            self.full = true;
+            return;
+        }
+        self.bytes[self.length..self.length + text.len()].copy_from_slice(text);
+        self.length += text.len();
+    }
 }
 
 fn abi(value: &[u8]) -> Option<(Option<&'static [u8]>, Pointers)> {
@@ -59,21 +169,100 @@ fn cheriot_cpu(cpu: &[u8]) -> bool {
     cpu == b"cheriot" || cpu == b"cheriot-ibex" || cpu == b"cheriot-kudu"
 }
 
-struct Out {
-    bytes: [u8; TARGET],
-    length: usize,
-    full: bool,
+pub fn clang_triple(triple: &[u8]) -> Result<ClangTriple, &'static [u8]> {
+    let freebsd_major = freebsd_major_version(triple);
+    let purecap_vendor = contains_bytes(triple, b"-purecap-") || triple.ends_with(b"-purecap");
+    if triple.starts_with(b"riscv64c") && (triple.len() == 8 || triple[8] == b'-') {
+        return Ok(ClangTriple {
+            default_march: b"rv64imac",
+            default_mabi: Some(b"l64pc128"),
+            freebsd_major,
+        });
+    }
+    if triple.starts_with(b"riscv64") {
+        return Ok(ClangTriple {
+            default_march: b"rv64imac",
+            default_mabi: if purecap_vendor {
+                Some(b"l64pc128")
+            } else {
+                None
+            },
+            freebsd_major,
+        });
+    }
+    if triple.starts_with(b"riscv32c") && (triple.len() == 8 || triple[8] == b'-') {
+        return Ok(ClangTriple {
+            default_march: b"rv32imac",
+            default_mabi: Some(b"il32pc64"),
+            freebsd_major,
+        });
+    }
+    if triple.starts_with(b"riscv32") {
+        return Ok(ClangTriple {
+            default_march: b"rv32imac",
+            default_mabi: if purecap_vendor {
+                Some(b"il32pc64")
+            } else {
+                None
+            },
+            freebsd_major,
+        });
+    }
+    Err(b"the --target triple is not a RISC-V one (riscv32-... or riscv64-...)")
 }
 
-impl Out {
-    fn put(&mut self, text: &[u8]) {
-        if self.length + text.len() > TARGET {
-            self.full = true;
-            return;
-        }
-        self.bytes[self.length..self.length + text.len()].copy_from_slice(text);
-        self.length += text.len();
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
     }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn freebsd_major_version(triple: &[u8]) -> u32 {
+    let tag = b"freebsd";
+    if triple.len() < tag.len() {
+        return 0;
+    }
+    let mut i = 0;
+    while i + tag.len() <= triple.len() {
+        if &triple[i..i + tag.len()] == tag && (i == 0 || triple[i - 1] == b'-') {
+            let mut j = i + tag.len();
+            let mut major: u32 = 0;
+            let mut digits = 0;
+            while j < triple.len() && triple[j] >= b'0' && triple[j] <= b'9' {
+                major = major
+                    .saturating_mul(10)
+                    .saturating_add((triple[j] - b'0') as u32);
+                j += 1;
+                digits += 1;
+            }
+            return if digits > 0 && major > 0 { major } else { 15 };
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn rust_triple(triple: &[u8]) -> Option<(Translated, &'static [u8])> {
+    let mut k = 0;
+    while k < TRIPLES.len() {
+        let (name, march, mabi, mcpu, environment) = TRIPLES[k];
+        if name == triple {
+            return match translate(march, mabi, mcpu) {
+                Ok(t) => Some((t, environment)),
+                Err(_) => None,
+            };
+        }
+        k += 1;
+    }
+    None
 }
 
 pub fn translate(
@@ -217,210 +406,6 @@ pub fn translate(
         t.allow_draft = Some(Y_DRAFT);
     }
     Ok(t)
-}
-
-pub struct ClangTriple {
-    pub default_march: &'static [u8],
-    pub default_mabi: Option<&'static [u8]>,
-    pub freebsd_major: u32,
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn freebsd_major_version(triple: &[u8]) -> u32 {
-    let tag = b"freebsd";
-    if triple.len() < tag.len() {
-        return 0;
-    }
-    let mut i = 0;
-    while i + tag.len() <= triple.len() {
-        if &triple[i..i + tag.len()] == tag && (i == 0 || triple[i - 1] == b'-') {
-            let mut j = i + tag.len();
-            let mut major: u32 = 0;
-            let mut digits = 0;
-            while j < triple.len() && triple[j] >= b'0' && triple[j] <= b'9' {
-                major = major
-                    .saturating_mul(10)
-                    .saturating_add((triple[j] - b'0') as u32);
-                j += 1;
-                digits += 1;
-            }
-            return if digits > 0 && major > 0 { major } else { 15 };
-        }
-        i += 1;
-    }
-    0
-}
-
-pub fn clang_triple(triple: &[u8]) -> Result<ClangTriple, &'static [u8]> {
-    let freebsd_major = freebsd_major_version(triple);
-    let purecap_vendor = contains_bytes(triple, b"-purecap-") || triple.ends_with(b"-purecap");
-    if triple.starts_with(b"riscv64c") && (triple.len() == 8 || triple[8] == b'-') {
-        return Ok(ClangTriple {
-            default_march: b"rv64imac",
-            default_mabi: Some(b"l64pc128"),
-            freebsd_major,
-        });
-    }
-    if triple.starts_with(b"riscv64") {
-        return Ok(ClangTriple {
-            default_march: b"rv64imac",
-            default_mabi: if purecap_vendor {
-                Some(b"l64pc128")
-            } else {
-                None
-            },
-            freebsd_major,
-        });
-    }
-    if triple.starts_with(b"riscv32c") && (triple.len() == 8 || triple[8] == b'-') {
-        return Ok(ClangTriple {
-            default_march: b"rv32imac",
-            default_mabi: Some(b"il32pc64"),
-            freebsd_major,
-        });
-    }
-    if triple.starts_with(b"riscv32") {
-        return Ok(ClangTriple {
-            default_march: b"rv32imac",
-            default_mabi: if purecap_vendor {
-                Some(b"il32pc64")
-            } else {
-                None
-            },
-            freebsd_major,
-        });
-    }
-    Err(b"the --target triple is not a RISC-V one (riscv32-... or riscv64-...)")
-}
-
-#[allow(clippy::type_complexity)]
-static TRIPLES: [(&[u8], Option<&[u8]>, Option<&[u8]>, Option<&[u8]>, &[u8]); 14] = [
-    (
-        b"riscv64gc-unknown-linux-gnu",
-        Some(b"rv64gc"),
-        Some(b"lp64d"),
-        None,
-        b"hosted",
-    ),
-    (
-        b"riscv64gc-unknown-linux-musl",
-        Some(b"rv64gc"),
-        Some(b"lp64d"),
-        None,
-        b"hosted",
-    ),
-    (
-        b"riscv64gc-unknown-none-elf",
-        Some(b"rv64gc"),
-        Some(b"lp64d"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv64imac-unknown-none-elf",
-        Some(b"rv64imac"),
-        Some(b"lp64"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32gc-unknown-linux-gnu",
-        Some(b"rv32gc"),
-        Some(b"ilp32d"),
-        None,
-        b"hosted",
-    ),
-    (
-        b"riscv32imac-unknown-none-elf",
-        Some(b"rv32imac"),
-        Some(b"ilp32"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32imafc-unknown-none-elf",
-        Some(b"rv32imafc"),
-        Some(b"ilp32f"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32imc-unknown-none-elf",
-        Some(b"rv32imc"),
-        Some(b"ilp32"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32im-unknown-none-elf",
-        Some(b"rv32im"),
-        Some(b"ilp32"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32i-unknown-none-elf",
-        Some(b"rv32i"),
-        Some(b"ilp32"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32e-unknown-none-elf",
-        Some(b"rv32e"),
-        Some(b"ilp32e"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32em-unknown-none-elf",
-        Some(b"rv32em"),
-        Some(b"ilp32e"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32emc-unknown-none-elf",
-        Some(b"rv32emc"),
-        Some(b"ilp32e"),
-        None,
-        b"freestanding",
-    ),
-    (
-        b"riscv32cheriot-unknown-cheriotrtos",
-        None,
-        None,
-        Some(b"cheriot"),
-        b"freestanding",
-    ),
-];
-
-pub fn rust_triple(triple: &[u8]) -> Option<(Translated, &'static [u8])> {
-    let mut k = 0;
-    while k < TRIPLES.len() {
-        let (name, march, mabi, mcpu, environment) = TRIPLES[k];
-        if name == triple {
-            return match translate(march, mabi, mcpu) {
-                Ok(t) => Some((t, environment)),
-                Err(_) => None,
-            };
-        }
-        k += 1;
-    }
-    None
 }
 
 pub fn write_rust_triples(system: &mut System, file: File) {

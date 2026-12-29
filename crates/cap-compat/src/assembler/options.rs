@@ -3,7 +3,7 @@
 
 use cap_common::report::color::Color;
 use cap_common::system::system::System;
-
+use cap_common::text::path::{basename, concat, dirname};
 use crate::commands::Commands;
 use crate::flags::{
     Flag, Flags, Refusal, push_color, refuse, write_error_parts, write_help_colored,
@@ -12,68 +12,97 @@ use crate::gcc::options::{
     EmitLisp, Value, given, lisp_dir_path, lisp_sibling_path, parse_emit_lisp_stage,
     replace_suffix, value,
 };
-use cap_common::text::path::{basename, concat, dirname};
 use crate::gcc::probes::Probes;
 use crate::style::Style;
 use crate::target::translate;
 use crate::tool::Tool;
 use crate::words::Words;
 
-const OUTPUT: u8 = 1;
-const MARCH: u8 = 2;
-const MABI: u8 = 3;
-const RELAX: u8 = 4;
-const NOTHING: u8 = 5;
-const VERSION: u8 = 6;
-const PRINT: u8 = 7;
-const TEMP_DIR: u8 = 8;
-const HELP: u8 = 9;
-const EMIT_LISP: u8 = 10;
 const COLOR: u8 = 11;
-const EMIT_LISP_STAGE: u8 = 12;
+const EMIT_LISP: u8 = 10;
 const EMIT_LISP_DIR: u8 = 13;
-const NO_LISP: u8 = 14;
+const EMIT_LISP_STAGE: u8 = 12;
 
 pub static FLAGS: [Flag; 38] = [
-    Flag::new(b"-o", Style::Separate, OUTPUT),
-    Flag::new(b"-march=", Style::Joined, MARCH),
-    Flag::new(b"-mabi=", Style::Joined, MABI),
-    Flag::new(b"-mrelax", Style::Single, RELAX),
-    Flag::new(b"-mno-relax", Style::Single, NOTHING),
-    Flag::new(b"-mno-arch-attr", Style::Single, NOTHING),
-    Flag::new(b"--fatal-warnings", Style::Single, NOTHING),
-    Flag::new(b"--version", Style::Single, VERSION),
-    Flag::new(b"--print", Style::Single, PRINT),
+    Flag::new(b"--", Style::Single, NOTHING),
+    Flag::new(b"--color", Style::Separate, COLOR),
+    Flag::new(b"--color=", Style::Joined, COLOR),
+    Flag::new(b"--defsym", Style::Separate, NOTHING),
+    Flag::new(b"--defsym=", Style::Joined, NOTHING),
     Flag::new(b"--emit-lisp", Style::Single, EMIT_LISP),
-    Flag::new(b"--emit-lisp=", Style::Joined, EMIT_LISP_STAGE),
     Flag::new(b"--emit-lisp-dir", Style::Separate, EMIT_LISP_DIR),
     Flag::new(b"--emit-lisp-dir=", Style::Joined, EMIT_LISP_DIR),
-    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
-    Flag::new(b"--color=", Style::Joined, COLOR),
-    Flag::new(b"--color", Style::Separate, COLOR),
-    Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
-    Flag::new(b"--", Style::Single, NOTHING),
-    Flag::new(b"-h", Style::Single, HELP),
-    Flag::new(b"--help", Style::Single, HELP),
-    Flag::new(b"-V", Style::Single, VERSION),
-    Flag::new(b"-v", Style::Single, VERSION),
-    Flag::new(b"-I", Style::Separate, NOTHING),
-    Flag::new(b"-g", Style::Single, NOTHING),
+    Flag::new(b"--emit-lisp=", Style::Joined, EMIT_LISP_STAGE),
+    Flag::new(b"--fatal-warnings", Style::Single, NOTHING),
     Flag::new(b"--gdwarf-2", Style::Single, NOTHING),
     Flag::new(b"--gdwarf-4", Style::Single, NOTHING),
     Flag::new(b"--gdwarf-5", Style::Single, NOTHING),
-    Flag::new(b"-W", Style::Single, NOTHING),
+    Flag::new(b"--help", Style::Single, HELP),
+    Flag::new(b"--no-lisp", Style::Single, NO_LISP),
     Flag::new(b"--no-warn", Style::Single, NOTHING),
+    Flag::new(b"--print", Style::Single, PRINT),
+    Flag::new(b"--temp-dir", Style::Separate, TEMP_DIR),
+    Flag::new(b"--version", Style::Single, VERSION),
     Flag::new(b"-EL", Style::Single, NOTHING),
-    Flag::new(b"-misa-spec=", Style::Joined, NOTHING),
-    Flag::new(b"-mpriv-spec=", Style::Joined, NOTHING),
-    Flag::new(b"--defsym=", Style::Joined, NOTHING),
-    Flag::new(b"--defsym", Style::Separate, NOTHING),
-    Flag::new(b"-f", Style::Single, NOTHING),
-    Flag::new(b"-k", Style::Single, NOTHING),
+    Flag::new(b"-I", Style::Separate, NOTHING),
     Flag::new(b"-L", Style::Single, NOTHING),
     Flag::new(b"-R", Style::Single, NOTHING),
+    Flag::new(b"-V", Style::Single, VERSION),
+    Flag::new(b"-W", Style::Single, NOTHING),
+    Flag::new(b"-f", Style::Single, NOTHING),
+    Flag::new(b"-g", Style::Single, NOTHING),
+    Flag::new(b"-h", Style::Single, HELP),
+    Flag::new(b"-k", Style::Single, NOTHING),
+    Flag::new(b"-mabi=", Style::Joined, MABI),
+    Flag::new(b"-march=", Style::Joined, MARCH),
+    Flag::new(b"-misa-spec=", Style::Joined, NOTHING),
+    Flag::new(b"-mno-arch-attr", Style::Single, NOTHING),
+    Flag::new(b"-mno-relax", Style::Single, NOTHING),
+    Flag::new(b"-mpriv-spec=", Style::Joined, NOTHING),
+    Flag::new(b"-mrelax", Style::Single, RELAX),
+    Flag::new(b"-o", Style::Separate, OUTPUT),
+    Flag::new(b"-v", Style::Single, VERSION),
 ];
+
+const HELP: u8 = 9;
+
+const HELP_TEXT: &[u8] = b"\
+Usage: cap-compat-as [options] [asmfile...]
+Cap GNU as-compatible RISC-V assembler driver.
+Options:
+  -h, --help               Show this usage summary
+  -V, -v, --version        Print version information
+  -o OBJFILE               Output object path (default a.out)
+  -march=ISA               RISC-V ISA string
+  -mabi=ABI                RISC-V ABI name
+  -mrelax, -mno-relax      Enable or disable relaxation
+  -misa-spec=SPEC          RISC-V ISA specification version
+  -mpriv-spec=SPEC         RISC-V privileged specification version
+  -mno-arch-attr           Accepted compatibility flag
+  -I DIR                   Add include directory for .include
+  -g, --gdwarf-[2|4|5]     Emit debug metadata
+  --defsym SYM=VAL         Define assembler symbol SYM=VAL
+  -W, --no-warn            Suppress assembler warnings
+  --fatal-warnings         Treat warnings as errors
+  -EL                      Little-endian RISC-V output
+  -f, -k, -L, -R           Accepted assembler compatibility flags
+  --emit-lisp[=STAGE]      Emit canonical CAP assembly LISP (source, opt, lowered, asm-opt, all)
+  --emit-lisp-dir DIR      Mirror emitted .s.lisp file under DIR alongside object output
+  --no-lisp                Do not keep .s.lisp beside object output
+  --print                  Show translated cap-as command without running
+  --temp-dir DIR           Directory for scratch files
+  --                       Read assembly from stdin
+";
+
+const MABI: u8 = 3;
+const MARCH: u8 = 2;
+const NOTHING: u8 = 5;
+const NO_LISP: u8 = 14;
+const OUTPUT: u8 = 1;
+const PRINT: u8 = 7;
+const RELAX: u8 = 4;
+const TEMP_DIR: u8 = 8;
+const VERSION: u8 = 6;
 
 pub struct Options {
     pub output: Option<Value>,
@@ -197,34 +226,6 @@ impl Options {
         Ok(())
     }
 }
-
-const HELP_TEXT: &[u8] = b"\
-Usage: cap-compat-as [options] [asmfile...]
-Cap GNU as-compatible RISC-V assembler driver.
-Options:
-  -h, --help               Show this usage summary
-  -V, -v, --version        Print version information
-  -o OBJFILE               Output object path (default a.out)
-  -march=ISA               RISC-V ISA string
-  -mabi=ABI                RISC-V ABI name
-  -mrelax, -mno-relax      Enable or disable relaxation
-  -misa-spec=SPEC          RISC-V ISA specification version
-  -mpriv-spec=SPEC         RISC-V privileged specification version
-  -mno-arch-attr           Accepted compatibility flag
-  -I DIR                   Add include directory for .include
-  -g, --gdwarf-[2|4|5]     Emit debug metadata
-  --defsym SYM=VAL         Define assembler symbol SYM=VAL
-  -W, --no-warn            Suppress assembler warnings
-  --fatal-warnings         Treat warnings as errors
-  -EL                      Little-endian RISC-V output
-  -f, -k, -L, -R           Accepted assembler compatibility flags
-  --emit-lisp[=STAGE]      Emit canonical CAP assembly LISP (source, opt, lowered, asm-opt, all)
-  --emit-lisp-dir DIR      Mirror emitted .s.lisp file under DIR alongside object output
-  --no-lisp                Do not keep .s.lisp beside object output
-  --print                  Show translated cap-as command without running
-  --temp-dir DIR           Directory for scratch files
-  --                       Read assembly from stdin
-";
 
 pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
     let mut o = Options::new();

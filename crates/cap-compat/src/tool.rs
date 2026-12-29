@@ -3,25 +3,6 @@
 
 use cap_common::text::path::basename;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tool {
-    Ar,
-    As,
-    Cargo,
-    Gcc,
-    Gxx,
-    Clang,
-    Clangxx,
-    Ld,
-    Nm,
-    Objcopy,
-    Objdump,
-    Ranlib,
-    Readelf,
-    Rustc,
-    Strip,
-}
-
 pub static NAMES: [(&[u8], Tool); 26] = [
     (b"ar", Tool::Ar),
     (b"as", Tool::As),
@@ -51,15 +32,40 @@ pub static NAMES: [(&[u8], Tool); 26] = [
     (b"strip", Tool::Strip),
 ];
 
-fn has_cross_prefix(name: &[u8]) -> bool {
-    name.starts_with(b"riscv64-")
-        || name.starts_with(b"riscv64c-")
-        || name.starts_with(b"riscv32-")
-        || name.starts_with(b"riscv32c-")
-        || name.starts_with(b"cheriot-")
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Ar,
+    As,
+    Cargo,
+    Gcc,
+    Gxx,
+    Clang,
+    Clangxx,
+    Ld,
+    Nm,
+    Objcopy,
+    Objdump,
+    Ranlib,
+    Readelf,
+    Rustc,
+    Strip,
 }
 
 impl Tool {
+    pub fn display_name(self, invoked: &[u8]) -> &'static [u8] {
+        let base = basename(invoked);
+        if base == b"cap-cc" {
+            return b"cap-cc";
+        }
+        if base == b"cap-c++" {
+            return b"cap-c++";
+        }
+        if base == b"cap-rustc" {
+            return b"cap-rustc";
+        }
+        self.name()
+    }
+
     pub fn from_name(name: &[u8]) -> Option<Tool> {
         let base = basename(name);
         let bare = if base.len() > 11 && &base[..11] == b"cap-compat-" {
@@ -102,6 +108,13 @@ impl Tool {
         None
     }
 
+    pub fn is_clang(self) -> bool {
+        match self {
+            Tool::Clang | Tool::Clangxx => true,
+            _ => false,
+        }
+    }
+
     pub fn is_compiler(self) -> bool {
         match self {
             Tool::Gcc | Tool::Gxx | Tool::Clang | Tool::Clangxx => true,
@@ -114,27 +127,6 @@ impl Tool {
             Tool::Gxx | Tool::Clangxx => true,
             _ => false,
         }
-    }
-
-    pub fn is_clang(self) -> bool {
-        match self {
-            Tool::Clang | Tool::Clangxx => true,
-            _ => false,
-        }
-    }
-
-    pub fn display_name(self, invoked: &[u8]) -> &'static [u8] {
-        let base = basename(invoked);
-        if base == b"cap-cc" {
-            return b"cap-cc";
-        }
-        if base == b"cap-c++" {
-            return b"cap-c++";
-        }
-        if base == b"cap-rustc" {
-            return b"cap-rustc";
-        }
-        self.name()
     }
 
     pub fn name(self) -> &'static [u8] {
@@ -156,4 +148,12 @@ impl Tool {
             Tool::Strip => b"cap-compat-strip",
         }
     }
+}
+
+fn has_cross_prefix(name: &[u8]) -> bool {
+    name.starts_with(b"riscv64-")
+        || name.starts_with(b"riscv64c-")
+        || name.starts_with(b"riscv32-")
+        || name.starts_with(b"riscv32c-")
+        || name.starts_with(b"cheriot-")
 }

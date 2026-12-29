@@ -2285,3 +2285,220 @@ fn compile_only_defers_unproven_spatial_temporal_warnings_but_keeps_errors() {
         bad.stderr
     );
 }
+
+#[test]
+fn compile_only_defers_w022_capability_lifetime_header_w017_and_rustc_c() {
+    let dir = scratch("compile-only-defer-w022-w017");
+    std::fs::write(
+        dir.join("hdr.h"),
+        "struct Incomplete;\nstruct Incomplete unused_hdr_global;\nstruct task_struct { int pid; };\nstruct tgid_iter { unsigned tgid; struct task_struct *task; };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("base.c"),
+        "#include \"hdr.h\"\nint next_tgid(struct tgid_iter *it) { return it->task ? it->task->pid : 0; }\n",
+    )
+    .unwrap();
+
+    // Compile purecap RV64Y without --ignore-temporal: zero W017/W022/W020/W035/W036 stderr noise!
+    let r = compat(
+        &dir,
+        "gcc",
+        &[
+            "-c",
+            "-march=rv64imafdc_xcheri",
+            "-mabi=l64pc128d",
+            "base.c",
+            "-o",
+            "base.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.is_empty(),
+        "expected zero W017/W022/W020/W035/W036 warnings on RV64Y -c compile, got:\n{}",
+        r.stderr
+    );
+    let lisp = std::fs::read_to_string(dir.join("base.lisp")).unwrap();
+    assert!(
+        lisp.contains(":lifetime :capability")
+            && lisp.contains("(unsafe {:ignore")
+            && lisp.contains(":temporal"),
+        "base.lisp must preserve :lifetime :capability and temporal unsafe site for Stage 5:\n{lisp}"
+    );
+
+    // cap-compat-rustc -c and --emit=obj pass --defer-cross-tu-warnings to cap-lisp
+    std::fs::write(dir.join("lib.rs"), "pub fn add_one(x: u32) -> u32 { x + 1 }\n").unwrap();
+    let pr_c = compat(
+        &dir,
+        "rustc",
+        &[
+            "--print",
+            "--edition=2024",
+            "--crate-type=lib",
+            "-c",
+            "lib.rs",
+            "-o",
+            "lib.o",
+        ],
+    );
+    assert_eq!(pr_c.status, 0, "{}", pr_c.stderr);
+    assert!(
+        pr_c.stdout.contains("cap-lisp") && pr_c.stdout.contains("--defer-cross-tu-warnings"),
+        "cap-compat-rustc -c must pass --defer-cross-tu-warnings to cap-lisp:\n{}",
+        pr_c.stdout
+    );
+}
+
+#[test]
+fn sysroot_resolves_headers_crt_startfiles_and_libc_directly() {
+    let dir = scratch("sysroot-direct");
+    let sysroot = dir.join("sysroot");
+    std::fs::create_dir_all(sysroot.join("usr/include")).unwrap();
+    std::fs::create_dir_all(sysroot.join("include")).unwrap();
+    std::fs::create_dir_all(sysroot.join("usr/lib")).unwrap();
+
+    std::fs::write(
+        sysroot.join("usr/include/sys_val.h"),
+        "#define SYS_BASE 40\nint libc_add(int a, int b);\n",
+    )
+    .unwrap();
+    std::fs::write(sysroot.join("include/root_val.h"), "#define ROOT_INC 2\n").unwrap();
+
+    // Build purecap RV64Y crt1.o, crti.o, crtn.o, and libc.a inside sysroot/usr/lib
+    std::fs::write(
+        dir.join("crt1.c"),
+        "extern int main(void);\nvoid _start(void) { (void)main(); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crti.c"), "void _init_stub(void) {}\n").unwrap();
+    std::fs::write(dir.join("crtn.c"), "void _fini_stub(void) {}\n").unwrap();
+    std::fs::write(
+        dir.join("libc_add.c"),
+        "int libc_add(int a, int b) { return a + b; }\n",
+    )
+    .unwrap();
+
+    let rvy = [
+        "--target=riscv64-unknown-linux-musl",
+        "-march=rv64imafdcy_zicsr_zifencei",
+        "-mabi=l64pc128d",
+        "-mcmodel=medany",
+    ];
+    for (src, obj) in [
+        ("crt1.c", sysroot.join("usr/lib/crt1.o")),
+        ("crti.c", sysroot.join("usr/lib/crti.o")),
+        ("crtn.c", sysroot.join("usr/lib/crtn.o")),
+        ("libc_add.c", dir.join("libc_add.o")),
+    ] {
+        let mut args = vec!["--no-lisp", "-c"];
+        args.extend_from_slice(&rvy);
+        args.push(src);
+        args.push("-o");
+        args.push(obj.to_str().unwrap());
+        let r = compat(&dir, "gcc", &args);
+        assert_eq!(r.status, 0, "{src}: {}", r.stderr);
+    }
+    let ar = compat(
+        &dir,
+        "ar",
+        &[
+            "rcs",
+            sysroot.join("usr/lib/libc.a").to_str().unwrap(),
+            "libc_add.o",
+        ],
+    );
+    assert_eq!(ar.status, 0, "{}", ar.stderr);
+
+    std::fs::write(
+        dir.join("app.c"),
+        "#include <sys_val.h>\n#include <root_val.h>\nint main(void) { return libc_add(SYS_BASE, ROOT_INC); }\n",
+    )
+    .unwrap();
+
+    // 1. Joined --sysroot=<DIR> compiles & links directly with BusyBox CFLAGS/LDFLAGS
+    let sysroot_joined = format!("--sysroot={}", sysroot.display());
+    let link_joined = compat(
+        &dir,
+        "gcc",
+        &[
+            &sysroot_joined,
+            "--target=riscv64-unknown-linux-musl",
+            "-march=rv64imafdcy_zicsr_zifencei",
+            "-mabi=l64pc128d",
+            "-mcmodel=medany",
+            "-static",
+            "-static-libgcc",
+            "-falign-functions=1",
+            "-falign-jumps=1",
+            "-falign-labels=1",
+            "-falign-loops=1",
+            "-fno-guess-branch-probability",
+            "-finline-limit=0",
+            "app.c",
+            "-Wl,--start-group",
+            "-lm",
+            "-lresolv",
+            "-Wl,--end-group",
+            "-Wl,--gc-sections",
+            "-Wl,--warn-common",
+            "-Wl,--verbose",
+            "-Wl,--sort-common",
+            "-Wl,--sort-section,alignment",
+            "-o",
+            "app_joined",
+        ],
+    );
+    assert_eq!(link_joined.status, 0, "{}", link_joined.stderr);
+    assert!(dir.join("app_joined").is_file());
+    let nm = compat(&dir, "nm", &["app_joined"]);
+    assert!(nm.stdout.contains(" _start\n"), "{}", nm.stdout);
+    assert!(nm.stdout.contains(" main\n"), "{}", nm.stdout);
+    assert!(nm.stdout.contains(" libc_add\n"), "{}", nm.stdout);
+
+    // 2. Separate --sysroot <DIR> works identically, and -print-file-name resolves from sysroot
+    let link_sep = compat(
+        &dir,
+        "gcc",
+        &[
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--target=riscv64-unknown-linux-musl",
+            "-march=rv64imafdcy_zicsr_zifencei",
+            "-mabi=l64pc128d",
+            "-mcmodel=medany",
+            "app.c",
+            "-o",
+            "app_sep",
+        ],
+    );
+    assert_eq!(link_sep.status, 0, "{}", link_sep.stderr);
+    let probe = compat(
+        &dir,
+        "gcc",
+        &[&sysroot_joined, "-print-file-name=libc.a"],
+    );
+    assert_eq!(probe.status, 0, "{}", probe.stderr);
+    assert_eq!(
+        probe.stdout.trim(),
+        sysroot.join("usr/lib/libc.a").to_str().unwrap()
+    );
+
+    // 3. -nostdinc suppresses automatic sysroot include paths
+    let nostdinc = compat(
+        &dir,
+        "gcc",
+        &[
+            &sysroot_joined,
+            "-nostdinc",
+            "-c",
+            "app.c",
+            "-o",
+            "nostdinc.o",
+        ],
+    );
+    assert_ne!(
+        nostdinc.status, 0,
+        "-nostdinc must suppress automatic sysroot include dirs"
+    );
+}

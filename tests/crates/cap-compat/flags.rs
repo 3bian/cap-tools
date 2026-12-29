@@ -91,6 +91,7 @@ fn sample(name: &str, dir: &Path) -> String {
         "FROM=TO" => "a=b".to_string(),
         "CODE" => "E0463".to_string(),
         "KEY=VALUE" => "net.offline=true".to_string(),
+        "KEY" => "name".to_string(),
         "BOUNDS" => "subobject-safe".to_string(),
         "PREFIX" => "__pi_".to_string(),
         "PARAM" => "asan-stack=1".to_string(),

@@ -1,17 +1,15 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::command::tool::{PATH, Tool as Runner};
 use cap_common::report::color::Color;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
+use cap_common::text::path::basename;
 use crate::flags::{write_error_parts, write_help_colored};
 use crate::response::{Problem, Response};
 use crate::tool::Tool;
 use crate::words::Words;
-use cap_common::text::path::{basename, dirname};
-
-const PATH: usize = 4096;
 
 const HELP: &[u8] = b"\
 GNU, LLVM, and Rust-compatible toolchain driver for Cap.
@@ -68,48 +66,6 @@ const HELP_LISP: &[u8] = b"\
 (command ranlib \"ranlib-compatible archive index driver for Cap\")
 (command rustc \"rustc-compatible compiler driver for Cap (base Rust)\")
 ";
-
-fn usage(system: &mut System, color: Color, given: &[u8]) -> i32 {
-    write_error_parts(
-        system,
-        b"cap-compat",
-        color,
-        b"C001",
-        &[
-            b"unknown tool '",
-            given,
-            b"'; run as cap-compat-NAME or cap-compat NAME, NAME one of: ar as cargo cc c++ clang clang++ gcc g++ ld ld.bfd ld.lld llvm-ar llvm-nm llvm-objcopy llvm-ranlib nm objcopy ranlib rustc",
-        ],
-    );
-    2
-}
-
-pub fn run_tool(system: &mut System, tool: Tool) -> i32 {
-    run_with(system, tool, tool.name(), 1)
-}
-
-fn top_color(system: &mut System) -> Color {
-    let mut color = Color::Automatic;
-    let mut i = 1usize;
-    let mut arg = [0u8; PATH];
-    while let Some(n) = system.arguments(i, &mut arg) {
-        let a = &arg[..n.min(PATH)];
-        if a == b"--color" {
-            i += 1;
-            if let Some(vn) = system.arguments(i, &mut arg)
-                && let Some(c) = Color::parse(&arg[..vn.min(PATH)])
-            {
-                color = c;
-            }
-        } else if a.starts_with(b"--color=")
-            && let Some(c) = Color::parse(&a[8..])
-        {
-            color = c;
-        }
-        i += 1;
-    }
-    color
-}
 
 pub fn run(system: &mut System) -> i32 {
     let mut name = [0u8; PATH];
@@ -190,6 +146,10 @@ pub fn run(system: &mut System) -> i32 {
     run_with(system, tool, display_name, first)
 }
 
+pub fn run_tool(system: &mut System, tool: Tool) -> i32 {
+    run_with(system, tool, tool.name(), 1)
+}
+
 fn run_with(system: &mut System, tool: Tool, display_name: &[u8], first: usize) -> i32 {
     let mut line = Words::new();
     let mut response = Response::new();
@@ -217,10 +177,9 @@ fn run_with(system: &mut System, tool: Tool, display_name: &[u8], first: usize) 
             return 1;
         }
     }
-    let mut program = [0u8; PATH];
-    let pn = match system.program(&mut program) {
-        Some(p) if p <= PATH => p,
-        _ => {
+    let runner = match Runner::find_as(system, b"cap-compat") {
+        Some(r) => r,
+        None => {
             write_error_parts(
                 system,
                 b"cap-compat",
@@ -231,24 +190,59 @@ fn run_with(system: &mut System, tool: Tool, display_name: &[u8], first: usize) 
             return 1;
         }
     };
-    let mut directory = [0u8; PATH];
-    let d = dirname(&program[..pn]);
-    let dn = d.len();
-    directory[..dn].copy_from_slice(d);
+    let dir = runner.directory();
     match tool {
         Tool::Gcc | Tool::Gxx | Tool::Clang | Tool::Clangxx => {
-            crate::gcc::options::run(system, tool, display_name, &line, &directory[..dn])
+            crate::gcc::options::run(system, tool, display_name, &line, dir)
         }
-        Tool::As => crate::assembler::options::run(system, &line, &directory[..dn]),
-        Tool::Ld => crate::ld::options::run(system, &line, &directory[..dn]),
+        Tool::As => crate::assembler::options::run(system, &line, dir),
+        Tool::Ld => crate::ld::options::run(system, &line, dir),
         Tool::Nm => crate::nm::options::run(system, &line),
         Tool::Ar => crate::ar::options::run(system, &line),
         Tool::Objcopy => crate::objcopy::options::run(system, &line),
         Tool::Objdump => crate::readelf::run_objdump(system, &line),
         Tool::Ranlib => crate::ar::options::run_ranlib(system, &line),
         Tool::Readelf => crate::readelf::run(system, &line),
-        Tool::Rustc => crate::rustc::options::run(system, display_name, &line, &directory[..dn]),
+        Tool::Rustc => crate::rustc::options::run(system, display_name, &line, dir),
         Tool::Strip => crate::objcopy::options::run_strip(system, &line),
-        Tool::Cargo => crate::cargo::options::run(system, &line, &directory[..dn]),
+        Tool::Cargo => crate::cargo::options::run(system, &line, dir),
     }
+}
+
+fn top_color(system: &mut System) -> Color {
+    let mut color = Color::Automatic;
+    let mut i = 1usize;
+    let mut arg = [0u8; PATH];
+    while let Some(n) = system.arguments(i, &mut arg) {
+        let a = &arg[..n.min(PATH)];
+        if a == b"--color" {
+            i += 1;
+            if let Some(vn) = system.arguments(i, &mut arg)
+                && let Some(c) = Color::parse(&arg[..vn.min(PATH)])
+            {
+                color = c;
+            }
+        } else if a.starts_with(b"--color=")
+            && let Some(c) = Color::parse(&a[8..])
+        {
+            color = c;
+        }
+        i += 1;
+    }
+    color
+}
+
+fn usage(system: &mut System, color: Color, given: &[u8]) -> i32 {
+    write_error_parts(
+        system,
+        b"cap-compat",
+        color,
+        b"C001",
+        &[
+            b"unknown tool '",
+            given,
+            b"'; run as cap-compat-NAME or cap-compat NAME, NAME one of: ar as cargo cc c++ clang clang++ gcc g++ ld ld.bfd ld.lld llvm-ar llvm-nm llvm-objcopy llvm-ranlib nm objcopy ranlib rustc",
+        ],
+    );
+    2
 }

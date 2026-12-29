@@ -1,29 +1,21 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod problem;
+
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
-
+pub use problem::Problem;
 use crate::words::Words;
 
-pub const SIZE: usize = 65536;
 pub const DEPTH: u32 = 8;
+pub const SIZE: usize = 65536;
 
 pub struct Response {
     text: [u8; SIZE],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Problem {
-    Full,
-    Deep,
-}
-
 impl Response {
-    pub fn new() -> Response {
-        Response { text: [0; SIZE] }
-    }
-
     pub fn add(
         &mut self,
         system: &mut System,
@@ -130,6 +122,10 @@ impl Response {
             k += 1;
         }
         Ok(())
+    }
+
+    pub fn new() -> Response {
+        Response { text: [0; SIZE] }
     }
 
     pub fn read(&mut self, system: &mut System, path: &[u8]) -> Option<usize> {

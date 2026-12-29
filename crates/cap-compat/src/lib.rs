@@ -7,7 +7,6 @@
 pub mod ar;
 pub mod assembler;
 pub mod cargo;
-pub use cap_common::command::commands;
 pub mod flags;
 pub mod gcc;
 pub mod ld;
@@ -20,4 +19,6 @@ pub mod rustc;
 pub mod style;
 pub mod target;
 pub mod tool;
+
+pub use cap_common::command::commands;
 pub use cap_common::command::words;
