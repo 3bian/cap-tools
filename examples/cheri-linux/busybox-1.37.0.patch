@@ -1,6 +1,6 @@
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/common_bufsiz.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/common_bufsiz.c
+diff -ruN a/libbb/common_bufsiz.c b/libbb/common_bufsiz.c
 --- a/libbb/common_bufsiz.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/libbb/common_bufsiz.c	2026-12-25 21:42:51.559302442 +0000
++++ b/libbb/common_bufsiz.c	2026-12-26 18:25:18.000000000 +0000
 @@ -50,7 +50,7 @@
  /* We use it for "global" data via *(struct global*)bb_common_bufsiz1.
   * Since gcc insists on aligning struct global's members, it would be a pity
@@ -19,9 +19,9 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/common_bufsiz.c /t
  #  endif
  # endif
  
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/hash_md5_sha.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/hash_md5_sha.c
+diff -ruN a/libbb/hash_md5_sha.c b/libbb/hash_md5_sha.c
 --- a/libbb/hash_md5_sha.c	2024-09-26 14:00:52.000000000 +0000
-+++ b/libbb/hash_md5_sha.c	2026-12-25 18:04:56.964458568 +0000
++++ b/libbb/hash_md5_sha.c	2026-12-26 18:25:18.000000000 +0000
 @@ -1239,7 +1239,7 @@
     (FIPS 180-2:5.3.2)  */
  void FAST_FUNC sha256_begin(sha256_ctx_t *ctx)
@@ -31,9 +31,9 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/hash_md5_sha.c /tm
  	/*ctx->total64 = 0; - done by prepending two 32-bit zeros to init256 */
  	ctx->process_block = sha256_process_block64;
  #if ENABLE_SHA256_HWACCEL
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/kernel_version.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/kernel_version.c
+diff -ruN a/libbb/kernel_version.c b/libbb/kernel_version.c
 --- a/libbb/kernel_version.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/libbb/kernel_version.c	2026-12-25 18:04:56.964458568 +0000
++++ b/libbb/kernel_version.c	2026-12-26 18:25:18.000000000 +0000
 @@ -22,13 +22,14 @@
  	int r;
  
@@ -51,9 +51,9 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/kernel_version.c /
  		}
  	} while (r < 0x1000000);
  	return r - 0x1000000;
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/procps.c /tmp/cap-purecap-probe/src/busybox-1.37.0/libbb/procps.c
+diff -ruN a/libbb/procps.c b/libbb/procps.c
 --- a/libbb/procps.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/libbb/procps.c	2026-12-25 18:04:56.964458568 +0000
++++ b/libbb/procps.c	2026-12-26 18:25:18.000000000 +0000
 @@ -329,7 +329,7 @@
  		 * "continue": try next /proc/XXX
  		 */
@@ -63,9 +63,9 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/libbb/procps.c /tmp/cap-
  
  		sp->pid = pid;
  		if (!(flags & ~PSSCAN_PID))
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/networking/interface.c /tmp/cap-purecap-probe/src/busybox-1.37.0/networking/interface.c
+diff -ruN a/networking/interface.c b/networking/interface.c
 --- a/networking/interface.c	2023-01-05 15:29:10.000000000 +0000
-+++ b/networking/interface.c	2026-12-25 18:04:56.964458568 +0000
++++ b/networking/interface.c	2026-12-26 18:25:18.000000000 +0000
 @@ -599,7 +599,7 @@
  
  	/* set up default values if ioctl's would fail */
@@ -75,9 +75,9 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/networking/interface.c /
  		offsetof(struct interface, LAST_TO_ZERO)
  			- offsetof(struct interface, FIRST_TO_ZERO)
  		+ sizeof(ife->LAST_TO_ZERO)
-diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/procps/free.c /tmp/cap-purecap-probe/src/busybox-1.37.0/procps/free.c
+diff -ruN a/procps/free.c b/procps/free.c
 --- a/procps/free.c	2024-04-16 07:23:50.000000000 +0000
-+++ b/procps/free.c	2026-12-25 18:04:56.964458568 +0000
++++ b/procps/free.c	2026-12-26 18:25:18.000000000 +0000
 @@ -52,9 +52,7 @@
  //NB: if we implement -s or -c, need to stop being NOFORK!
  
@@ -89,3 +89,62 @@ diff -ruN /tmp/cap-purecap-probe/bb-orig/busybox-1.37.0/procps/free.c /tmp/cap-p
  
  struct globals {
  	unsigned mem_unit;
+diff -ruN a/scripts/kconfig/Makefile b/scripts/kconfig/Makefile
+--- a/scripts/kconfig/Makefile	2023-01-05 15:29:10.000000000 +0000
++++ b/scripts/kconfig/Makefile	2026-12-29 11:04:20.806607007 +0000
+@@ -2,7 +2,7 @@
+ # Kernel configuration targets
+ # These targets are used from top-level makefile
+ 
+-PHONY += oldconfig xconfig gconfig menuconfig config silentoldconfig update-po-config
++PHONY += oldconfig olddefconfig xconfig gconfig menuconfig config silentoldconfig update-po-config
+ 
+ xconfig: $(obj)/qconf
+ 	$< Config.in
+@@ -36,6 +36,10 @@
+ 	$< -o Config.in
+ 	$(MTIME_IS_COARSE) && sleep 1
+ 
++olddefconfig: $(obj)/conf
++	$< -D .config Config.in
++	$(MTIME_IS_COARSE) && sleep 1
++
+ silentoldconfig: $(obj)/conf
+ 	$< -s Config.in
+ 	$(MTIME_IS_COARSE) && sleep 1
+diff -ruN a/scripts/kconfig/confdata.c b/scripts/kconfig/confdata.c
+--- a/scripts/kconfig/confdata.c	2023-01-05 15:29:10.000000000 +0000
++++ b/scripts/kconfig/confdata.c	2026-12-29 11:06:51.315519006 +0000
+@@ -148,9 +148,6 @@
+ 			if (!sym) {
+ 				conf_warning("trying to assign nonexistent symbol %s", line + 9);
+ 				break;
+-			} else if (!(sym->flags & SYMBOL_NEW)) {
+-				conf_warning("trying to reassign symbol %s", sym->name);
+-				break;
+ 			}
+ 			switch (sym->type) {
+ 			case S_BOOLEAN:
+@@ -178,9 +175,6 @@
+ 			if (!sym) {
+ 				conf_warning("trying to assign nonexistent symbol %s", line + 7);
+ 				break;
+-			} else if (!(sym->flags & SYMBOL_NEW)) {
+-				conf_warning("trying to reassign symbol %s", sym->name);
+-				break;
+ 			}
+ 			switch (sym->type) {
+ 			case S_TRISTATE:
+@@ -249,11 +243,7 @@
+ 				}
+ 				break;
+ 			case yes:
+-				if (cs->user.tri != no) {
+-					conf_warning("%s creates inconsistent choice state", sym->name);
+-					cs->flags |= SYMBOL_NEW;
+-				} else
+-					cs->user.val = sym;
++				cs->user.val = sym;
+ 				break;
+ 			}
+ 			cs->user.tri = E_OR(cs->user.tri, sym->user.tri);

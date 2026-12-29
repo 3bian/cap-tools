@@ -3,6 +3,7 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export HOME=/root
 export TERM=vt100
 
+/bin/mkdir -p /proc /sys /dev /dev/pts /tmp /var/run
 /bin/mount -t proc proc /proc 2>/dev/null || true
 /bin/mount -t sysfs sysfs /sys 2>/dev/null || true
 /bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
@@ -34,7 +35,7 @@ case "$CMDLINE" in
     *cap.selftest=1*)
         echo "=== CAP-Linux + BusyBox Automated Verification ==="
         echo "[fs] /root/README.txt:"
-        /bin/head -n 3 /root/README.txt
+        head -n 3 /root/README.txt
         echo "[sys] uname: $(/bin/uname -a)"
         echo "[sys] busybox applets: $(/bin/busybox --list | /usr/bin/wc -l)"
         if [ -d /sys/class/net/eth0 ]; then

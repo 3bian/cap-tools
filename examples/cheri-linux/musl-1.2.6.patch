@@ -1,6 +1,174 @@
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/atomic_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/atomic_arch.h
+diff -ruN a/arch/riscv64/arch.mak b/arch/riscv64/arch.mak
+--- a/arch/riscv64/arch.mak	1970-01-01 00:00:00.000000000 +0000
++++ b/arch/riscv64/arch.mak	2026-12-29 11:04:19.834602368 +0000
+@@ -0,0 +1,164 @@
++CFLAGS_C99FSE := $(subst -std=c99,-std=gnu11,$(CFLAGS_C99FSE))
++
++ifeq ($(SHARED_LIBS),)
++CRT_LIBS = lib/crt1.o lib/crti.o lib/crtn.o
++endif
++
++AOBJS := $(filter-out \
++	obj/src/malloc/free.o \
++	obj/src/malloc/realloc.o \
++	obj/src/malloc/calloc.o \
++	obj/src/malloc/lite_malloc.o \
++	obj/src/malloc/malloc_usable_size.o \
++	obj/src/malloc/replaced.o \
++	obj/src/malloc/oldmalloc/malloc_usable_size.o \
++	obj/src/malloc/oldmalloc/aligned_alloc.o \
++	obj/src/aio/aio.o \
++	obj/src/aio/lio_listio.o \
++	obj/src/complex/cacosf.o \
++	obj/src/complex/casinl.o \
++	obj/src/complex/catanl.o \
++	obj/src/complex/ccoshf.o \
++	obj/src/complex/ccoshl.o \
++	obj/src/complex/cexpl.o \
++	obj/src/complex/cproj.o \
++	obj/src/complex/cprojf.o \
++	obj/src/complex/cprojl.o \
++	obj/src/complex/csinh.o \
++	obj/src/complex/csinhf.o \
++	obj/src/complex/csinhl.o \
++	obj/src/complex/csqrt.o \
++	obj/src/complex/csqrtf.o \
++	obj/src/complex/csqrtl.o \
++	obj/src/complex/ctanhl.o \
++	obj/src/crypt/crypt_md5.o \
++	obj/src/crypt/crypt_sha256.o \
++	obj/src/crypt/crypt_sha512.o \
++	obj/src/exit/at_quick_exit.o \
++	obj/src/internal/floatscan.o \
++	obj/src/locale/iconv.o \
++	obj/src/math/__cos.o \
++	obj/src/math/__cosdf.o \
++	obj/src/math/__cosl.o \
++	obj/src/math/__invtrigl.o \
++	obj/src/math/__rem_pio2.o \
++	obj/src/math/__rem_pio2_large.o \
++	obj/src/math/__rem_pio2f.o \
++	obj/src/math/__rem_pio2l.o \
++	obj/src/math/__sin.o \
++	obj/src/math/__sindf.o \
++	obj/src/math/__sinl.o \
++	obj/src/math/__tan.o \
++	obj/src/math/__tandf.o \
++	obj/src/math/__tanl.o \
++	obj/src/math/acos.o \
++	obj/src/math/acosf.o \
++	obj/src/math/acoshl.o \
++	obj/src/math/acosl.o \
++	obj/src/math/asin.o \
++	obj/src/math/asinf.o \
++	obj/src/math/asinhl.o \
++	obj/src/math/asinl.o \
++	obj/src/math/atan.o \
++	obj/src/math/atan2f.o \
++	obj/src/math/atan2l.o \
++	obj/src/math/atanf.o \
++	obj/src/math/atanhl.o \
++	obj/src/math/atanl.o \
++	obj/src/math/cbrt.o \
++	obj/src/math/cbrtl.o \
++	obj/src/math/ceil.o \
++	obj/src/math/ceill.o \
++	obj/src/math/cosf.o \
++	obj/src/math/coshl.o \
++	obj/src/math/cosl.o \
++	obj/src/math/erf.o \
++	obj/src/math/erff.o \
++	obj/src/math/erfl.o \
++	obj/src/math/exp.o \
++	obj/src/math/exp10.o \
++	obj/src/math/exp10f.o \
++	obj/src/math/exp10l.o \
++	obj/src/math/exp2.o \
++	obj/src/math/exp2f.o \
++	obj/src/math/exp2f_data.o \
++	obj/src/math/exp2l.o \
++	obj/src/math/exp_data.o \
++	obj/src/math/expf.o \
++	obj/src/math/expl.o \
++	obj/src/math/expm1.o \
++	obj/src/math/expm1f.o \
++	obj/src/math/expm1l.o \
++	obj/src/math/floor.o \
++	obj/src/math/floorl.o \
++	obj/src/math/fmal.o \
++	obj/src/math/fmodl.o \
++	obj/src/math/frexpl.o \
++	obj/src/math/hypotl.o \
++	obj/src/math/ilogbl.o \
++	obj/src/math/j0.o \
++	obj/src/math/j0f.o \
++	obj/src/math/j1.o \
++	obj/src/math/j1f.o \
++	obj/src/math/lgamma_r.o \
++	obj/src/math/lgammaf_r.o \
++	obj/src/math/lgammal.o \
++	obj/src/math/log.o \
++	obj/src/math/log10f.o \
++	obj/src/math/log10l.o \
++	obj/src/math/log1pf.o \
++	obj/src/math/log1pl.o \
++	obj/src/math/log2.o \
++	obj/src/math/log2_data.o \
++	obj/src/math/log2f_data.o \
++	obj/src/math/log2l.o \
++	obj/src/math/log_data.o \
++	obj/src/math/logf_data.o \
++	obj/src/math/logl.o \
++	obj/src/math/modfl.o \
++	obj/src/math/nan.o \
++	obj/src/math/nanf.o \
++	obj/src/math/nanl.o \
++	obj/src/math/nexttoward.o \
++	obj/src/math/nexttowardf.o \
++	obj/src/math/pow.o \
++	obj/src/math/pow_data.o \
++	obj/src/math/powf_data.o \
++	obj/src/math/powl.o \
++	obj/src/math/remquol.o \
++	obj/src/math/rint.o \
++	obj/src/math/rintf.o \
++	obj/src/math/rintl.o \
++	obj/src/math/round.o \
++	obj/src/math/roundf.o \
++	obj/src/math/roundl.o \
++	obj/src/math/scalbnl.o \
++	obj/src/math/sincosf.o \
++	obj/src/math/sincosl.o \
++	obj/src/math/sinf.o \
++	obj/src/math/sinhl.o \
++	obj/src/math/sinl.o \
++	obj/src/math/sqrtl.o \
++	obj/src/math/tanf.o \
++	obj/src/math/tanhl.o \
++	obj/src/math/tanl.o \
++	obj/src/math/tgamma.o \
++	obj/src/math/tgammal.o \
++	obj/src/math/truncl.o \
++	obj/src/mq/mq_notify.o \
++	obj/src/stdio/vfwprintf.o \
++	obj/src/stdlib/wcstod.o \
++	obj/src/thread/cnd_init.o \
++	obj/src/thread/mtx_init.o \
++	obj/src/thread/pthread_attr_init.o \
++	obj/src/thread/pthread_barrier_init.o \
++	obj/src/thread/pthread_cond_init.o \
++	obj/src/thread/pthread_cond_timedwait.o \
++	obj/src/thread/pthread_create.o \
++	obj/src/thread/pthread_getattr_np.o \
++	obj/src/thread/pthread_key_create.o \
++	obj/src/thread/pthread_mutex_init.o \
++	obj/src/thread/pthread_rwlock_init.o \
++	obj/src/thread/pthread_setattr_default_np.o \
++	obj/src/time/timer_create.o \
++	,$(AOBJS))
+diff -ruN a/arch/riscv64/atomic_arch.h b/arch/riscv64/atomic_arch.h
 --- a/arch/riscv64/atomic_arch.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/atomic_arch.h	2026-12-25 20:20:46.723262371 +0000
++++ b/arch/riscv64/atomic_arch.h	2026-12-26 18:25:17.000000000 +0000
 @@ -15,7 +15,7 @@
  		"	bnez %1, 1b\n"
  		"1:"
@@ -31,24 +199,24 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/atomic_arch.h
 +
 +#define a_crash a_crash
 +static inline void a_crash(void) { __asm__ __volatile__("ebreak" ::: "memory"); }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/bits/alltypes.h.in /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/bits/alltypes.h.in
+diff -ruN a/arch/riscv64/bits/alltypes.h.in b/arch/riscv64/bits/alltypes.h.in
 --- a/arch/riscv64/bits/alltypes.h.in	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/bits/alltypes.h.in	2026-12-25 20:20:46.723262371 +0000
++++ b/arch/riscv64/bits/alltypes.h.in	2026-12-26 18:25:17.000000000 +0000
 @@ -15,4 +15,4 @@
  TYPEDEF float float_t;
  TYPEDEF double double_t;
  
 -TYPEDEF struct { long long __ll; long double __ld; } max_align_t;
 +TYPEDEF struct { long long __ll; void *__p; } max_align_t;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/bits/setjmp.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/bits/setjmp.h
+diff -ruN a/arch/riscv64/bits/setjmp.h b/arch/riscv64/bits/setjmp.h
 --- a/arch/riscv64/bits/setjmp.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/bits/setjmp.h	2026-12-25 20:20:46.723262371 +0000
++++ b/arch/riscv64/bits/setjmp.h	2026-12-26 18:25:17.000000000 +0000
 @@ -1 +1 @@
 -typedef unsigned long __jmp_buf[26];
 +typedef __UINTPTR_TYPE__ __jmp_buf[20];
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/crt_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/crt_arch.h
+diff -ruN a/arch/riscv64/crt_arch.h b/arch/riscv64/crt_arch.h
 --- a/arch/riscv64/crt_arch.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/crt_arch.h	2026-12-25 20:20:46.727262383 +0000
++++ b/arch/riscv64/crt_arch.h	2026-12-26 18:25:17.000000000 +0000
 @@ -1,19 +1,68 @@
  __asm__(
 -".section .sdata,\"aw\"\n"
@@ -131,9 +299,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/crt_arch.h /t
 +"	ymv a3, s3\n"
 +"	tail " START "_c\n"
  );
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/pthread_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/pthread_arch.h
+diff -ruN a/arch/riscv64/pthread_arch.h b/arch/riscv64/pthread_arch.h
 --- a/arch/riscv64/pthread_arch.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/pthread_arch.h	2026-12-25 20:20:46.723262371 +0000
++++ b/arch/riscv64/pthread_arch.h	2026-12-26 18:25:17.000000000 +0000
 @@ -1,7 +1,7 @@
  static inline uintptr_t __get_tp()
  {
@@ -143,9 +311,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/pthread_arch.
  	return tp;
  }
  
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/syscall_arch.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/arch/riscv64/syscall_arch.h
+diff -ruN a/arch/riscv64/syscall_arch.h b/arch/riscv64/syscall_arch.h
 --- a/arch/riscv64/syscall_arch.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/arch/riscv64/syscall_arch.h	2026-12-25 20:20:46.723262371 +0000
++++ b/arch/riscv64/syscall_arch.h	2026-12-26 18:25:17.000000000 +0000
 @@ -1,77 +1,76 @@
  #define __SYSCALL_LL_E(x) (x)
  #define __SYSCALL_LL_O(x) (x)
@@ -262,9 +430,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/arch/riscv64/syscall_arch.
 -#define VDSO_CGT_VER "LINUX_4.15"
 -
  #define IPC_64 0
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/crt/crt1.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/crt/crt1.c
+diff -ruN a/crt/crt1.c b/crt/crt1.c
 --- a/crt/crt1.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/crt/crt1.c	2026-12-25 20:20:46.727262383 +0000
++++ b/crt/crt1.c	2026-12-26 18:25:17.000000000 +0000
 @@ -1,4 +1,5 @@
  #include <features.h>
 +#include <stdint.h>
@@ -287,9 +455,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/crt/crt1.c /tmp/cap-pureca
 -	__libc_start_main(main, argc, argv, _init, _fini, 0);
 +	__libc_start_main_pcuabi(main, argc, argv, envp, auxv, _init, _fini, 0);
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/include/alltypes.h.in /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/include/alltypes.h.in
+diff -ruN a/include/alltypes.h.in b/include/alltypes.h.in
 --- a/include/alltypes.h.in	2026-03-20 15:40:00.000000000 +0000
-+++ b/include/alltypes.h.in	2026-12-25 20:20:46.723262371 +0000
++++ b/include/alltypes.h.in	2026-12-26 18:25:17.000000000 +0000
 @@ -3,10 +3,10 @@
  #define __USE_TIME_BITS64 1
  
@@ -314,9 +482,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/include/alltypes.h.in /tmp
  TYPEDEF struct { union { int __i[sizeof(long)==8?14:8]; volatile int __vi[sizeof(long)==8?14:8]; void *__p[sizeof(long)==8?7:8]; } __u; } pthread_rwlock_t;
  TYPEDEF struct { union { int __i[sizeof(long)==8?8:5]; volatile int __vi[sizeof(long)==8?8:5]; void *__p[sizeof(long)==8?4:5]; } __u; } pthread_barrier_t;
  
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__init_tls.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/env/__init_tls.c
+diff -ruN a/src/env/__init_tls.c b/src/env/__init_tls.c
 --- a/src/env/__init_tls.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/env/__init_tls.c	2026-12-25 20:20:46.727262383 +0000
++++ b/src/env/__init_tls.c	2026-12-26 18:25:17.000000000 +0000
 @@ -46,7 +46,7 @@
  #ifdef TLS_ABOVE_TP
  	dtv = (uintptr_t*)(mem + libc.tls_size) - (libc.tls_cnt + 1);
@@ -374,9 +542,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__init_tls.c /tmp/
  		& (main_tls.align-1);
  #else
  	main_tls.offset = main_tls.size;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__libc_start_main.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/env/__libc_start_main.c
+diff -ruN a/src/env/__libc_start_main.c b/src/env/__libc_start_main.c
 --- a/src/env/__libc_start_main.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/env/__libc_start_main.c	2026-12-25 20:20:46.727262383 +0000
++++ b/src/env/__libc_start_main.c	2026-12-26 18:25:17.000000000 +0000
 @@ -2,6 +2,7 @@
  #include <poll.h>
  #include <fcntl.h>
@@ -483,9 +651,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/env/__libc_start_main.
  	exit(main(argc, argv, envp));
  	return 0;
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/fcntl/fcntl.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/fcntl/fcntl.c
+diff -ruN a/src/fcntl/fcntl.c b/src/fcntl/fcntl.c
 --- a/src/fcntl/fcntl.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/fcntl/fcntl.c	2026-12-25 20:20:46.727262383 +0000
++++ b/src/fcntl/fcntl.c	2026-12-26 18:25:18.000000000 +0000
 @@ -2,14 +2,15 @@
  #include <fcntl.h>
  #include <stdarg.h>
@@ -504,9 +672,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/fcntl/fcntl.c /tmp/cap
  	va_end(ap);
  	if (cmd == F_SETFL) arg |= O_LARGEFILE;
  	if (cmd == F_SETLKW) return syscall_cp(SYS_fcntl, fd, cmd, (void *)arg);
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/libc.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/libc.h
+diff -ruN a/src/internal/libc.h b/src/internal/libc.h
 --- a/src/internal/libc.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/internal/libc.h	2026-12-25 20:20:46.727262383 +0000
++++ b/src/internal/libc.h	2026-12-26 18:25:18.000000000 +0000
 @@ -4,6 +4,7 @@
  #include <stdlib.h>
  #include <stdio.h>
@@ -535,9 +703,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/libc.h /tmp/c
  hidden void __init_ssp(void *);
  hidden void __libc_start_init(void);
  hidden void __funcs_on_exit(void);
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall.h /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/syscall.h
+diff -ruN a/src/internal/syscall.h b/src/internal/syscall.h
 --- a/src/internal/syscall.h	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/internal/syscall.h	2026-12-25 20:20:46.723262371 +0000
++++ b/src/internal/syscall.h	2026-12-26 18:25:18.000000000 +0000
 @@ -23,7 +23,7 @@
  typedef long syscall_arg_t;
  #endif
@@ -559,9 +727,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall.h /tm
  	if (cp) r = __syscall_cp(sys, a, b, c, d, e, f);
  	else r = __syscall(sys, a, b, c, d, e, f);
  	if (r != -ENOSYS) return r;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall_ret.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/internal/syscall_ret.c
+diff -ruN a/src/internal/syscall_ret.c b/src/internal/syscall_ret.c
 --- a/src/internal/syscall_ret.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/internal/syscall_ret.c	2026-12-25 20:20:46.723262371 +0000
++++ b/src/internal/syscall_ret.c	2026-12-26 18:25:18.000000000 +0000
 @@ -1,11 +1,13 @@
  #include <errno.h>
 +#include <stdint.h>
@@ -580,9 +748,668 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/internal/syscall_ret.c
 -	return r;
 +	return (intptr_t)r;
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/mman/mmap.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/mman/mmap.c
+diff -ruN a/src/malloc/oldmalloc/malloc.c b/src/malloc/oldmalloc/malloc.c
+--- a/src/malloc/oldmalloc/malloc.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/malloc/oldmalloc/malloc.c	2026-12-29 11:04:20.026603284 +0000
+@@ -1,556 +1,107 @@
++// Simple mmap-backed allocator for static purecap RV64Y musl builds.
++
+ #define _GNU_SOURCE
+-#include <stdlib.h>
+-#include <string.h>
+-#include <limits.h>
+-#include <stdint.h>
+ #include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
+ #include <sys/mman.h>
+-#include "libc.h"
+-#include "atomic.h"
+-#include "pthread_impl.h"
+-#include "malloc_impl.h"
+-#include "fork_impl.h"
+-
+-#define malloc __libc_malloc_impl
+-#define realloc __libc_realloc
+-#define free __libc_free
+-
+-#if defined(__GNUC__) && defined(__PIC__)
+-#define inline inline __attribute__((always_inline))
+-#endif
+-
+-static struct {
+-	volatile uint64_t binmap;
+-	struct bin bins[64];
+-	volatile int split_merge_lock[2];
+-} mal;
+-
+-/* Synchronization tools */
+-
+-static inline void lock(volatile int *lk)
+-{
+-	int need_locks = libc.need_locks;
+-	if (need_locks) {
+-		while(a_swap(lk, 1)) __wait(lk, lk+1, 1, 1);
+-		if (need_locks < 0) libc.need_locks = 0;
+-	}
+-}
+-
+-static inline void unlock(volatile int *lk)
+-{
+-	if (lk[0]) {
+-		a_store(lk, 0);
+-		if (lk[1]) __wake(lk, 1, 1);
+-	}
+-}
+-
+-static inline void lock_bin(int i)
+-{
+-	lock(mal.bins[i].lock);
+-	if (!mal.bins[i].head)
+-		mal.bins[i].head = mal.bins[i].tail = BIN_TO_CHUNK(i);
+-}
+-
+-static inline void unlock_bin(int i)
+-{
+-	unlock(mal.bins[i].lock);
+-}
+-
+-static int first_set(uint64_t x)
+-{
+-#if 1
+-	return a_ctz_64(x);
+-#else
+-	static const char debruijn64[64] = {
+-		0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 28,
+-		62, 5, 39, 46, 44, 42, 22, 9, 24, 35, 59, 56, 49, 18, 29, 11,
+-		63, 52, 6, 26, 37, 40, 33, 47, 61, 45, 43, 21, 23, 58, 17, 10,
+-		51, 25, 36, 32, 60, 20, 57, 16, 50, 31, 19, 15, 30, 14, 13, 12
+-	};
+-	static const char debruijn32[32] = {
+-		0, 1, 23, 2, 29, 24, 19, 3, 30, 27, 25, 11, 20, 8, 4, 13,
+-		31, 22, 28, 18, 26, 10, 7, 12, 21, 17, 9, 6, 16, 5, 15, 14
+-	};
+-	if (sizeof(long) < 8) {
+-		uint32_t y = x;
+-		if (!y) {
+-			y = x>>32;
+-			return 32 + debruijn32[(y&-y)*0x076be629 >> 27];
+-		}
+-		return debruijn32[(y&-y)*0x076be629 >> 27];
+-	}
+-	return debruijn64[(x&-x)*0x022fdd63cc95386dull >> 58];
+-#endif
+-}
+ 
+-static const unsigned char bin_tab[60] = {
+-	            32,33,34,35,36,36,37,37,38,38,39,39,
+-	40,40,40,40,41,41,41,41,42,42,42,42,43,43,43,43,
+-	44,44,44,44,44,44,44,44,45,45,45,45,45,45,45,45,
+-	46,46,46,46,46,46,46,46,47,47,47,47,47,47,47,47,
++struct hdr {
++    size_t map_size;
++    size_t req_size;
+ };
+ 
+-static int bin_index(size_t x)
+-{
+-	x = x / SIZE_ALIGN - 1;
+-	if (x <= 32) return x;
+-	if (x < 512) return bin_tab[x/8-4];
+-	if (x > 0x1c00) return 63;
+-	return bin_tab[x/128-4] + 16;
+-}
+-
+-static int bin_index_up(size_t x)
+-{
+-	x = x / SIZE_ALIGN - 1;
+-	if (x <= 32) return x;
+-	x--;
+-	if (x < 512) return bin_tab[x/8-4] + 1;
+-	return bin_tab[x/128-4] + 17;
+-}
+-
+-#if 0
+-void __dump_heap(int x)
+-{
+-	struct chunk *c;
+-	int i;
+-	for (c = (void *)mal.heap; CHUNK_SIZE(c); c = NEXT_CHUNK(c))
+-		fprintf(stderr, "base %p size %zu (%d) flags %d/%d\n",
+-			c, CHUNK_SIZE(c), bin_index(CHUNK_SIZE(c)),
+-			c->csize & 15,
+-			NEXT_CHUNK(c)->psize & 15);
+-	for (i=0; i<64; i++) {
+-		if (mal.bins[i].head != BIN_TO_CHUNK(i) && mal.bins[i].head) {
+-			fprintf(stderr, "bin %d: %p\n", i, mal.bins[i].head);
+-			if (!(mal.binmap & 1ULL<<i))
+-				fprintf(stderr, "missing from binmap!\n");
+-		} else if (mal.binmap & 1ULL<<i)
+-			fprintf(stderr, "binmap wrongly contains %d!\n", i);
+-	}
+-}
+-#endif
+-
+-/* This function returns true if the interval [old,new]
+- * intersects the 'len'-sized interval below &libc.auxv
+- * (interpreted as the main-thread stack) or below &b
+- * (the current stack). It is used to defend against
+- * buggy brk implementations that can cross the stack. */
+-
+-static int traverses_stack_p(uintptr_t old, uintptr_t new)
+-{
+-	const uintptr_t len = 8<<20;
+-	uintptr_t a, b;
+-
+-	b = (uintptr_t)libc.auxv;
+-	a = b > len ? b-len : 0;
+-	if (new>a && old<b) return 1;
+-
+-	b = (uintptr_t)&b;
+-	a = b > len ? b-len : 0;
+-	if (new>a && old<b) return 1;
+-
+-	return 0;
+-}
+-
+-/* Expand the heap in-place if brk can be used, or otherwise via mmap,
+- * using an exponential lower bound on growth by mmap to make
+- * fragmentation asymptotically irrelevant. The size argument is both
+- * an input and an output, since the caller needs to know the size
+- * allocated, which will be larger than requested due to page alignment
+- * and mmap minimum size rules. The caller is responsible for locking
+- * to prevent concurrent calls. */
+-
+-static void *__expand_heap(size_t *pn)
+-{
+-	static uintptr_t brk;
+-	static unsigned mmap_step;
+-	size_t n = *pn;
+-
+-	if (n > SIZE_MAX/2 - PAGE_SIZE) {
+-		errno = ENOMEM;
+-		return 0;
+-	}
+-	n += -n & PAGE_SIZE-1;
+-
+-	if (!brk) {
+-		brk = __syscall(SYS_brk, 0);
+-		brk += -brk & PAGE_SIZE-1;
+-	}
+-
+-	if (n < SIZE_MAX-brk && !traverses_stack_p(brk, brk+n)
+-	    && __syscall(SYS_brk, brk+n)==brk+n) {
+-		*pn = n;
+-		brk += n;
+-		return (void *)(brk-n);
+-	}
+-
+-	size_t min = (size_t)PAGE_SIZE << mmap_step/2;
+-	if (n < min) n = min;
+-	void *area = __mmap(0, n, PROT_READ|PROT_WRITE,
+-		MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+-	if (area == MAP_FAILED) return 0;
+-	*pn = n;
+-	mmap_step++;
+-	return area;
+-}
+-
+-static struct chunk *expand_heap(size_t n)
+-{
+-	static void *end;
+-	void *p;
+-	struct chunk *w;
+-
+-	/* The argument n already accounts for the caller's chunk
+-	 * overhead needs, but if the heap can't be extended in-place,
+-	 * we need room for an extra zero-sized sentinel chunk. */
+-	n += SIZE_ALIGN;
+-
+-	p = __expand_heap(&n);
+-	if (!p) return 0;
+-
+-	/* If not just expanding existing space, we need to make a
+-	 * new sentinel chunk below the allocated space. */
+-	if (p != end) {
+-		/* Valid/safe because of the prologue increment. */
+-		n -= SIZE_ALIGN;
+-		p = (char *)p + SIZE_ALIGN;
+-		w = MEM_TO_CHUNK(p);
+-		w->psize = 0 | C_INUSE;
+-	}
+-
+-	/* Record new heap end and fill in footer. */
+-	end = (char *)p + n;
+-	w = MEM_TO_CHUNK(end);
+-	w->psize = n | C_INUSE;
+-	w->csize = 0 | C_INUSE;
+-
+-	/* Fill in header, which may be new or may be replacing a
+-	 * zero-size sentinel header at the old end-of-heap. */
+-	w = MEM_TO_CHUNK(p);
+-	w->csize = n | C_INUSE;
+-
+-	return w;
+-}
+-
+-static int adjust_size(size_t *n)
+-{
+-	/* Result of pointer difference must fit in ptrdiff_t. */
+-	if (*n-1 > PTRDIFF_MAX - SIZE_ALIGN - PAGE_SIZE) {
+-		if (*n) {
+-			errno = ENOMEM;
+-			return -1;
+-		} else {
+-			*n = SIZE_ALIGN;
+-			return 0;
+-		}
+-	}
+-	*n = (*n + OVERHEAD + SIZE_ALIGN - 1) & SIZE_MASK;
+-	return 0;
++static struct hdr *alloc_table[4096];
++static void *ptr_table[4096];
++static size_t table_used;
++
++void *malloc(size_t n) {
++    if (n == 0) n = 1;
++    size_t total = ((n + 64 + 4095) & ~(size_t)4095);
++    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    struct hdr *h = (struct hdr *)p;
++    h->map_size = total;
++    h->req_size = n;
++    void *ret = (void *)((char *)p + 64);
++    for (size_t i = 0; i < table_used; i++) {
++        if (ptr_table[i] == NULL) {
++            alloc_table[i] = h;
++            ptr_table[i] = ret;
++            return ret;
++        }
++    }
++    if (table_used < 4096) {
++        alloc_table[table_used] = h;
++        ptr_table[table_used] = ret;
++        table_used++;
++    }
++    return ret;
++}
++
++void *__libc_malloc(size_t n) { return malloc(n); }
++void *__libc_malloc_impl(size_t n) { return malloc(n); }
++
++void *calloc(size_t nmemb, size_t size) {
++    if (size && nmemb > (size_t)-1 / size) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    size_t total = nmemb * size;
++    void *p = malloc(total);
++    if (p) memset(p, 0, total);
++    return p;
++}
++
++void *__libc_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
++
++void free(void *p) {
++    if (!p) return;
++    for (size_t i = 0; i < table_used; i++) {
++        if (ptr_table[i] == p) {
++            struct hdr *h = alloc_table[i];
++            ptr_table[i] = NULL;
++            alloc_table[i] = NULL;
++            munmap(h, h->map_size);
++            return;
++        }
++    }
++}
++
++void __libc_free(void *p) { free(p); }
++
++void *realloc(void *p, size_t n) {
++    if (!p) return malloc(n);
++    if (n == 0) { free(p); return NULL; }
++    size_t old_n = 0;
++    for (size_t i = 0; i < table_used; i++) {
++        if (ptr_table[i] == p) {
++            old_n = alloc_table[i]->req_size;
++            if (n <= alloc_table[i]->map_size - 64) {
++                alloc_table[i]->req_size = n;
++                return p;
++            }
++            break;
++        }
++    }
++    void *np = malloc(n);
++    if (!np) return NULL;
++    if (old_n) memcpy(np, p, old_n < n ? old_n : n);
++    free(p);
++    return np;
++}
++
++void *__libc_realloc(void *p, size_t n) { return realloc(p, n); }
++
++size_t malloc_usable_size(void *p) {
++    for (size_t i = 0; i < table_used; i++) {
++        if (ptr_table[i] == p) return alloc_table[i]->req_size;
++    }
++    return 0;
+ }
+ 
+-static void unbin(struct chunk *c, int i)
+-{
+-	if (c->prev == c->next)
+-		a_and_64(&mal.binmap, ~(1ULL<<i));
+-	c->prev->next = c->next;
+-	c->next->prev = c->prev;
+-	c->csize |= C_INUSE;
+-	NEXT_CHUNK(c)->psize |= C_INUSE;
+-}
+-
+-static void bin_chunk(struct chunk *self, int i)
+-{
+-	self->next = BIN_TO_CHUNK(i);
+-	self->prev = mal.bins[i].tail;
+-	self->next->prev = self;
+-	self->prev->next = self;
+-	if (self->prev == BIN_TO_CHUNK(i))
+-		a_or_64(&mal.binmap, 1ULL<<i);
+-}
+-
+-static void trim(struct chunk *self, size_t n)
+-{
+-	size_t n1 = CHUNK_SIZE(self);
+-	struct chunk *next, *split;
+-
+-	if (n >= n1 - DONTCARE) return;
+-
+-	next = NEXT_CHUNK(self);
+-	split = (void *)((char *)self + n);
+-
+-	split->psize = n | C_INUSE;
+-	split->csize = n1-n;
+-	next->psize = n1-n;
+-	self->csize = n | C_INUSE;
+-
+-	int i = bin_index(n1-n);
+-	lock_bin(i);
+-
+-	bin_chunk(split, i);
+-
+-	unlock_bin(i);
+-}
+-
+-void *malloc(size_t n)
+-{
+-	struct chunk *c;
+-	int i, j;
+-	uint64_t mask;
+-
+-	if (adjust_size(&n) < 0) return 0;
+-
+-	if (n > MMAP_THRESHOLD) {
+-		size_t len = n + OVERHEAD + PAGE_SIZE - 1 & -PAGE_SIZE;
+-		char *base = __mmap(0, len, PROT_READ|PROT_WRITE,
+-			MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+-		if (base == (void *)-1) return 0;
+-		c = (void *)(base + SIZE_ALIGN - OVERHEAD);
+-		c->csize = len - (SIZE_ALIGN - OVERHEAD);
+-		c->psize = SIZE_ALIGN - OVERHEAD;
+-		return CHUNK_TO_MEM(c);
+-	}
+-
+-	i = bin_index_up(n);
+-	if (i<63 && (mal.binmap & (1ULL<<i))) {
+-		lock_bin(i);
+-		c = mal.bins[i].head;
+-		if (c != BIN_TO_CHUNK(i) && CHUNK_SIZE(c)-n <= DONTCARE) {
+-			unbin(c, i);
+-			unlock_bin(i);
+-			return CHUNK_TO_MEM(c);
+-		}
+-		unlock_bin(i);
+-	}
+-	lock(mal.split_merge_lock);
+-	for (mask = mal.binmap & -(1ULL<<i); mask; mask -= (mask&-mask)) {
+-		j = first_set(mask);
+-		lock_bin(j);
+-		c = mal.bins[j].head;
+-		if (c != BIN_TO_CHUNK(j)) {
+-			unbin(c, j);
+-			unlock_bin(j);
+-			break;
+-		}
+-		unlock_bin(j);
+-	}
+-	if (!mask) {
+-		c = expand_heap(n);
+-		if (!c) {
+-			unlock(mal.split_merge_lock);
+-			return 0;
+-		}
+-	}
+-	trim(c, n);
+-	unlock(mal.split_merge_lock);
+-	return CHUNK_TO_MEM(c);
+-}
+-
+-int __malloc_allzerop(void *p)
+-{
+-	return IS_MMAPPED(MEM_TO_CHUNK(p));
+-}
+-
+-void *realloc(void *p, size_t n)
+-{
+-	struct chunk *self, *next;
+-	size_t n0, n1;
+-	void *new;
+-
+-	if (!p) return malloc(n);
+-
+-	if (adjust_size(&n) < 0) return 0;
+-
+-	self = MEM_TO_CHUNK(p);
+-	n1 = n0 = CHUNK_SIZE(self);
+-
+-	if (n<=n0 && n0-n<=DONTCARE) return p;
+-
+-	if (IS_MMAPPED(self)) {
+-		size_t extra = self->psize;
+-		char *base = (char *)self - extra;
+-		size_t oldlen = n0 + extra;
+-		size_t newlen = n + extra;
+-		/* Crash on realloc of freed chunk */
+-		if (extra & 1) a_crash();
+-		if (newlen < PAGE_SIZE && (new = malloc(n-OVERHEAD))) {
+-			n0 = n;
+-			goto copy_free_ret;
+-		}
+-		newlen = (newlen + PAGE_SIZE-1) & -PAGE_SIZE;
+-		if (oldlen == newlen) return p;
+-		base = __mremap(base, oldlen, newlen, MREMAP_MAYMOVE);
+-		if (base == (void *)-1)
+-			goto copy_realloc;
+-		self = (void *)(base + extra);
+-		self->csize = newlen - extra;
+-		return CHUNK_TO_MEM(self);
+-	}
+-
+-	next = NEXT_CHUNK(self);
+-
+-	/* Crash on corrupted footer (likely from buffer overflow) */
+-	if (next->psize != self->csize) a_crash();
+-
+-	if (n < n0) {
+-		int i = bin_index_up(n);
+-		int j = bin_index(n0);
+-		if (i<j && (mal.binmap & (1ULL << i)))
+-			goto copy_realloc;
+-		struct chunk *split = (void *)((char *)self + n);
+-		self->csize = split->psize = n | C_INUSE;
+-		split->csize = next->psize = n0-n | C_INUSE;
+-		__bin_chunk(split);
+-		return CHUNK_TO_MEM(self);
+-	}
+-
+-	lock(mal.split_merge_lock);
+-
+-	size_t nsize = next->csize & C_INUSE ? 0 : CHUNK_SIZE(next);
+-	if (n0+nsize >= n) {
+-		int i = bin_index(nsize);
+-		lock_bin(i);
+-		if (!(next->csize & C_INUSE)) {
+-			unbin(next, i);
+-			unlock_bin(i);
+-			next = NEXT_CHUNK(next);
+-			self->csize = next->psize = n0+nsize | C_INUSE;
+-			trim(self, n);
+-			unlock(mal.split_merge_lock);
+-			return CHUNK_TO_MEM(self);
+-		}
+-		unlock_bin(i);
+-	}
+-	unlock(mal.split_merge_lock);
+-
+-copy_realloc:
+-	/* As a last resort, allocate a new chunk and copy to it. */
+-	new = malloc(n-OVERHEAD);
+-	if (!new) return 0;
+-copy_free_ret:
+-	memcpy(new, p, (n<n0 ? n : n0) - OVERHEAD);
+-	free(CHUNK_TO_MEM(self));
+-	return new;
+-}
+-
+-void __bin_chunk(struct chunk *self)
+-{
+-	struct chunk *next = NEXT_CHUNK(self);
+-
+-	/* Crash on corrupted footer (likely from buffer overflow) */
+-	if (next->psize != self->csize) a_crash();
+-
+-	lock(mal.split_merge_lock);
+-
+-	size_t osize = CHUNK_SIZE(self), size = osize;
+-
+-	/* Since we hold split_merge_lock, only transition from free to
+-	 * in-use can race; in-use to free is impossible */
+-	size_t psize = self->psize & C_INUSE ? 0 : CHUNK_PSIZE(self);
+-	size_t nsize = next->csize & C_INUSE ? 0 : CHUNK_SIZE(next);
+-
+-	if (psize) {
+-		int i = bin_index(psize);
+-		lock_bin(i);
+-		if (!(self->psize & C_INUSE)) {
+-			struct chunk *prev = PREV_CHUNK(self);
+-			unbin(prev, i);
+-			self = prev;
+-			size += psize;
+-		}
+-		unlock_bin(i);
+-	}
+-	if (nsize) {
+-		int i = bin_index(nsize);
+-		lock_bin(i);
+-		if (!(next->csize & C_INUSE)) {
+-			unbin(next, i);
+-			next = NEXT_CHUNK(next);
+-			size += nsize;
+-		}
+-		unlock_bin(i);
+-	}
+-
+-	int i = bin_index(size);
+-	lock_bin(i);
+-
+-	self->csize = size;
+-	next->psize = size;
+-	bin_chunk(self, i);
+-	unlock(mal.split_merge_lock);
+-
+-	/* Replace middle of large chunks with fresh zero pages */
+-	if (size > RECLAIM && (size^(size-osize)) > size-osize) {
+-		uintptr_t a = (uintptr_t)self + SIZE_ALIGN+PAGE_SIZE-1 & -PAGE_SIZE;
+-		uintptr_t b = (uintptr_t)next - SIZE_ALIGN & -PAGE_SIZE;
+-		int e = errno;
+-#if 1
+-		__madvise((void *)a, b-a, MADV_DONTNEED);
+-#else
+-		__mmap((void *)a, b-a, PROT_READ|PROT_WRITE,
+-			MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
+-#endif
+-		errno = e;
+-	}
+-
+-	unlock_bin(i);
+-}
+-
+-static void unmap_chunk(struct chunk *self)
+-{
+-	size_t extra = self->psize;
+-	char *base = (char *)self - extra;
+-	size_t len = CHUNK_SIZE(self) + extra;
+-	/* Crash on double free */
+-	if (extra & 1) a_crash();
+-	int e = errno;
+-	__munmap(base, len);
+-	errno = e;
+-}
+-
+-void free(void *p)
+-{
+-	if (!p) return;
+-
+-	struct chunk *self = MEM_TO_CHUNK(p);
+-
+-	if (IS_MMAPPED(self))
+-		unmap_chunk(self);
+-	else
+-		__bin_chunk(self);
+-}
+-
+-void __malloc_donate(char *start, char *end)
+-{
+-	size_t align_start_up = (SIZE_ALIGN-1) & (-(uintptr_t)start - OVERHEAD);
+-	size_t align_end_down = (SIZE_ALIGN-1) & (uintptr_t)end;
+-
+-	/* Getting past this condition ensures that the padding for alignment
+-	 * and header overhead will not overflow and will leave a nonzero
+-	 * multiple of SIZE_ALIGN bytes between start and end. */
+-	if (end - start <= OVERHEAD + align_start_up + align_end_down)
+-		return;
+-	start += align_start_up + OVERHEAD;
+-	end   -= align_end_down;
+-
+-	struct chunk *c = MEM_TO_CHUNK(start), *n = MEM_TO_CHUNK(end);
+-	c->psize = n->csize = C_INUSE;
+-	c->csize = n->psize = C_INUSE | (end-start);
+-	__bin_chunk(c);
+-}
+-
+-void __malloc_atfork(int who)
+-{
+-	if (who<0) {
+-		lock(mal.split_merge_lock);
+-		for (int i=0; i<64; i++)
+-			lock(mal.bins[i].lock);
+-	} else if (!who) {
+-		for (int i=0; i<64; i++)
+-			unlock(mal.bins[i].lock);
+-		unlock(mal.split_merge_lock);
+-	} else {
+-		for (int i=0; i<64; i++)
+-			mal.bins[i].lock[0] = mal.bins[i].lock[1] = 0;
+-		mal.split_merge_lock[1] = 0;
+-		mal.split_merge_lock[0] = 0;
+-	}
+-}
++void __malloc_donate(char *start, char *end) { (void)start; (void)end; }
+diff -ruN a/src/mman/mmap.c b/src/mman/mmap.c
 --- a/src/mman/mmap.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/mman/mmap.c	2026-12-25 20:20:46.723262371 +0000
++++ b/src/mman/mmap.c	2026-12-26 18:25:18.000000000 +0000
 @@ -9,11 +9,11 @@
  weak_alias(dummy, __vm_wait);
  
@@ -597,9 +1424,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/mman/mmap.c /tmp/cap-p
  	if (off & OFF_MASK) {
  		errno = EINVAL;
  		return MAP_FAILED;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/process/riscv64/vfork.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/process/riscv64/vfork.s
+diff -ruN a/src/process/riscv64/vfork.s b/src/process/riscv64/vfork.s
 --- a/src/process/riscv64/vfork.s	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/process/riscv64/vfork.s	2026-12-25 20:20:46.727262383 +0000
++++ b/src/process/riscv64/vfork.s	2026-12-26 18:25:18.000000000 +0000
 @@ -1,12 +1,9 @@
  .global vfork
  .type vfork,@function
@@ -615,9 +1442,61 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/process/riscv64/vfork.
  	ecall
  	.hidden __syscall_ret
  	j __syscall_ret
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/longjmp.S /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/setjmp/riscv64/longjmp.S
+diff -ruN a/src/regex/regerror.c b/src/regex/regerror.c
+--- a/src/regex/regerror.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/regex/regerror.c	2026-12-29 11:04:20.510605594 +0000
+@@ -1,37 +1,14 @@
+-#include <string.h>
+ #include <regex.h>
+-#include <stdio.h>
+-#include "locale_impl.h"
+-
+-/* Error message strings for error codes listed in `regex.h'.  This list
+-   needs to be in sync with the codes listed there, naturally. */
+-
+-/* Converted to single string by Rich Felker to remove the need for
+- * data relocations at runtime, 27 Feb 2006. */
+-
+-static const char messages[] = {
+-  "No error\0"
+-  "No match\0"
+-  "Invalid regexp\0"
+-  "Unknown collating element\0"
+-  "Unknown character class name\0"
+-  "Trailing backslash\0"
+-  "Invalid back reference\0"
+-  "Missing ']'\0"
+-  "Missing ')'\0"
+-  "Missing '}'\0"
+-  "Invalid contents of {}\0"
+-  "Invalid character range\0"
+-  "Out of memory\0"
+-  "Repetition not preceded by valid expression\0"
+-  "\0Unknown error"
+-};
++#include <string.h>
+ 
+-size_t regerror(int e, const regex_t *restrict preg, char *restrict buf, size_t size)
+-{
+-	const char *s;
+-	for (s=messages; e && *s; e--, s+=strlen(s)+1);
+-	if (!*s) s++;
+-	s = LCTRANS_CUR(s);
+-	return 1+snprintf(buf, size, "%s", s);
++size_t regerror(int e, const regex_t *restrict preg, char *restrict buf, size_t size) {
++    (void)preg;
++    const char *msg = e == 0 ? "No error" : "Regular expression error";
++    size_t len = strlen(msg) + 1;
++    if (size > 0) {
++        size_t n = len < size ? len : size;
++        memcpy(buf, msg, n);
++        buf[size - 1] = '\0';
++    }
++    return len;
+ }
+diff -ruN a/src/setjmp/riscv64/longjmp.S b/src/setjmp/riscv64/longjmp.S
 --- a/src/setjmp/riscv64/longjmp.S	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/setjmp/riscv64/longjmp.S	2026-12-25 20:20:46.727262383 +0000
++++ b/src/setjmp/riscv64/longjmp.S	2026-12-26 18:25:18.000000000 +0000
 @@ -7,20 +7,20 @@
  __longjmp:
  _longjmp:
@@ -685,9 +1564,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/longjmp
  #endif
  
  	seqz a0, a1
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/setjmp.S /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/setjmp/riscv64/setjmp.S
+diff -ruN a/src/setjmp/riscv64/setjmp.S b/src/setjmp/riscv64/setjmp.S
 --- a/src/setjmp/riscv64/setjmp.S	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/setjmp/riscv64/setjmp.S	2026-12-25 20:20:46.727262383 +0000
++++ b/src/setjmp/riscv64/setjmp.S	2026-12-26 18:25:18.000000000 +0000
 @@ -7,20 +7,20 @@
  __setjmp:
  _setjmp:
@@ -755,9 +1634,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/setjmp/riscv64/setjmp.
  #endif
  
  	li a0, 0
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/signal/riscv64/sigsetjmp.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/signal/riscv64/sigsetjmp.s
+diff -ruN a/src/signal/riscv64/sigsetjmp.s b/src/signal/riscv64/sigsetjmp.s
 --- a/src/signal/riscv64/sigsetjmp.s	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/signal/riscv64/sigsetjmp.s	2026-12-25 20:20:46.727262383 +0000
++++ b/src/signal/riscv64/sigsetjmp.s	2026-12-26 18:25:18.000000000 +0000
 @@ -7,17 +7,16 @@
  	bnez a1, 1f
  	tail setjmp
@@ -782,9 +1661,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/signal/riscv64/sigsetj
  
  .hidden __sigsetjmp_tail
  	tail __sigsetjmp_tail
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/stdio/vfprintf.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/stdio/vfprintf.c
+diff -ruN a/src/stdio/vfprintf.c b/src/stdio/vfprintf.c
 --- a/src/stdio/vfprintf.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/stdio/vfprintf.c	2026-12-25 20:19:19.674992713 +0000
++++ b/src/stdio/vfprintf.c	2026-12-26 18:25:18.000000000 +0000
 @@ -102,7 +102,7 @@
  union arg
  {
@@ -880,9 +1759,578 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/stdio/vfprintf.c /tmp/
  			if ((*d/i & 1) || (i==1000000000 && d>a && (d[-1]&1)))
  				round += 2;
  			if (x<i/2) small=0x0.8p0;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memccpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memccpy.c
+diff -ruN a/src/stdio/vfscanf.c b/src/stdio/vfscanf.c
+--- a/src/stdio/vfscanf.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/stdio/vfscanf.c	2026-12-29 11:04:20.234604277 +0000
+@@ -1,339 +1,157 @@
+-#include <stdlib.h>
+-#include <stdarg.h>
+ #include <ctype.h>
+-#include <wchar.h>
+-#include <wctype.h>
+-#include <limits.h>
+-#include <string.h>
++#include <stdarg.h>
+ #include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "libc.h"
+ 
+-#include "stdio_impl.h"
+-#include "shgetc.h"
+-#include "intscan.h"
+-#include "floatscan.h"
+-
+-#define SIZE_hh -2
+-#define SIZE_h  -1
+-#define SIZE_def 0
+-#define SIZE_l   1
+-#define SIZE_L   2
+-#define SIZE_ll  3
+-
+-static void store_int(void *dest, int size, unsigned long long i)
+-{
+-	if (!dest) return;
+-	switch (size) {
+-	case SIZE_hh:
+-		*(char *)dest = i;
+-		break;
+-	case SIZE_h:
+-		*(short *)dest = i;
+-		break;
+-	case SIZE_def:
+-		*(int *)dest = i;
+-		break;
+-	case SIZE_l:
+-		*(long *)dest = i;
+-		break;
+-	case SIZE_ll:
+-		*(long long *)dest = i;
+-		break;
+-	}
+-}
+-
+-static void *arg_n(va_list ap, unsigned int n)
+-{
+-	void *p;
+-	unsigned int i;
+-	va_list ap2;
+-	va_copy(ap2, ap);
+-	for (i=n; i>1; i--) va_arg(ap2, void *);
+-	p = va_arg(ap2, void *);
+-	va_end(ap2);
+-	return p;
+-}
+-
+-int vfscanf(FILE *restrict f, const char *restrict fmt, va_list ap)
+-{
+-	int width;
+-	int size;
+-	int alloc = 0;
+-	int base;
+-	const unsigned char *p;
+-	int c, t;
+-	char *s;
+-	wchar_t *wcs;
+-	mbstate_t st;
+-	void *dest=NULL;
+-	int invert;
+-	int matches=0;
+-	unsigned long long x;
+-	long double y;
+-	off_t pos = 0;
+-	unsigned char scanset[257];
+-	size_t i, k;
+-	wchar_t wc;
+-
+-	FLOCK(f);
+-
+-	if (!f->rpos) __toread(f);
+-	if (!f->rpos) goto input_fail;
+-
+-	for (p=(const unsigned char *)fmt; *p; p++) {
+-
+-		alloc = 0;
+-
+-		if (isspace(*p)) {
+-			while (isspace(p[1])) p++;
+-			shlim(f, 0);
+-			while (isspace(shgetc(f)));
+-			shunget(f);
+-			pos += shcnt(f);
+-			continue;
+-		}
+-		if (*p != '%' || p[1] == '%') {
+-			shlim(f, 0);
+-			if (*p == '%') {
+-				p++;
+-				while (isspace((c=shgetc(f))));
+-			} else {
+-				c = shgetc(f);
+-			}
+-			if (c!=*p) {
+-				shunget(f);
+-				if (c<0) goto input_fail;
+-				goto match_fail;
+-			}
+-			pos += shcnt(f);
+-			continue;
+-		}
+-
+-		p++;
+-		if (*p=='*') {
+-			dest = 0; p++;
+-		} else if (isdigit(*p) && p[1]=='$') {
+-			dest = arg_n(ap, *p-'0'); p+=2;
+-		} else {
+-			dest = va_arg(ap, void *);
+-		}
+-
+-		for (width=0; isdigit(*p); p++) {
+-			width = 10*width + *p - '0';
+-		}
+-
+-		if (*p=='m') {
+-			wcs = 0;
+-			s = 0;
+-			alloc = !!dest;
+-			p++;
+-		} else {
+-			alloc = 0;
+-		}
+-
+-		size = SIZE_def;
+-		switch (*p++) {
+-		case 'h':
+-			if (*p == 'h') p++, size = SIZE_hh;
+-			else size = SIZE_h;
+-			break;
+-		case 'l':
+-			if (*p == 'l') p++, size = SIZE_ll;
+-			else size = SIZE_l;
+-			break;
+-		case 'j':
+-			size = SIZE_ll;
+-			break;
+-		case 'z':
+-		case 't':
+-			size = SIZE_l;
+-			break;
+-		case 'L':
+-			size = SIZE_L;
+-			break;
+-		case 'd': case 'i': case 'o': case 'u': case 'x':
+-		case 'a': case 'e': case 'f': case 'g':
+-		case 'A': case 'E': case 'F': case 'G': case 'X':
+-		case 's': case 'c': case '[':
+-		case 'S': case 'C':
+-		case 'p': case 'n':
+-			p--;
+-			break;
+-		default:
+-			goto fmt_fail;
+-		}
+-
+-		t = *p;
+-
+-		/* C or S */
+-		if ((t&0x2f) == 3) {
+-			t |= 32;
+-			size = SIZE_l;
+-		}
+-
+-		switch (t) {
+-		case 'c':
+-			if (width < 1) width = 1;
+-		case '[':
+-			break;
+-		case 'n':
+-			store_int(dest, size, pos);
+-			/* do not increment match count, etc! */
+-			continue;
+-		default:
+-			shlim(f, 0);
+-			while (isspace(shgetc(f)));
+-			shunget(f);
+-			pos += shcnt(f);
+-		}
+-
+-		shlim(f, width);
+-		if (shgetc(f) < 0) goto input_fail;
+-		shunget(f);
+-
+-		switch (t) {
+-		case 's':
+-		case 'c':
+-		case '[':
+-			if (t == 'c' || t == 's') {
+-				memset(scanset, -1, sizeof scanset);
+-				scanset[0] = 0;
+-				if (t == 's') {
+-					scanset[1+'\t'] = 0;
+-					scanset[1+'\n'] = 0;
+-					scanset[1+'\v'] = 0;
+-					scanset[1+'\f'] = 0;
+-					scanset[1+'\r'] = 0;
+-					scanset[1+' '] = 0;
+-				}
+-			} else {
+-				if (*++p == '^') p++, invert = 1;
+-				else invert = 0;
+-				memset(scanset, invert, sizeof scanset);
+-				scanset[0] = 0;
+-				if (*p == '-') p++, scanset[1+'-'] = 1-invert;
+-				else if (*p == ']') p++, scanset[1+']'] = 1-invert;
+-				for (; *p != ']'; p++) {
+-					if (!*p) goto fmt_fail;
+-					if (*p=='-' && p[1] && p[1] != ']')
+-						for (c=p++[-1]; c<*p; c++)
+-							scanset[1+c] = 1-invert;
+-					scanset[1+*p] = 1-invert;
+-				}
+-			}
+-			wcs = 0;
+-			s = 0;
+-			i = 0;
+-			k = t=='c' ? width+1U : 31;
+-			if (size == SIZE_l) {
+-				if (alloc) {
+-					wcs = malloc(k*sizeof(wchar_t));
+-					if (!wcs) goto alloc_fail;
+-				} else {
+-					wcs = dest;
+-				}
+-				st = (mbstate_t){0};
+-				while (scanset[(c=shgetc(f))+1]) {
+-					switch (mbrtowc(&wc, &(char){c}, 1, &st)) {
+-					case -1:
+-						goto input_fail;
+-					case -2:
+-						continue;
+-					}
+-					if (wcs) wcs[i++] = wc;
+-					if (alloc && i==k) {
+-						k+=k+1;
+-						wchar_t *tmp = realloc(wcs, k*sizeof(wchar_t));
+-						if (!tmp) goto alloc_fail;
+-						wcs = tmp;
+-					}
+-				}
+-				if (!mbsinit(&st)) goto input_fail;
+-			} else if (alloc) {
+-				s = malloc(k);
+-				if (!s) goto alloc_fail;
+-				while (scanset[(c=shgetc(f))+1]) {
+-					s[i++] = c;
+-					if (i==k) {
+-						k+=k+1;
+-						char *tmp = realloc(s, k);
+-						if (!tmp) goto alloc_fail;
+-						s = tmp;
+-					}
+-				}
+-			} else if ((s = dest)) {
+-				while (scanset[(c=shgetc(f))+1])
+-					s[i++] = c;
+-			} else {
+-				while (scanset[(c=shgetc(f))+1]);
+-			}
+-			shunget(f);
+-			if (!shcnt(f)) goto match_fail;
+-			if (t == 'c' && shcnt(f) != width) goto match_fail;
+-			if (alloc) {
+-				if (size == SIZE_l) *(wchar_t **)dest = wcs;
+-				else *(char **)dest = s;
+-			}
+-			if (t != 'c') {
+-				if (wcs) wcs[i] = 0;
+-				if (s) s[i] = 0;
+-			}
+-			break;
+-		case 'p':
+-		case 'X':
+-		case 'x':
+-			base = 16;
+-			goto int_common;
+-		case 'o':
+-			base = 8;
+-			goto int_common;
+-		case 'd':
+-		case 'u':
+-			base = 10;
+-			goto int_common;
+-		case 'i':
+-			base = 0;
+-		int_common:
+-			x = __intscan(f, base, 0, ULLONG_MAX);
+-			if (!shcnt(f)) goto match_fail;
+-			if (t=='p' && dest) *(void **)dest = (void *)(uintptr_t)x;
+-			else store_int(dest, size, x);
+-			break;
+-		case 'a': case 'A':
+-		case 'e': case 'E':
+-		case 'f': case 'F':
+-		case 'g': case 'G':
+-			y = __floatscan(f, size, 0);
+-			if (!shcnt(f)) goto match_fail;
+-			if (dest) switch (size) {
+-			case SIZE_def:
+-				*(float *)dest = y;
+-				break;
+-			case SIZE_l:
+-				*(double *)dest = y;
+-				break;
+-			case SIZE_L:
+-				*(long double *)dest = y;
+-				break;
+-			}
+-			break;
+-		}
+-
+-		pos += shcnt(f);
+-		if (dest) matches++;
+-	}
+-	if (0) {
+-fmt_fail:
+-alloc_fail:
+-input_fail:
+-		if (!matches) matches--;
+-match_fail:
+-		if (alloc) {
+-			free(s);
+-			free(wcs);
+-		}
+-	}
+-	FUNLOCK(f);
+-	return matches;
++int vfscanf(FILE *restrict f, const char *restrict fmt, va_list ap) {
++    int matched = 0;
++    int ch = EOF;
++    while (*fmt) {
++        if (isspace((unsigned char)*fmt)) {
++            while (isspace((unsigned char)*fmt)) fmt++;
++            while ((ch = fgetc(f)) != EOF && isspace(ch)) {}
++            if (ch != EOF) ungetc(ch, f);
++            continue;
++        }
++        if (*fmt != '%') {
++            ch = fgetc(f);
++            if (ch != (unsigned char)*fmt) {
++                if (ch != EOF) ungetc(ch, f);
++                break;
++            }
++            fmt++;
++            continue;
++        }
++        fmt++;
++        int suppress = 0;
++        if (*fmt == '*') { suppress = 1; fmt++; }
++        int width = 0;
++        while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt - '0'); fmt++; }
++        int longs = 0;
++        while (*fmt == 'l') { longs++; fmt++; }
++        if (*fmt == 'h') { while (*fmt == 'h') fmt++; }
++        if (*fmt == 'z') { longs = 1; fmt++; }
++        char conv = *fmt++;
++        if (conv == '%') {
++            ch = fgetc(f);
++            if (ch != '%') { if (ch != EOF) ungetc(ch, f); break; }
++            continue;
++        }
++        if (conv == '[') {
++            int invert = 0;
++            if (*fmt == '^') { invert = 1; fmt++; }
++            unsigned char set[256];
++            memset(set, 0, sizeof(set));
++            if (*fmt == ']') { set[(unsigned char)']'] = 1; fmt++; }
++            while (*fmt && *fmt != ']') {
++                unsigned char a = (unsigned char)*fmt++;
++                if (*fmt == '-' && fmt[1] && fmt[1] != ']') {
++                    fmt++;
++                    unsigned char b = (unsigned char)*fmt++;
++                    for (unsigned int k = a; k <= b; k++) set[k] = 1;
++                } else {
++                    set[a] = 1;
++                }
++            }
++            if (*fmt == ']') fmt++;
++            char *dst = suppress ? NULL : va_arg(ap, char *);
++            int i = 0;
++            while ((ch = fgetc(f)) != EOF) {
++                int in = set[(unsigned char)ch] ? 1 : 0;
++                if (invert) in = !in;
++                if (!in) { ungetc(ch, f); break; }
++                if (dst) dst[i] = (char)ch;
++                i++;
++                if (width && i >= width) break;
++            }
++            if (i == 0) return matched ? matched : (ch == EOF ? EOF : 0);
++            if (dst) dst[i] = '\0';
++            if (!suppress) matched++;
++            continue;
++        }
++        if (conv == 'c') {
++            int n = width ? width : 1;
++            char *dst = suppress ? NULL : va_arg(ap, char *);
++            for (int i = 0; i < n; i++) {
++                ch = fgetc(f);
++                if (ch == EOF) return matched ? matched : EOF;
++                if (dst) dst[i] = (char)ch;
++            }
++            if (!suppress) matched++;
++            continue;
++        }
++        while ((ch = fgetc(f)) != EOF && isspace(ch)) {}
++        if (ch == EOF) return matched ? matched : EOF;
++        if (conv == 's') {
++            char *dst = suppress ? NULL : va_arg(ap, char *);
++            int i = 0;
++            while (ch != EOF && !isspace(ch)) {
++                if (dst) dst[i] = (char)ch;
++                i++;
++                if (width && i >= width) break;
++                ch = fgetc(f);
++            }
++            if (ch != EOF && isspace(ch)) ungetc(ch, f);
++            if (dst) dst[i] = '\0';
++            if (!suppress) matched++;
++        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
++            int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o' ? 8 : (conv == 'i' ? 0 : 10));
++            int neg = 0, any = 0;
++            unsigned long long val = 0;
++            int cnt = 0;
++            if (ch == '-' || ch == '+') {
++                neg = (ch == '-');
++                cnt++;
++                ch = (width && cnt >= width) ? EOF : fgetc(f);
++            }
++            if (base == 0) {
++                if (ch == '0') {
++                    any = 1; cnt++;
++                    ch = (width && cnt >= width) ? EOF : fgetc(f);
++                    if (ch == 'x' || ch == 'X') {
++                        base = 16; cnt++;
++                        ch = (width && cnt >= width) ? EOF : fgetc(f);
++                    } else {
++                        base = 8;
++                    }
++                } else {
++                    base = 10;
++                }
++            }
++            while (ch != EOF) {
++                int d = -1;
++                if (ch >= '0' && ch <= '9') d = ch - '0';
++                else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
++                else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
++                if (d < 0 || d >= base) { ungetc(ch, f); break; }
++                val = val * (unsigned long long)base + (unsigned long long)d;
++                any = 1; cnt++;
++                if (width && cnt >= width) break;
++                ch = fgetc(f);
++            }
++            if (!any) break;
++            if (!suppress) {
++                if (conv == 'd' || conv == 'i') {
++                    long long sval = neg ? -(long long)val : (long long)val;
++                    if (longs >= 2) *va_arg(ap, long long *) = sval;
++                    else if (longs == 1) *va_arg(ap, long *) = (long)sval;
++                    else *va_arg(ap, int *) = (int)sval;
++                } else {
++                    unsigned long long uval = neg ? (0ULL - val) : val;
++                    if (longs >= 2) *va_arg(ap, unsigned long long *) = uval;
++                    else if (longs == 1) *va_arg(ap, unsigned long *) = (unsigned long)uval;
++                    else *va_arg(ap, unsigned int *) = (unsigned int)uval;
++                }
++                matched++;
++            }
++        } else {
++            ungetc(ch, f);
++            break;
++        }
++    }
++    return matched;
+ }
+ 
+ weak_alias(vfscanf,__isoc99_vfscanf);
+diff -ruN a/src/stdlib/strtod.c b/src/stdlib/strtod.c
+--- a/src/stdlib/strtod.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/stdlib/strtod.c	2026-12-29 11:07:08.943642817 +0000
+@@ -1,30 +1,46 @@
++#include <ctype.h>
+ #include <stdlib.h>
+-#include "shgetc.h"
+-#include "floatscan.h"
+-#include "stdio_impl.h"
+ 
+-static long double strtox(const char *s, char **p, int prec)
+-{
+-	FILE f;
+-	sh_fromstring(&f, s);
+-	shlim(&f, 0);
+-	long double y = __floatscan(&f, prec, 1);
+-	off_t cnt = shcnt(&f);
+-	if (p) *p = cnt ? (char *)s + cnt : (char *)s;
+-	return y;
++double strtod(const char *restrict s, char **restrict endp) {
++    const char *p = s;
++    while (isspace((unsigned char)*p)) p++;
++    int neg = 0;
++    if (*p == '-') { neg = 1; p++; }
++    else if (*p == '+') { p++; }
++    double val = 0.0;
++    int any = 0;
++    while (*p >= '0' && *p <= '9') {
++        val = val * 10.0 + (double)(*p - '0');
++        p++; any = 1;
++    }
++    if (*p == '.') {
++        p++;
++        double frac = 0.1;
++        while (*p >= '0' && *p <= '9') {
++            val += (double)(*p - '0') * frac;
++            frac *= 0.1;
++            p++; any = 1;
++        }
++    }
++    if (any && (*p == 'e' || *p == 'E')) {
++        const char *ep = p + 1;
++        int eneg = 0;
++        if (*ep == '-') { eneg = 1; ep++; }
++        else if (*ep == '+') { ep++; }
++        if (*ep >= '0' && *ep <= '9') {
++            int exp = 0;
++            while (*ep >= '0' && *ep <= '9') {
++                if (exp < 1000) exp = exp * 10 + (*ep - '0');
++                ep++;
++            }
++            p = ep;
++            while (exp-- > 0) val = eneg ? (val / 10.0) : (val * 10.0);
++        }
++    }
++    if (endp) *endp = (char *)(any ? p : s);
++    return neg ? -val : val;
+ }
+ 
+-float strtof(const char *restrict s, char **restrict p)
+-{
+-	return strtox(s, p, 0);
+-}
+-
+-double strtod(const char *restrict s, char **restrict p)
+-{
+-	return strtox(s, p, 1);
+-}
+-
+-long double strtold(const char *restrict s, char **restrict p)
+-{
+-	return strtox(s, p, 2);
++float strtof(const char *restrict s, char **restrict endp) {
++    return (float)strtod(s, endp);
+ }
+diff -ruN a/src/string/memccpy.c b/src/string/memccpy.c
 --- a/src/string/memccpy.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/memccpy.c	2026-12-25 21:48:42.932465054 +0000
++++ b/src/string/memccpy.c	2026-12-26 18:25:18.000000000 +0000
 @@ -13,7 +13,7 @@
  	const unsigned char *s = src;
  
@@ -892,9 +2340,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memccpy.c /tmp/
  	typedef size_t __attribute__((__may_alias__)) word;
  	word *wd;
  	const word *ws;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memchr.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memchr.c
+diff -ruN a/src/string/memchr.c b/src/string/memchr.c
 --- a/src/string/memchr.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/memchr.c	2026-12-25 21:48:42.932465054 +0000
++++ b/src/string/memchr.c	2026-12-26 18:25:18.000000000 +0000
 @@ -12,7 +12,7 @@
  {
  	const unsigned char *s = src;
@@ -904,9 +2352,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memchr.c /tmp/c
  	for (; ((uintptr_t)s & ALIGN) && n && *s != c; s++, n--);
  	if (n && *s != c) {
  		typedef size_t __attribute__((__may_alias__)) word;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memcpy.c
+diff -ruN a/src/string/memcpy.c b/src/string/memcpy.c
 --- a/src/string/memcpy.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/memcpy.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/memcpy.c	2026-12-26 18:25:18.000000000 +0000
 @@ -1,124 +1,27 @@
  #include <string.h>
  #include <stdint.h>
@@ -1047,9 +2495,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memcpy.c /tmp/c
 +	while (n--) *d++ = *s++;
  	return dest;
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memmove.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/memmove.c
+diff -ruN a/src/string/memmove.c b/src/string/memmove.c
 --- a/src/string/memmove.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/memmove.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/memmove.c	2026-12-26 18:25:18.000000000 +0000
 @@ -1,42 +1,47 @@
  #include <string.h>
  #include <stdint.h>
@@ -1123,9 +2571,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/memmove.c /tmp/
 -
  	return dest;
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/stpcpy.c
+diff -ruN a/src/string/stpcpy.c b/src/string/stpcpy.c
 --- a/src/string/stpcpy.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/stpcpy.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/stpcpy.c	2026-12-26 18:25:18.000000000 +0000
 @@ -9,7 +9,7 @@
  
  char *__stpcpy(char *restrict d, const char *restrict s)
@@ -1135,9 +2583,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpcpy.c /tmp/c
  	typedef size_t __attribute__((__may_alias__)) word;
  	word *wd;
  	const word *ws;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpncpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/stpncpy.c
+diff -ruN a/src/string/stpncpy.c b/src/string/stpncpy.c
 --- a/src/string/stpncpy.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/stpncpy.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/stpncpy.c	2026-12-26 18:25:18.000000000 +0000
 @@ -9,7 +9,7 @@
  
  char *__stpncpy(char *restrict d, const char *restrict s, size_t n)
@@ -1147,9 +2595,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/stpncpy.c /tmp/
  	typedef size_t __attribute__((__may_alias__)) word;
  	word *wd;
  	const word *ws;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strchrnul.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strchrnul.c
+diff -ruN a/src/string/strchrnul.c b/src/string/strchrnul.c
 --- a/src/string/strchrnul.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/strchrnul.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/strchrnul.c	2026-12-26 18:25:18.000000000 +0000
 @@ -12,7 +12,7 @@
  	c = (unsigned char)c;
  	if (!c) return (char *)s + strlen(s);
@@ -1159,9 +2607,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strchrnul.c /tm
  	typedef size_t __attribute__((__may_alias__)) word;
  	const word *w;
  	for (; (uintptr_t)s % ALIGN; s++)
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlcpy.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strlcpy.c
+diff -ruN a/src/string/strlcpy.c b/src/string/strlcpy.c
 --- a/src/string/strlcpy.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/strlcpy.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/strlcpy.c	2026-12-26 18:25:18.000000000 +0000
 @@ -14,7 +14,7 @@
  	size_t *wd;
  
@@ -1171,9 +2619,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlcpy.c /tmp/
  	typedef size_t __attribute__((__may_alias__)) word;
  	const word *ws;
  	if (((uintptr_t)s & ALIGN) == ((uintptr_t)d & ALIGN)) {
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlen.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/string/strlen.c
+diff -ruN a/src/string/strlen.c b/src/string/strlen.c
 --- a/src/string/strlen.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/string/strlen.c	2026-12-25 20:20:46.731262396 +0000
++++ b/src/string/strlen.c	2026-12-26 18:25:18.000000000 +0000
 @@ -10,7 +10,7 @@
  size_t strlen(const char *s)
  {
@@ -1183,9 +2631,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/string/strlen.c /tmp/c
  	typedef size_t __attribute__((__may_alias__)) word;
  	const word *w;
  	for (; (uintptr_t)s % ALIGN; s++) if (!*s) return s-a;
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/__syscall_cp.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/__syscall_cp.c
+diff -ruN a/src/thread/__syscall_cp.c b/src/thread/__syscall_cp.c
 --- a/src/thread/__syscall_cp.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/thread/__syscall_cp.c	2026-12-25 20:20:46.723262371 +0000
++++ b/src/thread/__syscall_cp.c	2026-12-26 18:25:18.000000000 +0000
 @@ -1,20 +1,20 @@
  #include "pthread_impl.h"
  #include "syscall.h"
@@ -1214,9 +2662,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/__syscall_cp.c 
  {
  	return __syscall_cp_c(nr, u, v, w, x, y, z);
  }
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/__set_thread_area.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/__set_thread_area.s
+diff -ruN a/src/thread/riscv64/__set_thread_area.s b/src/thread/riscv64/__set_thread_area.s
 --- a/src/thread/riscv64/__set_thread_area.s	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/thread/riscv64/__set_thread_area.s	2026-12-25 20:20:46.727262383 +0000
++++ b/src/thread/riscv64/__set_thread_area.s	2026-12-26 18:25:18.000000000 +0000
 @@ -1,6 +1,6 @@
  .global __set_thread_area
  .type   __set_thread_area, %function
@@ -1225,9 +2673,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/__set_t
 +	ymv tp, a0
  	li a0, 0
  	ret
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/clone.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/clone.s
+diff -ruN a/src/thread/riscv64/clone.s b/src/thread/riscv64/clone.s
 --- a/src/thread/riscv64/clone.s	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/thread/riscv64/clone.s	2026-12-25 20:20:46.727262383 +0000
++++ b/src/thread/riscv64/clone.s	2026-12-26 18:25:18.000000000 +0000
 @@ -1,35 +1,27 @@
 -# __clone(func, stack, flags, arg, ptid, tls, ctid)
 -#           a0,    a1,    a2,  a3,   a4,  a5,   a6
@@ -1278,9 +2726,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/clone.s
 -	li a7, 93 # SYS_exit
 +	li a7, 93
  	ecall
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/syscall_cp.s /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/thread/riscv64/syscall_cp.s
+diff -ruN a/src/thread/riscv64/syscall_cp.s b/src/thread/riscv64/syscall_cp.s
 --- a/src/thread/riscv64/syscall_cp.s	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/thread/riscv64/syscall_cp.s	2026-12-25 20:20:46.727262383 +0000
++++ b/src/thread/riscv64/syscall_cp.s	2026-12-26 18:25:18.000000000 +0000
 @@ -14,13 +14,13 @@
  	bnez t0, __cp_cancel
  
@@ -1302,9 +2750,9 @@ diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/thread/riscv64/syscall
  	mv a7, t0
  	ecall
  __cp_end:
-diff -ruN /tmp/cap-purecap-probe/musl-orig/musl-1.2.6/src/time/__tz.c /tmp/cap-purecap-probe/musl-purecap/musl-1.2.6/src/time/__tz.c
+diff -ruN a/src/time/__tz.c b/src/time/__tz.c
 --- a/src/time/__tz.c	2026-03-20 15:40:00.000000000 +0000
-+++ b/src/time/__tz.c	2026-12-25 20:19:19.674992713 +0000
++++ b/src/time/__tz.c	2026-12-26 18:25:18.000000000 +0000
 @@ -28,7 +28,7 @@
  static int dst_off;
  static int r0[5], r1[5];

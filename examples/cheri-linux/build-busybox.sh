@@ -113,33 +113,32 @@ find "$WORK/musl-build/obj/src" -name '*.o' \
 printf '%s\n%s\n' "$WORK/extra/simple_malloc.o" "$WORK/extra/extra_libc.o" >> "$WORK/musl_objs.list"
 xargs -a "$WORK/musl_objs.list" "$TOOLS/cap-compat-ar" rcs "$WORK/sysroot/usr/lib/libc.a"
 
-# 3. Create cap-musl-* cross-compiler wrappers
-echo "[3/4] Creating cap-musl-* wrappers..."
-for tool in ar ranlib nm strip objcopy objdump ld; do
-  printf '#!/usr/bin/env bash\nexec "%s/cap-compat-%s" "$@"\n' "$TOOLS" "$tool" > "$WORK/bin/cap-musl-$tool"
-  chmod +x "$WORK/bin/cap-musl-$tool"
-done
-printf '#!/usr/bin/env bash\nexport CAP_MUSL_TOOLS="%s" CAP_MUSL_SYSROOT="%s/sysroot/usr"\nexec "%s/cap-musl-gcc" "$@"\n' \
-  "$TOOLS" "$WORK" "$SCRIPT_DIR" > "$WORK/bin/cap-musl-gcc"
-chmod +x "$WORK/bin/cap-musl-gcc"
-
-# 4. Configure and build static purecap RV64Y BusyBox out-of-tree
-echo "[4/4] Building purecap RV64Y BusyBox with cap-tools..."
+# 3. Configure and build static purecap RV64Y BusyBox out-of-tree via cap-compat-gcc --sysroot
+echo "[3/3] Building purecap RV64Y BusyBox with cap-compat-gcc --sysroot..."
+BB_CC="$TOOLS/cap-compat-gcc --sysroot=$WORK/sysroot --target=riscv64-unknown-linux-musl -march=rv64imafdcy_zicsr_zifencei -mabi=l64pc128d -mcmodel=medany --ignore-temporal --ignore-spatial -std=gnu11 -ffreestanding"
 make -C "$BUSYBOX_SRC" O="$WORK/bb-build" allnoconfig >/dev/null
 CFG="$WORK/bb-build/.config"
-while IFS= read -r sym; do
-  [[ -z "$sym" || "$sym" == \#* ]] && continue
-  sed -i "s/^# ${sym} is not set/${sym}=y/" "$CFG"
-  grep -q "^${sym}=" "$CFG" || echo "${sym}=y" >> "$CFG"
+while IFS= read -r line; do
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  if [[ "$line" == *=* ]]; then
+    sym="${line%%=*}"
+    val="${line#*=}"
+  else
+    sym="$line"
+    val="y"
+  fi
+  sed -i "s/^# ${sym} is not set/${sym}=${val}/" "$CFG"
+  sed -i "s/^${sym}=.*/${sym}=${val}/" "$CFG"
+  grep -q "^${sym}=" "$CFG" || echo "${sym}=${val}" >> "$CFG"
 done < "$SCRIPT_DIR/busybox.config"
-sed -i "s|^CONFIG_CROSS_COMPILER_PREFIX=.*|CONFIG_CROSS_COMPILER_PREFIX=\"$WORK/bin/cap-musl-\"|" "$CFG"
+sed -i "s|^CONFIG_CROSS_COMPILER_PREFIX=.*|CONFIG_CROSS_COMPILER_PREFIX=\"$TOOLS/cap-compat-\"|" "$CFG"
 
 set +o pipefail
 yes "" | make -C "$BUSYBOX_SRC" O="$WORK/bb-build" oldconfig >/dev/null
 set -o pipefail
 make -C "$WORK/bb-build" -j"$JOBS" \
-  ARCH=riscv CROSS_COMPILE="$WORK/bin/cap-musl-" \
-  CC="$WORK/bin/cap-musl-gcc" HOSTCC=gcc busybox
+  ARCH=riscv CROSS_COMPILE="$TOOLS/cap-compat-" \
+  CC="$BB_CC" HOSTCC=gcc busybox
 
 cp "$WORK/bb-build/busybox" "$OUT"
 chmod 755 "$OUT"
