@@ -3,9 +3,6 @@
 
 #![allow(clippy::result_large_err, clippy::large_enum_variant)]
 
-use crate::lto::{LtoSettings, MAX_LTO_ENTRIES, UnitPath};
-use crate::run::Settings;
-use crate::tree::Short;
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::{Common, UNIT_FLAG, parse_unit};
 use cap_common::options::flag::Flag;
@@ -16,7 +13,12 @@ use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::target::{TARGET_FLAGS, Target};
-use cap_common::text::number::decimal;
+use cap_common::text::byte_stream::ByteStream;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::lto::{LtoSettings, MAX_LTO_ENTRIES, UnitPath};
+use crate::run::Settings;
+use crate::tree::Short;
 
 static FLAGS: [Flag; 16] = [
     Flag::new(
@@ -25,20 +27,6 @@ static FLAGS: [Flag; 16] = [
         b"",
         b"the file to read; standard input when omitted",
     ),
-    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
-    Flag::new(
-        b"--facts",
-        Takes::Value,
-        b"FILE",
-        b"write the input's facts and the changes' origins to FILE",
-    ),
-    UNIT_FLAG,
-    Flag::new(
-        b"--inline-from",
-        Takes::Value,
-        b"FILE",
-        b"inline small functions from LISP in FILE (up to 16)",
-    ),
     Flag::new(
         b"--bisect-limit",
         Takes::Value,
@@ -46,10 +34,34 @@ static FLAGS: [Flag; 16] = [
         b"stop applying rewrites after N deterministic rewrites",
     ),
     Flag::new(
+        b"--compartment",
+        Takes::Value,
+        b"NAME",
+        b"restrict inlining and --lto strictly to compartment NAME",
+    ),
+    Flag::new(
         b"--compress",
         Takes::Nothing,
         b"",
         b"select compressed C/Zcy/CHERIoT assembly encodings",
+    ),
+    Flag::new(
+        b"--entry",
+        Takes::Value,
+        b"SYMBOL",
+        b"preserve SYMBOL and reachable callees in --lto",
+    ),
+    Flag::new(
+        b"--facts",
+        Takes::Value,
+        b"FILE",
+        b"write the input's facts and the changes' origins to FILE",
+    ),
+    Flag::new(
+        b"--inline-from",
+        Takes::Value,
+        b"FILE",
+        b"inline small functions from LISP in FILE (up to 16)",
     ),
     Flag::new(
         b"--lto",
@@ -63,18 +75,8 @@ static FLAGS: [Flag; 16] = [
         b"FILE",
         b"read <output>.build.lisp unit manifest for --lto",
     ),
-    Flag::new(
-        b"--entry",
-        Takes::Value,
-        b"SYMBOL",
-        b"preserve SYMBOL and reachable callees in --lto",
-    ),
-    Flag::new(
-        b"--compartment",
-        Takes::Value,
-        b"NAME",
-        b"restrict inlining and --lto strictly to compartment NAME",
-    ),
+    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
+    UNIT_FLAG,
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
     TARGET_FLAGS[2],
@@ -82,8 +84,9 @@ static FLAGS: [Flag; 16] = [
     TARGET_FLAGS[4],
 ];
 
-const PATH: usize = 1024;
 const LIBRARIES: usize = 16;
+
+const PATH: usize = 1024;
 
 fn copy(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
     if from.is_empty() || from.len() > PATH {
@@ -94,21 +97,9 @@ fn copy(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
 }
 
 fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut acc = 0u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?;
-        acc = acc.checked_add((c - b'0') as u64)?;
-        i += 1;
-    }
-    Some(acc)
+    let mut stream = ByteStream::new(bytes);
+    let value = stream.u64_decimal()?;
+    if stream.is_empty() { Some(value) } else { None }
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -452,18 +443,12 @@ pub fn run(system: &mut System) -> i32 {
 }
 
 fn write_verbose(system: &mut System, kind_name: &[u8], fired: u64) {
-    let mut line = [0u8; 128];
-    let mut n = 0;
-    let parts: [&[u8]; 3] = [b"cap-opt: ", kind_name, b" LISP, "];
-    let mut p = 0;
-    while p < parts.len() {
-        line[n..n + parts[p].len()].copy_from_slice(parts[p]);
-        n += parts[p].len();
-        p += 1;
-    }
-    n += decimal(fired, &mut line[n..]);
-    let end: &[u8] = b" rules fired\n";
-    line[n..n + end.len()].copy_from_slice(end);
-    n += end.len();
-    let _ = system.write(File::ERROR, &line[..n]);
+    let mut raw = [0u8; 128];
+    let mut line = TextBuf::new(&mut raw);
+    let _ = line.append(b"cap-opt: ");
+    let _ = line.append(kind_name);
+    let _ = line.append(b" LISP, ");
+    let _ = line.decimal(fired);
+    let _ = line.append(b" rules fired\n");
+    let _ = system.write(File::ERROR, line.as_slice());
 }

@@ -1051,6 +1051,25 @@ fn unread_parameters_and_initializes_at_every_return() {
         "{}",
         loop_.stderr
     );
+    let deferred_w021 = cap_lisp(
+        &[
+            "check",
+            "--target",
+            "rv64imac-softcaps",
+            "--defer-cross-tu-warnings",
+        ],
+        &format!(
+            "(ns m)\n{DECLARATIONS}\n(record arr [v (array u32 2)])\n\
+             (defn init [this (ptr arr) {{:initializes true}}, i usize] unit \
+               (set! (index (field (deref this) v) i) 0))\n"
+        ),
+    );
+    assert_eq!(deferred_w021.status, 0, "{}", deferred_w021.stderr);
+    assert!(
+        !deferred_w021.stderr.contains("W021"),
+        "--defer-cross-tu-warnings must suppress unproven-initializes W021:\n{}",
+        deferred_w021.stderr
+    );
 }
 
 #[test]

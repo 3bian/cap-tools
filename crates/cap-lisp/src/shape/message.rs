@@ -10,6 +10,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
     pub const fn new() -> Message {
         Message {
             bytes: [0; MESSAGE],
@@ -25,9 +29,5 @@ impl Message {
             i += 1;
         }
         self
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
     }
 }

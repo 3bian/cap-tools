@@ -29,45 +29,8 @@ use cap_common::system::system::System;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::types::text;
 
-const MAX_SLOTS: usize = 64;
 const MAX_DEPTH: u32 = 128;
-
-#[derive(Clone, Copy)]
-pub struct SlotElision {
-    pub escapes: bool,
-    pub dynamic_index: bool,
-    pub subobject_safe_field_addr: bool,
-    pub write_before_read: bool,
-    pub entry_block_dominates_init: bool,
-    pub bound_count: u8,
-}
-
-impl SlotElision {
-    const fn empty() -> SlotElision {
-        SlotElision {
-            escapes: false,
-            dynamic_index: false,
-            subobject_safe_field_addr: false,
-            write_before_read: false,
-            entry_block_dominates_init: false,
-            bound_count: 0,
-        }
-    }
-
-    /// Returns `true` iff eliding hardware stack bounds on this local is provably safe.
-    pub fn can_elide(&self) -> bool {
-        if self.bound_count != 1 {
-            return false;
-        }
-        if self.escapes || self.dynamic_index || self.subobject_safe_field_addr {
-            return false;
-        }
-        if self.write_before_read && !self.entry_block_dominates_init {
-            return false;
-        }
-        true
-    }
-}
+const MAX_SLOTS: usize = 64;
 
 pub(crate) struct BoundsElision {
     names: [[u8; NAME_BYTES]; MAX_SLOTS],
@@ -77,22 +40,17 @@ pub(crate) struct BoundsElision {
     give_up: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SlotElision {
+    pub escapes: bool,
+    pub dynamic_index: bool,
+    pub subobject_safe_field_addr: bool,
+    pub write_before_read: bool,
+    pub entry_block_dominates_init: bool,
+    pub bound_count: u8,
+}
+
 impl BoundsElision {
-    pub(crate) fn new() -> BoundsElision {
-        BoundsElision {
-            names: [[0; NAME_BYTES]; MAX_SLOTS],
-            lengths: [0; MAX_SLOTS],
-            records: [SlotElision::empty(); MAX_SLOTS],
-            count: 0,
-            give_up: false,
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.count = 0;
-        self.give_up = false;
-    }
-
     pub(crate) fn can_elide(&self, name: &[u8]) -> bool {
         if self.give_up {
             return false;
@@ -103,27 +61,9 @@ impl BoundsElision {
         }
     }
 
-    /// Returns `true` when hardware stack bounds MUST NOT be elided even on direct
-    /// reads/writes (dynamic array indexing or uninitialized write-before-read locals).
-    pub(crate) fn must_bound(&self, name: &[u8]) -> bool {
-        match self.find(name) {
-            Some(i) => {
-                let r = self.records[i];
-                r.dynamic_index || (r.write_before_read && !r.entry_block_dominates_init)
-            }
-            None => false,
-        }
-    }
-
-    fn find(&self, name: &[u8]) -> Option<usize> {
-        let mut i = 0;
-        while i < self.count {
-            if &self.names[i][..self.lengths[i]] == name {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+    pub(crate) fn clear(&mut self) {
+        self.count = 0;
+        self.give_up = false;
     }
 
     fn ensure(&mut self, name: &[u8]) -> Option<usize> {
@@ -140,6 +80,75 @@ impl BoundsElision {
         self.records[idx] = SlotElision::empty();
         self.count += 1;
         Some(idx)
+    }
+
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.count {
+            if &self.names[i][..self.lengths[i]] == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn mark_root_dynamic_index(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        at: u32,
+    ) -> Result<(), Error> {
+        let mut name = [0u8; NAME_BYTES];
+        let nl = root_symbol(system, nodes, at, &mut name)?;
+        if nl > 0
+            && let Some(i) = self.find(&name[..nl])
+        {
+            self.records[i].dynamic_index = true;
+        }
+        Ok(())
+    }
+
+    fn mark_root_escape(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        at: u32,
+        subobject_field: bool,
+    ) -> Result<(), Error> {
+        let mut name = [0u8; NAME_BYTES];
+        let nl = root_symbol(system, nodes, at, &mut name)?;
+        if nl > 0
+            && let Some(i) = self.find(&name[..nl])
+        {
+            self.records[i].escapes = true;
+            if subobject_field {
+                self.records[i].subobject_safe_field_addr = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when hardware stack bounds MUST NOT be elided even on direct
+    /// reads/writes (dynamic array indexing or uninitialized write-before-read locals).
+    pub(crate) fn must_bound(&self, name: &[u8]) -> bool {
+        match self.find(name) {
+            Some(i) => {
+                let r = self.records[i];
+                r.dynamic_index || (r.write_before_read && !r.entry_block_dominates_init)
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn new() -> BoundsElision {
+        BoundsElision {
+            names: [[0; NAME_BYTES]; MAX_SLOTS],
+            lengths: [0; MAX_SLOTS],
+            records: [SlotElision::empty(); MAX_SLOTS],
+            count: 0,
+            give_up: false,
+        }
     }
 
     pub(crate) fn scan_function(
@@ -164,21 +173,6 @@ impl BoundsElision {
             at = crate::shape::shape::next_field(system, nodes, at)?;
         }
         self.walk_seq(system, nodes, body, true, 0)
-    }
-
-    fn walk_seq(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        mut at: u32,
-        in_entry: bool,
-        depth: u32,
-    ) -> Result<(), Error> {
-        while at != NO_NODE && !self.give_up {
-            self.walk_expr(system, nodes, at, in_entry, depth)?;
-            at = nodes.get(system, at)?.next;
-        }
-        Ok(())
     }
 
     fn walk_expr(
@@ -322,41 +316,67 @@ impl BoundsElision {
         self.walk_seq(system, nodes, bn.next, in_entry, depth)
     }
 
-    fn mark_root_escape(
+    fn walk_seq(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        at: u32,
-        subobject_field: bool,
+        mut at: u32,
+        in_entry: bool,
+        depth: u32,
     ) -> Result<(), Error> {
-        let mut name = [0u8; NAME_BYTES];
-        let nl = root_symbol(system, nodes, at, &mut name)?;
-        if nl > 0
-            && let Some(i) = self.find(&name[..nl])
-        {
-            self.records[i].escapes = true;
-            if subobject_field {
-                self.records[i].subobject_safe_field_addr = true;
-            }
+        while at != NO_NODE && !self.give_up {
+            self.walk_expr(system, nodes, at, in_entry, depth)?;
+            at = nodes.get(system, at)?.next;
         }
         Ok(())
+    }
+}
+
+impl SlotElision {
+    /// Returns `true` iff eliding hardware stack bounds on this local is provably safe.
+    pub fn can_elide(&self) -> bool {
+        if self.bound_count != 1 {
+            return false;
+        }
+        if self.escapes || self.dynamic_index || self.subobject_safe_field_addr {
+            return false;
+        }
+        if self.write_before_read && !self.entry_block_dominates_init {
+            return false;
+        }
+        true
     }
 
-    fn mark_root_dynamic_index(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        at: u32,
-    ) -> Result<(), Error> {
-        let mut name = [0u8; NAME_BYTES];
-        let nl = root_symbol(system, nodes, at, &mut name)?;
-        if nl > 0
-            && let Some(i) = self.find(&name[..nl])
-        {
-            self.records[i].dynamic_index = true;
+    const fn empty() -> SlotElision {
+        SlotElision {
+            escapes: false,
+            dynamic_index: false,
+            subobject_safe_field_addr: false,
+            write_before_read: false,
+            entry_block_dominates_init: false,
+            bound_count: 0,
         }
-        Ok(())
     }
+}
+
+fn is_const_nonneg_int(system: &mut System, nodes: &mut Nodes, mut at: u32) -> Result<bool, Error> {
+    let mut depth = 0;
+    while depth < 4 && at != NO_NODE {
+        let n = nodes.get(system, at)?;
+        if n.kind == Kind::Integer && !n.negative && n.value <= u64::MAX as u128 {
+            return Ok(true);
+        }
+        if n.kind == Kind::List && n.first != NO_NODE {
+            let h = nodes.get(system, n.first)?;
+            if nodes.is(system, &h, b"the")? && h.next != NO_NODE {
+                at = nodes.get(system, h.next)?.next;
+                depth += 1;
+                continue;
+            }
+        }
+        return Ok(false);
+    }
+    Ok(false)
 }
 
 fn is_headed(
@@ -388,26 +408,6 @@ fn is_uninit_expr(system: &mut System, nodes: &mut Nodes, mut at: u32) -> Result
             at = nodes.get(system, h.next)?.next;
             depth += 1;
             continue;
-        }
-        return Ok(false);
-    }
-    Ok(false)
-}
-
-fn is_const_nonneg_int(system: &mut System, nodes: &mut Nodes, mut at: u32) -> Result<bool, Error> {
-    let mut depth = 0;
-    while depth < 4 && at != NO_NODE {
-        let n = nodes.get(system, at)?;
-        if n.kind == Kind::Integer && !n.negative && n.value <= u64::MAX as u128 {
-            return Ok(true);
-        }
-        if n.kind == Kind::List && n.first != NO_NODE {
-            let h = nodes.get(system, n.first)?;
-            if nodes.is(system, &h, b"the")? && h.next != NO_NODE {
-                at = nodes.get(system, h.next)?.next;
-                depth += 1;
-                continue;
-            }
         }
         return Ok(false);
     }

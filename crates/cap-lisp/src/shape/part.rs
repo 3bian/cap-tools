@@ -23,6 +23,28 @@ pub enum Part {
 }
 
 impl Part {
+    pub fn describe(self) -> &'static [u8] {
+        match self {
+            Part::Name => b"a name",
+            Part::Names => b"a vector of names",
+            Part::Attrs => b"an attribute map",
+            Part::Params => b"a parameter vector [name type, ...]",
+            Part::Type => b"a type",
+            Part::Expr => b"an expression",
+            Part::Body => b"expressions",
+            Part::Fields => b"a field vector [name type {attrs}, ...]",
+            Part::Members => b"a member vector [name type, ...]",
+            Part::Cases => b"a case vector [name value, ...]",
+            Part::Alternatives => b"an alternative vector [name [field type, ...], ...]",
+            Part::MacroParams => b"a macro parameter vector",
+            Part::Template => b"a template",
+            Part::Clauses => b"(requirement forms...) clauses",
+            Part::Asm => b"assembly forms",
+            Part::Text => b"a string",
+            Part::Integer => b"an integer",
+        }
+    }
+
     pub fn parse(text: &[u8]) -> Option<Part> {
         match text {
             b"name" => Some(Part::Name),
@@ -50,28 +72,6 @@ impl Part {
         match self {
             Part::Body | Part::Clauses | Part::Asm => true,
             _ => false,
-        }
-    }
-
-    pub fn describe(self) -> &'static [u8] {
-        match self {
-            Part::Name => b"a name",
-            Part::Names => b"a vector of names",
-            Part::Attrs => b"an attribute map",
-            Part::Params => b"a parameter vector [name type, ...]",
-            Part::Type => b"a type",
-            Part::Expr => b"an expression",
-            Part::Body => b"expressions",
-            Part::Fields => b"a field vector [name type {attrs}, ...]",
-            Part::Members => b"a member vector [name type, ...]",
-            Part::Cases => b"a case vector [name value, ...]",
-            Part::Alternatives => b"an alternative vector [name [field type, ...], ...]",
-            Part::MacroParams => b"a macro parameter vector",
-            Part::Template => b"a template",
-            Part::Clauses => b"(requirement forms...) clauses",
-            Part::Asm => b"assembly forms",
-            Part::Text => b"a string",
-            Part::Integer => b"an integer",
         }
     }
 }

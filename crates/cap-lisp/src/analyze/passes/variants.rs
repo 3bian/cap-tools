@@ -14,34 +14,35 @@ use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{DECIMAL, INTEGER, Shape, Ty, UNKNOWN};
 use crate::types::types::{NEVER, UNIT, text};
 
-pub(crate) fn keyword(
-    system: &mut System,
-    nodes: &mut Nodes,
-    node: &Node,
-    t: &mut [u8; NAME_BYTES],
-) -> Result<usize, Error> {
-    if node.kind != Kind::Symbol {
-        return Ok(0);
-    }
-    let n = text(system, nodes, node, t)?;
-    if n < 2 || t[0] != b':' {
-        return Ok(0);
-    }
-    t.copy_within(1..n, 0);
-    Ok(n - 1)
-}
-
 impl Check {
-    pub(crate) fn is_result(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL || ty == NEVER {
+    fn breaks_out(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<bool, Error> {
+        let node = nodes.get(system, index)?;
+        if node.kind != Kind::List || node.first == NO_NODE {
             return Ok(false);
         }
-        if self.types.info(system, ty)?.shape != Shape::Variant {
+        let head = nodes.get(system, node.first)?;
+        if nodes.is(system, &head, b"break")? {
+            return Ok(true);
+        }
+        if nodes.is(system, &head, b"while")?
+            || nodes.is(system, &head, b"loop")?
+            || nodes.is(system, &head, b"switch")?
+        {
             return Ok(false);
         }
-        let mut t = [0u8; 512];
-        let n = self.types.text(system, ty, &mut t)?;
-        Ok(n > 8 && &t[..8] == b"(result ")
+        let mut at = node.first;
+        while at != NO_NODE {
+            if self.breaks_out(system, nodes, at)? {
+                return Ok(true);
+            }
+            at = nodes.get(system, at)?.next;
+        }
+        Ok(false)
     }
 
     pub(crate) fn case_keyword(
@@ -84,60 +85,6 @@ impl Check {
         }
     }
 
-    pub(crate) fn tag_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        head: &Node,
-        report: &mut Report,
-    ) -> Result<Ty, Error> {
-        if head.next == NO_NODE {
-            self.type_error(
-                system,
-                nodes,
-                report,
-                b"E002",
-                head.parent,
-                &[b"`tag` takes one variant, (tag v)"],
-            )?;
-            return Ok(UNKNOWN);
-        }
-        let t = self.type_of(system, nodes, head.next, report)?;
-        let rest = nodes.get(system, head.next)?.next;
-        if rest != NO_NODE {
-            self.type_error(
-                system,
-                nodes,
-                report,
-                b"E002",
-                head.parent,
-                &[b"`tag` takes one variant, (tag v)"],
-            )?;
-        }
-        if t == UNKNOWN || t == NEVER {
-            return Ok(UNKNOWN);
-        }
-        let v = self.pointee(system, t)?;
-        if v != UNKNOWN
-            && v != INTEGER
-            && v != DECIMAL
-            && self.types.info(system, v)?.shape == Shape::Variant
-        {
-            return self.types.tag_type(system, v);
-        }
-        let mut tt = [0u8; 512];
-        let tn = self.type_name(system, t, &mut tt)?;
-        self.type_error(
-            system,
-            nodes,
-            report,
-            b"E005",
-            head.next,
-            &[b"`tag` takes a variant; this is ", &tt[..tn]],
-        )?;
-        Ok(UNKNOWN)
-    }
-
     pub(crate) fn compare_keywords(
         &mut self,
         system: &mut System,
@@ -171,6 +118,18 @@ impl Check {
             at = node.next;
         }
         Ok(())
+    }
+
+    pub(crate) fn is_result(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL || ty == NEVER {
+            return Ok(false);
+        }
+        if self.types.info(system, ty)?.shape != Shape::Variant {
+            return Ok(false);
+        }
+        let mut t = [0u8; 512];
+        let n = self.types.text(system, ty, &mut t)?;
+        Ok(n > 8 && &t[..8] == b"(result ")
     }
 
     pub(crate) fn make_variant(
@@ -336,6 +295,95 @@ impl Check {
         Ok(ty)
     }
 
+    pub(crate) fn question(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        head: &Node,
+        report: &mut Report,
+    ) -> Result<Ty, Error> {
+        let e = head.next;
+        if e == NO_NODE || nodes.get(system, e)?.next != NO_NODE {
+            self.type_error(
+                system,
+                nodes,
+                report,
+                b"E002",
+                head.parent,
+                &[b"`?` takes one option or result, (? e)"],
+            )?;
+            if e != NO_NODE {
+                self.type_from(system, nodes, e, report)?;
+            }
+            return Ok(UNKNOWN);
+        }
+        let t = self.type_of(system, nodes, e, report)?;
+        if t == UNKNOWN || t == NEVER || t == INTEGER || t == DECIMAL {
+            return Ok(UNKNOWN);
+        }
+        let r = self.result;
+        let mut rt = [0u8; 512];
+        let rn = if r == UNKNOWN {
+            0
+        } else {
+            self.type_name(system, r, &mut rt)?
+        };
+        let info = self.types.info(system, t)?;
+        if info.shape == Shape::Option {
+            let ok = r != UNKNOWN && self.types.info(system, r)?.shape == Shape::Option;
+            if !ok && r != UNKNOWN {
+                self.type_error(
+                    system,
+                    nodes,
+                    report,
+                    b"E005",
+                    head.parent,
+                    &[
+                        b"`?` on an option returns none, so the function must return an option; it returns ",
+                        &rt[..rn],
+                    ],
+                )?;
+            }
+            return Ok(info.element);
+        }
+        if self.is_result(system, t)? {
+            let error = self.types.case(system, info.first + 3)?.ty;
+            let matches = r != UNKNOWN && self.is_result(system, r)? && {
+                let ri = self.types.info(system, r)?;
+                self.types.case(system, ri.first + 3)?.ty == error
+            };
+            if !matches && r != UNKNOWN {
+                let mut et = [0u8; 512];
+                let en = self.type_name(system, error, &mut et)?;
+                self.type_error(
+                    system,
+                    nodes,
+                    report,
+                    b"E005",
+                    head.parent,
+                    &[
+                        b"`?` on a result returns its error, so the function must return a result with error type ",
+                        &et[..en],
+                        b"; it returns ",
+                        &rt[..rn],
+                    ],
+                )?;
+            }
+            return Ok(info.element);
+        }
+        let mut tt = [0u8; 512];
+        let tn = self.type_name(system, t, &mut tt)?;
+        self.type_error(
+            system,
+            nodes,
+            report,
+            b"E005",
+            e,
+            &[b"`?` takes an option or a result; this is ", &tt[..tn]],
+        )?;
+        Ok(UNKNOWN)
+    }
+
     pub(crate) fn switch_type(
         &mut self,
         system: &mut System,
@@ -448,111 +496,46 @@ impl Check {
         })
     }
 
-    fn breaks_out(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-    ) -> Result<bool, Error> {
-        let node = nodes.get(system, index)?;
-        if node.kind != Kind::List || node.first == NO_NODE {
-            return Ok(false);
-        }
-        let head = nodes.get(system, node.first)?;
-        if nodes.is(system, &head, b"break")? {
-            return Ok(true);
-        }
-        if nodes.is(system, &head, b"while")?
-            || nodes.is(system, &head, b"loop")?
-            || nodes.is(system, &head, b"switch")?
-        {
-            return Ok(false);
-        }
-        let mut at = node.first;
-        while at != NO_NODE {
-            if self.breaks_out(system, nodes, at)? {
-                return Ok(true);
-            }
-            at = nodes.get(system, at)?.next;
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn question(
+    pub(crate) fn tag_form(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         head: &Node,
         report: &mut Report,
     ) -> Result<Ty, Error> {
-        let e = head.next;
-        if e == NO_NODE || nodes.get(system, e)?.next != NO_NODE {
+        if head.next == NO_NODE {
             self.type_error(
                 system,
                 nodes,
                 report,
                 b"E002",
                 head.parent,
-                &[b"`?` takes one option or result, (? e)"],
+                &[b"`tag` takes one variant, (tag v)"],
             )?;
-            if e != NO_NODE {
-                self.type_from(system, nodes, e, report)?;
-            }
             return Ok(UNKNOWN);
         }
-        let t = self.type_of(system, nodes, e, report)?;
-        if t == UNKNOWN || t == NEVER || t == INTEGER || t == DECIMAL {
+        let t = self.type_of(system, nodes, head.next, report)?;
+        let rest = nodes.get(system, head.next)?.next;
+        if rest != NO_NODE {
+            self.type_error(
+                system,
+                nodes,
+                report,
+                b"E002",
+                head.parent,
+                &[b"`tag` takes one variant, (tag v)"],
+            )?;
+        }
+        if t == UNKNOWN || t == NEVER {
             return Ok(UNKNOWN);
         }
-        let r = self.result;
-        let mut rt = [0u8; 512];
-        let rn = if r == UNKNOWN {
-            0
-        } else {
-            self.type_name(system, r, &mut rt)?
-        };
-        let info = self.types.info(system, t)?;
-        if info.shape == Shape::Option {
-            let ok = r != UNKNOWN && self.types.info(system, r)?.shape == Shape::Option;
-            if !ok && r != UNKNOWN {
-                self.type_error(
-                    system,
-                    nodes,
-                    report,
-                    b"E005",
-                    head.parent,
-                    &[
-                        b"`?` on an option returns none, so the function must return an option; it returns ",
-                        &rt[..rn],
-                    ],
-                )?;
-            }
-            return Ok(info.element);
-        }
-        if self.is_result(system, t)? {
-            let error = self.types.case(system, info.first + 3)?.ty;
-            let matches = r != UNKNOWN && self.is_result(system, r)? && {
-                let ri = self.types.info(system, r)?;
-                self.types.case(system, ri.first + 3)?.ty == error
-            };
-            if !matches && r != UNKNOWN {
-                let mut et = [0u8; 512];
-                let en = self.type_name(system, error, &mut et)?;
-                self.type_error(
-                    system,
-                    nodes,
-                    report,
-                    b"E005",
-                    head.parent,
-                    &[
-                        b"`?` on a result returns its error, so the function must return a result with error type ",
-                        &et[..en],
-                        b"; it returns ",
-                        &rt[..rn],
-                    ],
-                )?;
-            }
-            return Ok(info.element);
+        let v = self.pointee(system, t)?;
+        if v != UNKNOWN
+            && v != INTEGER
+            && v != DECIMAL
+            && self.types.info(system, v)?.shape == Shape::Variant
+        {
+            return self.types.tag_type(system, v);
         }
         let mut tt = [0u8; 512];
         let tn = self.type_name(system, t, &mut tt)?;
@@ -561,9 +544,26 @@ impl Check {
             nodes,
             report,
             b"E005",
-            e,
-            &[b"`?` takes an option or a result; this is ", &tt[..tn]],
+            head.next,
+            &[b"`tag` takes a variant; this is ", &tt[..tn]],
         )?;
         Ok(UNKNOWN)
     }
+}
+
+pub(crate) fn keyword(
+    system: &mut System,
+    nodes: &mut Nodes,
+    node: &Node,
+    t: &mut [u8; NAME_BYTES],
+) -> Result<usize, Error> {
+    if node.kind != Kind::Symbol {
+        return Ok(0);
+    }
+    let n = text(system, nodes, node, t)?;
+    if n < 2 || t[0] != b':' {
+        return Ok(0);
+    }
+    t.copy_within(1..n, 0);
+    Ok(n - 1)
 }

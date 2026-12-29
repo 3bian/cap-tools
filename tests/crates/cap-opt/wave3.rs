@@ -558,3 +558,35 @@ fn density_compressed_c_zcy_cheriot_and_rodata_const_merging() {
         r_merge.stdout
     );
 }
+
+#[test]
+fn source_inline_hint_and_unit_return_respect_no_inline() {
+    let dir = scratch("opt-inline-hint");
+    let src = "(ns m)\n\
+(defn hinted {:private true, :inline :hint} [x u32] u32\n\
+  (add.wrap x (the u32 1)))\n\
+(defn noinline_fn {:private true, :inline :never} [x u32] u32\n\
+  (add.wrap x (the u32 2)))\n\
+(defn noop_unit {:private true, :inline :hint} [x u32] unit\n\
+  (begin))\n\
+(defn caller [a u32] u32\n\
+  (noop_unit a)\n\
+  (add.wrap (hinted a) (noinline_fn a)))\n";
+    let r = opt(&dir, &["-v"], src);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(hinted a)"),
+        "function with :inline :hint must be eligible for inlining:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("(noop_unit a)"),
+        "unit-returning :inline :hint function must be eligible for inlining:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("(noinline_fn a)"),
+        "function with :inline :never must NOT be inlined:\n{}",
+        r.stdout
+    );
+}

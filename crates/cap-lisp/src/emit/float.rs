@@ -1,69 +1,26 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod choice;
+pub mod counts;
+pub mod flat;
+
 use cap_common::lisp::error::Error;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::emit::{Lower, Value, rd};
-use crate::types::info::{Shape, Ty};
+pub use crate::emit::float::choice::Choice;
+pub use crate::emit::float::counts::Counts;
+pub use crate::emit::float::flat::Flat;
+use crate::types::info::Shape;
+use crate::types::info::Ty;
 use crate::types::key::Key;
 
+use super::emit::Lower;
+use super::emit::Value;
+use super::emit::rd;
+
 pub const FLOAT_ARGUMENTS: usize = 8;
-
-#[derive(Clone, Copy)]
-pub struct Flat {
-    pub count: usize,
-    pub offset: [u64; 2],
-    pub size: [u64; 2],
-    pub float: [bool; 2],
-    pub signed: [bool; 2],
-    pub cap: [bool; 2],
-}
-
-impl Flat {
-    fn new() -> Flat {
-        Flat {
-            count: 0,
-            offset: [0; 2],
-            size: [0; 2],
-            float: [false; 2],
-            signed: [false; 2],
-            cap: [false; 2],
-        }
-    }
-
-    fn floats(&self) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while i < self.count {
-            if self.float[i] {
-                n += 1;
-            }
-            i += 1;
-        }
-        n
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum Choice {
-    Normal,
-    Float,
-    Flat(Flat),
-}
-
-#[derive(Clone, Copy)]
-pub struct Counts {
-    pub ints: usize,
-    pub floats: usize,
-}
-
-impl Counts {
-    pub fn new() -> Counts {
-        Counts { ints: 0, floats: 0 }
-    }
-}
 
 impl Lower {
     pub(crate) fn abi_flen(&self) -> u64 {
@@ -85,6 +42,163 @@ impl Lower {
         }
         let info = self.info(system, ty)?;
         Ok(info.shape == Shape::Float && info.size <= flen)
+    }
+
+    pub(crate) fn choose(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        counts: &mut Counts,
+    ) -> Result<Choice, Error> {
+        if self.abi_float(system, ty)? {
+            if counts.floats < FLOAT_ARGUMENTS {
+                counts.floats += 1;
+                return Ok(Choice::Float);
+            }
+        } else if let Some(flat) = self.flatten(system, ty)? {
+            let floats = flat.floats();
+            let ints = flat.count - floats;
+            if counts.floats + floats <= FLOAT_ARGUMENTS && counts.ints + ints <= 8 {
+                counts.floats += floats;
+                counts.ints += ints;
+                return Ok(Choice::Flat(flat));
+            }
+        }
+        let p = self.passing(system, ty)?;
+        counts.ints += match p {
+            b"int" | b"cap" | b"ref" => 1,
+            b"pair" => 2,
+            _ => 0,
+        };
+        Ok(Choice::Normal)
+    }
+
+    pub(crate) fn flat_class(flat: &Flat, offsets: bool, out: &mut Key) {
+        out.put(b"(flat");
+        let mut i = 0;
+        while i < flat.count {
+            out.put(if flat.float[i] {
+                b" (float"
+            } else if flat.cap[i] {
+                b" (cap"
+            } else {
+                b" (int"
+            });
+            if offsets {
+                out.put(b" ").number(flat.offset[i] as u128, false);
+            }
+            out.put(b" ").number(flat.size[i] as u128, false).put(b")");
+            i += 1;
+        }
+        out.put(b")");
+    }
+
+    pub(crate) fn flat_registers(&mut self, flat: &Flat) -> [Value; 2] {
+        let mut values = [Value::Unit; 2];
+        let mut i = 0;
+        while i < flat.count {
+            values[i] = if flat.cap[i] {
+                Value::Reg(self.cap_vreg())
+            } else if flat.size[i] > self.xlen {
+                let l = self.vreg();
+                let h = self.vreg();
+                Value::Pair(l, h)
+            } else {
+                Value::Reg(self.vreg())
+            };
+            i += 1;
+        }
+        values
+    }
+
+    pub(crate) fn flat_store(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        flat: &Flat,
+        values: &[Value; 2],
+        size: u64,
+        align: u64,
+    ) -> Result<u32, Error> {
+        let t = self.temporary(system, out, size, align)?;
+        self.flat_store_into(system, out, flat, values, t)?;
+        Ok(t)
+    }
+
+    pub(crate) fn flat_store_into(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        flat: &Flat,
+        values: &[Value; 2],
+        dst: u32,
+    ) -> Result<(), Error> {
+        let mut i = 0;
+        while i < flat.count {
+            match values[i] {
+                Value::Reg(r) if flat.cap[i] => {
+                    self.unit_store(system, out, true, flat.size[i], r, dst, flat.offset[i])?;
+                }
+                Value::Reg(r) => {
+                    self.raw_store(system, out, flat.size[i], r, dst, flat.offset[i])?;
+                }
+                Value::Pair(l, h) => {
+                    let x = self.xlen;
+                    self.raw_store(system, out, x, l, dst, flat.offset[i])?;
+                    self.raw_store(system, out, x, h, dst, flat.offset[i] + x)?;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flat_text(flat: &Flat, values: &[Value; 2], out: &mut Key) {
+        out.put(b"(flat");
+        let mut i = 0;
+        while i < flat.count {
+            out.put(b" ");
+            if flat.float[i] {
+                Lower::float_text(values[i], flat.size[i], out);
+            } else {
+                out.put(if flat.cap[i] { b"(cap" } else { b"(int" });
+                if let Value::Reg(r) = values[i] {
+                    out.put(b" ");
+                    rd(r, out);
+                }
+                out.put(b")");
+            }
+            i += 1;
+        }
+        out.put(b")");
+    }
+
+    pub(crate) fn flat_values(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        flat: &Flat,
+        src: u32,
+    ) -> Result<[Value; 2], Error> {
+        let mut values = [Value::Unit; 2];
+        let mut i = 0;
+        while i < flat.count {
+            let (at, size) = (flat.offset[i], flat.size[i]);
+            values[i] = if flat.cap[i] {
+                Value::Reg(self.unit_load(system, out, true, size, src, at)?)
+            } else if size > self.xlen {
+                let l = self.raw_load(system, out, self.xlen, src, at)?;
+                let h = self.raw_load(system, out, self.xlen, src, at + self.xlen)?;
+                Value::Pair(l, h)
+            } else if flat.float[i] {
+                Value::Reg(self.raw_load(system, out, size, src, at)?)
+            } else {
+                Value::Reg(self.typed_load(system, out, size, flat.signed[i], src, at)?)
+            };
+            i += 1;
+        }
+        Ok(values)
     }
 
     pub(crate) fn flatten(&mut self, system: &mut System, ty: Ty) -> Result<Option<Flat>, Error> {
@@ -126,6 +240,24 @@ impl Lower {
             return Ok(None);
         }
         Ok(Some(flat))
+    }
+
+    pub(crate) fn float_text(v: Value, size: u64, out: &mut Key) {
+        out.put(b"(float ").number(size as u128, false);
+        match v {
+            Value::Reg(r) => {
+                out.put(b" ");
+                rd(r, out);
+            }
+            Value::Pair(l, h) => {
+                out.put(b" ");
+                rd(l, out);
+                out.put(b" ");
+                rd(h, out);
+            }
+            _ => {}
+        }
+        out.put(b")");
     }
 
     fn leaves(
@@ -208,181 +340,6 @@ impl Lower {
             }
             _ => Ok(false),
         }
-    }
-
-    pub(crate) fn choose(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        counts: &mut Counts,
-    ) -> Result<Choice, Error> {
-        if self.abi_float(system, ty)? {
-            if counts.floats < FLOAT_ARGUMENTS {
-                counts.floats += 1;
-                return Ok(Choice::Float);
-            }
-        } else if let Some(flat) = self.flatten(system, ty)? {
-            let floats = flat.floats();
-            let ints = flat.count - floats;
-            if counts.floats + floats <= FLOAT_ARGUMENTS && counts.ints + ints <= 8 {
-                counts.floats += floats;
-                counts.ints += ints;
-                return Ok(Choice::Flat(flat));
-            }
-        }
-        let p = self.passing(system, ty)?;
-        counts.ints += match p {
-            b"int" | b"cap" | b"ref" => 1,
-            b"pair" => 2,
-            _ => 0,
-        };
-        Ok(Choice::Normal)
-    }
-
-    pub(crate) fn flat_class(flat: &Flat, offsets: bool, out: &mut Key) {
-        out.put(b"(flat");
-        let mut i = 0;
-        while i < flat.count {
-            out.put(if flat.float[i] {
-                b" (float"
-            } else if flat.cap[i] {
-                b" (cap"
-            } else {
-                b" (int"
-            });
-            if offsets {
-                out.put(b" ").number(flat.offset[i] as u128, false);
-            }
-            out.put(b" ").number(flat.size[i] as u128, false).put(b")");
-            i += 1;
-        }
-        out.put(b")");
-    }
-
-    pub(crate) fn float_text(v: Value, size: u64, out: &mut Key) {
-        out.put(b"(float ").number(size as u128, false);
-        match v {
-            Value::Reg(r) => {
-                out.put(b" ");
-                rd(r, out);
-            }
-            Value::Pair(l, h) => {
-                out.put(b" ");
-                rd(l, out);
-                out.put(b" ");
-                rd(h, out);
-            }
-            _ => {}
-        }
-        out.put(b")");
-    }
-
-    pub(crate) fn flat_values(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        flat: &Flat,
-        src: u32,
-    ) -> Result<[Value; 2], Error> {
-        let mut values = [Value::Unit; 2];
-        let mut i = 0;
-        while i < flat.count {
-            let (at, size) = (flat.offset[i], flat.size[i]);
-            values[i] = if flat.cap[i] {
-                Value::Reg(self.unit_load(system, out, true, size, src, at)?)
-            } else if size > self.xlen {
-                let l = self.raw_load(system, out, self.xlen, src, at)?;
-                let h = self.raw_load(system, out, self.xlen, src, at + self.xlen)?;
-                Value::Pair(l, h)
-            } else if flat.float[i] {
-                Value::Reg(self.raw_load(system, out, size, src, at)?)
-            } else {
-                Value::Reg(self.typed_load(system, out, size, flat.signed[i], src, at)?)
-            };
-            i += 1;
-        }
-        Ok(values)
-    }
-
-    pub(crate) fn flat_text(flat: &Flat, values: &[Value; 2], out: &mut Key) {
-        out.put(b"(flat");
-        let mut i = 0;
-        while i < flat.count {
-            out.put(b" ");
-            if flat.float[i] {
-                Lower::float_text(values[i], flat.size[i], out);
-            } else {
-                out.put(if flat.cap[i] { b"(cap" } else { b"(int" });
-                if let Value::Reg(r) = values[i] {
-                    out.put(b" ");
-                    rd(r, out);
-                }
-                out.put(b")");
-            }
-            i += 1;
-        }
-        out.put(b")");
-    }
-
-    pub(crate) fn flat_registers(&mut self, flat: &Flat) -> [Value; 2] {
-        let mut values = [Value::Unit; 2];
-        let mut i = 0;
-        while i < flat.count {
-            values[i] = if flat.cap[i] {
-                Value::Reg(self.cap_vreg())
-            } else if flat.size[i] > self.xlen {
-                let l = self.vreg();
-                let h = self.vreg();
-                Value::Pair(l, h)
-            } else {
-                Value::Reg(self.vreg())
-            };
-            i += 1;
-        }
-        values
-    }
-
-    pub(crate) fn flat_store_into(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        flat: &Flat,
-        values: &[Value; 2],
-        dst: u32,
-    ) -> Result<(), Error> {
-        let mut i = 0;
-        while i < flat.count {
-            match values[i] {
-                Value::Reg(r) if flat.cap[i] => {
-                    self.unit_store(system, out, true, flat.size[i], r, dst, flat.offset[i])?;
-                }
-                Value::Reg(r) => {
-                    self.raw_store(system, out, flat.size[i], r, dst, flat.offset[i])?;
-                }
-                Value::Pair(l, h) => {
-                    let x = self.xlen;
-                    self.raw_store(system, out, x, l, dst, flat.offset[i])?;
-                    self.raw_store(system, out, x, h, dst, flat.offset[i] + x)?;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn flat_store(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        flat: &Flat,
-        values: &[Value; 2],
-        size: u64,
-        align: u64,
-    ) -> Result<u32, Error> {
-        let t = self.temporary(system, out, size, align)?;
-        self.flat_store_into(system, out, flat, values, t)?;
-        Ok(t)
     }
 
     fn typed_load(

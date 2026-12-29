@@ -4,143 +4,37 @@
 use cap_common::lisp::error::Error;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
-
-use super::asm::Emit;
 use cap_common_riscv::mnemonic::{is_branch, is_store};
 
-pub const NO_SECTION: u8 = 0;
-pub const TEXT: u8 = 1;
-pub const DATA: u8 = 2;
+use super::asm::Emit;
+
 pub const BSS: u8 = 3;
+pub const DATA: u8 = 2;
+pub const NO_SECTION: u8 = 0;
 pub const RODATA: u8 = 4;
-
-fn mem_width(op: &[u8]) -> u8 {
-    match op {
-        b"lc" | b"sc" | b"ly" | b"sy" => 16,
-        b"ld" | b"sd" => 8,
-        b"lw" | b"sw" => 4,
-        b"lh" | b"lhu" | b"sh" => 2,
-        b"lb" | b"lbu" | b"sb" => 1,
-        _ => 0,
-    }
-}
-
-fn is_full_load(op: &[u8]) -> bool {
-    op == b"lc" || op == b"ly" || op == b"ld" || op == b"lw"
-}
+pub const TEXT: u8 = 1;
 
 impl Emit {
-    pub(crate) fn sp_cache_clear(&mut self) {
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            self.sp_cache[i].1 = 0;
-            i += 1;
-        }
-    }
-
-    pub(crate) fn sp_cache_kill_reg(&mut self, reg: &[u8]) {
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            let len = self.sp_cache[i].3 as usize;
-            if self.sp_cache[i].1 != 0 && len == reg.len() && &self.sp_cache[i].2[..len] == reg {
-                self.sp_cache[i].1 = 0;
-            }
-            i += 1;
-        }
-    }
-
-    pub(crate) fn sp_cache_kill_named(&mut self) {
-        let int_start = self.layout.integers as i128;
-        let frame_end = self.layout.size as i128;
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            if self.sp_cache[i].1 != 0 {
-                let off = self.sp_cache[i].0;
-                if off < int_start || off >= frame_end {
-                    self.sp_cache[i].1 = 0;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    fn sp_cache_kill_range(&mut self, off: i128, width: u8) {
-        let rw = if width == 16 && self.cap != 0 {
-            self.cap as i128
+    pub(crate) fn immediate(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        op: &[u8],
+        rd: &[u8],
+        rs: &[u8],
+        imm: i128,
+    ) -> Result<(), Error> {
+        if rd == b"sp" || is_branch(op) || op == b"jalr" || op == b"cjalr" {
+            self.sp_cache_clear();
         } else {
-            width as i128
-        };
-        let end = off + rw;
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            let w = self.sp_cache[i].1;
-            if w != 0 {
-                let sw = if w == 16 && self.cap != 0 {
-                    self.cap as i128
-                } else {
-                    w as i128
-                };
-                let s = self.sp_cache[i].0;
-                let e = s + sw;
-                if s < end && off < e {
-                    self.sp_cache[i].1 = 0;
-                }
-            }
-            i += 1;
+            self.sp_cache_kill_reg(rd);
         }
-    }
-
-    fn sp_cache_put(&mut self, off: i128, width: u8, reg: &[u8]) {
-        if width == 0 || reg.len() > 8 || reg == b"zero" || reg == b"sp" {
-            return;
-        }
-        let mut slot = 0;
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            if self.sp_cache[i].1 == 0 {
-                slot = i;
-                break;
-            }
-            i += 1;
-        }
-        if i == self.sp_cache.len() {
-            self.sp_cache[0] = self.sp_cache[1];
-            self.sp_cache[1] = self.sp_cache[2];
-            self.sp_cache[2] = self.sp_cache[3];
-            slot = 3;
-        }
-        let mut r = [0u8; 8];
-        r[..reg.len()].copy_from_slice(reg);
-        self.sp_cache[slot] = (off, width, r, reg.len() as u8);
-    }
-
-    fn sp_cache_find_reg(&self, off: i128, width: u8, out_reg: &mut [u8; 8]) -> Option<usize> {
-        let mut i = self.sp_cache.len();
-        while i > 0 {
-            i -= 1;
-            if self.sp_cache[i].1 == width && self.sp_cache[i].0 == off {
-                let len = self.sp_cache[i].3 as usize;
-                out_reg[..len].copy_from_slice(&self.sp_cache[i].2[..len]);
-                return Some(len);
-            }
-        }
-        None
-    }
-
-    fn sp_cache_has(&self, off: i128, width: u8, reg: &[u8]) -> bool {
-        let mut i = 0;
-        while i < self.sp_cache.len() {
-            let len = self.sp_cache[i].3 as usize;
-            if self.sp_cache[i].1 == width
-                && self.sp_cache[i].0 == off
-                && len == reg.len()
-                && &self.sp_cache[i].2[..len] == reg
-            {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, op)?;
+        self.emitter.atom(system, out, rd)?;
+        self.emitter.atom(system, out, rs)?;
+        self.emitter.number(system, out, imm)?;
+        self.emitter.close(system, out)
     }
 
     pub(crate) fn instruction(
@@ -180,26 +74,13 @@ impl Emit {
         self.emitter.close(system, out)
     }
 
-    pub(crate) fn immediate(
+    pub(crate) fn label(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        op: &[u8],
-        rd: &[u8],
-        rs: &[u8],
-        imm: i128,
+        name: &[u8],
     ) -> Result<(), Error> {
-        if rd == b"sp" || is_branch(op) || op == b"jalr" || op == b"cjalr" {
-            self.sp_cache_clear();
-        } else {
-            self.sp_cache_kill_reg(rd);
-        }
-        self.emitter.open(system, out)?;
-        self.emitter.atom(system, out, op)?;
-        self.emitter.atom(system, out, rd)?;
-        self.emitter.atom(system, out, rs)?;
-        self.emitter.number(system, out, imm)?;
-        self.emitter.close(system, out)
+        self.instruction(system, out, &[b"label", name])
     }
 
     pub(crate) fn memory(
@@ -255,15 +136,6 @@ impl Emit {
         Ok(())
     }
 
-    pub(crate) fn label(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        name: &[u8],
-    ) -> Result<(), Error> {
-        self.instruction(system, out, &[b"label", name])
-    }
-
     pub(crate) fn section(
         &mut self,
         system: &mut System,
@@ -311,5 +183,133 @@ impl Emit {
         self.emitter.atom(system, out, name)?;
         self.emitter.close(system, out)?;
         self.emitter.close(system, out)
+    }
+
+    pub(crate) fn sp_cache_clear(&mut self) {
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            self.sp_cache[i].1 = 0;
+            i += 1;
+        }
+    }
+
+    fn sp_cache_find_reg(&self, off: i128, width: u8, out_reg: &mut [u8; 8]) -> Option<usize> {
+        let mut i = self.sp_cache.len();
+        while i > 0 {
+            i -= 1;
+            if self.sp_cache[i].1 == width && self.sp_cache[i].0 == off {
+                let len = self.sp_cache[i].3 as usize;
+                out_reg[..len].copy_from_slice(&self.sp_cache[i].2[..len]);
+                return Some(len);
+            }
+        }
+        None
+    }
+
+    fn sp_cache_has(&self, off: i128, width: u8, reg: &[u8]) -> bool {
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            let len = self.sp_cache[i].3 as usize;
+            if self.sp_cache[i].1 == width
+                && self.sp_cache[i].0 == off
+                && len == reg.len()
+                && &self.sp_cache[i].2[..len] == reg
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub(crate) fn sp_cache_kill_named(&mut self) {
+        let int_start = self.layout.integers as i128;
+        let frame_end = self.layout.size as i128;
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            if self.sp_cache[i].1 != 0 {
+                let off = self.sp_cache[i].0;
+                if off < int_start || off >= frame_end {
+                    self.sp_cache[i].1 = 0;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn sp_cache_kill_range(&mut self, off: i128, width: u8) {
+        let rw = if width == 16 && self.cap != 0 {
+            self.cap as i128
+        } else {
+            width as i128
+        };
+        let end = off + rw;
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            let w = self.sp_cache[i].1;
+            if w != 0 {
+                let sw = if w == 16 && self.cap != 0 {
+                    self.cap as i128
+                } else {
+                    w as i128
+                };
+                let s = self.sp_cache[i].0;
+                let e = s + sw;
+                if s < end && off < e {
+                    self.sp_cache[i].1 = 0;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn sp_cache_kill_reg(&mut self, reg: &[u8]) {
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            let len = self.sp_cache[i].3 as usize;
+            if self.sp_cache[i].1 != 0 && len == reg.len() && &self.sp_cache[i].2[..len] == reg {
+                self.sp_cache[i].1 = 0;
+            }
+            i += 1;
+        }
+    }
+
+    fn sp_cache_put(&mut self, off: i128, width: u8, reg: &[u8]) {
+        if width == 0 || reg.len() > 8 || reg == b"zero" || reg == b"sp" {
+            return;
+        }
+        let mut slot = 0;
+        let mut i = 0;
+        while i < self.sp_cache.len() {
+            if self.sp_cache[i].1 == 0 {
+                slot = i;
+                break;
+            }
+            i += 1;
+        }
+        if i == self.sp_cache.len() {
+            self.sp_cache[0] = self.sp_cache[1];
+            self.sp_cache[1] = self.sp_cache[2];
+            self.sp_cache[2] = self.sp_cache[3];
+            slot = 3;
+        }
+        let mut r = [0u8; 8];
+        r[..reg.len()].copy_from_slice(reg);
+        self.sp_cache[slot] = (off, width, r, reg.len() as u8);
+    }
+}
+
+fn is_full_load(op: &[u8]) -> bool {
+    op == b"lc" || op == b"ly" || op == b"ld" || op == b"lw"
+}
+
+fn mem_width(op: &[u8]) -> u8 {
+    match op {
+        b"lc" | b"sc" | b"ly" | b"sy" => 16,
+        b"ld" | b"sd" => 8,
+        b"lw" | b"sw" => 4,
+        b"lh" | b"lhu" | b"sh" => 2,
+        b"lb" | b"lbu" | b"sb" => 1,
+        _ => 0,
     }
 }

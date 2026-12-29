@@ -8,7 +8,6 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Binding, Lower, Place, Value, rd};
 use crate::desugar::effects::{
     CoroutinePlan, SM_CPP_CORO, SM_RUST_ASYNC, SM_RUST_GEN, UnwindTable,
 };
@@ -20,26 +19,465 @@ use crate::types::info::{Shape, Ty, UNKNOWN};
 use crate::types::key::Key;
 use crate::types::types::{BF16, BOOL, F16, F128, USIZE, text};
 
-fn reg(n: u32) -> Key {
-    let mut k = Key::new();
-    rd(n, &mut k);
-    k
-}
-
-fn value_binding(v: Value) -> Binding {
-    let mut b = Binding::new();
-    match v {
-        Value::Reg(r) => b.reg = r,
-        Value::Pair(lo, hi) => {
-            b.reg = lo;
-            b.reg_hi = hi;
-        }
-        _ => {}
-    }
-    b
-}
+use super::{Binding, Lower, Place, Value, rd};
 
 impl Lower {
+    pub(super) fn complex_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let first = nodes.get(system, node.first)?.next;
+        if first == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        let res_ty = self.type_of(system, nodes, index, want, report)?;
+        let mut elem_ty = UNKNOWN;
+        if res_ty != UNKNOWN {
+            let ri = self.info(system, res_ty)?;
+            if ri.element != UNKNOWN {
+                elem_ty = ri.element;
+            } else if ri.shape == Shape::Float {
+                elem_ty = res_ty;
+            }
+        }
+        if h == b"complex-make" {
+            let im_node = nodes.get(system, first)?.next;
+            let re_ty = self.type_of(system, nodes, first, elem_ty, report)?;
+            let et = if re_ty != UNKNOWN { re_ty } else { elem_ty };
+            let einfo = self.info(system, et)?;
+            let re = self.expression(system, nodes, out, first, et, report)?;
+            let im = if im_node != NO_NODE {
+                self.expression(system, nodes, out, im_node, et, report)?
+            } else {
+                self.literal(system, out, 0, et)?
+            };
+            let t = self.temporary(system, out, 2 * einfo.size, einfo.align)?;
+            self.store_place(system, out, Place::new(t, 0, et), re)?;
+            self.store_place(system, out, Place::new(t, einfo.size, et), im)?;
+            return Ok(Value::Addr(t));
+        }
+
+        let aty = self.type_of(system, nodes, first, want, report)?;
+        let ainfo = if aty != UNKNOWN {
+            self.info(system, aty)?
+        } else {
+            self.info(system, USIZE)?
+        };
+        let et = if ainfo.element != UNKNOWN {
+            ainfo.element
+        } else if elem_ty != UNKNOWN {
+            elem_ty
+        } else {
+            12
+        };
+        let einfo = self.info(system, et)?;
+        let esize = einfo.size;
+        let a_addr = match self.place(system, nodes, out, first, report)? {
+            Some(p) => self.add_offset(system, out, p.base, p.offset)?,
+            None => match self.expression(system, nodes, out, first, aty, report)? {
+                Value::Addr(a) => a,
+                Value::Reg(a) => a,
+                Value::Never => return Ok(Value::Never),
+                _ => return Ok(Value::Unit),
+            },
+        };
+        let are = self.load_place(system, out, Place::new(a_addr, 0, et))?;
+        let aim = self.load_place(system, out, Place::new(a_addr, esize, et))?;
+        match h {
+            b"complex-real" => return Ok(are),
+            b"complex-imag" => return Ok(aim),
+            b"complex-conj" => {
+                let neg_im = self.float_sign_op(system, out, aim, esize == 8, true)?;
+                let t = self.temporary(system, out, 2 * esize, einfo.align)?;
+                self.store_place(system, out, Place::new(t, 0, et), are)?;
+                self.store_place(system, out, Place::new(t, esize, et), neg_im)?;
+                return Ok(Value::Addr(t));
+            }
+            b"complex-abs" => {
+                let helper: &[u8] = if esize == 8 {
+                    b"__cap_cabs_f64"
+                } else {
+                    b"__cap_cabs_f32"
+                };
+                let res = if self.class(system, et)? == b"pair" {
+                    Value::Pair(self.vreg(), self.vreg())
+                } else {
+                    Value::Reg(self.vreg())
+                };
+                self.helper_call(system, out, helper, &[are, aim], res)?;
+                return Ok(res);
+            }
+            _ => {}
+        }
+
+        let second = nodes.get(system, first)?.next;
+        if second == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        let b_addr = match self.place(system, nodes, out, second, report)? {
+            Some(p) => self.add_offset(system, out, p.base, p.offset)?,
+            None => match self.expression(system, nodes, out, second, aty, report)? {
+                Value::Addr(a) => a,
+                Value::Reg(a) => a,
+                Value::Never => return Ok(Value::Never),
+                _ => return Ok(Value::Unit),
+            },
+        };
+        let bre = self.load_place(system, out, Place::new(b_addr, 0, et))?;
+        let bim = self.load_place(system, out, Place::new(b_addr, esize, et))?;
+        let t = self.temporary(system, out, 2 * esize, einfo.align)?;
+        match h {
+            b"complex-add" | b"complex-sub" => {
+                let op: &[u8] = if h == b"complex-add" {
+                    b"add.wrap"
+                } else {
+                    b"sub.wrap"
+                };
+                let r_re = self.internal(
+                    system,
+                    out,
+                    op,
+                    et,
+                    &[value_binding(are), value_binding(bre)],
+                )?;
+                let r_im = self.internal(
+                    system,
+                    out,
+                    op,
+                    et,
+                    &[value_binding(aim), value_binding(bim)],
+                )?;
+                self.store_place(system, out, Place::new(t, 0, et), r_re)?;
+                self.store_place(system, out, Place::new(t, esize, et), r_im)?;
+                Ok(Value::Addr(t))
+            }
+            b"complex-mul" | b"complex-div" => {
+                let helper: &[u8] = match (h, esize == 8) {
+                    (b"complex-mul", true) => b"__cap_cmul_f64",
+                    (b"complex-mul", false) => b"__cap_cmul_f32",
+                    (_, true) => b"__cap_cdiv_f64",
+                    (_, false) => b"__cap_cdiv_f32",
+                };
+                self.helper_call(
+                    system,
+                    out,
+                    helper,
+                    &[Value::Reg(t), Value::Reg(a_addr), Value::Reg(b_addr)],
+                    Value::Unit,
+                )?;
+                Ok(Value::Addr(t))
+            }
+            _ => Ok(Value::Unit),
+        }
+    }
+
+    pub(super) fn coroutine_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let first = nodes.get(system, node.first)?.next;
+        let x = self.xlen;
+        match h {
+            b"async-block" | b"gen-block" | b"coro-create" => {
+                let kind = if h == b"async-block" {
+                    SM_RUST_ASYNC
+                } else if h == b"gen-block" {
+                    SM_RUST_GEN
+                } else {
+                    SM_CPP_CORO
+                };
+                let mut plan = CoroutinePlan::new(kind);
+                let _ = plan.add_suspend(index, 0);
+                let frame = self.temporary(system, out, 3 * x, x)?;
+                let zero = self.li(system, out, 0)?;
+                let done_st = self.li(system, out, plan.done_state() as i128)?;
+                self.raw_store(system, out, x, zero, frame, 0)?;
+                self.raw_store(system, out, x, done_st, frame, x)?;
+                self.raw_store(system, out, x, zero, frame, 2 * x)?;
+
+                let body_start = if first != NO_NODE {
+                    let fn_node = nodes.get(system, first)?;
+                    if crate::shape::shape::is_map(&fn_node) {
+                        fn_node.next
+                    } else {
+                        first
+                    }
+                } else {
+                    NO_NODE
+                };
+                if body_start != NO_NODE {
+                    let val = self.body(system, nodes, out, body_start, want, report)?;
+                    if let Value::Reg(r) = val {
+                        self.raw_store(system, out, x, r, frame, 2 * x)?;
+                    }
+                    self.raw_store(system, out, x, done_st, frame, 0)?;
+                }
+                plan.finish();
+                Ok(Value::Addr(frame))
+            }
+            b"await" | b"co-await" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, want, report)?;
+                let v = self.expression(system, nodes, out, first, ty, report)?;
+                match v {
+                    Value::Addr(frame) => {
+                        let res = self.raw_load(system, out, x, frame, 2 * x)?;
+                        Ok(Value::Reg(res))
+                    }
+                    other => Ok(other),
+                }
+            }
+            b"yield" | b"co-yield" | b"co-return" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, want, report)?;
+                self.expression(system, nodes, out, first, ty, report)
+            }
+            b"coro-suspend" => Ok(Value::Reg(self.li(system, out, 0)?)),
+            b"coro-resume" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                let frame = match self.expression(system, nodes, out, first, ty, report)? {
+                    Value::Reg(r) | Value::Addr(r) => r,
+                    Value::Pair(a, _) => a,
+                    Value::Never => return Ok(Value::Never),
+                    _ => return Ok(Value::Unit),
+                };
+                let st = self.raw_load(system, out, x, frame, 0)?;
+                let next_st = self.immediate(system, out, b"addi", st, 1)?;
+                self.raw_store(system, out, x, next_st, frame, 0)?;
+                Ok(Value::Unit)
+            }
+            b"coro-destroy" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                let frame = match self.expression(system, nodes, out, first, ty, report)? {
+                    Value::Reg(r) | Value::Addr(r) => r,
+                    Value::Pair(a, _) => a,
+                    Value::Never => return Ok(Value::Never),
+                    _ => return Ok(Value::Unit),
+                };
+                let done_st = self.raw_load(system, out, x, frame, x)?;
+                self.raw_store(system, out, x, done_st, frame, 0)?;
+                Ok(Value::Unit)
+            }
+            b"coro-done?" => {
+                if first == NO_NODE {
+                    return Ok(Value::Reg(self.li(system, out, 1)?));
+                }
+                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                let frame = match self.expression(system, nodes, out, first, ty, report)? {
+                    Value::Reg(r) | Value::Addr(r) => r,
+                    Value::Pair(a, _) => a,
+                    Value::Never => return Ok(Value::Never),
+                    _ => return Ok(Value::Reg(self.li(system, out, 1)?)),
+                };
+                let st = self.raw_load(system, out, x, frame, 0)?;
+                let done_st = self.raw_load(system, out, x, frame, x)?;
+                let lt = self.vreg();
+                self.line(
+                    system,
+                    out,
+                    &[b"sltu", reg(lt).get(), reg(st).get(), reg(done_st).get()],
+                )?;
+                let done = self.immediate(system, out, b"xori", lt, 1)?;
+                let _ = BOOL;
+                Ok(Value::Reg(done))
+            }
+            b"coro-promise" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                let frame = match self.expression(system, nodes, out, first, ty, report)? {
+                    Value::Reg(r) | Value::Addr(r) => r,
+                    Value::Pair(a, _) => a,
+                    Value::Never => return Ok(Value::Never),
+                    _ => return Ok(Value::Unit),
+                };
+                let p = self.add_offset(system, out, frame, 2 * x)?;
+                Ok(Value::Reg(p))
+            }
+            _ => Ok(Value::Unit),
+        }
+    }
+
+    pub(super) fn exception_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let first = nodes.get(system, node.first)?.next;
+        match h {
+            b"noexcept-expr" => Ok(Value::Reg(self.li(system, out, 1)?)),
+            b"throw" => {
+                let mut arg = Value::Reg(self.li(system, out, 0)?);
+                if first != NO_NODE {
+                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                    let v = self.expression(system, nodes, out, first, ty, report)?;
+                    if v == Value::Never {
+                        return Ok(Value::Never);
+                    }
+                    arg = v;
+                }
+                self.helper_call(system, out, b"__cap_throw", &[arg], Value::Unit)?;
+                self.trap_jump(system, out, Trap::T07)?;
+                Ok(Value::Never)
+            }
+            b"rethrow" => {
+                self.helper_call(system, out, b"__cap_rethrow", &[], Value::Unit)?;
+                self.trap_jump(system, out, Trap::T07)?;
+                Ok(Value::Never)
+            }
+            b"unwind-resume" => {
+                let arg = if first != NO_NODE {
+                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                    self.expression(system, nodes, out, first, ty, report)?
+                } else {
+                    Value::Reg(self.li(system, out, 0)?)
+                };
+                self.helper_call(system, out, b"_Unwind_Resume", &[arg], Value::Unit)?;
+                self.trap_jump(system, out, Trap::T07)?;
+                Ok(Value::Never)
+            }
+            b"panic" => {
+                if first != NO_NODE {
+                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                    let v = self.expression(system, nodes, out, first, ty, report)?;
+                    if v != Value::Never && v != Value::Unit {
+                        self.helper_call(system, out, b"__cap_panic", &[v], Value::Unit)?;
+                    }
+                }
+                self.trap_jump(system, out, Trap::T09)?;
+                Ok(Value::Never)
+            }
+            b"landing-pad" => {
+                let exn = self.vreg();
+                let sel = self.vreg();
+                self.line(system, out, &[b"addi", reg(exn).get(), b"a0", b"0"])?;
+                self.line(system, out, &[b"addi", reg(sel).get(), b"a1", b"0"])?;
+                Ok(Value::Pair(exn, sel))
+            }
+            b"try" | b"catch-unwind" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let mut uw = UnwindTable::new();
+                let try_start = self.label();
+                let try_end = self.label();
+                let lpad = self.label();
+                let done = self.label();
+                let lsda_lbl = self.label();
+                let _ = uw.add_region(try_start, try_end, lpad, 1, b"");
+
+                let mut lsda_k = Key::new();
+                self.label_text(lsda_lbl, &mut lsda_k);
+                self.line(
+                    system,
+                    out,
+                    &[b".cfi_personality", b"0x1b", b"__cap_eh_personality"],
+                )?;
+                self.line(system, out, &[b".cfi_lsda", b"0x1b", lsda_k.get()])?;
+
+                self.put_label(system, out, try_start)?;
+                let body_val = self.expression(system, nodes, out, first, want, report)?;
+                self.put_label(system, out, try_end)?;
+                self.jump(system, out, done)?;
+
+                self.put_label(system, out, lpad)?;
+                let exn = self.vreg();
+                self.line(system, out, &[b"addi", reg(exn).get(), b"a0", b"0"])?;
+                let mut clause = nodes.get(system, first)?.next;
+                let mut handled = false;
+                while clause != NO_NODE {
+                    let cn = nodes.get(system, clause)?;
+                    if cn.kind == Kind::List && cn.first != NO_NODE {
+                        let ch = nodes.get(system, cn.first)?;
+                        let mut ct = [0u8; NAME_BYTES];
+                        let cl = text(system, nodes, &ch, &mut ct)?;
+                        if &ct[..cl] == b"catch" {
+                            let mut at = ch.next;
+                            if at != NO_NODE {
+                                at = nodes.get(system, at)?.next;
+                            }
+                            if at != NO_NODE {
+                                let maybe_body = nodes.get(system, at)?.next;
+                                let body_start = if maybe_body != NO_NODE {
+                                    maybe_body
+                                } else {
+                                    at
+                                };
+                                let _ = self.body(system, nodes, out, body_start, want, report)?;
+                                handled = true;
+                            }
+                        } else if &ct[..cl] == b"finally" {
+                            let _ = self.body(system, nodes, out, ch.next, want, report)?;
+                        }
+                    }
+                    clause = cn.next;
+                }
+                if !handled && h == b"try" {
+                    self.helper_call(
+                        system,
+                        out,
+                        b"_Unwind_Resume",
+                        &[Value::Reg(exn)],
+                        Value::Unit,
+                    )?;
+                }
+                self.put_label(system, out, done)?;
+
+                let mut sk = Key::new();
+                self.label_text(try_start, &mut sk);
+                let mut ek = Key::new();
+                self.label_text(try_end, &mut ek);
+                let mut lk = Key::new();
+                self.label_text(lpad, &mut lk);
+                self.line(
+                    system,
+                    out,
+                    &[
+                        b".gcc_except_table_entry",
+                        lsda_k.get(),
+                        sk.get(),
+                        ek.get(),
+                        lk.get(),
+                    ],
+                )?;
+                uw.finish();
+                Ok(body_val)
+            }
+            _ => Ok(Value::Unit),
+        }
+    }
+
     pub(super) fn extended_float(
         &mut self,
         system: &mut System,
@@ -238,1120 +676,6 @@ impl Lower {
                 let r = self.vreg();
                 self.helper_call(system, out, helper, &[vals[0]], Value::Reg(r))?;
                 Ok(Value::Reg(r))
-            }
-            _ => Ok(Value::Unit),
-        }
-    }
-
-    fn extended_precision_float(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        h: &[u8],
-        ty: Ty,
-        vals: &[Value],
-    ) -> Result<Value, Error> {
-        if ty == F16 && self.has_extension(b"zfh") {
-            let hw_bin: Option<&[u8]> = match h {
-                b"fadd" => Some(b"fadd.h"),
-                b"fsub" => Some(b"fsub.h"),
-                b"fmul" => Some(b"fmul.h"),
-                b"fdiv" => Some(b"fdiv.h"),
-                b"fmin" => Some(b"fmin.h"),
-                b"fmax" => Some(b"fmax.h"),
-                _ => None,
-            };
-            if let Some(op) = hw_bin
-                && vals.len() >= 2
-                && let (Value::Reg(a), Value::Reg(b)) = (vals[0], vals[1])
-            {
-                let d = self.vreg();
-                self.line(system, out, &[b"fmv.h.x", b"ft0", reg(a).get()])?;
-                self.line(system, out, &[b"fmv.h.x", b"ft1", reg(b).get()])?;
-                if h == b"fmin" || h == b"fmax" {
-                    self.line(system, out, &[op, b"ft0", b"ft0", b"ft1"])?;
-                } else {
-                    self.line(system, out, &[op, b"ft0", b"ft0", b"ft1", b"0"])?;
-                }
-                self.line(system, out, &[b"fmv.x.h", reg(d).get(), b"ft0"])?;
-                return Ok(Value::Reg(d));
-            }
-        }
-        let helper: &[u8] = match (ty, h) {
-            (F16, b"fadd") => b"__addhf3",
-            (F16, b"fsub") => b"__subhf3",
-            (F16, b"fmul") => b"__mulhf3",
-            (F16, b"fdiv") => b"__divhf3",
-            (F16, b"fma") => b"__fmahf4",
-            (F16, b"fmin") => b"__fminhf3",
-            (F16, b"fmax") => b"__fmaxhf3",
-            (F16, b"fsqrt") => b"__sqrthf2",
-            (F16, b"frem") => b"__fmodhf3",
-            (BF16, b"fadd") => b"__addbf3",
-            (BF16, b"fsub") => b"__subbf3",
-            (BF16, b"fmul") => b"__mulbf3",
-            (BF16, b"fdiv") => b"__divbf3",
-            (BF16, b"fma") => b"__fmabf4",
-            (BF16, b"fmin") => b"__fminbf3",
-            (BF16, b"fmax") => b"__fmaxbf3",
-            (BF16, b"fsqrt") => b"__sqrtbf2",
-            (BF16, b"frem") => b"__fmodbf3",
-            (F128, b"fadd") => b"__addtf3",
-            (F128, b"fsub") => b"__subtf3",
-            (F128, b"fmul") => b"__multf3",
-            (F128, b"fdiv") => b"__divtf3",
-            (F128, b"fma") => b"__fmatf4",
-            (F128, b"fmin") => b"__fmintf3",
-            (F128, b"fmax") => b"__fmaxtf3",
-            (F128, b"fsqrt") => b"__sqrttf2",
-            (F128, b"frem") => b"__fmodtf3",
-            (F128, b"fneg") => b"__negtf2",
-            (F128, b"fabs") => b"__abstf2",
-            (F16, b"fneg") | (BF16, b"fneg") => {
-                if let Value::Reg(a) = vals[0] {
-                    let sign = self.li(system, out, 0x8000)?;
-                    let r = self.register_op(system, out, b"xor", a, sign)?;
-                    return Ok(Value::Reg(r));
-                }
-                return Ok(vals[0]);
-            }
-            (F16, b"fabs") | (BF16, b"fabs") => {
-                if let Value::Reg(a) = vals[0] {
-                    let mask = self.li(system, out, 0x7fff)?;
-                    let r = self.register_op(system, out, b"and", a, mask)?;
-                    return Ok(Value::Reg(r));
-                }
-                return Ok(vals[0]);
-            }
-            _ => b"__addtf3",
-        };
-        let res = self.result_value_for(system, out, ty)?;
-        self.helper_call(system, out, helper, vals, res)?;
-        Ok(res)
-    }
-
-    fn float_sign_op(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        v: Value,
-        is_f64: bool,
-        negate: bool,
-    ) -> Result<Value, Error> {
-        let sign_bit: i128 = if is_f64 && self.xlen == 8 {
-            1i128 << 63
-        } else {
-            1i128 << 31
-        };
-        match v {
-            Value::Reg(r) => {
-                if negate {
-                    let m = self.li(system, out, sign_bit)?;
-                    Ok(Value::Reg(self.register_op(system, out, b"xor", r, m)?))
-                } else {
-                    let m = self.li(system, out, !sign_bit)?;
-                    Ok(Value::Reg(self.register_op(system, out, b"and", r, m)?))
-                }
-            }
-            Value::Pair(lo, hi) => {
-                let hi_sign: i128 = 1i128 << 31;
-                let new_hi = if negate {
-                    let m = self.li(system, out, hi_sign)?;
-                    self.register_op(system, out, b"xor", hi, m)?
-                } else {
-                    let m = self.li(system, out, 0x7fff_ffff)?;
-                    self.register_op(system, out, b"and", hi, m)?
-                };
-                Ok(Value::Pair(lo, new_hi))
-            }
-            other => Ok(other),
-        }
-    }
-
-    fn result_value_for(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        ty: Ty,
-    ) -> Result<Value, Error> {
-        if ty == UNKNOWN {
-            return Ok(Value::Reg(self.vreg()));
-        }
-        let class = self.class(system, ty)?;
-        if class == b"pair" {
-            Ok(Value::Pair(self.vreg(), self.vreg()))
-        } else if class == b"cap" {
-            Ok(Value::Reg(self.cap_vreg()))
-        } else if class == b"memory" {
-            let info = self.info(system, ty)?;
-            Ok(Value::Addr(
-                self.temporary(system, out, info.size, info.align)?,
-            ))
-        } else {
-            Ok(Value::Reg(self.vreg()))
-        }
-    }
-
-    fn select_value(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        cond: u32,
-        a: Value,
-        b: Value,
-    ) -> Result<Value, Error> {
-        let else_lbl = self.label();
-        let end_lbl = self.label();
-        let mut ek = Key::new();
-        self.label_text(else_lbl, &mut ek);
-        match (a, b) {
-            (Value::Reg(ra), Value::Reg(rb)) => {
-                let d = self.vreg();
-                self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
-                self.line(system, out, &[b"addi", reg(d).get(), reg(ra).get(), b"0"])?;
-                self.jump(system, out, end_lbl)?;
-                self.put_label(system, out, else_lbl)?;
-                self.line(system, out, &[b"addi", reg(d).get(), reg(rb).get(), b"0"])?;
-                self.put_label(system, out, end_lbl)?;
-                Ok(Value::Reg(d))
-            }
-            (Value::Pair(al, ah), Value::Pair(bl, bh)) => {
-                let dl = self.vreg();
-                let dh = self.vreg();
-                self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
-                self.line(system, out, &[b"addi", reg(dl).get(), reg(al).get(), b"0"])?;
-                self.line(system, out, &[b"addi", reg(dh).get(), reg(ah).get(), b"0"])?;
-                self.jump(system, out, end_lbl)?;
-                self.put_label(system, out, else_lbl)?;
-                self.line(system, out, &[b"addi", reg(dl).get(), reg(bl).get(), b"0"])?;
-                self.line(system, out, &[b"addi", reg(dh).get(), reg(bh).get(), b"0"])?;
-                self.put_label(system, out, end_lbl)?;
-                Ok(Value::Pair(dl, dh))
-            }
-            _ => Ok(a),
-        }
-    }
-
-    pub(super) fn complex_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let first = nodes.get(system, node.first)?.next;
-        if first == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        let res_ty = self.type_of(system, nodes, index, want, report)?;
-        let mut elem_ty = UNKNOWN;
-        if res_ty != UNKNOWN {
-            let ri = self.info(system, res_ty)?;
-            if ri.element != UNKNOWN {
-                elem_ty = ri.element;
-            } else if ri.shape == Shape::Float {
-                elem_ty = res_ty;
-            }
-        }
-        if h == b"complex-make" {
-            let im_node = nodes.get(system, first)?.next;
-            let re_ty = self.type_of(system, nodes, first, elem_ty, report)?;
-            let et = if re_ty != UNKNOWN { re_ty } else { elem_ty };
-            let einfo = self.info(system, et)?;
-            let re = self.expression(system, nodes, out, first, et, report)?;
-            let im = if im_node != NO_NODE {
-                self.expression(system, nodes, out, im_node, et, report)?
-            } else {
-                self.literal(system, out, 0, et)?
-            };
-            let t = self.temporary(system, out, 2 * einfo.size, einfo.align)?;
-            self.store_place(system, out, Place::new(t, 0, et), re)?;
-            self.store_place(system, out, Place::new(t, einfo.size, et), im)?;
-            return Ok(Value::Addr(t));
-        }
-
-        let aty = self.type_of(system, nodes, first, want, report)?;
-        let ainfo = if aty != UNKNOWN {
-            self.info(system, aty)?
-        } else {
-            self.info(system, USIZE)?
-        };
-        let et = if ainfo.element != UNKNOWN {
-            ainfo.element
-        } else if elem_ty != UNKNOWN {
-            elem_ty
-        } else {
-            12
-        };
-        let einfo = self.info(system, et)?;
-        let esize = einfo.size;
-        let a_addr = match self.place(system, nodes, out, first, report)? {
-            Some(p) => self.add_offset(system, out, p.base, p.offset)?,
-            None => match self.expression(system, nodes, out, first, aty, report)? {
-                Value::Addr(a) => a,
-                Value::Reg(a) => a,
-                Value::Never => return Ok(Value::Never),
-                _ => return Ok(Value::Unit),
-            },
-        };
-        let are = self.load_place(system, out, Place::new(a_addr, 0, et))?;
-        let aim = self.load_place(system, out, Place::new(a_addr, esize, et))?;
-        match h {
-            b"complex-real" => return Ok(are),
-            b"complex-imag" => return Ok(aim),
-            b"complex-conj" => {
-                let neg_im = self.float_sign_op(system, out, aim, esize == 8, true)?;
-                let t = self.temporary(system, out, 2 * esize, einfo.align)?;
-                self.store_place(system, out, Place::new(t, 0, et), are)?;
-                self.store_place(system, out, Place::new(t, esize, et), neg_im)?;
-                return Ok(Value::Addr(t));
-            }
-            b"complex-abs" => {
-                let helper: &[u8] = if esize == 8 {
-                    b"__cap_cabs_f64"
-                } else {
-                    b"__cap_cabs_f32"
-                };
-                let res = if self.class(system, et)? == b"pair" {
-                    Value::Pair(self.vreg(), self.vreg())
-                } else {
-                    Value::Reg(self.vreg())
-                };
-                self.helper_call(system, out, helper, &[are, aim], res)?;
-                return Ok(res);
-            }
-            _ => {}
-        }
-
-        let second = nodes.get(system, first)?.next;
-        if second == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        let b_addr = match self.place(system, nodes, out, second, report)? {
-            Some(p) => self.add_offset(system, out, p.base, p.offset)?,
-            None => match self.expression(system, nodes, out, second, aty, report)? {
-                Value::Addr(a) => a,
-                Value::Reg(a) => a,
-                Value::Never => return Ok(Value::Never),
-                _ => return Ok(Value::Unit),
-            },
-        };
-        let bre = self.load_place(system, out, Place::new(b_addr, 0, et))?;
-        let bim = self.load_place(system, out, Place::new(b_addr, esize, et))?;
-        let t = self.temporary(system, out, 2 * esize, einfo.align)?;
-        match h {
-            b"complex-add" | b"complex-sub" => {
-                let op: &[u8] = if h == b"complex-add" {
-                    b"add.wrap"
-                } else {
-                    b"sub.wrap"
-                };
-                let r_re = self.internal(
-                    system,
-                    out,
-                    op,
-                    et,
-                    &[value_binding(are), value_binding(bre)],
-                )?;
-                let r_im = self.internal(
-                    system,
-                    out,
-                    op,
-                    et,
-                    &[value_binding(aim), value_binding(bim)],
-                )?;
-                self.store_place(system, out, Place::new(t, 0, et), r_re)?;
-                self.store_place(system, out, Place::new(t, esize, et), r_im)?;
-                Ok(Value::Addr(t))
-            }
-            b"complex-mul" | b"complex-div" => {
-                let helper: &[u8] = match (h, esize == 8) {
-                    (b"complex-mul", true) => b"__cap_cmul_f64",
-                    (b"complex-mul", false) => b"__cap_cmul_f32",
-                    (_, true) => b"__cap_cdiv_f64",
-                    (_, false) => b"__cap_cdiv_f32",
-                };
-                self.helper_call(
-                    system,
-                    out,
-                    helper,
-                    &[Value::Reg(t), Value::Reg(a_addr), Value::Reg(b_addr)],
-                    Value::Unit,
-                )?;
-                Ok(Value::Addr(t))
-            }
-            _ => Ok(Value::Unit),
-        }
-    }
-
-    pub(super) fn vla_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let first = nodes.get(system, node.first)?.next;
-        if h == b"vla-restore" {
-            if first == NO_NODE {
-                return Ok(Value::Unit);
-            }
-            let ty = self.type_of(system, nodes, first, USIZE, report)?;
-            if ty != UNKNOWN && self.info(system, ty)?.shape == crate::types::info::Shape::Slice {
-                return Ok(Value::Unit);
-            }
-            let saved = match self.expression(system, nodes, out, first, ty, report)? {
-                Value::Reg(r) => r,
-                Value::Pair(a, _) => a,
-                Value::Never => return Ok(Value::Never),
-                _ => return Ok(Value::Unit),
-            };
-            if self.check.realisation == Realisation::Cheriot {
-                self.line(system, out, &[b"cmove", b"sp", reg(saved).get()])?;
-            } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
-                self.line(system, out, &[b"ymv", b"sp", reg(saved).get()])?;
-            } else {
-                self.line(system, out, &[b"addi", b"sp", reg(saved).get(), b"0"])?;
-            }
-            return Ok(Value::Unit);
-        }
-
-        let mut slice_ty = UNKNOWN;
-        let (elem_size, count_node) = if h == b"vla-alloc" {
-            let ty = self.parse_type(system, nodes, first)?;
-            let esize = if ty != UNKNOWN {
-                let info = self.info(system, ty)?;
-                if info.shape == crate::types::info::Shape::Slice {
-                    slice_ty = ty;
-                    self.info(system, info.element)?.size.max(1)
-                } else {
-                    info.size.max(1)
-                }
-            } else {
-                1
-            };
-            (esize, nodes.get(system, first)?.next)
-        } else {
-            let next = nodes.get(system, first)?.next;
-            if next != NO_NODE {
-                (1u64, next)
-            } else {
-                (1u64, first)
-            }
-        };
-        if count_node == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        let count_reg = match self.expression(system, nodes, out, count_node, USIZE, report)? {
-            Value::Reg(r) => r,
-            Value::Never => return Ok(Value::Never),
-            _ => return Ok(Value::Unit),
-        };
-        let bytes = self.scale_count(system, out, count_reg, elem_size)?;
-
-        let mut inner_info_pair: Option<(Ty, u32, u64)> = None;
-        if slice_ty != UNKNOWN {
-            let sinfo = self.info(system, slice_ty)?;
-            let einfo = self.info(system, sinfo.element)?;
-            if einfo.shape == crate::types::info::Shape::Slice {
-                let fnode = nodes.get(system, first)?;
-                if fnode.kind == Kind::List && fnode.first != NO_NODE {
-                    let elem_node = nodes.get(system, fnode.first)?.next;
-                    if elem_node != NO_NODE {
-                        let enode = nodes.get(system, elem_node)?;
-                        if enode.kind == Kind::List && enode.first != NO_NODE {
-                            let eh = nodes.get(system, enode.first)?;
-                            if nodes.is(system, &eh, b"vla")? && eh.next != NO_NODE {
-                                let inner_cnt_node = nodes.get(system, eh.next)?.next;
-                                if inner_cnt_node != NO_NODE {
-                                    let inner_cnt_ty =
-                                        self.type_of(system, nodes, inner_cnt_node, USIZE, report)?;
-                                    let inner_cnt_reg = match self.expression(
-                                        system,
-                                        nodes,
-                                        out,
-                                        inner_cnt_node,
-                                        inner_cnt_ty,
-                                        report,
-                                    )? {
-                                        Value::Reg(r) => r,
-                                        Value::Never => return Ok(Value::Never),
-                                        _ => return Ok(Value::Unit),
-                                    };
-                                    let inner_esize = self.info(system, einfo.element)?.size.max(1);
-                                    inner_info_pair =
-                                        Some((sinfo.element, inner_cnt_reg, inner_esize));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let ptr_val = if let Some((inner_slice_ty, inner_cnt_reg, inner_esize)) = inner_info_pair {
-            let row_bytes = self.scale_count(system, out, inner_cnt_reg, inner_esize)?;
-            let mut b0 = Binding::new();
-            b0.reg = count_reg;
-            let mut b1 = Binding::new();
-            b1.reg = row_bytes;
-            let total_data = match self.internal(system, out, b"mul.wrap", USIZE, &[b0, b1])? {
-                Value::Reg(r) => r,
-                _ => row_bytes,
-            };
-            let data_ptr = self.stack_alloc_bytes(system, out, total_data)?;
-            let desc_ptr = self.stack_alloc_bytes(system, out, bytes)?;
-
-            let desc_base = match desc_ptr {
-                Value::Reg(r) | Value::Pair(r, _) => self.pointer_copy(system, out, r)?,
-                _ => 0,
-            };
-            let (row_base, data_desc) = match data_ptr {
-                Value::Pair(r, d) => (self.pointer_copy(system, out, r)?, d),
-                Value::Reg(r) => (self.pointer_copy(system, out, r)?, super::NO_DESCRIPTOR),
-                _ => (0, super::NO_DESCRIPTOR),
-            };
-            let rem = self.immediate(system, out, b"addi", count_reg, 0)?;
-            let top = self.label();
-            let done = self.label();
-            let mut dk = Key::new();
-            self.label_text(done, &mut dk);
-            self.line(system, out, &[b"beq", reg(rem).get(), b"zero", dk.get()])?;
-            self.put_label(system, out, top)?;
-
-            let inner_info = self.info(system, inner_slice_ty)?;
-            let inner_ptr_ty = self.check.types.pointer_to(system, inner_info.element)?;
-            let inner_len_off = if self.check.types.capabilities {
-                self.check.types.cap
-            } else {
-                self.xlen
-            };
-            let row_val = if data_desc != super::NO_DESCRIPTOR {
-                Value::Pair(row_base, data_desc)
-            } else if row_base >= super::CAP_BASE {
-                Value::Reg(self.cap_bounds(system, out, row_base, row_bytes)?)
-            } else {
-                Value::Reg(row_base)
-            };
-            self.store_place(system, out, Place::new(desc_base, 0, inner_ptr_ty), row_val)?;
-            self.raw_store(
-                system,
-                out,
-                self.xlen,
-                inner_cnt_reg,
-                desc_base,
-                inner_len_off,
-            )?;
-
-            if self.check.realisation == Realisation::Cheriot {
-                self.line(
-                    system,
-                    out,
-                    &[
-                        b"cincaddr",
-                        reg(row_base).get(),
-                        reg(row_base).get(),
-                        reg(row_bytes).get(),
-                    ],
-                )?;
-            } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
-                self.line(
-                    system,
-                    out,
-                    &[
-                        b"yadd",
-                        reg(row_base).get(),
-                        reg(row_base).get(),
-                        reg(row_bytes).get(),
-                    ],
-                )?;
-            } else {
-                self.line(
-                    system,
-                    out,
-                    &[
-                        b"add",
-                        reg(row_base).get(),
-                        reg(row_base).get(),
-                        reg(row_bytes).get(),
-                    ],
-                )?;
-            }
-            let step = self.pointer_step(desc_base);
-            let mut ek = Key::new();
-            ek.number(elem_size as u128, false);
-            self.line(
-                system,
-                out,
-                &[step, reg(desc_base).get(), reg(desc_base).get(), ek.get()],
-            )?;
-            self.line(
-                system,
-                out,
-                &[b"addi", reg(rem).get(), reg(rem).get(), b"-1"],
-            )?;
-            let mut tk = Key::new();
-            self.label_text(top, &mut tk);
-            self.line(system, out, &[b"bne", reg(rem).get(), b"zero", tk.get()])?;
-            self.put_label(system, out, done)?;
-            desc_ptr
-        } else {
-            self.stack_alloc_bytes(system, out, bytes)?
-        };
-        if slice_ty != UNKNOWN {
-            let sinfo = self.info(system, slice_ty)?;
-            let cap = if self.check.types.capabilities {
-                self.check.types.cap
-            } else {
-                self.xlen
-            };
-            let t = self.temporary(system, out, sinfo.size, sinfo.align)?;
-            let pointer = self.check.types.pointer_to(system, sinfo.element)?;
-            self.store_place(system, out, Place::new(t, 0, pointer), ptr_val)?;
-            self.raw_store(system, out, self.xlen, count_reg, t, cap)?;
-            return Ok(Value::Addr(t));
-        }
-        Ok(ptr_val)
-    }
-
-    fn scale_count(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        count_reg: u32,
-        elem_size: u64,
-    ) -> Result<u32, Error> {
-        if elem_size == 1 {
-            Ok(count_reg)
-        } else if elem_size.is_power_of_two() {
-            self.immediate(
-                system,
-                out,
-                b"slli",
-                count_reg,
-                elem_size.trailing_zeros() as i128,
-            )
-        } else {
-            let s = self.li(system, out, elem_size as i128)?;
-            let mut b0 = Binding::new();
-            b0.reg = count_reg;
-            let mut b1 = Binding::new();
-            b1.reg = s;
-            match self.internal(system, out, b"mul.wrap", USIZE, &[b0, b1])? {
-                Value::Reg(r) => Ok(r),
-                _ => Ok(count_reg),
-            }
-        }
-    }
-
-    fn stack_alloc_bytes(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        bytes: u32,
-    ) -> Result<Value, Error> {
-        let bumped = self.immediate(system, out, b"addi", bytes, 15)?;
-        let aligned = self.immediate(system, out, b"andi", bumped, -16)?;
-        let neg = self.vreg();
-        self.line(
-            system,
-            out,
-            &[b"sub", reg(neg).get(), b"zero", reg(aligned).get()],
-        )?;
-
-        if self.check.realisation == Realisation::Cheriot {
-            self.line(system, out, &[b"cincaddr", b"sp", b"sp", reg(neg).get()])?;
-            let p = self.cap_vreg();
-            self.line(system, out, &[b"cmove", reg(p).get(), b"sp"])?;
-            let bounded = self.cap_bounds(system, out, p, bytes)?;
-            Ok(Value::Reg(bounded))
-        } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
-            self.line(system, out, &[b"yadd", b"sp", b"sp", reg(neg).get()])?;
-            let p = self.cap_vreg();
-            self.line(system, out, &[b"ymv", reg(p).get(), b"sp"])?;
-            let bounded = self.cap_bounds(system, out, p, bytes)?;
-            Ok(Value::Reg(bounded))
-        } else {
-            self.line(system, out, &[b"add", b"sp", b"sp", reg(neg).get()])?;
-            let p = self.vreg();
-            self.line(system, out, &[b"addi", reg(p).get(), b"sp", b"0"])?;
-            if self.soft_pointers() {
-                let perms = self
-                    .check
-                    .capabilities
-                    .field(self.check.realisation, &[b"load", b"store"])
-                    .unwrap_or(0);
-                let pr = self.li(system, out, perms as i128)?;
-                let zr = self.li(system, out, 0)?;
-                let d = match self.soft_helper(
-                    system,
-                    out,
-                    b"__cap_soft_root",
-                    &[
-                        Value::Reg(p),
-                        Value::Reg(bytes),
-                        Value::Reg(pr),
-                        Value::Reg(zr),
-                    ],
-                    false,
-                )? {
-                    Value::Reg(d) => d,
-                    _ => 0,
-                };
-                Ok(Value::Pair(p, d))
-            } else {
-                Ok(Value::Reg(p))
-            }
-        }
-    }
-
-    pub(super) fn setjmp_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let env_node = nodes.get(system, node.first)?.next;
-        if env_node == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        let env_ty = self.type_of(system, nodes, env_node, UNKNOWN, report)?;
-        let env = self.expression(system, nodes, out, env_node, env_ty, report)?;
-        if env == Value::Never {
-            return Ok(Value::Never);
-        }
-        if h == b"setjmp" {
-            let r = self.vreg();
-            self.helper_call(system, out, b"setjmp", &[env], Value::Reg(r))?;
-            return Ok(Value::Reg(r));
-        }
-        let val_node = nodes.get(system, env_node)?.next;
-        let val = if val_node != NO_NODE {
-            let vt = self.type_of(system, nodes, val_node, USIZE, report)?;
-            self.expression(system, nodes, out, val_node, vt, report)?
-        } else {
-            Value::Reg(self.li(system, out, 1)?)
-        };
-        if val == Value::Never {
-            return Ok(Value::Never);
-        }
-        self.helper_call(system, out, b"longjmp", &[env, val], Value::Unit)?;
-        self.trap_jump(system, out, Trap::T07)?;
-        Ok(Value::Never)
-    }
-
-    pub(super) fn exception_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let first = nodes.get(system, node.first)?.next;
-        match h {
-            b"noexcept-expr" => Ok(Value::Reg(self.li(system, out, 1)?)),
-            b"throw" => {
-                let mut arg = Value::Reg(self.li(system, out, 0)?);
-                if first != NO_NODE {
-                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                    let v = self.expression(system, nodes, out, first, ty, report)?;
-                    if v == Value::Never {
-                        return Ok(Value::Never);
-                    }
-                    arg = v;
-                }
-                self.helper_call(system, out, b"__cap_throw", &[arg], Value::Unit)?;
-                self.trap_jump(system, out, Trap::T07)?;
-                Ok(Value::Never)
-            }
-            b"rethrow" => {
-                self.helper_call(system, out, b"__cap_rethrow", &[], Value::Unit)?;
-                self.trap_jump(system, out, Trap::T07)?;
-                Ok(Value::Never)
-            }
-            b"unwind-resume" => {
-                let arg = if first != NO_NODE {
-                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                    self.expression(system, nodes, out, first, ty, report)?
-                } else {
-                    Value::Reg(self.li(system, out, 0)?)
-                };
-                self.helper_call(system, out, b"_Unwind_Resume", &[arg], Value::Unit)?;
-                self.trap_jump(system, out, Trap::T07)?;
-                Ok(Value::Never)
-            }
-            b"panic" => {
-                if first != NO_NODE {
-                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                    let v = self.expression(system, nodes, out, first, ty, report)?;
-                    if v != Value::Never && v != Value::Unit {
-                        self.helper_call(system, out, b"__cap_panic", &[v], Value::Unit)?;
-                    }
-                }
-                self.trap_jump(system, out, Trap::T09)?;
-                Ok(Value::Never)
-            }
-            b"landing-pad" => {
-                let exn = self.vreg();
-                let sel = self.vreg();
-                self.line(system, out, &[b"addi", reg(exn).get(), b"a0", b"0"])?;
-                self.line(system, out, &[b"addi", reg(sel).get(), b"a1", b"0"])?;
-                Ok(Value::Pair(exn, sel))
-            }
-            b"try" | b"catch-unwind" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let mut uw = UnwindTable::new();
-                let try_start = self.label();
-                let try_end = self.label();
-                let lpad = self.label();
-                let done = self.label();
-                let lsda_lbl = self.label();
-                let _ = uw.add_region(try_start, try_end, lpad, 1, b"");
-
-                let mut lsda_k = Key::new();
-                self.label_text(lsda_lbl, &mut lsda_k);
-                self.line(
-                    system,
-                    out,
-                    &[b".cfi_personality", b"0x1b", b"__cap_eh_personality"],
-                )?;
-                self.line(system, out, &[b".cfi_lsda", b"0x1b", lsda_k.get()])?;
-
-                self.put_label(system, out, try_start)?;
-                let body_val = self.expression(system, nodes, out, first, want, report)?;
-                self.put_label(system, out, try_end)?;
-                self.jump(system, out, done)?;
-
-                self.put_label(system, out, lpad)?;
-                let exn = self.vreg();
-                self.line(system, out, &[b"addi", reg(exn).get(), b"a0", b"0"])?;
-                let mut clause = nodes.get(system, first)?.next;
-                let mut handled = false;
-                while clause != NO_NODE {
-                    let cn = nodes.get(system, clause)?;
-                    if cn.kind == Kind::List && cn.first != NO_NODE {
-                        let ch = nodes.get(system, cn.first)?;
-                        let mut ct = [0u8; NAME_BYTES];
-                        let cl = text(system, nodes, &ch, &mut ct)?;
-                        if &ct[..cl] == b"catch" {
-                            let mut at = ch.next;
-                            if at != NO_NODE {
-                                at = nodes.get(system, at)?.next;
-                            }
-                            if at != NO_NODE {
-                                let maybe_body = nodes.get(system, at)?.next;
-                                let body_start = if maybe_body != NO_NODE {
-                                    maybe_body
-                                } else {
-                                    at
-                                };
-                                let _ = self.body(system, nodes, out, body_start, want, report)?;
-                                handled = true;
-                            }
-                        } else if &ct[..cl] == b"finally" {
-                            let _ = self.body(system, nodes, out, ch.next, want, report)?;
-                        }
-                    }
-                    clause = cn.next;
-                }
-                if !handled && h == b"try" {
-                    self.helper_call(
-                        system,
-                        out,
-                        b"_Unwind_Resume",
-                        &[Value::Reg(exn)],
-                        Value::Unit,
-                    )?;
-                }
-                self.put_label(system, out, done)?;
-
-                let mut sk = Key::new();
-                self.label_text(try_start, &mut sk);
-                let mut ek = Key::new();
-                self.label_text(try_end, &mut ek);
-                let mut lk = Key::new();
-                self.label_text(lpad, &mut lk);
-                self.line(
-                    system,
-                    out,
-                    &[
-                        b".gcc_except_table_entry",
-                        lsda_k.get(),
-                        sk.get(),
-                        ek.get(),
-                        lk.get(),
-                    ],
-                )?;
-                uw.finish();
-                Ok(body_val)
-            }
-            _ => Ok(Value::Unit),
-        }
-    }
-
-    pub(super) fn coroutine_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let first = nodes.get(system, node.first)?.next;
-        let x = self.xlen;
-        match h {
-            b"async-block" | b"gen-block" | b"coro-create" => {
-                let kind = if h == b"async-block" {
-                    SM_RUST_ASYNC
-                } else if h == b"gen-block" {
-                    SM_RUST_GEN
-                } else {
-                    SM_CPP_CORO
-                };
-                let mut plan = CoroutinePlan::new(kind);
-                let _ = plan.add_suspend(index, 0);
-                let frame = self.temporary(system, out, 3 * x, x)?;
-                let zero = self.li(system, out, 0)?;
-                let done_st = self.li(system, out, plan.done_state() as i128)?;
-                self.raw_store(system, out, x, zero, frame, 0)?;
-                self.raw_store(system, out, x, done_st, frame, x)?;
-                self.raw_store(system, out, x, zero, frame, 2 * x)?;
-
-                let body_start = if first != NO_NODE {
-                    let fn_node = nodes.get(system, first)?;
-                    if crate::shape::shape::is_map(&fn_node) {
-                        fn_node.next
-                    } else {
-                        first
-                    }
-                } else {
-                    NO_NODE
-                };
-                if body_start != NO_NODE {
-                    let val = self.body(system, nodes, out, body_start, want, report)?;
-                    if let Value::Reg(r) = val {
-                        self.raw_store(system, out, x, r, frame, 2 * x)?;
-                    }
-                    self.raw_store(system, out, x, done_st, frame, 0)?;
-                }
-                plan.finish();
-                Ok(Value::Addr(frame))
-            }
-            b"await" | b"co-await" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, want, report)?;
-                let v = self.expression(system, nodes, out, first, ty, report)?;
-                match v {
-                    Value::Addr(frame) => {
-                        let res = self.raw_load(system, out, x, frame, 2 * x)?;
-                        Ok(Value::Reg(res))
-                    }
-                    other => Ok(other),
-                }
-            }
-            b"yield" | b"co-yield" | b"co-return" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, want, report)?;
-                self.expression(system, nodes, out, first, ty, report)
-            }
-            b"coro-suspend" => Ok(Value::Reg(self.li(system, out, 0)?)),
-            b"coro-resume" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                let frame = match self.expression(system, nodes, out, first, ty, report)? {
-                    Value::Reg(r) | Value::Addr(r) => r,
-                    Value::Pair(a, _) => a,
-                    Value::Never => return Ok(Value::Never),
-                    _ => return Ok(Value::Unit),
-                };
-                let st = self.raw_load(system, out, x, frame, 0)?;
-                let next_st = self.immediate(system, out, b"addi", st, 1)?;
-                self.raw_store(system, out, x, next_st, frame, 0)?;
-                Ok(Value::Unit)
-            }
-            b"coro-destroy" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                let frame = match self.expression(system, nodes, out, first, ty, report)? {
-                    Value::Reg(r) | Value::Addr(r) => r,
-                    Value::Pair(a, _) => a,
-                    Value::Never => return Ok(Value::Never),
-                    _ => return Ok(Value::Unit),
-                };
-                let done_st = self.raw_load(system, out, x, frame, x)?;
-                self.raw_store(system, out, x, done_st, frame, 0)?;
-                Ok(Value::Unit)
-            }
-            b"coro-done?" => {
-                if first == NO_NODE {
-                    return Ok(Value::Reg(self.li(system, out, 1)?));
-                }
-                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                let frame = match self.expression(system, nodes, out, first, ty, report)? {
-                    Value::Reg(r) | Value::Addr(r) => r,
-                    Value::Pair(a, _) => a,
-                    Value::Never => return Ok(Value::Never),
-                    _ => return Ok(Value::Reg(self.li(system, out, 1)?)),
-                };
-                let st = self.raw_load(system, out, x, frame, 0)?;
-                let done_st = self.raw_load(system, out, x, frame, x)?;
-                let lt = self.vreg();
-                self.line(
-                    system,
-                    out,
-                    &[b"sltu", reg(lt).get(), reg(st).get(), reg(done_st).get()],
-                )?;
-                let done = self.immediate(system, out, b"xori", lt, 1)?;
-                let _ = BOOL;
-                Ok(Value::Reg(done))
-            }
-            b"coro-promise" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                let frame = match self.expression(system, nodes, out, first, ty, report)? {
-                    Value::Reg(r) | Value::Addr(r) => r,
-                    Value::Pair(a, _) => a,
-                    Value::Never => return Ok(Value::Never),
-                    _ => return Ok(Value::Unit),
-                };
-                let p = self.add_offset(system, out, frame, 2 * x)?;
-                Ok(Value::Reg(p))
-            }
-            _ => Ok(Value::Unit),
-        }
-    }
-
-    pub(super) fn va_form(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        op: &[u8],
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let head = nodes.get(system, node.first)?;
-        let first = head.next;
-        match op {
-            b"va-end" => Ok(Value::Unit),
-            b"va-copy" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let src = nodes.get(system, first)?.next;
-                if src == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
-                let v = self.expression(system, nodes, out, src, ty, report)?;
-                if let Some(p) = self.place(system, nodes, out, first, report)? {
-                    self.store_place(system, out, p, v)?;
-                }
-                Ok(Value::Unit)
-            }
-            b"va-start" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                if let Some(ap_place) = self.place(system, nodes, out, first, report)? {
-                    let r = if self.check.realisation.hardware() && self.check.types.purecap {
-                        self.cap_vreg()
-                    } else {
-                        self.vreg()
-                    };
-                    let mut k = Key::new();
-                    rd(r, &mut k);
-                    self.line(system, out, &[b"va-start-ptr", k.get()])?;
-                    self.store_place(system, out, ap_place, Value::Reg(r))?;
-                }
-                Ok(Value::Unit)
-            }
-            b"va-arg" => {
-                if first == NO_NODE {
-                    return Ok(Value::Unit);
-                }
-                let ap_node = nodes.get(system, first)?.next;
-                let mut ty = self.parse_type(system, nodes, first)?;
-                if ty == UNKNOWN {
-                    ty = USIZE;
-                }
-                let info = self.info(system, ty)?;
-                let unit = if info.caps {
-                    self.address_width()
-                } else {
-                    self.xlen
-                };
-                let step = if info.size <= unit {
-                    unit
-                } else {
-                    info.size.div_ceil(unit) * unit
-                };
-                if ap_node != NO_NODE
-                    && let Some(ap_place) = self.place(system, nodes, out, ap_node, report)?
-                {
-                    let mut cur = match self.load_place(system, out, ap_place)? {
-                        Value::Reg(r) => r,
-                        _ => return Ok(Value::Unit),
-                    };
-                    if self.check.realisation.hardware()
-                        && self.check.types.purecap
-                        && info.caps
-                        && self.check.types.cap > self.xlen
-                    {
-                        let cap_align = self.check.types.cap;
-                        let addr = self.address(system, out, cur)?;
-                        let mask = self.li(system, out, (cap_align - 1) as i128)?;
-                        let added = self.register_op(system, out, b"add", addr, mask)?;
-                        let inv = self.li(system, out, !(cap_align - 1) as i128)?;
-                        let aligned = self.register_op(system, out, b"and", added, inv)?;
-                        let set_addr: &[u8] = if self.check.realisation == Realisation::Rvy {
-                            b"yaddrw"
-                        } else {
-                            b"csetaddr"
-                        };
-                        if let Value::Reg(r) =
-                            self.emit(system, out, set_addr, true, &[cur, aligned])?
-                        {
-                            cur = r;
-                        }
-                    }
-                    let val = self.load_place(system, out, Place::new(cur, 0, ty))?;
-                    let next_ptr = self.add_offset(system, out, cur, step)?;
-                    self.store_place(system, out, ap_place, Value::Reg(next_ptr))?;
-                    return Ok(val);
-                }
-                Ok(Value::Unit)
             }
             _ => Ok(Value::Unit),
         }
@@ -1890,4 +1214,681 @@ impl Lower {
             }
         }
     }
+
+    fn extended_precision_float(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        h: &[u8],
+        ty: Ty,
+        vals: &[Value],
+    ) -> Result<Value, Error> {
+        if ty == F16 && self.has_extension(b"zfh") {
+            let hw_bin: Option<&[u8]> = match h {
+                b"fadd" => Some(b"fadd.h"),
+                b"fsub" => Some(b"fsub.h"),
+                b"fmul" => Some(b"fmul.h"),
+                b"fdiv" => Some(b"fdiv.h"),
+                b"fmin" => Some(b"fmin.h"),
+                b"fmax" => Some(b"fmax.h"),
+                _ => None,
+            };
+            if let Some(op) = hw_bin
+                && vals.len() >= 2
+                && let (Value::Reg(a), Value::Reg(b)) = (vals[0], vals[1])
+            {
+                let d = self.vreg();
+                self.line(system, out, &[b"fmv.h.x", b"ft0", reg(a).get()])?;
+                self.line(system, out, &[b"fmv.h.x", b"ft1", reg(b).get()])?;
+                if h == b"fmin" || h == b"fmax" {
+                    self.line(system, out, &[op, b"ft0", b"ft0", b"ft1"])?;
+                } else {
+                    self.line(system, out, &[op, b"ft0", b"ft0", b"ft1", b"0"])?;
+                }
+                self.line(system, out, &[b"fmv.x.h", reg(d).get(), b"ft0"])?;
+                return Ok(Value::Reg(d));
+            }
+        }
+        let helper: &[u8] = match (ty, h) {
+            (F16, b"fadd") => b"__addhf3",
+            (F16, b"fsub") => b"__subhf3",
+            (F16, b"fmul") => b"__mulhf3",
+            (F16, b"fdiv") => b"__divhf3",
+            (F16, b"fma") => b"__fmahf4",
+            (F16, b"fmin") => b"__fminhf3",
+            (F16, b"fmax") => b"__fmaxhf3",
+            (F16, b"fsqrt") => b"__sqrthf2",
+            (F16, b"frem") => b"__fmodhf3",
+            (BF16, b"fadd") => b"__addbf3",
+            (BF16, b"fsub") => b"__subbf3",
+            (BF16, b"fmul") => b"__mulbf3",
+            (BF16, b"fdiv") => b"__divbf3",
+            (BF16, b"fma") => b"__fmabf4",
+            (BF16, b"fmin") => b"__fminbf3",
+            (BF16, b"fmax") => b"__fmaxbf3",
+            (BF16, b"fsqrt") => b"__sqrtbf2",
+            (BF16, b"frem") => b"__fmodbf3",
+            (F128, b"fadd") => b"__addtf3",
+            (F128, b"fsub") => b"__subtf3",
+            (F128, b"fmul") => b"__multf3",
+            (F128, b"fdiv") => b"__divtf3",
+            (F128, b"fma") => b"__fmatf4",
+            (F128, b"fmin") => b"__fmintf3",
+            (F128, b"fmax") => b"__fmaxtf3",
+            (F128, b"fsqrt") => b"__sqrttf2",
+            (F128, b"frem") => b"__fmodtf3",
+            (F128, b"fneg") => b"__negtf2",
+            (F128, b"fabs") => b"__abstf2",
+            (F16, b"fneg") | (BF16, b"fneg") => {
+                if let Value::Reg(a) = vals[0] {
+                    let sign = self.li(system, out, 0x8000)?;
+                    let r = self.register_op(system, out, b"xor", a, sign)?;
+                    return Ok(Value::Reg(r));
+                }
+                return Ok(vals[0]);
+            }
+            (F16, b"fabs") | (BF16, b"fabs") => {
+                if let Value::Reg(a) = vals[0] {
+                    let mask = self.li(system, out, 0x7fff)?;
+                    let r = self.register_op(system, out, b"and", a, mask)?;
+                    return Ok(Value::Reg(r));
+                }
+                return Ok(vals[0]);
+            }
+            _ => b"__addtf3",
+        };
+        let res = self.result_value_for(system, out, ty)?;
+        self.helper_call(system, out, helper, vals, res)?;
+        Ok(res)
+    }
+
+    fn float_sign_op(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        v: Value,
+        is_f64: bool,
+        negate: bool,
+    ) -> Result<Value, Error> {
+        let sign_bit: i128 = if is_f64 && self.xlen == 8 {
+            1i128 << 63
+        } else {
+            1i128 << 31
+        };
+        match v {
+            Value::Reg(r) => {
+                if negate {
+                    let m = self.li(system, out, sign_bit)?;
+                    Ok(Value::Reg(self.register_op(system, out, b"xor", r, m)?))
+                } else {
+                    let m = self.li(system, out, !sign_bit)?;
+                    Ok(Value::Reg(self.register_op(system, out, b"and", r, m)?))
+                }
+            }
+            Value::Pair(lo, hi) => {
+                let hi_sign: i128 = 1i128 << 31;
+                let new_hi = if negate {
+                    let m = self.li(system, out, hi_sign)?;
+                    self.register_op(system, out, b"xor", hi, m)?
+                } else {
+                    let m = self.li(system, out, 0x7fff_ffff)?;
+                    self.register_op(system, out, b"and", hi, m)?
+                };
+                Ok(Value::Pair(lo, new_hi))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn result_value_for(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        ty: Ty,
+    ) -> Result<Value, Error> {
+        if ty == UNKNOWN {
+            return Ok(Value::Reg(self.vreg()));
+        }
+        let class = self.class(system, ty)?;
+        if class == b"pair" {
+            Ok(Value::Pair(self.vreg(), self.vreg()))
+        } else if class == b"cap" {
+            Ok(Value::Reg(self.cap_vreg()))
+        } else if class == b"memory" {
+            let info = self.info(system, ty)?;
+            Ok(Value::Addr(
+                self.temporary(system, out, info.size, info.align)?,
+            ))
+        } else {
+            Ok(Value::Reg(self.vreg()))
+        }
+    }
+
+    fn scale_count(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        count_reg: u32,
+        elem_size: u64,
+    ) -> Result<u32, Error> {
+        if elem_size == 1 {
+            Ok(count_reg)
+        } else if elem_size.is_power_of_two() {
+            self.immediate(
+                system,
+                out,
+                b"slli",
+                count_reg,
+                elem_size.trailing_zeros() as i128,
+            )
+        } else {
+            let s = self.li(system, out, elem_size as i128)?;
+            let mut b0 = Binding::new();
+            b0.reg = count_reg;
+            let mut b1 = Binding::new();
+            b1.reg = s;
+            match self.internal(system, out, b"mul.wrap", USIZE, &[b0, b1])? {
+                Value::Reg(r) => Ok(r),
+                _ => Ok(count_reg),
+            }
+        }
+    }
+
+    fn select_value(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        cond: u32,
+        a: Value,
+        b: Value,
+    ) -> Result<Value, Error> {
+        let else_lbl = self.label();
+        let end_lbl = self.label();
+        let mut ek = Key::new();
+        self.label_text(else_lbl, &mut ek);
+        match (a, b) {
+            (Value::Reg(ra), Value::Reg(rb)) => {
+                let d = self.vreg();
+                self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
+                self.line(system, out, &[b"addi", reg(d).get(), reg(ra).get(), b"0"])?;
+                self.jump(system, out, end_lbl)?;
+                self.put_label(system, out, else_lbl)?;
+                self.line(system, out, &[b"addi", reg(d).get(), reg(rb).get(), b"0"])?;
+                self.put_label(system, out, end_lbl)?;
+                Ok(Value::Reg(d))
+            }
+            (Value::Pair(al, ah), Value::Pair(bl, bh)) => {
+                let dl = self.vreg();
+                let dh = self.vreg();
+                self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
+                self.line(system, out, &[b"addi", reg(dl).get(), reg(al).get(), b"0"])?;
+                self.line(system, out, &[b"addi", reg(dh).get(), reg(ah).get(), b"0"])?;
+                self.jump(system, out, end_lbl)?;
+                self.put_label(system, out, else_lbl)?;
+                self.line(system, out, &[b"addi", reg(dl).get(), reg(bl).get(), b"0"])?;
+                self.line(system, out, &[b"addi", reg(dh).get(), reg(bh).get(), b"0"])?;
+                self.put_label(system, out, end_lbl)?;
+                Ok(Value::Pair(dl, dh))
+            }
+            _ => Ok(a),
+        }
+    }
+
+    pub(super) fn setjmp_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let env_node = nodes.get(system, node.first)?.next;
+        if env_node == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        let env_ty = self.type_of(system, nodes, env_node, UNKNOWN, report)?;
+        let env = self.expression(system, nodes, out, env_node, env_ty, report)?;
+        if env == Value::Never {
+            return Ok(Value::Never);
+        }
+        if h == b"setjmp" {
+            let r = self.vreg();
+            self.helper_call(system, out, b"setjmp", &[env], Value::Reg(r))?;
+            return Ok(Value::Reg(r));
+        }
+        let val_node = nodes.get(system, env_node)?.next;
+        let val = if val_node != NO_NODE {
+            let vt = self.type_of(system, nodes, val_node, USIZE, report)?;
+            self.expression(system, nodes, out, val_node, vt, report)?
+        } else {
+            Value::Reg(self.li(system, out, 1)?)
+        };
+        if val == Value::Never {
+            return Ok(Value::Never);
+        }
+        self.helper_call(system, out, b"longjmp", &[env, val], Value::Unit)?;
+        self.trap_jump(system, out, Trap::T07)?;
+        Ok(Value::Never)
+    }
+
+    fn stack_alloc_bytes(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        bytes: u32,
+    ) -> Result<Value, Error> {
+        let bumped = self.immediate(system, out, b"addi", bytes, 15)?;
+        let aligned = self.immediate(system, out, b"andi", bumped, -16)?;
+        let neg = self.vreg();
+        self.line(
+            system,
+            out,
+            &[b"sub", reg(neg).get(), b"zero", reg(aligned).get()],
+        )?;
+
+        if self.check.realisation == Realisation::Cheriot {
+            self.line(system, out, &[b"cincaddr", b"sp", b"sp", reg(neg).get()])?;
+            let p = self.cap_vreg();
+            self.line(system, out, &[b"cmove", reg(p).get(), b"sp"])?;
+            let bounded = self.cap_bounds(system, out, p, bytes)?;
+            Ok(Value::Reg(bounded))
+        } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
+            self.line(system, out, &[b"yadd", b"sp", b"sp", reg(neg).get()])?;
+            let p = self.cap_vreg();
+            self.line(system, out, &[b"ymv", reg(p).get(), b"sp"])?;
+            let bounded = self.cap_bounds(system, out, p, bytes)?;
+            Ok(Value::Reg(bounded))
+        } else {
+            self.line(system, out, &[b"add", b"sp", b"sp", reg(neg).get()])?;
+            let p = self.vreg();
+            self.line(system, out, &[b"addi", reg(p).get(), b"sp", b"0"])?;
+            if self.soft_pointers() {
+                let perms = self
+                    .check
+                    .capabilities
+                    .field(self.check.realisation, &[b"load", b"store"])
+                    .unwrap_or(0);
+                let pr = self.li(system, out, perms as i128)?;
+                let zr = self.li(system, out, 0)?;
+                let d = match self.soft_helper(
+                    system,
+                    out,
+                    b"__cap_soft_root",
+                    &[
+                        Value::Reg(p),
+                        Value::Reg(bytes),
+                        Value::Reg(pr),
+                        Value::Reg(zr),
+                    ],
+                    false,
+                )? {
+                    Value::Reg(d) => d,
+                    _ => 0,
+                };
+                Ok(Value::Pair(p, d))
+            } else {
+                Ok(Value::Reg(p))
+            }
+        }
+    }
+
+    pub(super) fn va_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        op: &[u8],
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let head = nodes.get(system, node.first)?;
+        let first = head.next;
+        match op {
+            b"va-end" => Ok(Value::Unit),
+            b"va-copy" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let src = nodes.get(system, first)?.next;
+                if src == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                let v = self.expression(system, nodes, out, src, ty, report)?;
+                if let Some(p) = self.place(system, nodes, out, first, report)? {
+                    self.store_place(system, out, p, v)?;
+                }
+                Ok(Value::Unit)
+            }
+            b"va-start" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                if let Some(ap_place) = self.place(system, nodes, out, first, report)? {
+                    let r = if self.check.realisation.hardware() && self.check.types.purecap {
+                        self.cap_vreg()
+                    } else {
+                        self.vreg()
+                    };
+                    let mut k = Key::new();
+                    rd(r, &mut k);
+                    self.line(system, out, &[b"va-start-ptr", k.get()])?;
+                    self.store_place(system, out, ap_place, Value::Reg(r))?;
+                }
+                Ok(Value::Unit)
+            }
+            b"va-arg" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let ap_node = nodes.get(system, first)?.next;
+                let mut ty = self.parse_type(system, nodes, first)?;
+                if ty == UNKNOWN {
+                    ty = USIZE;
+                }
+                let info = self.info(system, ty)?;
+                let unit = if info.caps {
+                    self.address_width()
+                } else {
+                    self.xlen
+                };
+                let step = if info.size <= unit {
+                    unit
+                } else {
+                    info.size.div_ceil(unit) * unit
+                };
+                if ap_node != NO_NODE
+                    && let Some(ap_place) = self.place(system, nodes, out, ap_node, report)?
+                {
+                    let mut cur = match self.load_place(system, out, ap_place)? {
+                        Value::Reg(r) => r,
+                        _ => return Ok(Value::Unit),
+                    };
+                    if self.check.realisation.hardware()
+                        && self.check.types.purecap
+                        && info.caps
+                        && self.check.types.cap > self.xlen
+                    {
+                        let cap_align = self.check.types.cap;
+                        let addr = self.address(system, out, cur)?;
+                        let mask = self.li(system, out, (cap_align - 1) as i128)?;
+                        let added = self.register_op(system, out, b"add", addr, mask)?;
+                        let inv = self.li(system, out, !(cap_align - 1) as i128)?;
+                        let aligned = self.register_op(system, out, b"and", added, inv)?;
+                        let set_addr: &[u8] = if self.check.realisation == Realisation::Rvy {
+                            b"yaddrw"
+                        } else {
+                            b"csetaddr"
+                        };
+                        if let Value::Reg(r) =
+                            self.emit(system, out, set_addr, true, &[cur, aligned])?
+                        {
+                            cur = r;
+                        }
+                    }
+                    let val = self.load_place(system, out, Place::new(cur, 0, ty))?;
+                    let next_ptr = self.add_offset(system, out, cur, step)?;
+                    self.store_place(system, out, ap_place, Value::Reg(next_ptr))?;
+                    return Ok(val);
+                }
+                Ok(Value::Unit)
+            }
+            _ => Ok(Value::Unit),
+        }
+    }
+
+    pub(super) fn vla_form(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let first = nodes.get(system, node.first)?.next;
+        if h == b"vla-restore" {
+            if first == NO_NODE {
+                return Ok(Value::Unit);
+            }
+            let ty = self.type_of(system, nodes, first, USIZE, report)?;
+            if ty != UNKNOWN && self.info(system, ty)?.shape == crate::types::info::Shape::Slice {
+                return Ok(Value::Unit);
+            }
+            let saved = match self.expression(system, nodes, out, first, ty, report)? {
+                Value::Reg(r) => r,
+                Value::Pair(a, _) => a,
+                Value::Never => return Ok(Value::Never),
+                _ => return Ok(Value::Unit),
+            };
+            if self.check.realisation == Realisation::Cheriot {
+                self.line(system, out, &[b"cmove", b"sp", reg(saved).get()])?;
+            } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
+                self.line(system, out, &[b"ymv", b"sp", reg(saved).get()])?;
+            } else {
+                self.line(system, out, &[b"addi", b"sp", reg(saved).get(), b"0"])?;
+            }
+            return Ok(Value::Unit);
+        }
+
+        let mut slice_ty = UNKNOWN;
+        let (elem_size, count_node) = if h == b"vla-alloc" {
+            let ty = self.parse_type(system, nodes, first)?;
+            let esize = if ty != UNKNOWN {
+                let info = self.info(system, ty)?;
+                if info.shape == crate::types::info::Shape::Slice {
+                    slice_ty = ty;
+                    self.info(system, info.element)?.size.max(1)
+                } else {
+                    info.size.max(1)
+                }
+            } else {
+                1
+            };
+            (esize, nodes.get(system, first)?.next)
+        } else {
+            let next = nodes.get(system, first)?.next;
+            if next != NO_NODE {
+                (1u64, next)
+            } else {
+                (1u64, first)
+            }
+        };
+        if count_node == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        let count_reg = match self.expression(system, nodes, out, count_node, USIZE, report)? {
+            Value::Reg(r) => r,
+            Value::Never => return Ok(Value::Never),
+            _ => return Ok(Value::Unit),
+        };
+        let bytes = self.scale_count(system, out, count_reg, elem_size)?;
+
+        let mut inner_info_pair: Option<(Ty, u32, u64)> = None;
+        if slice_ty != UNKNOWN {
+            let sinfo = self.info(system, slice_ty)?;
+            let einfo = self.info(system, sinfo.element)?;
+            if einfo.shape == crate::types::info::Shape::Slice {
+                let fnode = nodes.get(system, first)?;
+                if fnode.kind == Kind::List && fnode.first != NO_NODE {
+                    let elem_node = nodes.get(system, fnode.first)?.next;
+                    if elem_node != NO_NODE {
+                        let enode = nodes.get(system, elem_node)?;
+                        if enode.kind == Kind::List && enode.first != NO_NODE {
+                            let eh = nodes.get(system, enode.first)?;
+                            if nodes.is(system, &eh, b"vla")? && eh.next != NO_NODE {
+                                let inner_cnt_node = nodes.get(system, eh.next)?.next;
+                                if inner_cnt_node != NO_NODE {
+                                    let inner_cnt_ty =
+                                        self.type_of(system, nodes, inner_cnt_node, USIZE, report)?;
+                                    let inner_cnt_reg = match self.expression(
+                                        system,
+                                        nodes,
+                                        out,
+                                        inner_cnt_node,
+                                        inner_cnt_ty,
+                                        report,
+                                    )? {
+                                        Value::Reg(r) => r,
+                                        Value::Never => return Ok(Value::Never),
+                                        _ => return Ok(Value::Unit),
+                                    };
+                                    let inner_esize = self.info(system, einfo.element)?.size.max(1);
+                                    inner_info_pair =
+                                        Some((sinfo.element, inner_cnt_reg, inner_esize));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ptr_val = if let Some((inner_slice_ty, inner_cnt_reg, inner_esize)) = inner_info_pair {
+            let row_bytes = self.scale_count(system, out, inner_cnt_reg, inner_esize)?;
+            let mut b0 = Binding::new();
+            b0.reg = count_reg;
+            let mut b1 = Binding::new();
+            b1.reg = row_bytes;
+            let total_data = match self.internal(system, out, b"mul.wrap", USIZE, &[b0, b1])? {
+                Value::Reg(r) => r,
+                _ => row_bytes,
+            };
+            let data_ptr = self.stack_alloc_bytes(system, out, total_data)?;
+            let desc_ptr = self.stack_alloc_bytes(system, out, bytes)?;
+
+            let desc_base = match desc_ptr {
+                Value::Reg(r) | Value::Pair(r, _) => self.pointer_copy(system, out, r)?,
+                _ => 0,
+            };
+            let (row_base, data_desc) = match data_ptr {
+                Value::Pair(r, d) => (self.pointer_copy(system, out, r)?, d),
+                Value::Reg(r) => (self.pointer_copy(system, out, r)?, super::NO_DESCRIPTOR),
+                _ => (0, super::NO_DESCRIPTOR),
+            };
+            let rem = self.immediate(system, out, b"addi", count_reg, 0)?;
+            let top = self.label();
+            let done = self.label();
+            let mut dk = Key::new();
+            self.label_text(done, &mut dk);
+            self.line(system, out, &[b"beq", reg(rem).get(), b"zero", dk.get()])?;
+            self.put_label(system, out, top)?;
+
+            let inner_info = self.info(system, inner_slice_ty)?;
+            let inner_ptr_ty = self.check.types.pointer_to(system, inner_info.element)?;
+            let inner_len_off = if self.check.types.capabilities {
+                self.check.types.cap
+            } else {
+                self.xlen
+            };
+            let row_val = if data_desc != super::NO_DESCRIPTOR {
+                Value::Pair(row_base, data_desc)
+            } else if row_base >= super::CAP_BASE {
+                Value::Reg(self.cap_bounds(system, out, row_base, row_bytes)?)
+            } else {
+                Value::Reg(row_base)
+            };
+            self.store_place(system, out, Place::new(desc_base, 0, inner_ptr_ty), row_val)?;
+            self.raw_store(
+                system,
+                out,
+                self.xlen,
+                inner_cnt_reg,
+                desc_base,
+                inner_len_off,
+            )?;
+
+            if self.check.realisation == Realisation::Cheriot {
+                self.line(
+                    system,
+                    out,
+                    &[
+                        b"cincaddr",
+                        reg(row_base).get(),
+                        reg(row_base).get(),
+                        reg(row_bytes).get(),
+                    ],
+                )?;
+            } else if self.check.realisation == Realisation::Rvy && self.check.types.purecap {
+                self.line(
+                    system,
+                    out,
+                    &[
+                        b"yadd",
+                        reg(row_base).get(),
+                        reg(row_base).get(),
+                        reg(row_bytes).get(),
+                    ],
+                )?;
+            } else {
+                self.line(
+                    system,
+                    out,
+                    &[
+                        b"add",
+                        reg(row_base).get(),
+                        reg(row_base).get(),
+                        reg(row_bytes).get(),
+                    ],
+                )?;
+            }
+            let step = self.pointer_step(desc_base);
+            let mut ek = Key::new();
+            ek.number(elem_size as u128, false);
+            self.line(
+                system,
+                out,
+                &[step, reg(desc_base).get(), reg(desc_base).get(), ek.get()],
+            )?;
+            self.line(
+                system,
+                out,
+                &[b"addi", reg(rem).get(), reg(rem).get(), b"-1"],
+            )?;
+            let mut tk = Key::new();
+            self.label_text(top, &mut tk);
+            self.line(system, out, &[b"bne", reg(rem).get(), b"zero", tk.get()])?;
+            self.put_label(system, out, done)?;
+            desc_ptr
+        } else {
+            self.stack_alloc_bytes(system, out, bytes)?
+        };
+        if slice_ty != UNKNOWN {
+            let sinfo = self.info(system, slice_ty)?;
+            let cap = if self.check.types.capabilities {
+                self.check.types.cap
+            } else {
+                self.xlen
+            };
+            let t = self.temporary(system, out, sinfo.size, sinfo.align)?;
+            let pointer = self.check.types.pointer_to(system, sinfo.element)?;
+            self.store_place(system, out, Place::new(t, 0, pointer), ptr_val)?;
+            self.raw_store(system, out, self.xlen, count_reg, t, cap)?;
+            return Ok(Value::Addr(t));
+        }
+        Ok(ptr_val)
+    }
+}
+
+fn reg(n: u32) -> Key {
+    let mut k = Key::new();
+    rd(n, &mut k);
+    k
+}
+
+fn value_binding(v: Value) -> Binding {
+    let mut b = Binding::new();
+    match v {
+        Value::Reg(r) => b.reg = r,
+        Value::Pair(lo, hi) => {
+            b.reg = lo;
+            b.reg_hi = hi;
+        }
+        _ => {}
+    }
+    b
 }

@@ -32,7 +32,7 @@ Every Cap LISP module starts with a single `ns` form. Declarations must appear b
     acc))
 ```
 
-### Ownership, Leases, Slices, and Options
+### Ownership, Leases, Slices and Options
 
 | Construct | Syntax | Semantics |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Every Cap LISP module starts with a single `ns` form. Declarations must appear b
 | Optional value | `(option T)`, `(some? o)`, `(if-some [x o] then else)` | Unwraps `(option T)` safely without null deref. |
 | Record / tag | `(make point {:x 1, :y 2})`, `(tag s)` | Constructs aggregate; inspects `variant` tag (e.g. `:circle`). |
 
-### Explicit Arithmetic, Casts, and `unsafe`
+### Explicit Arithmetic, Casts and `unsafe`
 
 Cap LISP has no silent overflow semantics: choose the overflow policy explicitly:
 
@@ -125,7 +125,7 @@ cap check --only parse_ --cache-dir /tmp/cap-cache --watch src.lisp
 
 Run `cap explain CODE` for the full reference text of any diagnostic.
 
-### Expression, Shape, and Type Errors (`E001`-`E008`)
+### Expression, Shape and Type Errors (`E001`-`E008`)
 
 | Code | Cause | Fix |
 | --- | --- | --- |

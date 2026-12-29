@@ -22,53 +22,6 @@ pub(crate) struct Written {
 }
 
 impl Written {
-    pub(crate) fn new() -> Written {
-        Written {
-            names: [[0; NAME_BYTES]; WRITTEN],
-            lengths: [0; WRITTEN],
-            count: 0,
-            scanned: false,
-            all: false,
-            c: false,
-        }
-    }
-
-    pub(crate) fn never(&self, name: &[u8]) -> bool {
-        if !self.scanned || self.all {
-            return false;
-        }
-        let mut i = 0;
-        while i < self.count {
-            if &self.names[i][..self.lengths[i]] == name {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    pub(crate) fn give_up(&mut self) {
-        self.scanned = true;
-        self.all = true;
-    }
-
-    fn mark(&mut self, name: &[u8]) {
-        let mut i = 0;
-        while i < self.count {
-            if &self.names[i][..self.lengths[i]] == name {
-                return;
-            }
-            i += 1;
-        }
-        if self.count == WRITTEN || name.len() > NAME_BYTES {
-            self.all = true;
-            return;
-        }
-        self.names[self.count][..name.len()].copy_from_slice(name);
-        self.lengths[self.count] = name.len();
-        self.count += 1;
-    }
-
     pub(crate) fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
         self.scanned = true;
         let root = nodes.get(system, 0)?;
@@ -120,6 +73,28 @@ impl Written {
         Ok(())
     }
 
+    pub(crate) fn give_up(&mut self) {
+        self.scanned = true;
+        self.all = true;
+    }
+
+    fn mark(&mut self, name: &[u8]) {
+        let mut i = 0;
+        while i < self.count {
+            if &self.names[i][..self.lengths[i]] == name {
+                return;
+            }
+            i += 1;
+        }
+        if self.count == WRITTEN || name.len() > NAME_BYTES {
+            self.all = true;
+            return;
+        }
+        self.names[self.count][..name.len()].copy_from_slice(name);
+        self.lengths[self.count] = name.len();
+        self.count += 1;
+    }
+
     pub(crate) fn mutable_type(
         &mut self,
         system: &mut System,
@@ -143,6 +118,57 @@ impl Written {
             c = nodes.get(system, c)?.next;
         }
         Ok(false)
+    }
+
+    pub(crate) fn never(&self, name: &[u8]) -> bool {
+        if !self.scanned || self.all {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.count {
+            if &self.names[i][..self.lengths[i]] == name {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub(crate) fn new() -> Written {
+        Written {
+            names: [[0; NAME_BYTES]; WRITTEN],
+            lengths: [0; WRITTEN],
+            count: 0,
+            scanned: false,
+            all: false,
+            c: false,
+        }
+    }
+
+    fn root(&mut self, system: &mut System, nodes: &mut Nodes, at: u32) -> Result<(), Error> {
+        let n = nodes.get(system, at)?;
+        let mut t = [0u8; NAME_BYTES];
+        if n.kind == Kind::Symbol {
+            let l = text(system, nodes, &n, &mut t)?;
+            self.mark(&t[..l]);
+            return Ok(());
+        }
+        if n.kind != Kind::List || n.first == NO_NODE {
+            return Ok(());
+        }
+        let head = nodes.get(system, n.first)?;
+        let l = text(system, nodes, &head, &mut t)?;
+        let next = match &t[..l] {
+            b"field" | b"index" | b"subslice" => head.next,
+            b"the" | b"cast" | b"compound-lit" if head.next != NO_NODE => {
+                nodes.get(system, head.next)?.next
+            }
+            _ => NO_NODE,
+        };
+        if next != NO_NODE {
+            self.root(system, nodes, next)?;
+        }
+        Ok(())
     }
 
     fn walk(&mut self, system: &mut System, nodes: &mut Nodes, at: u32) -> Result<(), Error> {
@@ -174,36 +200,6 @@ impl Written {
         }
         Ok(())
     }
-
-    fn root(&mut self, system: &mut System, nodes: &mut Nodes, at: u32) -> Result<(), Error> {
-        let n = nodes.get(system, at)?;
-        let mut t = [0u8; NAME_BYTES];
-        if n.kind == Kind::Symbol {
-            let l = text(system, nodes, &n, &mut t)?;
-            self.mark(&t[..l]);
-            return Ok(());
-        }
-        if n.kind != Kind::List || n.first == NO_NODE {
-            return Ok(());
-        }
-        let head = nodes.get(system, n.first)?;
-        let l = text(system, nodes, &head, &mut t)?;
-        let next = match &t[..l] {
-            b"field" | b"index" | b"subslice" => head.next,
-            b"the" | b"cast" | b"compound-lit" if head.next != NO_NODE => {
-                nodes.get(system, head.next)?.next
-            }
-            _ => NO_NODE,
-        };
-        if next != NO_NODE {
-            self.root(system, nodes, next)?;
-        }
-        Ok(())
-    }
-}
-
-fn matches_word(w: &[u8]) -> bool {
-    w == b"atom" || w == b"volatile" || w == b"cell" || w == b"mmio"
 }
 
 fn map_has(
@@ -238,4 +234,8 @@ fn map_has(
         at = v.next;
     }
     Ok(false)
+}
+
+fn matches_word(w: &[u8]) -> bool {
+    w == b"atom" || w == b"volatile" || w == b"cell" || w == b"mmio"
 }

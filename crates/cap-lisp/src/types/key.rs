@@ -12,12 +12,25 @@ pub struct Key {
 }
 
 impl Key {
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
     pub const fn new() -> Key {
         Key {
             bytes: [0; KEY],
             length: 0,
             overflow: false,
         }
+    }
+
+    pub fn number(&mut self, value: u128, negative: bool) -> &mut Key {
+        let mut digits = [0u8; 39];
+        let n = decimal_wide(value, &mut digits);
+        if negative {
+            self.put(b"-");
+        }
+        self.put(&digits[..n])
     }
 
     pub fn put(&mut self, text: &[u8]) -> &mut Key {
@@ -32,18 +45,5 @@ impl Key {
             i += 1;
         }
         self
-    }
-
-    pub fn number(&mut self, value: u128, negative: bool) -> &mut Key {
-        let mut digits = [0u8; 39];
-        let n = decimal_wide(value, &mut digits);
-        if negative {
-            self.put(b"-");
-        }
-        self.put(&digits[..n])
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
     }
 }

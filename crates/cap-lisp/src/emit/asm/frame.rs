@@ -1,7 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod layout;
+
 use cap_common::text::number::align_up;
+
+pub use crate::emit::asm::frame::layout::Layout;
 
 pub const SLOTS: usize = 2048;
 pub const SLOT_NAME: usize = 80;
@@ -38,81 +42,7 @@ pub struct Frame {
     pub save_restore: bool,
 }
 
-#[derive(Clone, Copy)]
-pub struct Layout {
-    pub ra: u64,
-    pub s0: u64,
-    pub save_ra: bool,
-    pub callee: u64,
-    pub float_callee: u64,
-    pub named: u64,
-    pub integers: u64,
-    pub capabilities: u64,
-    pub transfer: u64,
-    pub size: u64,
-    pub realigned: bool,
-    pub dynamic_sp: bool,
-    pub align: u64,
-    pub millicode_id: u8,
-    pub millicode_bytes: u64,
-    pub extra_frame: u64,
-}
-
 impl Frame {
-    pub fn new() -> Frame {
-        Frame {
-            names: [[0u8; SLOT_NAME]; SLOTS],
-            lengths: [0u8; SLOTS],
-            offsets: [0u64; SLOTS],
-            sizes: [0u32; SLOTS],
-            aligns: [1u16; SLOTS],
-            is_param: [false; SLOTS],
-            first_use: [u32::MAX; SLOTS],
-            last_use: [0u32; SLOTS],
-            scope_end: [u32::MAX; SLOTS],
-            decl_depth: [0u16; SLOTS],
-            escaped: [false; SLOTS],
-            count: 0,
-            named: 0,
-            named_max: 0,
-            scope_stack: [0; 64],
-            scope_depth: 0,
-            scopes_disabled: false,
-            align: 1,
-            integers: 0,
-            capabilities: 0,
-            vectors: 0,
-            outgoing: 0,
-            transfer: false,
-            callee: 0,
-            float_callee: 0,
-            has_call: false,
-            vararg_save: 0,
-            dynamic_sp: false,
-            save_restore: false,
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.count = 0;
-        self.named = 0;
-        self.named_max = 0;
-        self.scope_depth = 0;
-        self.scopes_disabled = false;
-        self.align = 1;
-        self.integers = 0;
-        self.capabilities = 0;
-        self.vectors = 0;
-        self.outgoing = 0;
-        self.transfer = false;
-        self.callee = 0;
-        self.float_callee = 0;
-        self.has_call = false;
-        self.vararg_save = 0;
-        self.dynamic_sp = false;
-        self.save_restore = false;
-    }
-
     pub fn add(&mut self, name: &[u8], size: u64, align: u64, is_param: bool) -> bool {
         if self.find(name).is_some() {
             return true;
@@ -157,41 +87,91 @@ impl Frame {
         true
     }
 
-    pub fn named_max(&self) -> u64 {
-        self.named_max
-    }
-
-    pub fn push_scope(&mut self) {
-        if self.scopes_disabled {
-            return;
-        }
-        if self.scope_depth < self.scope_stack.len() {
-            self.scope_stack[self.scope_depth] = self.named;
-        }
-        self.scope_depth += 1;
-    }
-
-    pub fn pop_scope(&mut self, line: u32) {
-        if self.scopes_disabled || self.scope_depth == 0 {
-            return;
-        }
-        let closing = self.scope_depth as u16;
-        let mut i = 0usize;
-        while i < self.count {
-            if !self.is_param[i] && self.decl_depth[i] == closing && self.scope_end[i] == u32::MAX {
-                self.scope_end[i] = line;
-            }
-            i += 1;
-        }
-        self.scope_depth -= 1;
-        if self.scope_depth < self.scope_stack.len() {
-            self.named = self.scope_stack[self.scope_depth];
-        }
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.named = 0;
+        self.named_max = 0;
+        self.scope_depth = 0;
+        self.scopes_disabled = false;
+        self.align = 1;
+        self.integers = 0;
+        self.capabilities = 0;
+        self.vectors = 0;
+        self.outgoing = 0;
+        self.transfer = false;
+        self.callee = 0;
+        self.float_callee = 0;
+        self.has_call = false;
+        self.vararg_save = 0;
+        self.dynamic_sp = false;
+        self.save_restore = false;
     }
 
     pub fn disable_scopes(&mut self) {
         self.scopes_disabled = true;
         self.named = self.named_max;
+    }
+
+    pub fn find(&self, name: &[u8]) -> Option<u64> {
+        let mut i = 0;
+        while i < self.count {
+            let n = self.lengths[i] as usize;
+            if n == name.len() && &self.names[i][..n] == name {
+                return Some(self.offsets[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_index(&self, name: &[u8]) -> Option<u16> {
+        let mut i = 0;
+        while i < self.count {
+            let n = self.lengths[i] as usize;
+            if n == name.len() && &self.names[i][..n] == name {
+                return Some(i as u16);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn named_max(&self) -> u64 {
+        self.named_max
+    }
+
+    pub fn new() -> Frame {
+        Frame {
+            names: [[0u8; SLOT_NAME]; SLOTS],
+            lengths: [0u8; SLOTS],
+            offsets: [0u64; SLOTS],
+            sizes: [0u32; SLOTS],
+            aligns: [1u16; SLOTS],
+            is_param: [false; SLOTS],
+            first_use: [u32::MAX; SLOTS],
+            last_use: [0u32; SLOTS],
+            scope_end: [u32::MAX; SLOTS],
+            decl_depth: [0u16; SLOTS],
+            escaped: [false; SLOTS],
+            count: 0,
+            named: 0,
+            named_max: 0,
+            scope_stack: [0; 64],
+            scope_depth: 0,
+            scopes_disabled: false,
+            align: 1,
+            integers: 0,
+            capabilities: 0,
+            vectors: 0,
+            outgoing: 0,
+            transfer: false,
+            callee: 0,
+            float_callee: 0,
+            has_call: false,
+            vararg_save: 0,
+            dynamic_sp: false,
+            save_restore: false,
+        }
     }
 
     pub fn note_use(&mut self, name: &[u8], line: u32, is_addr: bool) {
@@ -214,33 +194,9 @@ impl Frame {
         }
     }
 
-    pub fn find_index(&self, name: &[u8]) -> Option<u16> {
-        let mut i = 0;
-        while i < self.count {
-            let n = self.lengths[i] as usize;
-            if n == name.len() && &self.names[i][..n] == name {
-                return Some(i as u16);
-            }
-            i += 1;
-        }
-        None
-    }
-
     pub fn offset_of(&self, index: u16) -> u64 {
         let i = index as usize;
         if i < self.count { self.offsets[i] } else { 0 }
-    }
-
-    pub fn find(&self, name: &[u8]) -> Option<u64> {
-        let mut i = 0;
-        while i < self.count {
-            let n = self.lengths[i] as usize;
-            if n == name.len() && &self.names[i][..n] == name {
-                return Some(self.offsets[i]);
-            }
-            i += 1;
-        }
-        None
     }
 
     pub fn pack_slots(&mut self, loops: &[(u32, u32)], max_line: u32) {
@@ -392,6 +348,34 @@ impl Frame {
         self.named = max_end;
         self.named_max = max_end;
         self.align = new_align;
+    }
+
+    pub fn pop_scope(&mut self, line: u32) {
+        if self.scopes_disabled || self.scope_depth == 0 {
+            return;
+        }
+        let closing = self.scope_depth as u16;
+        let mut i = 0usize;
+        while i < self.count {
+            if !self.is_param[i] && self.decl_depth[i] == closing && self.scope_end[i] == u32::MAX {
+                self.scope_end[i] = line;
+            }
+            i += 1;
+        }
+        self.scope_depth -= 1;
+        if self.scope_depth < self.scope_stack.len() {
+            self.named = self.scope_stack[self.scope_depth];
+        }
+    }
+
+    pub fn push_scope(&mut self) {
+        if self.scopes_disabled {
+            return;
+        }
+        if self.scope_depth < self.scope_stack.len() {
+            self.scope_stack[self.scope_depth] = self.named;
+        }
+        self.scope_depth += 1;
     }
 
     pub fn size(&self, xlen: u64, cap: u64, saved: u64, flen: u64, entry: u64) -> Layout {

@@ -5,196 +5,19 @@ use cap_common::lisp::error::Error;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::Emit;
 use crate::emit::asm::allocator::{Virtual, virtual_register};
 use crate::emit::asm::line::Line;
 use crate::emit::asm::register::Register;
 use crate::report::Report;
 use crate::types::key::Key;
 
-pub(crate) const TEXT: usize = 12288;
+use super::Emit;
+
 pub(crate) const ESCAPED: usize = 5 * TEXT + 2;
-
 const HEX: &[u8; 16] = b"0123456789abcdef";
-
-pub(crate) fn escaped(text: &[u8], out: &mut [u8; ESCAPED]) -> usize {
-    let mut n = 0;
-    out[n] = b'"';
-    n += 1;
-    let mut i = 0;
-    while i < text.len() && i < TEXT {
-        let b = text[i];
-        let e: &[u8] = match b {
-            b'"' => b"\\\"",
-            b'\\' => b"\\\\",
-            7 => b"\\a",
-            8 => b"\\b",
-            9 => b"\\t",
-            10 => b"\\n",
-            13 => b"\\r",
-            _ => b"",
-        };
-        if !e.is_empty() {
-            out[n..n + e.len()].copy_from_slice(e);
-            n += e.len();
-        } else if b < 32 || b == 127 {
-            out[n] = b'\\';
-            out[n + 1] = b'x';
-            out[n + 2] = HEX[(b >> 4) as usize];
-            out[n + 3] = HEX[(b & 15) as usize];
-            out[n + 4] = b';';
-            n += 5;
-        } else {
-            out[n] = b;
-            n += 1;
-        }
-        i += 1;
-    }
-    out[n] = b'"';
-    n + 1
-}
+pub(crate) const TEXT: usize = 12288;
 
 impl Emit {
-    pub(super) fn compare_exchange(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        report: &mut Report,
-        line: &Line,
-    ) -> Result<(), Error> {
-        let masked = line.head() == b"cmpxchg.m";
-        let wide = line.head() == b"cmpxchg.d";
-        let cheriot = line.head() == b"cmpxchg.c";
-        let capability = cheriot || line.head() == b"cmpxchg.y";
-        let dest = match virtual_register(line.text(line.child(0, 1))) {
-            Some(Virtual::Integer(n)) if !capability => n,
-            Some(Virtual::Capability(n)) if capability => n,
-            _ => {
-                report.bare(
-                    system,
-                    b"F004",
-                    b"not emitted: cmpxchg into a register not %N",
-                );
-                return Ok(());
-            }
-        };
-        let mut address = Key::new();
-        self.operand_list(system, out, report, line, line.child(0, 2), &mut address)?;
-        let mut regs = [Register::Zero; 2];
-        let mut k = 0;
-        while k < 2 {
-            regs[k] = match virtual_register(line.text(line.child(0, 3 + k))) {
-                Some(Virtual::Integer(n)) if !capability => self.source(system, out, report, n)?,
-                Some(Virtual::Capability(n)) if capability => {
-                    self.source_capability(system, out, report, n)?
-                }
-                _ => {
-                    report.bare(
-                        system,
-                        b"F004",
-                        b"not emitted: cmpxchg of a register not %N",
-                    );
-                    return Ok(());
-                }
-            };
-            k += 1;
-        }
-        if masked {
-            match virtual_register(line.text(line.child(0, 5))) {
-                Some(Virtual::Integer(n)) => self.load_integer(system, out, Register::T0, n)?,
-                _ => {
-                    report.bare(system, b"F004", b"not emitted: cmpxchg.m of a mask not %N");
-                    return Ok(());
-                }
-            }
-        }
-        let (lr, sc): (&[u8], &[u8]) = if cheriot {
-            (b"clr.c", b"csc.c")
-        } else if capability {
-            (b"lr.y", b"sc.y")
-        } else if wide {
-            (b"lr.d", b"sc.d")
-        } else {
-            (b"lr.w", b"sc.w")
-        };
-        self.labels += 1;
-        let mut top = Key::new();
-        top.put(b".L.cas.").number(self.labels as u128, false);
-        let mut end = Key::new();
-        end.put(top.get()).put(b".end");
-        let result = Register::RESULT.name();
-        let status = Register::FAR.name();
-        let mut lr_aq: &[u8] = b"1";
-        let mut lr_rl: &[u8] = b"1";
-        let mut sc_aq: &[u8] = if capability { b"1" } else { b"0" };
-        let mut sc_rl: &[u8] = b"1";
-        let ord_start = if masked { 6 } else { 5 };
-        if line.children(0) > ord_start + 1 {
-            let aq = line.text(line.child(0, ord_start));
-            let rl = line.text(line.child(0, ord_start + 1));
-            lr_aq = if aq == b"0" { b"0" } else { b"1" };
-            lr_rl = if rl == b"0" { b"0" } else { b"1" };
-            sc_aq = if capability { lr_aq } else { b"0" };
-            sc_rl = lr_rl;
-        }
-        self.label(system, out, top.get())?;
-        self.emitter.open(system, out)?;
-        self.emitter.atom(system, out, lr)?;
-        self.emitter.atom(system, out, result)?;
-        self.emitter.wrap(system, out, address.get())?;
-        self.emitter.atom(system, out, lr_aq)?;
-        self.emitter.atom(system, out, lr_rl)?;
-        self.emitter.close(system, out)?;
-        let mut stored = regs[1].name();
-        if masked {
-            let (mask, field) = (Register::T0.name(), Register::A2.name());
-            self.instruction(system, out, &[b"and", field, result, mask])?;
-            self.instruction(system, out, &[b"bne", field, regs[0].name(), end.get()])?;
-            self.instruction(system, out, &[b"xor", field, result, regs[1].name()])?;
-            self.instruction(system, out, &[b"and", field, field, mask])?;
-            self.instruction(system, out, &[b"xor", field, result, field])?;
-            stored = field;
-        } else {
-            self.instruction(system, out, &[b"bne", result, regs[0].name(), end.get()])?;
-        }
-        self.emitter.open(system, out)?;
-        self.emitter.atom(system, out, sc)?;
-        self.emitter.atom(system, out, status)?;
-        self.emitter.atom(system, out, stored)?;
-        self.emitter.wrap(system, out, address.get())?;
-        self.emitter.atom(system, out, sc_aq)?;
-        self.emitter.atom(system, out, sc_rl)?;
-        self.emitter.close(system, out)?;
-        self.instruction(system, out, &[b"bne", status, b"zero", top.get()])?;
-        self.label(system, out, end.get())?;
-        if capability {
-            return self.store_capability(system, out, Register::RESULT, dest, Register::SPARE);
-        }
-        self.store_integer(system, out, Register::RESULT, dest, Register::SPARE)
-    }
-
-    pub(super) fn asm_text(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        line: &Line,
-    ) -> Result<(), Error> {
-        self.emitter.open(system, out)?;
-        self.emitter.atom(system, out, b"asm-text")?;
-        self.emitter.open_map(system, out)?;
-        self.emitter.close(system, out)?;
-        let mut c = line.next(line.child(0, 1));
-        while !line.is_end(c) {
-            if line.is_text(c) {
-                let mut e = [0u8; ESCAPED];
-                let n = escaped(line.text(c), &mut e);
-                self.emitter.atom(system, out, &e[..n])?;
-            }
-            c = line.next(c);
-        }
-        self.emitter.close(system, out)
-    }
-
     pub(super) fn asm_operands(
         &mut self,
         system: &mut System,
@@ -490,31 +313,200 @@ impl Emit {
         }
         Ok(())
     }
-}
 
-fn put(t: &mut [u8; TEXT], n: &mut usize, bytes: &[u8]) -> bool {
-    if *n + bytes.len() > TEXT {
-        return false;
+    pub(super) fn asm_text(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        line: &Line,
+    ) -> Result<(), Error> {
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"asm-text")?;
+        self.emitter.open_map(system, out)?;
+        self.emitter.close(system, out)?;
+        let mut c = line.next(line.child(0, 1));
+        while !line.is_end(c) {
+            if line.is_text(c) {
+                let mut e = [0u8; ESCAPED];
+                let n = escaped(line.text(c), &mut e);
+                self.emitter.atom(system, out, &e[..n])?;
+            }
+            c = line.next(c);
+        }
+        self.emitter.close(system, out)
     }
-    t[*n..*n + bytes.len()].copy_from_slice(bytes);
-    *n += bytes.len();
-    true
+
+    pub(super) fn compare_exchange(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        report: &mut Report,
+        line: &Line,
+    ) -> Result<(), Error> {
+        let masked = line.head() == b"cmpxchg.m";
+        let wide = line.head() == b"cmpxchg.d";
+        let cheriot = line.head() == b"cmpxchg.c";
+        let capability = cheriot || line.head() == b"cmpxchg.y";
+        let dest = match virtual_register(line.text(line.child(0, 1))) {
+            Some(Virtual::Integer(n)) if !capability => n,
+            Some(Virtual::Capability(n)) if capability => n,
+            _ => {
+                report.bare(
+                    system,
+                    b"F004",
+                    b"not emitted: cmpxchg into a register not %N",
+                );
+                return Ok(());
+            }
+        };
+        let mut address = Key::new();
+        self.operand_list(system, out, report, line, line.child(0, 2), &mut address)?;
+        let mut regs = [Register::Zero; 2];
+        let mut k = 0;
+        while k < 2 {
+            regs[k] = match virtual_register(line.text(line.child(0, 3 + k))) {
+                Some(Virtual::Integer(n)) if !capability => self.source(system, out, report, n)?,
+                Some(Virtual::Capability(n)) if capability => {
+                    self.source_capability(system, out, report, n)?
+                }
+                _ => {
+                    report.bare(
+                        system,
+                        b"F004",
+                        b"not emitted: cmpxchg of a register not %N",
+                    );
+                    return Ok(());
+                }
+            };
+            k += 1;
+        }
+        if masked {
+            match virtual_register(line.text(line.child(0, 5))) {
+                Some(Virtual::Integer(n)) => self.load_integer(system, out, Register::T0, n)?,
+                _ => {
+                    report.bare(system, b"F004", b"not emitted: cmpxchg.m of a mask not %N");
+                    return Ok(());
+                }
+            }
+        }
+        let (lr, sc): (&[u8], &[u8]) = if cheriot {
+            (b"clr.c", b"csc.c")
+        } else if capability {
+            (b"lr.y", b"sc.y")
+        } else if wide {
+            (b"lr.d", b"sc.d")
+        } else {
+            (b"lr.w", b"sc.w")
+        };
+        self.labels += 1;
+        let mut top = Key::new();
+        top.put(b".L.cas.").number(self.labels as u128, false);
+        let mut end = Key::new();
+        end.put(top.get()).put(b".end");
+        let result = Register::RESULT.name();
+        let status = Register::FAR.name();
+        let mut lr_aq: &[u8] = b"1";
+        let mut lr_rl: &[u8] = b"1";
+        let mut sc_aq: &[u8] = if capability { b"1" } else { b"0" };
+        let mut sc_rl: &[u8] = b"1";
+        let ord_start = if masked { 6 } else { 5 };
+        if line.children(0) > ord_start + 1 {
+            let aq = line.text(line.child(0, ord_start));
+            let rl = line.text(line.child(0, ord_start + 1));
+            lr_aq = if aq == b"0" { b"0" } else { b"1" };
+            lr_rl = if rl == b"0" { b"0" } else { b"1" };
+            sc_aq = if capability { lr_aq } else { b"0" };
+            sc_rl = lr_rl;
+        }
+        self.label(system, out, top.get())?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, lr)?;
+        self.emitter.atom(system, out, result)?;
+        self.emitter.wrap(system, out, address.get())?;
+        self.emitter.atom(system, out, lr_aq)?;
+        self.emitter.atom(system, out, lr_rl)?;
+        self.emitter.close(system, out)?;
+        let mut stored = regs[1].name();
+        if masked {
+            let (mask, field) = (Register::T0.name(), Register::A2.name());
+            self.instruction(system, out, &[b"and", field, result, mask])?;
+            self.instruction(system, out, &[b"bne", field, regs[0].name(), end.get()])?;
+            self.instruction(system, out, &[b"xor", field, result, regs[1].name()])?;
+            self.instruction(system, out, &[b"and", field, field, mask])?;
+            self.instruction(system, out, &[b"xor", field, result, field])?;
+            stored = field;
+        } else {
+            self.instruction(system, out, &[b"bne", result, regs[0].name(), end.get()])?;
+        }
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, sc)?;
+        self.emitter.atom(system, out, status)?;
+        self.emitter.atom(system, out, stored)?;
+        self.emitter.wrap(system, out, address.get())?;
+        self.emitter.atom(system, out, sc_aq)?;
+        self.emitter.atom(system, out, sc_rl)?;
+        self.emitter.close(system, out)?;
+        self.instruction(system, out, &[b"bne", status, b"zero", top.get()])?;
+        self.label(system, out, end.get())?;
+        if capability {
+            return self.store_capability(system, out, Register::RESULT, dest, Register::SPARE);
+        }
+        self.store_integer(system, out, Register::RESULT, dest, Register::SPARE)
+    }
 }
 
-fn operand_line(line: &Line, list: usize, o: usize) -> usize {
-    let mut seen = 0;
+fn clobbered(line: &Line, list: usize, register: &[u8]) -> bool {
     let mut k = 0;
     while k < line.children(list) {
         let op = line.child(list, k);
-        if line.text(line.child(op, 0)) != b"clobber" {
-            if seen == o {
-                return op;
+        if line.text(line.child(op, 0)) == b"clobber" {
+            let c = line.text(line.child(op, 1));
+            if c == register
+                || (c.len() == register.len() + 1 && c[0] == b'c' && &c[1..] == register)
+            {
+                return true;
             }
-            seen += 1;
         }
         k += 1;
     }
-    line.tokens()
+    false
+}
+
+pub(crate) fn escaped(text: &[u8], out: &mut [u8; ESCAPED]) -> usize {
+    let mut n = 0;
+    out[n] = b'"';
+    n += 1;
+    let mut i = 0;
+    while i < text.len() && i < TEXT {
+        let b = text[i];
+        let e: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            7 => b"\\a",
+            8 => b"\\b",
+            9 => b"\\t",
+            10 => b"\\n",
+            13 => b"\\r",
+            _ => b"",
+        };
+        if !e.is_empty() {
+            out[n..n + e.len()].copy_from_slice(e);
+            n += e.len();
+        } else if b < 32 || b == 127 {
+            out[n] = b'\\';
+            out[n + 1] = b'x';
+            out[n + 2] = HEX[(b >> 4) as usize];
+            out[n + 3] = HEX[(b & 15) as usize];
+            out[n + 4] = b';';
+            n += 5;
+        } else {
+            out[n] = b;
+            n += 1;
+        }
+        i += 1;
+    }
+    out[n] = b'"';
+    n + 1
 }
 
 fn named(line: &Line, list: usize, name: &[u8]) -> Option<usize> {
@@ -533,19 +525,27 @@ fn named(line: &Line, list: usize, name: &[u8]) -> Option<usize> {
     None
 }
 
-fn clobbered(line: &Line, list: usize, register: &[u8]) -> bool {
+fn operand_line(line: &Line, list: usize, o: usize) -> usize {
+    let mut seen = 0;
     let mut k = 0;
     while k < line.children(list) {
         let op = line.child(list, k);
-        if line.text(line.child(op, 0)) == b"clobber" {
-            let c = line.text(line.child(op, 1));
-            if c == register
-                || (c.len() == register.len() + 1 && c[0] == b'c' && &c[1..] == register)
-            {
-                return true;
+        if line.text(line.child(op, 0)) != b"clobber" {
+            if seen == o {
+                return op;
             }
+            seen += 1;
         }
         k += 1;
     }
-    false
+    line.tokens()
+}
+
+fn put(t: &mut [u8; TEXT], n: &mut usize, bytes: &[u8]) -> bool {
+    if *n + bytes.len() > TEXT {
+        return false;
+    }
+    t[*n..*n + bytes.len()].copy_from_slice(bytes);
+    *n += bytes.len();
+    true
 }

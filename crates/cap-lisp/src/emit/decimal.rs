@@ -1,6 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod refusal;
+
+pub use crate::emit::decimal::refusal::Refusal;
+
 const LIMBS: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -10,30 +14,34 @@ struct Big {
 }
 
 impl Big {
-    fn zero() -> Big {
-        Big {
-            limbs: [0; LIMBS],
-            used: 0,
+    fn bits(&self) -> u64 {
+        if self.used == 0 {
+            return 0;
         }
+        let top = self.limbs[self.used - 1];
+        (self.used as u64 - 1) * 32 + (32 - top.leading_zeros() as u64)
     }
 
-    fn small(v: u32) -> Big {
-        let mut b = Big::zero();
-        if v != 0 {
-            b.limbs[0] = v;
-            b.used = 1;
+    fn compare(&self, other: &Big) -> i32 {
+        if self.used != other.used {
+            return if self.used > other.used { 1 } else { -1 };
         }
-        b
+        let mut i = self.used;
+        while i > 0 {
+            i -= 1;
+            if self.limbs[i] != other.limbs[i] {
+                return if self.limbs[i] > other.limbs[i] {
+                    1
+                } else {
+                    -1
+                };
+            }
+        }
+        0
     }
 
     fn is_zero(&self) -> bool {
         self.used == 0
-    }
-
-    fn trim(&mut self) {
-        while self.used > 0 && self.limbs[self.used - 1] == 0 {
-            self.used -= 1;
-        }
     }
 
     fn mul_add(&mut self, m: u32, a: u32) -> bool {
@@ -53,14 +61,6 @@ impl Big {
             self.used += 1;
         }
         true
-    }
-
-    fn bits(&self) -> u64 {
-        if self.used == 0 {
-            return 0;
-        }
-        let top = self.limbs[self.used - 1];
-        (self.used as u64 - 1) * 32 + (32 - top.leading_zeros() as u64)
     }
 
     fn shift_left(&mut self, n: u64) -> bool {
@@ -99,22 +99,13 @@ impl Big {
         true
     }
 
-    fn compare(&self, other: &Big) -> i32 {
-        if self.used != other.used {
-            return if self.used > other.used { 1 } else { -1 };
+    fn small(v: u32) -> Big {
+        let mut b = Big::zero();
+        if v != 0 {
+            b.limbs[0] = v;
+            b.used = 1;
         }
-        let mut i = self.used;
-        while i > 0 {
-            i -= 1;
-            if self.limbs[i] != other.limbs[i] {
-                return if self.limbs[i] > other.limbs[i] {
-                    1
-                } else {
-                    -1
-                };
-            }
-        }
-        0
+        b
     }
 
     fn subtract(&mut self, other: &Big) {
@@ -137,12 +128,19 @@ impl Big {
         }
         self.trim();
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
-    Overflow,
-    Form,
+    fn trim(&mut self) {
+        while self.used > 0 && self.limbs[self.used - 1] == 0 {
+            self.used -= 1;
+        }
+    }
+
+    fn zero() -> Big {
+        Big {
+            limbs: [0; LIMBS],
+            used: 0,
+        }
+    }
 }
 
 pub fn bits(text: &[u8], double: bool) -> Result<u64, Refusal> {

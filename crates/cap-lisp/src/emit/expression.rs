@@ -9,7 +9,6 @@ use cap_common::lisp::quote::Quote;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, Value, rd};
 use crate::emit::realisation::Realisation;
 use crate::emit::trap::Trap;
 use crate::report::Report;
@@ -18,7 +17,784 @@ use crate::types::info::{INTEGER as LITERAL, Info, Shape, Ty, UNKNOWN};
 use crate::types::key::Key;
 use crate::types::types::{BOOL, NEVER, UNIT, USIZE, text};
 
+use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, Value, rd};
+
 impl Lower {
+    fn arg_no_temp_addr(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u8,
+    ) -> Result<bool, Error> {
+        if index == NO_NODE || depth > 8 {
+            return Ok(false);
+        }
+        let n = nodes.get(system, index)?;
+        match n.kind {
+            Kind::Symbol
+            | Kind::Integer
+            | Kind::Boolean
+            | Kind::Character
+            | Kind::Decimal
+            | Kind::Text => return Ok(true),
+            Kind::List if n.first != NO_NODE && n.bracket == Bracket::Round => {}
+            _ => return Ok(false),
+        }
+        let hd = nodes.get(system, n.first)?;
+        if hd.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        let mut t = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &hd, &mut t)?;
+        let h = &t[..hl];
+        if h == b"the" || h == b"cast" || h == b"bitcast" {
+            let arg = if hd.next != NO_NODE {
+                nodes.get(system, hd.next)?.next
+            } else {
+                NO_NODE
+            };
+            return self.arg_no_temp_addr(system, nodes, arg, depth + 1);
+        }
+        if h == b"addr-of" || h == b"borrow" || h == b"borrow-mut" {
+            return self.is_existing_place(system, nodes, hd.next, depth + 1);
+        }
+        if h == b"deref" || h == b"field" || h == b"index" {
+            return Ok(true);
+        }
+        if h == b"begin" || h == b"let" || h == b"make" || h == b"repeat" || h == b"uninit" {
+            return Ok(false);
+        }
+        let mut arg = hd.next;
+        while arg != NO_NODE {
+            if !self.arg_no_temp_addr(system, nodes, arg, depth + 1)? {
+                return Ok(false);
+            }
+            arg = nodes.get(system, arg)?.next;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn assign(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        node: &Node,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let head = nodes.get(system, node.first)?;
+        let place = nodes.get(system, head.next)?;
+        let mut t = [0u8; NAME_BYTES];
+        let l = if place.kind == Kind::Symbol {
+            text(system, nodes, &place, &mut t)?
+        } else {
+            0
+        };
+        let mut slot = Key::new();
+        let local = if place.kind == Kind::Symbol {
+            if let Some((_, si)) = self.scope.find_slot(&t[..l]) {
+                self.valid_tag_invalidate(si);
+            }
+            self.scope.find(&t[..l], &mut slot)
+        } else {
+            self.valid_tag_invalidate_place(system, nodes, head.next)?;
+            None
+        };
+        let ty = match local {
+            Some(ty) => ty,
+            None => {
+                let ty = self.type_of(system, nodes, head.next, UNKNOWN, report)?;
+                if ty == UNKNOWN || self.refuse_memory(system, nodes, report, head.next, ty)? {
+                    return Ok(Value::Unit);
+                }
+                let place_shape = self.info(system, ty)?.shape;
+                if place.kind == Kind::List
+                    && place.first != NO_NODE
+                    && (place_shape == Shape::Tuple || place_shape == Shape::Array)
+                {
+                    let ph = nodes.get(system, place.first)?;
+                    if nodes.is(system, &ph, b"make")? && ph.next != NO_NODE {
+                        let v = self.expression(system, nodes, out, place.next, ty, report)?;
+                        if v == Value::Never {
+                            return Ok(Value::Never);
+                        }
+                        let ty_info = self.info(system, ty)?;
+                        let addr = match v {
+                            Value::Addr(a) => a,
+                            _ => {
+                                let mut tmp = Key::new();
+                                if !self.scope.fresh(b"tmp", &mut tmp) {
+                                    self.slots_full = true;
+                                    tmp.put(b"tmp");
+                                }
+                                let alloc_size = if ty_info.size == 0 { 1 } else { ty_info.size };
+                                let alloc_align =
+                                    if ty_info.align == 0 { 1 } else { ty_info.align };
+                                self.slot_line(
+                                    system,
+                                    out,
+                                    b"slot",
+                                    &tmp,
+                                    alloc_size,
+                                    alloc_align,
+                                    b"",
+                                )?;
+                                self.store(system, out, &tmp, ty, v)?;
+                                self.slot_address(system, out, tmp.get())?
+                            }
+                        };
+                        let arr_elem_size = if place_shape == Shape::Array {
+                            self.info(system, ty_info.element)?.size
+                        } else {
+                            0
+                        };
+                        let mut elem_at = nodes.get(system, ph.next)?.next;
+                        let mut idx = 0u64;
+                        while elem_at != NO_NODE {
+                            let elem_info = if place_shape == Shape::Array {
+                                Some((idx * arr_elem_size, ty_info.element))
+                            } else {
+                                let mut d = [0u8; 12];
+                                let dl = cap_common::text::number::decimal(idx, &mut d);
+                                match self.check.types.select(system, ty, &d[..dl])? {
+                                    Some((_, field)) => Some((field.offset / 8, field.ty)),
+                                    None => None,
+                                }
+                            };
+                            if let Some((e_off, e_ty)) = elem_info {
+                                let ev =
+                                    self.load_place(system, out, Place::new(addr, e_off, e_ty))?;
+                                let en = nodes.get(system, elem_at)?;
+                                let mut assigned_local = false;
+                                if en.kind == Kind::Symbol {
+                                    let mut nt = [0u8; NAME_BYTES];
+                                    let nl = text(system, nodes, &en, &mut nt)?;
+                                    let mut lslot = Key::new();
+                                    if self.scope.find(&nt[..nl], &mut lslot).is_some() {
+                                        self.store(system, out, &lslot, e_ty, ev)?;
+                                        assigned_local = true;
+                                    }
+                                }
+                                if !assigned_local {
+                                    if let Some(ep) =
+                                        self.place_raw(system, nodes, out, elem_at, report)?
+                                    {
+                                        self.store_place(system, out, ep, ev)?;
+                                    } else {
+                                        self.unsupported(
+                                            system,
+                                            nodes,
+                                            report,
+                                            elem_at,
+                                            b"assignment to what is not a place",
+                                        )?;
+                                    }
+                                }
+                            }
+                            idx += 1;
+                            elem_at = nodes.get(system, elem_at)?.next;
+                        }
+                        return Ok(Value::Unit);
+                    }
+                }
+                let p = match self.place_raw(system, nodes, out, head.next, report)? {
+                    Some(p) => p,
+                    None => {
+                        self.unsupported(
+                            system,
+                            nodes,
+                            report,
+                            head.next,
+                            b"assignment to what is not a place",
+                        )?;
+                        return Ok(Value::Unit);
+                    }
+                };
+                let v = self.expression(system, nodes, out, place.next, ty, report)?;
+                if v == Value::Never {
+                    return Ok(Value::Never);
+                }
+                if self.check.types.holds_owner(system, ty)? {
+                    let v = self.kept(system, out, v, ty)?;
+                    if p.descriptor != NO_DESCRIPTOR {
+                        self.soft_access(system, out, p.base, p.descriptor, p.offset, ty, false)?;
+                        self.soft_access(system, out, p.base, p.descriptor, p.offset, ty, true)?;
+                    }
+                    self.owners(system, out, p.base, p.offset, ty, true)?;
+                    self.store_place(system, out, p, v)?;
+                    return Ok(Value::Unit);
+                }
+                self.store_place(system, out, p, v)?;
+                return Ok(Value::Unit);
+            }
+        };
+        let mut sret_assigned = false;
+        let is_cap_temp =
+            (l >= 10 && &t[..10] == b"__cap_copy") || (l >= 9 && &t[..9] == b"__cap_tmp");
+        if is_cap_temp
+            && !self.check.types.holds_owner(system, ty)?
+            && self.class(system, ty)? == b"memory"
+            && let Some((_, si)) = self.scope.find_slot(&t[..l])
+        {
+            self.sret_slot = Some((si, ty));
+            self.sret_used = false;
+            sret_assigned = true;
+        }
+        let rhs = self.expression(system, nodes, out, place.next, ty, report)?;
+        let wrote_direct = sret_assigned && self.sret_used;
+        self.sret_slot = None;
+        self.sret_used = false;
+        if wrote_direct {
+            return Ok(Value::Unit);
+        }
+        match rhs {
+            Value::Never => return Ok(Value::Never),
+            Value::Unit => {}
+            v => {
+                let v = if self.check.types.holds_owner(system, ty)? {
+                    let v = self.kept(system, out, v, ty)?;
+                    let a = self.slot_address(system, out, slot.get())?;
+                    self.owners(system, out, a, 0, ty, true)?;
+                    v
+                } else {
+                    v
+                };
+                self.store(system, out, &slot, ty, v)?
+            }
+        }
+        Ok(Value::Unit)
+    }
+
+    pub(super) fn binding(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        node: &Node,
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let outer_sret = self.sret_slot.take();
+        let head = nodes.get(system, node.first)?;
+        let bindings = nodes.get(system, head.next)?;
+        let let_ty = if want == UNKNOWN || want == LITERAL {
+            self.type_of(system, nodes, index, want, report)?
+        } else {
+            want
+        };
+        if let Some((outer_si, outer_ty)) = outer_sret
+            && outer_ty == let_ty
+            && bindings.first != NO_NODE
+            && crate::shape::shape::next_pair(system, nodes, bindings.first)? == NO_NODE
+            && bindings.next != NO_NODE
+        {
+            let value_at = nodes.get(system, bindings.first)?.next;
+            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, bindings.first)?;
+            let name = nodes.get(system, name_at)?;
+            let mut t = [0u8; NAME_BYTES];
+            let l = text(system, nodes, &name, &mut t)?;
+            let mut inner = value_at;
+            {
+                let v = nodes.get(system, value_at)?;
+                if v.kind == Kind::List && v.children == 3 {
+                    let h = nodes.get(system, v.first)?;
+                    if nodes.is(system, &h, b"the")? {
+                        inner = v.last;
+                    }
+                }
+            }
+            let ty = self.type_of(system, nodes, value_at, UNKNOWN, report)?;
+            if ty == outer_ty
+                && !(self.check.types.holds_value_owner(system, ty)?
+                    && !self.has_noop_destructor(system, ty)?)
+            {
+                let info = self.info(system, ty)?;
+                if self.wide_uninit(system, nodes, inner, &info)? {
+                    let mut tail = bindings.next;
+                    let mut derefed = 0u32;
+                    let mut unwrap_steps = 0;
+                    while unwrap_steps < 16 {
+                        unwrap_steps += 1;
+                        loop {
+                            let nxt = nodes.get(system, tail)?.next;
+                            if nxt == NO_NODE {
+                                break;
+                            }
+                            tail = nxt;
+                        }
+                        let tn0 = nodes.get(system, tail)?;
+                        if tn0.kind == Kind::List && tn0.first != NO_NODE {
+                            let th0 = nodes.get(system, tn0.first)?;
+                            if nodes.is(system, &th0, b"the")? && tn0.children == 3 {
+                                tail = tn0.last;
+                                continue;
+                            }
+                            if (nodes.is(system, &th0, b"move")?
+                                || nodes.is(system, &th0, b"copy")?
+                                || nodes.is(system, &th0, b"begin")?)
+                                && th0.next != NO_NODE
+                            {
+                                tail = th0.next;
+                                continue;
+                            }
+                            if nodes.is(system, &th0, b"deref")? && th0.next != NO_NODE {
+                                derefed += 1;
+                                tail = th0.next;
+                                continue;
+                            }
+                            if derefed > 0
+                                && nodes.is(system, &th0, b"addr-of")?
+                                && th0.next != NO_NODE
+                            {
+                                derefed -= 1;
+                                tail = th0.next;
+                                continue;
+                            }
+                            if nodes.is(system, &th0, b"unsafe")? && th0.next != NO_NODE {
+                                let after_attrs = nodes.get(system, th0.next)?.next;
+                                if after_attrs != NO_NODE {
+                                    tail = after_attrs;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    let tn = nodes.get(system, tail)?;
+                    if derefed == 0 && tn.kind == Kind::Symbol {
+                        let mut tt = [0u8; NAME_BYTES];
+                        let tl = text(system, nodes, &tn, &mut tt)?;
+                        if tl == l && tt[..tl] == t[..l] {
+                            self.line(system, out, &[b"scope-push"])?;
+                            let mark = self.scope.mark();
+                            let typed_mark = self.check.typed.mark();
+                            if !self.scope.bind_reserved(&t[..l], ty, outer_si) {
+                                self.slots_full = true;
+                            }
+                            self.check.typed.bind_typed(&t[..l], ty);
+                            let v = self.body(system, nodes, out, bindings.next, want, report)?;
+                            if v != Value::Never && self.scope_owns(system, mark)? {
+                                self.release_scope(system, out, mark)?;
+                            }
+                            self.scope.leave(mark);
+                            self.check.typed.leave(typed_mark);
+                            self.line(system, out, &[b"scope-pop"])?;
+                            if v == Value::Never {
+                                return Ok(Value::Never);
+                            }
+                            let mut sk = Key::new();
+                            self.scope.slot_name(outer_si, &mut sk);
+                            let addr = self.slot_address_raw(system, out, sk.get())?;
+                            self.sret_used = true;
+                            return Ok(Value::Addr(addr));
+                        }
+                    }
+                }
+            }
+        }
+        let sret_matches = match outer_sret {
+            Some((_, sty)) => sty == let_ty,
+            None => false,
+        };
+        let mut pop_let =
+            if want == UNIT || sret_matches || let_ty == UNIT || let_ty == NEVER {
+            true
+        } else if let_ty != UNKNOWN && let_ty != LITERAL {
+            match self.info(system, let_ty)?.shape {
+                crate::types::info::Shape::Bool
+                | crate::types::info::Shape::Signed
+                | crate::types::info::Shape::Unsigned
+                | crate::types::info::Shape::Char
+                | crate::types::info::Shape::Float
+                | crate::types::info::Shape::Unit
+                | crate::types::info::Shape::Never
+                | crate::types::info::Shape::Enum => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let mut all_cap_copy = bindings.first != NO_NODE;
+        let mut scan = bindings.first;
+        while scan != NO_NODE {
+            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, scan)?;
+            if is_ghost {
+                scan = crate::shape::shape::next_pair(system, nodes, scan)?;
+                continue;
+            }
+            let name = nodes.get(system, name_at)?;
+            let mut t = [0u8; NAME_BYTES];
+            let l = text(system, nodes, &name, &mut t)?;
+            if l >= 9 && &t[..9] == b"__cap_ref" {
+                pop_let = false;
+            }
+            if !(l >= 10 && &t[..10] == b"__cap_copy") && !(l >= 9 && &t[..9] == b"__cap_il.") {
+                all_cap_copy = false;
+            }
+            scan = crate::shape::shape::next_pair(system, nodes, scan)?;
+        }
+        if all_cap_copy
+            && !pop_let
+            && let_ty != UNKNOWN
+            && let_ty != LITERAL
+            && self.info(system, let_ty)?.shape == crate::types::info::Shape::Ptr
+        {
+            pop_let = true;
+        }
+        if pop_let {
+            self.line(system, out, &[b"scope-push"])?;
+        }
+        let mark = self.scope.mark();
+        let typed_mark = self.check.typed.mark();
+        let mut at = bindings.first;
+        while at != NO_NODE {
+            let value_at = nodes.get(system, at)?.next;
+            let next = crate::shape::shape::next_pair(system, nodes, at)?;
+            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, at)?;
+            if is_ghost {
+                at = next;
+                continue;
+            }
+            let name = nodes.get(system, name_at)?;
+            let mut t = [0u8; NAME_BYTES];
+            let l = text(system, nodes, &name, &mut t)?;
+            let mut inner = value_at;
+            {
+                let v = nodes.get(system, value_at)?;
+                if v.kind == Kind::List && v.children == 3 {
+                    let h = nodes.get(system, v.first)?;
+                    if nodes.is(system, &h, b"the")? {
+                        inner = v.last;
+                    }
+                }
+            }
+            if inner != value_at {
+                self.check.atom_place = value_at;
+            }
+            let ty = self.type_of(system, nodes, value_at, UNKNOWN, report)?;
+            if ty == UNKNOWN {
+                self.unsupported(
+                    system,
+                    nodes,
+                    report,
+                    at,
+                    b"a binding whose type is not known",
+                )?;
+                at = next;
+                continue;
+            }
+            if self.refuse_memory(system, nodes, report, at, ty)? {
+                at = next;
+                continue;
+            }
+            let info = self.info(system, ty)?;
+            let has_owner_flag = self.check.types.holds_value_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?;
+            if self.c_or_cpp && !has_owner_flag {
+                let in_node = nodes.get(system, inner)?;
+                if in_node.kind == Kind::Symbol {
+                    let mut vt = [0u8; NAME_BYTES];
+                    let vl = text(system, nodes, &in_node, &mut vt)?;
+                    if vl == l && vt[..vl] == t[..l] && self.scope.is_param_slot(&t[..l], ty) {
+                        self.check.typed.bind_typed(&t[..l], ty);
+                        at = next;
+                        continue;
+                    }
+                }
+            }
+            let mut slot = Key::new();
+            let reserved = self.scope.reserve(&t[..l], &mut slot);
+            if reserved.is_none() {
+                self.slots_full = true;
+            }
+            let pop_init = if info.shape == crate::types::info::Shape::Lease
+                || info.shape == crate::types::info::Shape::Slice
+            {
+                false
+            } else if info.shape == crate::types::info::Shape::Ptr {
+                self.ptr_init_no_temp_escape(system, nodes, value_at, 0)?
+            } else {
+                true
+            };
+            let mut direct_make = false;
+            if info.size > 0
+                && (info.shape == crate::types::info::Shape::Record
+                    || info.shape == crate::types::info::Shape::Union
+                    || info.shape == crate::types::info::Shape::Array
+                    || info.shape == crate::types::info::Shape::Tuple)
+            {
+                let in_node = nodes.get(system, inner)?;
+                if in_node.kind == Kind::List && in_node.first != NO_NODE {
+                    let ih = nodes.get(system, in_node.first)?;
+                    if nodes.is(system, &ih, b"make")?
+                        && self.type_of(system, nodes, inner, ty, report)? == ty
+                    {
+                        direct_make = true;
+                    }
+                }
+            }
+            let wide_uninit = self.wide_uninit(system, nodes, inner, &info)?;
+            let can_sret = !direct_make
+                && !wide_uninit
+                && info.size > 0
+                && reserved.is_some()
+                && self.class(system, ty)? == b"memory";
+            let defer_slot = self.c_or_cpp && pop_init && !direct_make && !wide_uninit && !can_sret;
+            let mut flag = Key::new();
+            let mut flag_idx = None;
+            if !defer_slot {
+                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                if has_owner_flag {
+                    flag_idx = self.scope.reserve(b"drop", &mut flag);
+                    if flag_idx.is_none() {
+                        self.slots_full = true;
+                    } else {
+                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                    }
+                }
+            }
+            if pop_init {
+                self.line(system, out, &[b"scope-push"])?;
+            }
+            let mut init_wrote_slot = false;
+            let value = if wide_uninit {
+                Value::Unit
+            } else if direct_make {
+                let in_node = nodes.get(system, inner)?;
+                let dst = self.slot_address_raw(system, out, slot.get())?;
+                self.zero_fill(system, out, dst, info.size, info.align)?;
+                if self.make_into(system, nodes, out, dst, 0, ty, inner, &in_node, report)? {
+                    Value::Unit
+                } else {
+                    Value::Never
+                }
+            } else {
+                if let Some(ri) = reserved
+                    && can_sret
+                {
+                    self.sret_slot = Some((ri, ty));
+                    self.sret_used = false;
+                }
+                let r = self.expression(system, nodes, out, value_at, ty, report)?;
+                if can_sret && self.sret_used {
+                    init_wrote_slot = true;
+                }
+                self.sret_slot = None;
+                self.sret_used = false;
+                r
+            };
+            let value_is_addr = match value {
+                Value::Addr(_) => true,
+                _ => false,
+            };
+            let popped_early = if defer_slot && !value_is_addr {
+                self.line(system, out, &[b"scope-pop"])?;
+                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                if has_owner_flag {
+                    flag_idx = self.scope.reserve(b"drop", &mut flag);
+                    if flag_idx.is_none() {
+                        self.slots_full = true;
+                    } else {
+                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                    }
+                }
+                true
+            } else {
+                if defer_slot {
+                    self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
+                    if has_owner_flag {
+                        flag_idx = self.scope.reserve(b"drop", &mut flag);
+                        if flag_idx.is_none() {
+                            self.slots_full = true;
+                        } else {
+                            self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
+                        }
+                    }
+                }
+                false
+            };
+            if let Some(ri) = reserved
+                && !self.scope.bind_reserved(&t[..l], ty, ri)
+            {
+                self.slots_full = true;
+            }
+            if let Some(fi) = flag_idx {
+                self.scope.set_last_flag(fi);
+                let one = self.li(system, out, 1)?;
+                let mut rk = Key::new();
+                rd(one, &mut rk);
+                let mut m = Key::new();
+                m.put(b"(slot ").put(flag.get()).put(b" 0)");
+                self.line(system, out, &[b"sb", rk.get(), m.get()])?;
+            }
+            if !init_wrote_slot && let Value::Reg(_) | Value::Pair(..) | Value::Addr(_) = value {
+                self.store(system, out, &slot, ty, value)?;
+            } else if !direct_make
+                && !init_wrote_slot
+                && value == Value::Unit
+                && self.check.types.holds_owner(system, ty)?
+                && !self.has_noop_destructor(system, ty)?
+            {
+                let a = self.slot_address_raw(system, out, slot.get())?;
+                self.owners(system, out, a, 0, ty, false)?;
+            }
+            if pop_init && !popped_early {
+                self.line(system, out, &[b"scope-pop"])?;
+            }
+            self.check.typed.bind_typed(&t[..l], ty);
+            at = next;
+        }
+        if pop_let && sret_matches {
+            self.sret_slot = outer_sret;
+            self.sret_used = false;
+        }
+        let mut v = self.body(system, nodes, out, bindings.next, want, report)?;
+        let body_wrote_outer = pop_let && sret_matches && self.sret_used;
+        self.sret_slot = None;
+        if v != Value::Never
+            && pop_let
+            && sret_matches
+            && !body_wrote_outer
+            && let Some((outer_si, outer_ty)) = outer_sret
+        {
+            let mut sk = Key::new();
+            self.scope.slot_name(outer_si, &mut sk);
+            let dst = Value::Addr(self.slot_address_raw(system, out, sk.get())?);
+            self.copy_to(system, out, dst, v, outer_ty)?;
+            v = dst;
+        }
+        if v != Value::Never && self.scope_owns(system, mark)? {
+            if !sret_matches && let Value::Addr(_) = v {
+                let ty = self.type_of(system, nodes, index, want, report)?;
+                v = self.kept(system, out, v, ty)?;
+            }
+            self.release_scope(system, out, mark)?;
+        }
+        self.scope.leave(mark);
+        self.check.typed.leave(typed_mark);
+        if pop_let {
+            self.line(system, out, &[b"scope-pop"])?;
+        }
+        if v != Value::Never && pop_let && sret_matches {
+            self.sret_used = true;
+        }
+        Ok(v)
+    }
+
+    pub(super) fn branch(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        node: &Node,
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let head = nodes.get(system, node.first)?;
+        let ty = self.type_of(system, nodes, index, want, report)?;
+        let has_value = ty != UNIT && ty != NEVER && ty != UNKNOWN;
+        if let Some(taken) = self.constant_condition(system, nodes, head.next)? {
+            let then = nodes.get(system, head.next)?.next;
+            let arm = if taken || then == NO_NODE {
+                then
+            } else {
+                nodes.get(system, then)?.next
+            };
+            if arm == NO_NODE {
+                return Ok(Value::Unit);
+            }
+            let v = self.expression(system, nodes, out, arm, ty, report)?;
+            if !has_value {
+                self.discard(system, nodes, out, arm, v, report)?;
+                if v == Value::Never {
+                    return Ok(Value::Never);
+                }
+                return Ok(Value::Unit);
+            }
+            return Ok(v);
+        }
+        self.line(system, out, &[b"scope-push"])?;
+        let c_val = self.expression(system, nodes, out, head.next, BOOL, report)?;
+        self.line(system, out, &[b"scope-pop"])?;
+        let c = match c_val {
+            Value::Reg(r) => r,
+            _ => return Ok(Value::Never),
+        };
+        let other = self.label();
+        let end = self.label();
+        let memory = has_value && self.class(system, ty)? == b"memory";
+        let dest = if !has_value {
+            Value::Unit
+        } else if memory {
+            if self.refuse_memory(system, nodes, report, index, ty)? {
+                return Ok(Value::Unit);
+            }
+            let info = self.info(system, ty)?;
+            Value::Addr(self.temporary(system, out, info.size, info.align)?)
+        } else if self.class(system, ty)? == b"pair" {
+            let l = self.vreg();
+            let h = self.vreg();
+            Value::Pair(l, h)
+        } else if self.class(system, ty)? == b"cap" {
+            Value::Reg(self.cap_vreg())
+        } else {
+            Value::Reg(self.vreg())
+        };
+        let mut ck = Key::new();
+        rd(c, &mut ck);
+        let mut lk = Key::new();
+        self.label_text(other, &mut lk);
+        self.line(system, out, &[b"beq", ck.get(), b"zero", lk.get()])?;
+        let then = nodes.get(system, head.next)?.next;
+        let vt_saved = self.valid_tag_count;
+        if !has_value {
+            self.line(system, out, &[b"scope-push"])?;
+        }
+        let a = self.expression(system, nodes, out, then, ty, report)?;
+        if !has_value {
+            self.discard(system, nodes, out, then, a, report)?;
+            self.line(system, out, &[b"scope-pop"])?;
+        }
+        if self.valid_tag_count > vt_saved {
+            self.valid_tag_count = vt_saved;
+        }
+        self.copy_to(system, out, dest, a, ty)?;
+        if a != Value::Never {
+            self.jump(system, out, end)?;
+        }
+        self.put_label(system, out, other)?;
+        let otherwise = if then == NO_NODE {
+            NO_NODE
+        } else {
+            nodes.get(system, then)?.next
+        };
+        let b = if otherwise == NO_NODE {
+            Value::Unit
+        } else {
+            if !has_value {
+                self.line(system, out, &[b"scope-push"])?;
+            }
+            let bv = self.expression(system, nodes, out, otherwise, ty, report)?;
+            if !has_value {
+                self.discard(system, nodes, out, otherwise, bv, report)?;
+                self.line(system, out, &[b"scope-pop"])?;
+            }
+            if self.valid_tag_count > vt_saved {
+                self.valid_tag_count = vt_saved;
+            }
+            bv
+        };
+        self.copy_to(system, out, dest, b, ty)?;
+        self.put_label(system, out, end)?;
+        if a == Value::Never && b == Value::Never {
+            return Ok(Value::Never);
+        }
+        Ok(dest)
+    }
+
     pub(crate) fn expression(
         &mut self,
         system: &mut System,
@@ -714,16 +1490,173 @@ impl Lower {
         }
     }
 
-    pub(super) fn trap_jump(
+    fn is_existing_place(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u8,
+    ) -> Result<bool, Error> {
+        if index == NO_NODE || depth > 8 {
+            return Ok(false);
+        }
+        let n = nodes.get(system, index)?;
+        if n.kind == Kind::Symbol {
+            return Ok(true);
+        }
+        if n.kind != Kind::List || n.first == NO_NODE || n.bracket != Bracket::Round {
+            return Ok(false);
+        }
+        let hd = nodes.get(system, n.first)?;
+        if hd.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        let mut t = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &hd, &mut t)?;
+        let h = &t[..hl];
+        if h == b"deref" {
+            return self.ptr_init_no_temp_escape(system, nodes, hd.next, depth + 1);
+        }
+        if h == b"field" || h == b"index" {
+            return self.is_existing_place(system, nodes, hd.next, depth + 1);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn load(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        trap: Trap,
+        slot: &Key,
+        ty: Ty,
+    ) -> Result<Value, Error> {
+        if ty == UNIT || ty == NEVER || self.info(system, ty)?.size == 0 {
+            return Ok(Value::Unit);
+        }
+        if self.class(system, ty)? == b"pair" {
+            let mut a = Binding::new();
+            Lower::mem(slot, 0, &mut a);
+            let lo = self.internal(system, out, b"load", USIZE, &[a])?;
+            let mut b = Binding::new();
+            Lower::mem(slot, self.xlen, &mut b);
+            let hi = self.internal(system, out, b"load", USIZE, &[b])?;
+            if let (Value::Reg(l), Value::Reg(h)) = (lo, hi) {
+                return Ok(Value::Pair(l, h));
+            }
+            return Ok(Value::Unit);
+        }
+        let mut a = Binding::new();
+        Lower::mem(slot, 0, &mut a);
+        self.internal(system, out, b"load", ty, &[a])
+    }
+
+    pub(super) fn mem(slot: &Key, offset: u64, out: &mut Binding) {
+        let mut k = Key::new();
+        k.put(b"(slot ")
+            .put(slot.get())
+            .put(b" ")
+            .number(offset as u128, false)
+            .put(b")");
+        let n = k.get().len();
+        out.text[..n].copy_from_slice(k.get());
+        out.text_length = n;
+    }
+
+    fn ptr_init_no_temp_escape(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        depth: u8,
+    ) -> Result<bool, Error> {
+        if index == NO_NODE || depth > 8 {
+            return Ok(false);
+        }
+        let n = nodes.get(system, index)?;
+        match n.kind {
+            Kind::Symbol | Kind::Integer | Kind::Boolean | Kind::Character | Kind::Decimal => {
+                return Ok(true);
+            }
+            Kind::List if n.first != NO_NODE && n.bracket == Bracket::Round => {}
+            _ => return Ok(false),
+        }
+        let hd = nodes.get(system, n.first)?;
+        if hd.kind != Kind::Symbol {
+            return Ok(false);
+        }
+        let mut t = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &hd, &mut t)?;
+        let h = &t[..hl];
+        if h == b"the" || h == b"cast" || h == b"bitcast" {
+            let arg = if hd.next != NO_NODE {
+                nodes.get(system, hd.next)?.next
+            } else {
+                NO_NODE
+            };
+            return self.ptr_init_no_temp_escape(system, nodes, arg, depth + 1);
+        }
+        if h == b"unsafe" && hd.next != NO_NODE {
+            let body = nodes.get(system, hd.next)?.next;
+            if body != NO_NODE && nodes.get(system, body)?.next == NO_NODE {
+                return self.ptr_init_no_temp_escape(system, nodes, body, depth + 1);
+            }
+            return Ok(false);
+        }
+        if h == b"deref" || h == b"field" || h == b"index" {
+            return Ok(true);
+        }
+        if h == b"addr-of"
+            || h == b"borrow"
+            || h == b"borrow-mut"
+            || h == b"begin"
+            || h == b"let"
+            || h == b"if"
+            || h == b"switch"
+            || h == b"make"
+            || h == b"repeat"
+            || h == b"uninit"
+            || h == b"call"
+        {
+            return Ok(false);
+        }
+        let mut arg = hd.next;
+        while arg != NO_NODE {
+            if !self.arg_no_temp_addr(system, nodes, arg, depth + 1)? {
+                return Ok(false);
+            }
+            arg = nodes.get(system, arg)?.next;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn store(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        slot: &Key,
+        ty: Ty,
+        value: Value,
     ) -> Result<(), Error> {
-        self.traps |= 1 << (trap.number() - 1);
-        let mut l = Key::new();
-        self.trap_label(trap, &mut l);
-        self.line(system, out, &[b"jal", b"zero", l.get()])
+        let (halves, count, ty) = match value {
+            Value::Reg(r) => ([r, 0], 1, ty),
+            Value::Pair(l, h) => ([l, h], 2, USIZE),
+            Value::Addr(src) => {
+                let info = self.info(system, ty)?;
+                let dst = self.slot_address_raw(system, out, slot.get())?;
+                return self.copy(system, out, dst, src, info.size, info.align);
+            }
+            _ => return Ok(()),
+        };
+        let mut i = 0;
+        while i < count {
+            let mut a = Binding::new();
+            Lower::mem(slot, i as u64 * self.xlen, &mut a);
+            let mut v = Binding::new();
+            v.reg = halves[i];
+            self.internal(system, out, b"store", ty, &[a, v])?;
+            i += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn symbol(
@@ -833,645 +1766,16 @@ impl Lower {
         Ok(Value::Unit)
     }
 
-    pub(super) fn mem(slot: &Key, offset: u64, out: &mut Binding) {
-        let mut k = Key::new();
-        k.put(b"(slot ")
-            .put(slot.get())
-            .put(b" ")
-            .number(offset as u128, false)
-            .put(b")");
-        let n = k.get().len();
-        out.text[..n].copy_from_slice(k.get());
-        out.text_length = n;
-    }
-
-    pub(super) fn load(
+    pub(super) fn trap_jump(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        slot: &Key,
-        ty: Ty,
-    ) -> Result<Value, Error> {
-        if ty == UNIT || ty == NEVER || self.info(system, ty)?.size == 0 {
-            return Ok(Value::Unit);
-        }
-        if self.class(system, ty)? == b"pair" {
-            let mut a = Binding::new();
-            Lower::mem(slot, 0, &mut a);
-            let lo = self.internal(system, out, b"load", USIZE, &[a])?;
-            let mut b = Binding::new();
-            Lower::mem(slot, self.xlen, &mut b);
-            let hi = self.internal(system, out, b"load", USIZE, &[b])?;
-            if let (Value::Reg(l), Value::Reg(h)) = (lo, hi) {
-                return Ok(Value::Pair(l, h));
-            }
-            return Ok(Value::Unit);
-        }
-        let mut a = Binding::new();
-        Lower::mem(slot, 0, &mut a);
-        self.internal(system, out, b"load", ty, &[a])
-    }
-
-    pub(super) fn store(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        slot: &Key,
-        ty: Ty,
-        value: Value,
+        trap: Trap,
     ) -> Result<(), Error> {
-        let (halves, count, ty) = match value {
-            Value::Reg(r) => ([r, 0], 1, ty),
-            Value::Pair(l, h) => ([l, h], 2, USIZE),
-            Value::Addr(src) => {
-                let info = self.info(system, ty)?;
-                let dst = self.slot_address_raw(system, out, slot.get())?;
-                return self.copy(system, out, dst, src, info.size, info.align);
-            }
-            _ => return Ok(()),
-        };
-        let mut i = 0;
-        while i < count {
-            let mut a = Binding::new();
-            Lower::mem(slot, i as u64 * self.xlen, &mut a);
-            let mut v = Binding::new();
-            v.reg = halves[i];
-            self.internal(system, out, b"store", ty, &[a, v])?;
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub(super) fn binding(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        node: &Node,
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let outer_sret = self.sret_slot.take();
-        let head = nodes.get(system, node.first)?;
-        let bindings = nodes.get(system, head.next)?;
-        let let_ty = if want == UNKNOWN || want == LITERAL {
-            self.type_of(system, nodes, index, want, report)?
-        } else {
-            want
-        };
-        if let Some((outer_si, outer_ty)) = outer_sret
-            && outer_ty == let_ty
-            && bindings.first != NO_NODE
-            && crate::shape::shape::next_pair(system, nodes, bindings.first)? == NO_NODE
-            && bindings.next != NO_NODE
-        {
-            let value_at = nodes.get(system, bindings.first)?.next;
-            let (name_at, _) = crate::shape::shape::binding_name(system, nodes, bindings.first)?;
-            let name = nodes.get(system, name_at)?;
-            let mut t = [0u8; NAME_BYTES];
-            let l = text(system, nodes, &name, &mut t)?;
-            let mut inner = value_at;
-            {
-                let v = nodes.get(system, value_at)?;
-                if v.kind == Kind::List && v.children == 3 {
-                    let h = nodes.get(system, v.first)?;
-                    if nodes.is(system, &h, b"the")? {
-                        inner = v.last;
-                    }
-                }
-            }
-            let ty = self.type_of(system, nodes, value_at, UNKNOWN, report)?;
-            if ty == outer_ty
-                && !(self.check.types.holds_value_owner(system, ty)?
-                    && !self.has_noop_destructor(system, ty)?)
-            {
-                let info = self.info(system, ty)?;
-                if self.wide_uninit(system, nodes, inner, &info)? {
-                    let mut tail = bindings.next;
-                    let mut derefed = 0u32;
-                    let mut unwrap_steps = 0;
-                    while unwrap_steps < 16 {
-                        unwrap_steps += 1;
-                        loop {
-                            let nxt = nodes.get(system, tail)?.next;
-                            if nxt == NO_NODE {
-                                break;
-                            }
-                            tail = nxt;
-                        }
-                        let tn0 = nodes.get(system, tail)?;
-                        if tn0.kind == Kind::List && tn0.first != NO_NODE {
-                            let th0 = nodes.get(system, tn0.first)?;
-                            if nodes.is(system, &th0, b"the")? && tn0.children == 3 {
-                                tail = tn0.last;
-                                continue;
-                            }
-                            if (nodes.is(system, &th0, b"move")?
-                                || nodes.is(system, &th0, b"copy")?
-                                || nodes.is(system, &th0, b"begin")?)
-                                && th0.next != NO_NODE
-                            {
-                                tail = th0.next;
-                                continue;
-                            }
-                            if nodes.is(system, &th0, b"deref")? && th0.next != NO_NODE {
-                                derefed += 1;
-                                tail = th0.next;
-                                continue;
-                            }
-                            if derefed > 0
-                                && nodes.is(system, &th0, b"addr-of")?
-                                && th0.next != NO_NODE
-                            {
-                                derefed -= 1;
-                                tail = th0.next;
-                                continue;
-                            }
-                            if nodes.is(system, &th0, b"unsafe")? && th0.next != NO_NODE {
-                                let after_attrs = nodes.get(system, th0.next)?.next;
-                                if after_attrs != NO_NODE {
-                                    tail = after_attrs;
-                                    continue;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    let tn = nodes.get(system, tail)?;
-                    if derefed == 0 && tn.kind == Kind::Symbol {
-                        let mut tt = [0u8; NAME_BYTES];
-                        let tl = text(system, nodes, &tn, &mut tt)?;
-                        if tl == l && tt[..tl] == t[..l] {
-                            self.line(system, out, &[b"scope-push"])?;
-                            let mark = self.scope.mark();
-                            let typed_mark = self.check.typed.mark();
-                            if !self.scope.bind_reserved(&t[..l], ty, outer_si) {
-                                self.slots_full = true;
-                            }
-                            self.check.typed.bind_typed(&t[..l], ty);
-                            let v = self.body(system, nodes, out, bindings.next, want, report)?;
-                            if v != Value::Never && self.scope_owns(system, mark)? {
-                                self.release_scope(system, out, mark)?;
-                            }
-                            self.scope.leave(mark);
-                            self.check.typed.leave(typed_mark);
-                            self.line(system, out, &[b"scope-pop"])?;
-                            if v == Value::Never {
-                                return Ok(Value::Never);
-                            }
-                            let mut sk = Key::new();
-                            self.scope.slot_name(outer_si, &mut sk);
-                            let addr = self.slot_address_raw(system, out, sk.get())?;
-                            self.sret_used = true;
-                            return Ok(Value::Addr(addr));
-                        }
-                    }
-                }
-            }
-        }
-        let sret_matches = match outer_sret {
-            Some((_, sty)) => sty == let_ty,
-            None => false,
-        };
-        let mut pop_let =
-            if want == UNIT || sret_matches || let_ty == UNIT || let_ty == NEVER {
-            true
-        } else if let_ty != UNKNOWN && let_ty != LITERAL {
-            match self.info(system, let_ty)?.shape {
-                crate::types::info::Shape::Bool
-                | crate::types::info::Shape::Signed
-                | crate::types::info::Shape::Unsigned
-                | crate::types::info::Shape::Char
-                | crate::types::info::Shape::Float
-                | crate::types::info::Shape::Unit
-                | crate::types::info::Shape::Never
-                | crate::types::info::Shape::Enum => true,
-                _ => false,
-            }
-        } else {
-            false
-        };
-        let mut all_cap_copy = bindings.first != NO_NODE;
-        let mut scan = bindings.first;
-        while scan != NO_NODE {
-            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, scan)?;
-            if is_ghost {
-                scan = crate::shape::shape::next_pair(system, nodes, scan)?;
-                continue;
-            }
-            let name = nodes.get(system, name_at)?;
-            let mut t = [0u8; NAME_BYTES];
-            let l = text(system, nodes, &name, &mut t)?;
-            if l >= 9 && &t[..9] == b"__cap_ref" {
-                pop_let = false;
-            }
-            if !(l >= 10 && &t[..10] == b"__cap_copy") && !(l >= 9 && &t[..9] == b"__cap_il.") {
-                all_cap_copy = false;
-            }
-            scan = crate::shape::shape::next_pair(system, nodes, scan)?;
-        }
-        if all_cap_copy
-            && !pop_let
-            && let_ty != UNKNOWN
-            && let_ty != LITERAL
-            && self.info(system, let_ty)?.shape == crate::types::info::Shape::Ptr
-        {
-            pop_let = true;
-        }
-        if pop_let {
-            self.line(system, out, &[b"scope-push"])?;
-        }
-        let mark = self.scope.mark();
-        let typed_mark = self.check.typed.mark();
-        let mut at = bindings.first;
-        while at != NO_NODE {
-            let value_at = nodes.get(system, at)?.next;
-            let next = crate::shape::shape::next_pair(system, nodes, at)?;
-            let (name_at, _, is_ghost) = crate::shape::shape::binding_name_any(system, nodes, at)?;
-            if is_ghost {
-                at = next;
-                continue;
-            }
-            let name = nodes.get(system, name_at)?;
-            let mut t = [0u8; NAME_BYTES];
-            let l = text(system, nodes, &name, &mut t)?;
-            let mut inner = value_at;
-            {
-                let v = nodes.get(system, value_at)?;
-                if v.kind == Kind::List && v.children == 3 {
-                    let h = nodes.get(system, v.first)?;
-                    if nodes.is(system, &h, b"the")? {
-                        inner = v.last;
-                    }
-                }
-            }
-            if inner != value_at {
-                self.check.atom_place = value_at;
-            }
-            let ty = self.type_of(system, nodes, value_at, UNKNOWN, report)?;
-            if ty == UNKNOWN {
-                self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    at,
-                    b"a binding whose type is not known",
-                )?;
-                at = next;
-                continue;
-            }
-            if self.refuse_memory(system, nodes, report, at, ty)? {
-                at = next;
-                continue;
-            }
-            let info = self.info(system, ty)?;
-            let has_owner_flag = self.check.types.holds_value_owner(system, ty)?
-                && !self.has_noop_destructor(system, ty)?;
-            if self.c_or_cpp && !has_owner_flag {
-                let in_node = nodes.get(system, inner)?;
-                if in_node.kind == Kind::Symbol {
-                    let mut vt = [0u8; NAME_BYTES];
-                    let vl = text(system, nodes, &in_node, &mut vt)?;
-                    if vl == l && vt[..vl] == t[..l] && self.scope.is_param_slot(&t[..l], ty) {
-                        self.check.typed.bind_typed(&t[..l], ty);
-                        at = next;
-                        continue;
-                    }
-                }
-            }
-            let mut slot = Key::new();
-            let reserved = self.scope.reserve(&t[..l], &mut slot);
-            if reserved.is_none() {
-                self.slots_full = true;
-            }
-            let pop_init = if info.shape == crate::types::info::Shape::Lease
-                || info.shape == crate::types::info::Shape::Slice
-            {
-                false
-            } else if info.shape == crate::types::info::Shape::Ptr {
-                self.ptr_init_no_temp_escape(system, nodes, value_at, 0)?
-            } else {
-                true
-            };
-            let mut direct_make = false;
-            if info.size > 0
-                && (info.shape == crate::types::info::Shape::Record
-                    || info.shape == crate::types::info::Shape::Union
-                    || info.shape == crate::types::info::Shape::Array
-                    || info.shape == crate::types::info::Shape::Tuple)
-            {
-                let in_node = nodes.get(system, inner)?;
-                if in_node.kind == Kind::List && in_node.first != NO_NODE {
-                    let ih = nodes.get(system, in_node.first)?;
-                    if nodes.is(system, &ih, b"make")?
-                        && self.type_of(system, nodes, inner, ty, report)? == ty
-                    {
-                        direct_make = true;
-                    }
-                }
-            }
-            let wide_uninit = self.wide_uninit(system, nodes, inner, &info)?;
-            let can_sret = !direct_make
-                && !wide_uninit
-                && info.size > 0
-                && reserved.is_some()
-                && self.class(system, ty)? == b"memory";
-            let defer_slot = self.c_or_cpp && pop_init && !direct_make && !wide_uninit && !can_sret;
-            let mut flag = Key::new();
-            let mut flag_idx = None;
-            if !defer_slot {
-                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
-                if has_owner_flag {
-                    flag_idx = self.scope.reserve(b"drop", &mut flag);
-                    if flag_idx.is_none() {
-                        self.slots_full = true;
-                    } else {
-                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
-                    }
-                }
-            }
-            if pop_init {
-                self.line(system, out, &[b"scope-push"])?;
-            }
-            let mut init_wrote_slot = false;
-            let value = if wide_uninit {
-                Value::Unit
-            } else if direct_make {
-                let in_node = nodes.get(system, inner)?;
-                let dst = self.slot_address_raw(system, out, slot.get())?;
-                self.zero_fill(system, out, dst, info.size, info.align)?;
-                if self.make_into(system, nodes, out, dst, 0, ty, inner, &in_node, report)? {
-                    Value::Unit
-                } else {
-                    Value::Never
-                }
-            } else {
-                if let Some(ri) = reserved
-                    && can_sret
-                {
-                    self.sret_slot = Some((ri, ty));
-                    self.sret_used = false;
-                }
-                let r = self.expression(system, nodes, out, value_at, ty, report)?;
-                if can_sret && self.sret_used {
-                    init_wrote_slot = true;
-                }
-                self.sret_slot = None;
-                self.sret_used = false;
-                r
-            };
-            let value_is_addr = match value {
-                Value::Addr(_) => true,
-                _ => false,
-            };
-            let popped_early = if defer_slot && !value_is_addr {
-                self.line(system, out, &[b"scope-pop"])?;
-                self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
-                if has_owner_flag {
-                    flag_idx = self.scope.reserve(b"drop", &mut flag);
-                    if flag_idx.is_none() {
-                        self.slots_full = true;
-                    } else {
-                        self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
-                    }
-                }
-                true
-            } else {
-                if defer_slot {
-                    self.slot_line(system, out, b"slot", &slot, info.size, info.align, b"")?;
-                    if has_owner_flag {
-                        flag_idx = self.scope.reserve(b"drop", &mut flag);
-                        if flag_idx.is_none() {
-                            self.slots_full = true;
-                        } else {
-                            self.slot_line(system, out, b"slot", &flag, 1, 1, b"")?;
-                        }
-                    }
-                }
-                false
-            };
-            if let Some(ri) = reserved
-                && !self.scope.bind_reserved(&t[..l], ty, ri)
-            {
-                self.slots_full = true;
-            }
-            if let Some(fi) = flag_idx {
-                self.scope.set_last_flag(fi);
-                let one = self.li(system, out, 1)?;
-                let mut rk = Key::new();
-                rd(one, &mut rk);
-                let mut m = Key::new();
-                m.put(b"(slot ").put(flag.get()).put(b" 0)");
-                self.line(system, out, &[b"sb", rk.get(), m.get()])?;
-            }
-            if !init_wrote_slot && let Value::Reg(_) | Value::Pair(..) | Value::Addr(_) = value {
-                self.store(system, out, &slot, ty, value)?;
-            } else if !direct_make
-                && !init_wrote_slot
-                && value == Value::Unit
-                && self.check.types.holds_owner(system, ty)?
-                && !self.has_noop_destructor(system, ty)?
-            {
-                let a = self.slot_address_raw(system, out, slot.get())?;
-                self.owners(system, out, a, 0, ty, false)?;
-            }
-            if pop_init && !popped_early {
-                self.line(system, out, &[b"scope-pop"])?;
-            }
-            self.check.typed.bind_typed(&t[..l], ty);
-            at = next;
-        }
-        if pop_let && sret_matches {
-            self.sret_slot = outer_sret;
-            self.sret_used = false;
-        }
-        let mut v = self.body(system, nodes, out, bindings.next, want, report)?;
-        let body_wrote_outer = pop_let && sret_matches && self.sret_used;
-        self.sret_slot = None;
-        if v != Value::Never
-            && pop_let
-            && sret_matches
-            && !body_wrote_outer
-            && let Some((outer_si, outer_ty)) = outer_sret
-        {
-            let mut sk = Key::new();
-            self.scope.slot_name(outer_si, &mut sk);
-            let dst = Value::Addr(self.slot_address_raw(system, out, sk.get())?);
-            self.copy_to(system, out, dst, v, outer_ty)?;
-            v = dst;
-        }
-        if v != Value::Never && self.scope_owns(system, mark)? {
-            if !sret_matches && let Value::Addr(_) = v {
-                let ty = self.type_of(system, nodes, index, want, report)?;
-                v = self.kept(system, out, v, ty)?;
-            }
-            self.release_scope(system, out, mark)?;
-        }
-        self.scope.leave(mark);
-        self.check.typed.leave(typed_mark);
-        if pop_let {
-            self.line(system, out, &[b"scope-pop"])?;
-        }
-        if v != Value::Never && pop_let && sret_matches {
-            self.sret_used = true;
-        }
-        Ok(v)
-    }
-
-    fn ptr_init_no_temp_escape(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        depth: u8,
-    ) -> Result<bool, Error> {
-        if index == NO_NODE || depth > 8 {
-            return Ok(false);
-        }
-        let n = nodes.get(system, index)?;
-        match n.kind {
-            Kind::Symbol | Kind::Integer | Kind::Boolean | Kind::Character | Kind::Decimal => {
-                return Ok(true);
-            }
-            Kind::List if n.first != NO_NODE && n.bracket == Bracket::Round => {}
-            _ => return Ok(false),
-        }
-        let hd = nodes.get(system, n.first)?;
-        if hd.kind != Kind::Symbol {
-            return Ok(false);
-        }
-        let mut t = [0u8; NAME_BYTES];
-        let hl = text(system, nodes, &hd, &mut t)?;
-        let h = &t[..hl];
-        if h == b"the" || h == b"cast" || h == b"bitcast" {
-            let arg = if hd.next != NO_NODE {
-                nodes.get(system, hd.next)?.next
-            } else {
-                NO_NODE
-            };
-            return self.ptr_init_no_temp_escape(system, nodes, arg, depth + 1);
-        }
-        if h == b"unsafe" && hd.next != NO_NODE {
-            let body = nodes.get(system, hd.next)?.next;
-            if body != NO_NODE && nodes.get(system, body)?.next == NO_NODE {
-                return self.ptr_init_no_temp_escape(system, nodes, body, depth + 1);
-            }
-            return Ok(false);
-        }
-        if h == b"deref" || h == b"field" || h == b"index" {
-            return Ok(true);
-        }
-        if h == b"addr-of"
-            || h == b"borrow"
-            || h == b"borrow-mut"
-            || h == b"begin"
-            || h == b"let"
-            || h == b"if"
-            || h == b"switch"
-            || h == b"make"
-            || h == b"repeat"
-            || h == b"uninit"
-            || h == b"call"
-        {
-            return Ok(false);
-        }
-        let mut arg = hd.next;
-        while arg != NO_NODE {
-            if !self.arg_no_temp_addr(system, nodes, arg, depth + 1)? {
-                return Ok(false);
-            }
-            arg = nodes.get(system, arg)?.next;
-        }
-        Ok(true)
-    }
-
-    fn arg_no_temp_addr(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        depth: u8,
-    ) -> Result<bool, Error> {
-        if index == NO_NODE || depth > 8 {
-            return Ok(false);
-        }
-        let n = nodes.get(system, index)?;
-        match n.kind {
-            Kind::Symbol
-            | Kind::Integer
-            | Kind::Boolean
-            | Kind::Character
-            | Kind::Decimal
-            | Kind::Text => return Ok(true),
-            Kind::List if n.first != NO_NODE && n.bracket == Bracket::Round => {}
-            _ => return Ok(false),
-        }
-        let hd = nodes.get(system, n.first)?;
-        if hd.kind != Kind::Symbol {
-            return Ok(false);
-        }
-        let mut t = [0u8; NAME_BYTES];
-        let hl = text(system, nodes, &hd, &mut t)?;
-        let h = &t[..hl];
-        if h == b"the" || h == b"cast" || h == b"bitcast" {
-            let arg = if hd.next != NO_NODE {
-                nodes.get(system, hd.next)?.next
-            } else {
-                NO_NODE
-            };
-            return self.arg_no_temp_addr(system, nodes, arg, depth + 1);
-        }
-        if h == b"addr-of" || h == b"borrow" || h == b"borrow-mut" {
-            return self.is_existing_place(system, nodes, hd.next, depth + 1);
-        }
-        if h == b"deref" || h == b"field" || h == b"index" {
-            return Ok(true);
-        }
-        if h == b"begin" || h == b"let" || h == b"make" || h == b"repeat" || h == b"uninit" {
-            return Ok(false);
-        }
-        let mut arg = hd.next;
-        while arg != NO_NODE {
-            if !self.arg_no_temp_addr(system, nodes, arg, depth + 1)? {
-                return Ok(false);
-            }
-            arg = nodes.get(system, arg)?.next;
-        }
-        Ok(true)
-    }
-
-    fn is_existing_place(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        depth: u8,
-    ) -> Result<bool, Error> {
-        if index == NO_NODE || depth > 8 {
-            return Ok(false);
-        }
-        let n = nodes.get(system, index)?;
-        if n.kind == Kind::Symbol {
-            return Ok(true);
-        }
-        if n.kind != Kind::List || n.first == NO_NODE || n.bracket != Bracket::Round {
-            return Ok(false);
-        }
-        let hd = nodes.get(system, n.first)?;
-        if hd.kind != Kind::Symbol {
-            return Ok(false);
-        }
-        let mut t = [0u8; NAME_BYTES];
-        let hl = text(system, nodes, &hd, &mut t)?;
-        let h = &t[..hl];
-        if h == b"deref" {
-            return self.ptr_init_no_temp_escape(system, nodes, hd.next, depth + 1);
-        }
-        if h == b"field" || h == b"index" {
-            return self.is_existing_place(system, nodes, hd.next, depth + 1);
-        }
-        Ok(false)
+        self.traps |= 1 << (trap.number() - 1);
+        let mut l = Key::new();
+        self.trap_label(trap, &mut l);
+        self.line(system, out, &[b"jal", b"zero", l.get()])
     }
 
     pub(super) fn wide_uninit(
@@ -1490,308 +1794,5 @@ impl Lower {
             return Ok(false);
         }
         Ok(info.caps || !Lower::scalar(info) || info.size > self.xlen)
-    }
-
-    pub(super) fn assign(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        node: &Node,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let head = nodes.get(system, node.first)?;
-        let place = nodes.get(system, head.next)?;
-        let mut t = [0u8; NAME_BYTES];
-        let l = if place.kind == Kind::Symbol {
-            text(system, nodes, &place, &mut t)?
-        } else {
-            0
-        };
-        let mut slot = Key::new();
-        let local = if place.kind == Kind::Symbol {
-            if let Some((_, si)) = self.scope.find_slot(&t[..l]) {
-                self.valid_tag_invalidate(si);
-            }
-            self.scope.find(&t[..l], &mut slot)
-        } else {
-            self.valid_tag_invalidate_place(system, nodes, head.next)?;
-            None
-        };
-        let ty = match local {
-            Some(ty) => ty,
-            None => {
-                let ty = self.type_of(system, nodes, head.next, UNKNOWN, report)?;
-                if ty == UNKNOWN || self.refuse_memory(system, nodes, report, head.next, ty)? {
-                    return Ok(Value::Unit);
-                }
-                let place_shape = self.info(system, ty)?.shape;
-                if place.kind == Kind::List
-                    && place.first != NO_NODE
-                    && (place_shape == Shape::Tuple || place_shape == Shape::Array)
-                {
-                    let ph = nodes.get(system, place.first)?;
-                    if nodes.is(system, &ph, b"make")? && ph.next != NO_NODE {
-                        let v = self.expression(system, nodes, out, place.next, ty, report)?;
-                        if v == Value::Never {
-                            return Ok(Value::Never);
-                        }
-                        let ty_info = self.info(system, ty)?;
-                        let addr = match v {
-                            Value::Addr(a) => a,
-                            _ => {
-                                let mut tmp = Key::new();
-                                if !self.scope.fresh(b"tmp", &mut tmp) {
-                                    self.slots_full = true;
-                                    tmp.put(b"tmp");
-                                }
-                                let alloc_size = if ty_info.size == 0 { 1 } else { ty_info.size };
-                                let alloc_align =
-                                    if ty_info.align == 0 { 1 } else { ty_info.align };
-                                self.slot_line(
-                                    system,
-                                    out,
-                                    b"slot",
-                                    &tmp,
-                                    alloc_size,
-                                    alloc_align,
-                                    b"",
-                                )?;
-                                self.store(system, out, &tmp, ty, v)?;
-                                self.slot_address(system, out, tmp.get())?
-                            }
-                        };
-                        let arr_elem_size = if place_shape == Shape::Array {
-                            self.info(system, ty_info.element)?.size
-                        } else {
-                            0
-                        };
-                        let mut elem_at = nodes.get(system, ph.next)?.next;
-                        let mut idx = 0u64;
-                        while elem_at != NO_NODE {
-                            let elem_info = if place_shape == Shape::Array {
-                                Some((idx * arr_elem_size, ty_info.element))
-                            } else {
-                                let mut d = [0u8; 12];
-                                let dl = cap_common::text::number::decimal(idx, &mut d);
-                                match self.check.types.select(system, ty, &d[..dl])? {
-                                    Some((_, field)) => Some((field.offset / 8, field.ty)),
-                                    None => None,
-                                }
-                            };
-                            if let Some((e_off, e_ty)) = elem_info {
-                                let ev =
-                                    self.load_place(system, out, Place::new(addr, e_off, e_ty))?;
-                                let en = nodes.get(system, elem_at)?;
-                                let mut assigned_local = false;
-                                if en.kind == Kind::Symbol {
-                                    let mut nt = [0u8; NAME_BYTES];
-                                    let nl = text(system, nodes, &en, &mut nt)?;
-                                    let mut lslot = Key::new();
-                                    if self.scope.find(&nt[..nl], &mut lslot).is_some() {
-                                        self.store(system, out, &lslot, e_ty, ev)?;
-                                        assigned_local = true;
-                                    }
-                                }
-                                if !assigned_local {
-                                    if let Some(ep) =
-                                        self.place_raw(system, nodes, out, elem_at, report)?
-                                    {
-                                        self.store_place(system, out, ep, ev)?;
-                                    } else {
-                                        self.unsupported(
-                                            system,
-                                            nodes,
-                                            report,
-                                            elem_at,
-                                            b"assignment to what is not a place",
-                                        )?;
-                                    }
-                                }
-                            }
-                            idx += 1;
-                            elem_at = nodes.get(system, elem_at)?.next;
-                        }
-                        return Ok(Value::Unit);
-                    }
-                }
-                let p = match self.place_raw(system, nodes, out, head.next, report)? {
-                    Some(p) => p,
-                    None => {
-                        self.unsupported(
-                            system,
-                            nodes,
-                            report,
-                            head.next,
-                            b"assignment to what is not a place",
-                        )?;
-                        return Ok(Value::Unit);
-                    }
-                };
-                let v = self.expression(system, nodes, out, place.next, ty, report)?;
-                if v == Value::Never {
-                    return Ok(Value::Never);
-                }
-                if self.check.types.holds_owner(system, ty)? {
-                    let v = self.kept(system, out, v, ty)?;
-                    if p.descriptor != NO_DESCRIPTOR {
-                        self.soft_access(system, out, p.base, p.descriptor, p.offset, ty, false)?;
-                        self.soft_access(system, out, p.base, p.descriptor, p.offset, ty, true)?;
-                    }
-                    self.owners(system, out, p.base, p.offset, ty, true)?;
-                    self.store_place(system, out, p, v)?;
-                    return Ok(Value::Unit);
-                }
-                self.store_place(system, out, p, v)?;
-                return Ok(Value::Unit);
-            }
-        };
-        let mut sret_assigned = false;
-        let is_cap_temp =
-            (l >= 10 && &t[..10] == b"__cap_copy") || (l >= 9 && &t[..9] == b"__cap_tmp");
-        if is_cap_temp
-            && !self.check.types.holds_owner(system, ty)?
-            && self.class(system, ty)? == b"memory"
-            && let Some((_, si)) = self.scope.find_slot(&t[..l])
-        {
-            self.sret_slot = Some((si, ty));
-            self.sret_used = false;
-            sret_assigned = true;
-        }
-        let rhs = self.expression(system, nodes, out, place.next, ty, report)?;
-        let wrote_direct = sret_assigned && self.sret_used;
-        self.sret_slot = None;
-        self.sret_used = false;
-        if wrote_direct {
-            return Ok(Value::Unit);
-        }
-        match rhs {
-            Value::Never => return Ok(Value::Never),
-            Value::Unit => {}
-            v => {
-                let v = if self.check.types.holds_owner(system, ty)? {
-                    let v = self.kept(system, out, v, ty)?;
-                    let a = self.slot_address(system, out, slot.get())?;
-                    self.owners(system, out, a, 0, ty, true)?;
-                    v
-                } else {
-                    v
-                };
-                self.store(system, out, &slot, ty, v)?
-            }
-        }
-        Ok(Value::Unit)
-    }
-
-    pub(super) fn branch(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        node: &Node,
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let head = nodes.get(system, node.first)?;
-        let ty = self.type_of(system, nodes, index, want, report)?;
-        let has_value = ty != UNIT && ty != NEVER && ty != UNKNOWN;
-        if let Some(taken) = self.constant_condition(system, nodes, head.next)? {
-            let then = nodes.get(system, head.next)?.next;
-            let arm = if taken || then == NO_NODE {
-                then
-            } else {
-                nodes.get(system, then)?.next
-            };
-            if arm == NO_NODE {
-                return Ok(Value::Unit);
-            }
-            let v = self.expression(system, nodes, out, arm, ty, report)?;
-            if !has_value {
-                self.discard(system, nodes, out, arm, v, report)?;
-                if v == Value::Never {
-                    return Ok(Value::Never);
-                }
-                return Ok(Value::Unit);
-            }
-            return Ok(v);
-        }
-        self.line(system, out, &[b"scope-push"])?;
-        let c_val = self.expression(system, nodes, out, head.next, BOOL, report)?;
-        self.line(system, out, &[b"scope-pop"])?;
-        let c = match c_val {
-            Value::Reg(r) => r,
-            _ => return Ok(Value::Never),
-        };
-        let other = self.label();
-        let end = self.label();
-        let memory = has_value && self.class(system, ty)? == b"memory";
-        let dest = if !has_value {
-            Value::Unit
-        } else if memory {
-            if self.refuse_memory(system, nodes, report, index, ty)? {
-                return Ok(Value::Unit);
-            }
-            let info = self.info(system, ty)?;
-            Value::Addr(self.temporary(system, out, info.size, info.align)?)
-        } else if self.class(system, ty)? == b"pair" {
-            let l = self.vreg();
-            let h = self.vreg();
-            Value::Pair(l, h)
-        } else if self.class(system, ty)? == b"cap" {
-            Value::Reg(self.cap_vreg())
-        } else {
-            Value::Reg(self.vreg())
-        };
-        let mut ck = Key::new();
-        rd(c, &mut ck);
-        let mut lk = Key::new();
-        self.label_text(other, &mut lk);
-        self.line(system, out, &[b"beq", ck.get(), b"zero", lk.get()])?;
-        let then = nodes.get(system, head.next)?.next;
-        let vt_saved = self.valid_tag_count;
-        if !has_value {
-            self.line(system, out, &[b"scope-push"])?;
-        }
-        let a = self.expression(system, nodes, out, then, ty, report)?;
-        if !has_value {
-            self.discard(system, nodes, out, then, a, report)?;
-            self.line(system, out, &[b"scope-pop"])?;
-        }
-        if self.valid_tag_count > vt_saved {
-            self.valid_tag_count = vt_saved;
-        }
-        self.copy_to(system, out, dest, a, ty)?;
-        if a != Value::Never {
-            self.jump(system, out, end)?;
-        }
-        self.put_label(system, out, other)?;
-        let otherwise = if then == NO_NODE {
-            NO_NODE
-        } else {
-            nodes.get(system, then)?.next
-        };
-        let b = if otherwise == NO_NODE {
-            Value::Unit
-        } else {
-            if !has_value {
-                self.line(system, out, &[b"scope-push"])?;
-            }
-            let bv = self.expression(system, nodes, out, otherwise, ty, report)?;
-            if !has_value {
-                self.discard(system, nodes, out, otherwise, bv, report)?;
-                self.line(system, out, &[b"scope-pop"])?;
-            }
-            if self.valid_tag_count > vt_saved {
-                self.valid_tag_count = vt_saved;
-            }
-            bv
-        };
-        self.copy_to(system, out, dest, b, ty)?;
-        self.put_label(system, out, end)?;
-        if a == Value::Never && b == Value::Never {
-            return Ok(Value::Never);
-        }
-        Ok(dest)
     }
 }

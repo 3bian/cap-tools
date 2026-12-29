@@ -10,59 +10,13 @@ use super::pseudo::fits12;
 use super::register::Register;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Virtual {
+pub(crate) enum Virtual {
     Integer(u32),
     Capability(u32),
     Vector(u32),
 }
 
-pub fn virtual_register(text: &[u8]) -> Option<Virtual> {
-    if text.len() < 2 || text[0] != b'%' {
-        return None;
-    }
-    let (kind, digits) = match text[1] {
-        b'c' => (1, &text[2..]),
-        b'v' => (2, &text[2..]),
-        _ => (0, &text[1..]),
-    };
-    if digits.is_empty() || digits.len() > 9 {
-        return None;
-    }
-    let mut n: u32 = 0;
-    let mut i = 0;
-    while i < digits.len() {
-        if !digits[i].is_ascii_digit() {
-            return None;
-        }
-        n = n * 10 + (digits[i] - b'0') as u32;
-        i += 1;
-    }
-    Some(match kind {
-        0 => Virtual::Integer(n),
-        1 => Virtual::Capability(n),
-        _ => Virtual::Vector(n),
-    })
-}
-
 impl Emit {
-    pub(crate) fn load_word(&self) -> &'static [u8] {
-        if self.xlen == 8 { b"ld" } else { b"lw" }
-    }
-
-    pub(crate) fn store_word(&self) -> &'static [u8] {
-        if self.xlen == 8 { b"sd" } else { b"sw" }
-    }
-
-    pub(crate) fn store_sized(&self, size: u64) -> &'static [u8] {
-        match size {
-            1 => b"sb",
-            2 => b"sh",
-            4 => b"sw",
-            8 if self.xlen == 8 => b"sd",
-            _ => self.store_word(),
-        }
-    }
-
     pub(crate) fn frame_access(
         &mut self,
         system: &mut System,
@@ -101,18 +55,8 @@ impl Emit {
         self.frame_access(system, out, op, reg.name(), base, at, reg)
     }
 
-    pub(crate) fn store_integer(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        reg: Register,
-        n: u32,
-        scratch: Register,
-    ) -> Result<(), Error> {
-        let at = self.integer_slot(n);
-        let op = self.store_word();
-        let base = self.frame_base();
-        self.frame_access(system, out, op, reg.name(), base, at, scratch)
+    pub(crate) fn load_word(&self) -> &'static [u8] {
+        if self.xlen == 8 { b"ld" } else { b"lw" }
     }
 
     pub(crate) fn move_sp(
@@ -130,4 +74,60 @@ impl Emit {
         let add = self.pointer_add();
         self.instruction(system, out, &[add, b"sp", b"sp", s])
     }
+
+    pub(crate) fn store_integer(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        reg: Register,
+        n: u32,
+        scratch: Register,
+    ) -> Result<(), Error> {
+        let at = self.integer_slot(n);
+        let op = self.store_word();
+        let base = self.frame_base();
+        self.frame_access(system, out, op, reg.name(), base, at, scratch)
+    }
+
+    pub(crate) fn store_sized(&self, size: u64) -> &'static [u8] {
+        match size {
+            1 => b"sb",
+            2 => b"sh",
+            4 => b"sw",
+            8 if self.xlen == 8 => b"sd",
+            _ => self.store_word(),
+        }
+    }
+
+    pub(crate) fn store_word(&self) -> &'static [u8] {
+        if self.xlen == 8 { b"sd" } else { b"sw" }
+    }
+}
+
+pub(crate) fn virtual_register(text: &[u8]) -> Option<Virtual> {
+    if text.len() < 2 || text[0] != b'%' {
+        return None;
+    }
+    let (kind, digits) = match text[1] {
+        b'c' => (1, &text[2..]),
+        b'v' => (2, &text[2..]),
+        _ => (0, &text[1..]),
+    };
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        if !digits[i].is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (digits[i] - b'0') as u32;
+        i += 1;
+    }
+    Some(match kind {
+        0 => Virtual::Integer(n),
+        1 => Virtual::Capability(n),
+        _ => Virtual::Vector(n),
+    })
 }

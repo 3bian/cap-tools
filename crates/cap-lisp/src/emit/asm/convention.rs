@@ -1,13 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod place;
+
 use cap_common::text::number::align_up;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    Register(usize),
-    Stack(u64),
-}
+pub use crate::emit::asm::convention::place::Place;
 
 pub struct Convention {
     next: usize,
@@ -18,16 +16,6 @@ pub struct Convention {
 }
 
 impl Convention {
-    pub fn new(registers: usize, xlen: u64) -> Convention {
-        Convention {
-            next: 0,
-            floats: 0,
-            registers,
-            xlen,
-            stack: 0,
-        }
-    }
-
     pub fn argument(&mut self) -> Place {
         if self.next < self.registers {
             self.next += 1;
@@ -38,9 +26,38 @@ impl Convention {
         Place::Stack(at)
     }
 
+    pub fn capability(&mut self, cap: u64) -> Place {
+        if self.next < self.registers {
+            self.next += 1;
+            return Place::Register(self.next - 1);
+        }
+        let at = align_up(self.stack, cap);
+        self.stack = at + cap;
+        Place::Stack(at)
+    }
+
     pub fn even(&mut self) {
         if self.registers == 8 && self.next < self.registers && self.next % 2 == 1 {
             self.next += 1;
+        }
+    }
+
+    pub fn float(&mut self) -> usize {
+        self.floats += 1;
+        self.floats - 1
+    }
+
+    pub fn force_stack(&mut self) {
+        self.next = self.registers;
+    }
+
+    pub fn new(registers: usize, xlen: u64) -> Convention {
+        Convention {
+            next: 0,
+            floats: 0,
+            registers,
+            xlen,
+            stack: 0,
         }
     }
 
@@ -58,30 +75,11 @@ impl Convention {
         (low, high)
     }
 
-    pub fn capability(&mut self, cap: u64) -> Place {
-        if self.next < self.registers {
-            self.next += 1;
-            return Place::Register(self.next - 1);
-        }
-        let at = align_up(self.stack, cap);
-        self.stack = at + cap;
-        Place::Stack(at)
-    }
-
-    pub fn float(&mut self) -> usize {
-        self.floats += 1;
-        self.floats - 1
-    }
-
-    pub fn force_stack(&mut self) {
-        self.next = self.registers;
+    pub fn result(k: usize) -> usize {
+        k
     }
 
     pub fn used(&self) -> usize {
         self.next
-    }
-
-    pub fn result(k: usize) -> usize {
-        k
     }
 }

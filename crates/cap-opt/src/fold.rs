@@ -11,6 +11,10 @@ use crate::rules;
 use crate::trace::Provenance;
 use crate::tree::{self, Short};
 
+const BOOL: u8 = 9;
+
+const SMALL: i128 = 127;
+
 const TYPES: [(&[u8], u32, bool); 9] = [
     (b"", 0, false),
     (b"u8", 8, false),
@@ -22,144 +26,6 @@ const TYPES: [(&[u8], u32, bool); 9] = [
     (b"i32", 32, true),
     (b"i64", 64, true),
 ];
-const BOOL: u8 = 9;
-const SMALL: i128 = 127;
-
-pub fn type_number(word: &[u8]) -> u8 {
-    let mut i = 1;
-    while i < TYPES.len() {
-        if TYPES[i].0 == word {
-            return i as u8;
-        }
-        i += 1;
-    }
-    0
-}
-
-pub fn is_scalar_type(word: &[u8]) -> bool {
-    type_number(word) != 0 || word == b"bool"
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Value {
-    ty: u8,
-    v: i128,
-}
-
-fn low(ty: u8) -> i128 {
-    let (_, bits, signed) = TYPES[ty as usize];
-    if signed { -(1i128 << (bits - 1)) } else { 0 }
-}
-
-fn high(ty: u8) -> i128 {
-    let (_, bits, signed) = TYPES[ty as usize];
-    if signed {
-        (1i128 << (bits - 1)) - 1
-    } else {
-        (1i128 << bits) - 1
-    }
-}
-
-fn fits(ty: u8, v: i128) -> bool {
-    if ty == 0 {
-        return (0..=SMALL).contains(&v);
-    }
-    v >= low(ty) && v <= high(ty)
-}
-
-fn wrap(ty: u8, v: u128) -> i128 {
-    let (_, bits, signed) = TYPES[ty as usize];
-    let mask = if bits == 128 {
-        u128::MAX
-    } else {
-        (1u128 << bits) - 1
-    };
-    let m = v & mask;
-    if signed && m >= 1u128 << (bits - 1) {
-        (m as i128) - (1i128 << bits)
-    } else {
-        m as i128
-    }
-}
-
-fn suffix(text: &[u8]) -> u8 {
-    let Some(s) = cap_common::lisp::atom::Atom::suffix(text) else {
-        return 0;
-    };
-    let mut i = 1;
-    while i < TYPES.len() {
-        if TYPES[i].0 == s {
-            return i as u8;
-        }
-        i += 1;
-    }
-    0
-}
-
-fn integer_value(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-) -> Result<Option<Value>, Error> {
-    let n = nodes.get(system, index)?;
-    if n.kind == Kind::Boolean {
-        return Ok(Some(Value {
-            ty: BOOL,
-            v: n.value as i128,
-        }));
-    }
-    if n.kind != Kind::Integer || n.value > u64::MAX as u128 {
-        return Ok(None);
-    }
-    let magnitude = n.value as i128;
-    let v = if n.negative { -magnitude } else { magnitude };
-    let t = tree::text(system, nodes, index)?;
-    let ty = suffix(t.get());
-    if ty != 0 && !fits(ty, v) {
-        return Ok(None);
-    }
-    Ok(Some(Value { ty, v }))
-}
-
-fn literal(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Option<Value>, Error> {
-    let n = nodes.get(system, index)?;
-    if n.kind != Kind::List {
-        return integer_value(system, nodes, index);
-    }
-    if n.children != 3 || n.bracket != Bracket::Round {
-        return Ok(None);
-    }
-    if tree::head(system, nodes, index)?.get() != b"the" {
-        return Ok(None);
-    }
-    let t = tree::child(system, nodes, index, 1)?;
-    let x = tree::child(system, nodes, index, 2)?;
-    let name = tree::text(system, nodes, t)?;
-    let ty = if name.get() == b"bool" {
-        BOOL
-    } else if name.get() == b"isize" || name.get() == b"usize" {
-        match integer_value(system, nodes, x)? {
-            Some(v) if v.ty == 0 && (v.v == 0 || v.v == 1) => {
-                return Ok(Some(Value { ty: 0, v: v.v }));
-            }
-            _ => return Ok(None),
-        }
-    } else {
-        type_number(name.get())
-    };
-    if ty == 0 {
-        return Ok(None);
-    }
-    match integer_value(system, nodes, x)? {
-        Some(v) if v.ty == 0 || v.ty == ty => {
-            if ty != BOOL && !fits(ty, v.v) {
-                return Ok(None);
-            }
-            Ok(Some(Value { ty, v: v.v }))
-        }
-        _ => Ok(None),
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Folded {
@@ -167,16 +33,10 @@ enum Folded {
     Boolean(bool),
 }
 
-fn compare(op: &[u8], a: i128, b: i128) -> Option<bool> {
-    match op {
-        b"eq" => Some(a == b),
-        b"ne" => Some(a != b),
-        b"lt" => Some(a < b),
-        b"le" => Some(a <= b),
-        b"gt" => Some(a > b),
-        b"ge" => Some(a >= b),
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Value {
+    ty: u8,
+    v: i128,
 }
 
 fn arithmetic(op: &[u8], ty: u8, a: i128, b: i128) -> Option<i128> {
@@ -252,82 +112,34 @@ fn arithmetic(op: &[u8], ty: u8, a: i128, b: i128) -> Option<i128> {
     }
 }
 
-fn split(op: &[u8]) -> (&[u8], &[u8]) {
-    let mut i = 0;
-    while i < op.len() {
-        if op[i] == b'.' {
-            return (&op[..i], &op[i + 1..]);
-        }
-        i += 1;
+fn compare(op: &[u8], a: i128, b: i128) -> Option<bool> {
+    match op {
+        b"eq" => Some(a == b),
+        b"ne" => Some(a != b),
+        b"lt" => Some(a < b),
+        b"le" => Some(a <= b),
+        b"gt" => Some(a > b),
+        b"ge" => Some(a >= b),
+        _ => None,
     }
-    (op, b"")
 }
 
-pub fn foldable(op: &[u8]) -> bool {
-    let (base, mode) = split(op);
-    let arithmetic = (base == b"add" || base == b"sub" || base == b"mul" || base == b"div")
-        && (mode == b"wrap" || mode == b"trap" || mode == b"sat");
-    let bits = (base == b"and" || base == b"or" || base == b"xor") && mode.is_empty();
-    let shift = (base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask";
-    arithmetic || bits || shift || compare(op, 0, 0).is_some() || op == b"not"
-}
-
-#[allow(clippy::too_many_arguments)]
-fn identity(
+pub fn constant_condition(
     system: &mut System,
     nodes: &mut Nodes,
-    provenance: &mut Provenance,
     index: u32,
-    op: &[u8],
-    first: u32,
-    second: u32,
-    a: Option<Value>,
-    b: Option<Value>,
-) -> Result<Option<u32>, Error> {
-    let (base, mode) = split(op);
-    let kept = if let Some(bv) = b
-        && bv.ty != BOOL
-    {
-        if (bv.v == 0
-            && (base == b"add"
-                || base == b"sub"
-                || op == b"or"
-                || op == b"xor"
-                || ((base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask")))
-            || (bv.v == 1 && (base == b"mul" || base == b"div"))
-        {
-            Some(first)
-        } else {
-            None
-        }
-    } else if let Some(av) = a
-        && av.ty != BOOL
-    {
-        if (av.v == 0 && (base == b"add" || op == b"or" || op == b"xor"))
-            || (av.v == 1 && base == b"mul")
-        {
-            Some(second)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let Some(kept) = kept else {
-        return Ok(None);
-    };
-    let n = nodes.get(system, index)?;
-    tree::replace(system, nodes, index, kept)?;
-    provenance.link(
-        system,
-        nodes,
-        kept,
-        rules::FOLD,
-        n.id,
-        cap_common::facts::role::Role::Merged,
-    )?;
-    provenance.fired(system, nodes, kept, rules::FOLD)?;
-    Ok(Some(kept))
+) -> Result<Option<bool>, Error> {
+    match literal(system, nodes, index)? {
+        Some(v) if v.ty == BOOL => Ok(Some(v.v != 0)),
+        _ => Ok(None),
+    }
+}
+
+fn fits(ty: u8, v: i128) -> bool {
+    if ty == 0 {
+        return (0..=SMALL).contains(&v);
+    }
+    v >= low(ty) && v <= high(ty)
 }
 
 pub fn fold(
@@ -419,17 +231,207 @@ pub fn fold(
     Ok(made)
 }
 
-pub fn constant_condition(
+pub fn foldable(op: &[u8]) -> bool {
+    let (base, mode) = split(op);
+    let arithmetic = (base == b"add" || base == b"sub" || base == b"mul" || base == b"div")
+        && (mode == b"wrap" || mode == b"trap" || mode == b"sat");
+    let bits = (base == b"and" || base == b"or" || base == b"xor") && mode.is_empty();
+    let shift = (base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask";
+    arithmetic || bits || shift || compare(op, 0, 0).is_some() || op == b"not"
+}
+
+fn high(ty: u8) -> i128 {
+    let (_, bits, signed) = TYPES[ty as usize];
+    if signed {
+        (1i128 << (bits - 1)) - 1
+    } else {
+        (1i128 << bits) - 1
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn identity(
+    system: &mut System,
+    nodes: &mut Nodes,
+    provenance: &mut Provenance,
+    index: u32,
+    op: &[u8],
+    first: u32,
+    second: u32,
+    a: Option<Value>,
+    b: Option<Value>,
+) -> Result<Option<u32>, Error> {
+    let (base, mode) = split(op);
+    let kept = if let Some(bv) = b
+        && bv.ty != BOOL
+    {
+        if (bv.v == 0
+            && (base == b"add"
+                || base == b"sub"
+                || op == b"or"
+                || op == b"xor"
+                || ((base == b"shl" || base == b"shr" || base == b"sar") && mode == b"mask")))
+            || (bv.v == 1 && (base == b"mul" || base == b"div"))
+        {
+            Some(first)
+        } else {
+            None
+        }
+    } else if let Some(av) = a
+        && av.ty != BOOL
+    {
+        if (av.v == 0 && (base == b"add" || op == b"or" || op == b"xor"))
+            || (av.v == 1 && base == b"mul")
+        {
+            Some(second)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(kept) = kept else {
+        return Ok(None);
+    };
+    let n = nodes.get(system, index)?;
+    tree::replace(system, nodes, index, kept)?;
+    provenance.link(
+        system,
+        nodes,
+        kept,
+        rules::FOLD,
+        n.id,
+        cap_common::facts::role::Role::Merged,
+    )?;
+    provenance.fired(system, nodes, kept, rules::FOLD)?;
+    Ok(Some(kept))
+}
+
+fn integer_value(
     system: &mut System,
     nodes: &mut Nodes,
     index: u32,
-) -> Result<Option<bool>, Error> {
-    match literal(system, nodes, index)? {
-        Some(v) if v.ty == BOOL => Ok(Some(v.v != 0)),
-        _ => Ok(None),
+) -> Result<Option<Value>, Error> {
+    let n = nodes.get(system, index)?;
+    if n.kind == Kind::Boolean {
+        return Ok(Some(Value {
+            ty: BOOL,
+            v: n.value as i128,
+        }));
     }
+    if n.kind != Kind::Integer || n.value > u64::MAX as u128 {
+        return Ok(None);
+    }
+    let magnitude = n.value as i128;
+    let v = if n.negative { -magnitude } else { magnitude };
+    let t = tree::text(system, nodes, index)?;
+    let ty = suffix(t.get());
+    if ty != 0 && !fits(ty, v) {
+        return Ok(None);
+    }
+    Ok(Some(Value { ty, v }))
 }
 
 pub fn is_literal(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<bool, Error> {
     Ok(literal(system, nodes, index)?.is_some())
+}
+
+pub fn is_scalar_type(word: &[u8]) -> bool {
+    type_number(word) != 0 || word == b"bool"
+}
+
+fn literal(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Option<Value>, Error> {
+    let n = nodes.get(system, index)?;
+    if n.kind != Kind::List {
+        return integer_value(system, nodes, index);
+    }
+    if n.children != 3 || n.bracket != Bracket::Round {
+        return Ok(None);
+    }
+    if tree::head(system, nodes, index)?.get() != b"the" {
+        return Ok(None);
+    }
+    let t = tree::child(system, nodes, index, 1)?;
+    let x = tree::child(system, nodes, index, 2)?;
+    let name = tree::text(system, nodes, t)?;
+    let ty = if name.get() == b"bool" {
+        BOOL
+    } else if name.get() == b"isize" || name.get() == b"usize" {
+        match integer_value(system, nodes, x)? {
+            Some(v) if v.ty == 0 && (v.v == 0 || v.v == 1) => {
+                return Ok(Some(Value { ty: 0, v: v.v }));
+            }
+            _ => return Ok(None),
+        }
+    } else {
+        type_number(name.get())
+    };
+    if ty == 0 {
+        return Ok(None);
+    }
+    match integer_value(system, nodes, x)? {
+        Some(v) if v.ty == 0 || v.ty == ty => {
+            if ty != BOOL && !fits(ty, v.v) {
+                return Ok(None);
+            }
+            Ok(Some(Value { ty, v: v.v }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn low(ty: u8) -> i128 {
+    let (_, bits, signed) = TYPES[ty as usize];
+    if signed { -(1i128 << (bits - 1)) } else { 0 }
+}
+
+fn split(op: &[u8]) -> (&[u8], &[u8]) {
+    let mut i = 0;
+    while i < op.len() {
+        if op[i] == b'.' {
+            return (&op[..i], &op[i + 1..]);
+        }
+        i += 1;
+    }
+    (op, b"")
+}
+
+fn suffix(text: &[u8]) -> u8 {
+    let Some(s) = cap_common::lisp::atom::Atom::suffix(text) else {
+        return 0;
+    };
+    let mut i = 1;
+    while i < TYPES.len() {
+        if TYPES[i].0 == s {
+            return i as u8;
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn type_number(word: &[u8]) -> u8 {
+    let mut i = 1;
+    while i < TYPES.len() {
+        if TYPES[i].0 == word {
+            return i as u8;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn wrap(ty: u8, v: u128) -> i128 {
+    let (_, bits, signed) = TYPES[ty as usize];
+    let mask = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let m = v & mask;
+    if signed && m >= 1u128 << (bits - 1) {
+        (m as i128) - (1i128 << bits)
+    } else {
+        m as i128
+    }
 }

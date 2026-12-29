@@ -1,6 +1,19 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub const TRAPS: [Trap; 10] = [
+    Trap::T01,
+    Trap::T02,
+    Trap::T03,
+    Trap::T04,
+    Trap::T05,
+    Trap::T06,
+    Trap::T07,
+    Trap::T08,
+    Trap::T09,
+    Trap::T11,
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Trap {
     T01,
@@ -15,25 +28,7 @@ pub enum Trap {
     T11,
 }
 
-pub const TRAPS: [Trap; 10] = [
-    Trap::T01,
-    Trap::T02,
-    Trap::T03,
-    Trap::T04,
-    Trap::T05,
-    Trap::T06,
-    Trap::T07,
-    Trap::T08,
-    Trap::T09,
-    Trap::T11,
-];
-
 impl Trap {
-    pub fn number(self) -> u32 {
-        let c = self.code();
-        (c[1] - b'0') as u32 * 10 + (c[2] - b'0') as u32
-    }
-
     pub fn code(self) -> &'static [u8] {
         match self {
             Trap::T01 => b"T01",
@@ -47,6 +42,11 @@ impl Trap {
             Trap::T09 => b"T09",
             Trap::T11 => b"T11",
         }
+    }
+
+    pub fn number(self) -> u32 {
+        let c = self.code();
+        (c[1] - b'0') as u32 * 10 + (c[2] - b'0') as u32
     }
 
     pub fn parse(code: &[u8]) -> Option<Trap> {

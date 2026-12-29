@@ -11,13 +11,13 @@ use cap_common::text::number::decimal_wide;
 use cap_common::window::store::Store;
 
 pub const LINE: usize = 32768;
-pub const TOKENS: usize = 8192;
 pub const RECORD: usize = 512;
-const PIECE: usize = RECORD - 3;
+pub const TOKENS: usize = 8192;
 
-const OPEN: u8 = 1;
-const CLOSE: u8 = 2;
 const ATOM: u8 = 3;
+const CLOSE: u8 = 2;
+const OPEN: u8 = 1;
+const PIECE: usize = RECORD - 3;
 const TEXT: u8 = 4;
 
 pub struct Line {
@@ -31,16 +31,41 @@ pub struct Line {
 }
 
 impl Line {
-    pub fn new() -> Line {
-        Line {
-            bytes: [0u8; LINE],
-            length: 0,
-            kinds: [0u8; TOKENS],
-            starts: [0u16; TOKENS],
-            lengths: [0u16; TOKENS],
-            ends: [0u16; TOKENS],
-            count: 0,
+    pub fn brackets(&self, t: usize) -> (u8, u8) {
+        if t < self.count && self.kinds[t] == OPEN {
+            match self.lengths[t] as u8 {
+                b'[' => return (b'[', b']'),
+                b'{' => return (b'{', b'}'),
+                _ => {}
+            }
         }
+        (b'(', b')')
+    }
+
+    pub fn child(&self, t: usize, k: usize) -> usize {
+        if !self.is_list(t) {
+            return self.count;
+        }
+        let mut e = t + 1;
+        let mut i = 0;
+        while i < k {
+            if self.is_end(e) {
+                return self.count;
+            }
+            e = self.next(e);
+            i += 1;
+        }
+        if self.is_end(e) { self.count } else { e }
+    }
+
+    pub fn children(&self, t: usize) -> usize {
+        let mut n = 0;
+        let mut e = t + 1;
+        while !self.is_end(e) {
+            n += 1;
+            e = self.next(e);
+        }
+        n
     }
 
     pub fn encode(
@@ -53,24 +78,72 @@ impl Line {
         self.put_node(system, nodes, index)
     }
 
+    pub fn head(&self) -> &[u8] {
+        self.text(1)
+    }
+
+    pub fn is_end(&self, t: usize) -> bool {
+        t >= self.count || self.kinds[t] == CLOSE
+    }
+
+    pub fn is_list(&self, t: usize) -> bool {
+        t < self.count && self.kinds[t] == OPEN
+    }
+
+    pub fn is_text(&self, t: usize) -> bool {
+        t < self.count && self.kinds[t] == TEXT
+    }
+
+    pub fn load(
+        &mut self,
+        system: &mut System,
+        store: &mut Store,
+        record: &mut u64,
+    ) -> Result<bool, Error> {
+        self.length = 0;
+        loop {
+            let mut r = [0u8; RECORD];
+            store.get(system, *record, &mut r).map_err(Error::Window)?;
+            *record += 1;
+            let n = r[1] as usize | (r[2] as usize) << 8;
+            if self.length + n > LINE {
+                return Ok(false);
+            }
+            self.bytes[self.length..self.length + n].copy_from_slice(&r[3..3 + n]);
+            self.length += n;
+            if r[0] == 0 {
+                break;
+            }
+        }
+        Ok(self.split())
+    }
+
+    pub fn new() -> Line {
+        Line {
+            bytes: [0u8; LINE],
+            length: 0,
+            kinds: [0u8; TOKENS],
+            starts: [0u16; TOKENS],
+            lengths: [0u16; TOKENS],
+            ends: [0u16; TOKENS],
+            count: 0,
+        }
+    }
+
+    pub fn next(&self, t: usize) -> usize {
+        if self.is_list(t) {
+            self.ends[t] as usize + 1
+        } else {
+            t + 1
+        }
+    }
+
     fn put_byte(&mut self, b: u8) -> bool {
         if self.length == LINE {
             return false;
         }
         self.bytes[self.length] = b;
         self.length += 1;
-        true
-    }
-
-    fn put_token(&mut self, tag: u8, text: &[u8]) -> bool {
-        if self.length + 3 + text.len() > LINE || text.len() > u16::MAX as usize {
-            return false;
-        }
-        self.put_byte(tag);
-        self.put_byte(text.len() as u8);
-        self.put_byte((text.len() >> 8) as u8);
-        self.bytes[self.length..self.length + text.len()].copy_from_slice(text);
-        self.length += text.len();
         true
     }
 
@@ -129,6 +202,22 @@ impl Line {
         }
     }
 
+    fn put_token(&mut self, tag: u8, text: &[u8]) -> bool {
+        if self.length + 3 + text.len() > LINE || text.len() > u16::MAX as usize {
+            return false;
+        }
+        self.put_byte(tag);
+        self.put_byte(text.len() as u8);
+        self.put_byte((text.len() >> 8) as u8);
+        self.bytes[self.length..self.length + text.len()].copy_from_slice(text);
+        self.length += text.len();
+        true
+    }
+
+    pub fn ready(&mut self) -> bool {
+        self.split()
+    }
+
     pub fn save(&self, system: &mut System, store: &mut Store) -> Result<(), Error> {
         let mut at = 0;
         loop {
@@ -148,34 +237,6 @@ impl Line {
                 return Ok(());
             }
         }
-    }
-
-    pub fn load(
-        &mut self,
-        system: &mut System,
-        store: &mut Store,
-        record: &mut u64,
-    ) -> Result<bool, Error> {
-        self.length = 0;
-        loop {
-            let mut r = [0u8; RECORD];
-            store.get(system, *record, &mut r).map_err(Error::Window)?;
-            *record += 1;
-            let n = r[1] as usize | (r[2] as usize) << 8;
-            if self.length + n > LINE {
-                return Ok(false);
-            }
-            self.bytes[self.length..self.length + n].copy_from_slice(&r[3..3 + n]);
-            self.length += n;
-            if r[0] == 0 {
-                break;
-            }
-        }
-        Ok(self.split())
-    }
-
-    pub fn ready(&mut self) -> bool {
-        self.split()
     }
 
     fn split(&mut self) -> bool {
@@ -223,29 +284,6 @@ impl Line {
         depth == 0 && self.count > 0
     }
 
-    pub fn brackets(&self, t: usize) -> (u8, u8) {
-        if t < self.count && self.kinds[t] == OPEN {
-            match self.lengths[t] as u8 {
-                b'[' => return (b'[', b']'),
-                b'{' => return (b'{', b'}'),
-                _ => {}
-            }
-        }
-        (b'(', b')')
-    }
-
-    pub fn is_list(&self, t: usize) -> bool {
-        t < self.count && self.kinds[t] == OPEN
-    }
-
-    pub fn is_text(&self, t: usize) -> bool {
-        t < self.count && self.kinds[t] == TEXT
-    }
-
-    pub fn is_end(&self, t: usize) -> bool {
-        t >= self.count || self.kinds[t] == CLOSE
-    }
-
     pub fn text(&self, t: usize) -> &[u8] {
         if t >= self.count || self.kinds[t] == OPEN || self.kinds[t] == CLOSE {
             return b"";
@@ -254,46 +292,8 @@ impl Line {
         &self.bytes[s..s + self.lengths[t] as usize]
     }
 
-    pub fn next(&self, t: usize) -> usize {
-        if self.is_list(t) {
-            self.ends[t] as usize + 1
-        } else {
-            t + 1
-        }
-    }
-
-    pub fn child(&self, t: usize, k: usize) -> usize {
-        if !self.is_list(t) {
-            return self.count;
-        }
-        let mut e = t + 1;
-        let mut i = 0;
-        while i < k {
-            if self.is_end(e) {
-                return self.count;
-            }
-            e = self.next(e);
-            i += 1;
-        }
-        if self.is_end(e) { self.count } else { e }
-    }
-
-    pub fn children(&self, t: usize) -> usize {
-        let mut n = 0;
-        let mut e = t + 1;
-        while !self.is_end(e) {
-            n += 1;
-            e = self.next(e);
-        }
-        n
-    }
-
     pub fn tokens(&self) -> usize {
         self.count
-    }
-
-    pub fn head(&self) -> &[u8] {
-        self.text(1)
     }
 }
 

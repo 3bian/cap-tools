@@ -9,7 +9,6 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, Value, rd};
 use crate::emit::asm::asm::atomic::{ESCAPED, TEXT, escaped};
 use crate::emit::realisation::Realisation;
 use crate::report::Report;
@@ -18,56 +17,48 @@ use crate::types::info::{ATOM, DECIMAL, INTEGER, Shape, Ty, UNKNOWN, VOLATILE};
 use crate::types::key::Key;
 use crate::types::types::{BOOL, LABEL, text};
 
+use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, Value, rd};
+
+const AMOS: [AmoRow; 5] = [
+    amo_row(b"add.wrap", b"amoadd.w", b"amoadd.d", false),
+    amo_row(b"sub.wrap", b"amoadd.w", b"amoadd.d", true),
+    amo_row(b"and", b"amoand.w", b"amoand.d", false),
+    amo_row(b"or", b"amoor.w", b"amoor.d", false),
+    amo_row(b"xor", b"amoxor.w", b"amoxor.d", false),
+];
+
 const ASM_DEPTH: u32 = 32;
-const ASM_TEXT: usize = TEXT;
-pub(crate) const ASM_OPERANDS: usize = 32;
-const ASM_OUT: u8 = 1;
-const ASM_IN: u8 = 2;
-const ASM_IN_OUT: u8 = 3;
-const ASM_MEMORY: u8 = 4;
+
 const ASM_IMMEDIATE: u8 = 5;
+
+const ASM_IN: u8 = 2;
+
+const ASM_IN_OUT: u8 = 3;
+
+const ASM_MEMORY: u8 = 4;
+
+pub(crate) const ASM_OPERANDS: usize = 32;
+
+const ASM_OUT: u8 = 1;
+
 const ASM_SYMBOL: u8 = 6;
 
-const ORDER_RELAXED: u8 = 0;
+const ASM_TEXT: usize = TEXT;
+
+const GOTOS: usize = 32;
+
+const GOTO_NAME: usize = 128;
+
 const ORDER_ACQUIRE: u8 = 1;
-const ORDER_RELEASE: u8 = 2;
+
 const ORDER_ACQ_REL: u8 = 3;
+
+const ORDER_RELAXED: u8 = 0;
+
+const ORDER_RELEASE: u8 = 2;
+
 const ORDER_SEQ_CST: u8 = 4;
 
-fn parse_order_keyword(word: &[u8]) -> Option<u8> {
-    match word {
-        b":relaxed" | b"relaxed" => Some(ORDER_RELAXED),
-        b":acquire" | b"acquire" | b":consume" | b"consume" => Some(ORDER_ACQUIRE),
-        b":release" | b"release" => Some(ORDER_RELEASE),
-        b":acq-rel" | b":acq_rel" | b"acq-rel" | b"acq_rel" => Some(ORDER_ACQ_REL),
-        b":seq-cst" | b":seq_cst" | b"seq-cst" | b"seq_cst" => Some(ORDER_SEQ_CST),
-        _ => None,
-    }
-}
-
-fn order_bits(order: u8) -> (&'static [u8], &'static [u8]) {
-    match order {
-        ORDER_RELAXED => (b"0", b"0"),
-        ORDER_ACQUIRE => (b"1", b"0"),
-        ORDER_RELEASE => (b"0", b"1"),
-        _ => (b"1", b"1"),
-    }
-}
-
-pub(crate) fn asm_letter(c: &[u8]) -> u8 {
-    let mut i = 0;
-    while i < c.len()
-        && (c[i] == b'='
-            || c[i] == b'+'
-            || c[i] == b'&'
-            || c[i] == b'%'
-            || c[i] == b'*'
-            || c[i] == b'!')
-    {
-        i += 1;
-    }
-    if i < c.len() { c[i] } else { 0 }
-}
 const SWAP_ARGS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -83,42 +74,12 @@ struct AmoRow {
     negate: bool,
 }
 
-const fn amo_row(
-    function: &'static [u8],
-    word: &'static [u8],
-    double: &'static [u8],
-    negate: bool,
-) -> AmoRow {
-    AmoRow {
-        function,
-        word,
-        double,
-        negate,
-    }
-}
-
-const AMOS: [AmoRow; 5] = [
-    amo_row(b"add.wrap", b"amoadd.w", b"amoadd.d", false),
-    amo_row(b"sub.wrap", b"amoadd.w", b"amoadd.d", true),
-    amo_row(b"and", b"amoand.w", b"amoand.d", false),
-    amo_row(b"or", b"amoor.w", b"amoor.d", false),
-    amo_row(b"xor", b"amoxor.w", b"amoxor.d", false),
-];
-
-fn amo_of(name: &[u8], wide: bool) -> Option<Amo> {
-    let mut i = 0;
-    while i < AMOS.len() {
-        let row = &AMOS[i];
-        if row.function == name {
-            let name = if wide { row.double } else { row.word };
-            return Some(Amo {
-                name,
-                negate: row.negate,
-            });
-        }
-        i += 1;
-    }
-    None
+struct Gotos {
+    names: [[u8; GOTO_NAME]; GOTOS],
+    name_lengths: [usize; GOTOS],
+    symbols: [[u8; GOTO_NAME]; GOTOS],
+    symbol_lengths: [usize; GOTOS],
+    count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -128,40 +89,98 @@ pub(super) struct Target {
     pub(super) size: u64,
 }
 
+impl Gotos {
+    fn add(&mut self, name: &[u8], symbol: &[u8]) {
+        let n = name.len().min(GOTO_NAME);
+        let s = symbol.len().min(GOTO_NAME);
+        self.names[self.count][..n].copy_from_slice(&name[..n]);
+        self.name_lengths[self.count] = n;
+        self.symbols[self.count][..s].copy_from_slice(&symbol[..s]);
+        self.symbol_lengths[self.count] = s;
+        self.count += 1;
+    }
+
+    fn new() -> Gotos {
+        Gotos {
+            names: [[0; GOTO_NAME]; GOTOS],
+            name_lengths: [0; GOTOS],
+            symbols: [[0; GOTO_NAME]; GOTOS],
+            symbol_lengths: [0; GOTOS],
+            count: 0,
+        }
+    }
+
+    fn substitute(&self, text: &[u8], operand_count: usize, out: &mut [u8]) -> Option<usize> {
+        let mut o = 0;
+        let mut i = 0;
+        while i < text.len() {
+            let c = text[i];
+            if c == b'%' && i + 1 < text.len() && text[i + 1] == b'%' {
+                if o + 2 > out.len() {
+                    return None;
+                }
+                out[o] = b'%';
+                out[o + 1] = b'%';
+                o += 2;
+                i += 2;
+                continue;
+            }
+            if c == b'%' && i + 1 < text.len() && text[i + 1] == b'l' {
+                let mut j = i + 2;
+                let mut which = GOTOS;
+                if j < text.len() && text[j] == b'[' {
+                    let start = j + 1;
+                    while j < text.len() && text[j] != b']' {
+                        j += 1;
+                    }
+                    if j == text.len() {
+                        return None;
+                    }
+                    let name = &text[start..j];
+                    j += 1;
+                    let mut k = 0;
+                    while k < self.count {
+                        if &self.names[k][..self.name_lengths[k]] == name {
+                            which = k;
+                        }
+                        k += 1;
+                    }
+                } else {
+                    let mut n = 0usize;
+                    let start = j;
+                    while j < text.len() && text[j].is_ascii_digit() && j - start < 3 {
+                        n = n * 10 + (text[j] - b'0') as usize;
+                        j += 1;
+                    }
+                    if j == start || n < operand_count {
+                        return None;
+                    }
+                    which = n - operand_count;
+                }
+                if which >= self.count {
+                    return None;
+                }
+                let s = &self.symbols[which][..self.symbol_lengths[which]];
+                if o + s.len() > out.len() {
+                    return None;
+                }
+                out[o..o + s.len()].copy_from_slice(s);
+                o += s.len();
+                i = j;
+                continue;
+            }
+            if o == out.len() {
+                return None;
+            }
+            out[o] = c;
+            o += 1;
+            i += 1;
+        }
+        Some(o)
+    }
+}
+
 impl Lower {
-    pub(super) fn memory_expression(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        h: &[u8],
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        match h {
-            b"go-indirect" => self.go_indirect(system, nodes, out, index, report),
-            b"label-address" => self.label_address(system, nodes, out, index, report),
-            b"offsetof" => self.offsetof(system, nodes, out, index, report),
-            b"asm" | b"asm-block" => self.inline_asm(system, nodes, out, index, report),
-            _ => self.atom_form(system, nodes, out, index, h, report),
-        }
-    }
-
-    pub(super) fn wraps(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        report: &mut Report,
-    ) -> Result<bool, Error> {
-        self.check.atom_place = index;
-        let ty = self.type_of(system, nodes, index, UNKNOWN, report)?;
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        Ok(self.info(system, ty)?.mode >= ATOM)
-    }
-
     pub(super) fn addressed(
         &mut self,
         system: &mut System,
@@ -178,168 +197,112 @@ impl Lower {
         res
     }
 
-    fn tag_label(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u32>, Error> {
-        let id = self.check.spelled_as(system, name)?;
-        let mut i = if id.is_some() { self.tag_count } else { 0 };
-        while i > 0 {
-            i -= 1;
-            if Some(self.tags[i].0) == id {
-                return Ok(Some(self.tags[i].1));
-            }
-        }
-        Ok(None)
-    }
-
-    fn label_address(
+    pub(super) fn apply(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         out: &mut Output,
-        index: u32,
+        f: u32,
+        ty: Ty,
+        old: Value,
+        xs: &[Value],
         report: &mut Report,
     ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let t = nodes.get(system, node.first)?.next;
-        let tag = nodes.get(system, t)?;
-        let mut tt = [0u8; NAME_BYTES];
-        let tl = text(system, nodes, &tag, &mut tt)?;
-        let id = self.check.spelled_as(system, &tt[..tl])?;
-        let mut i = if id.is_some() { self.tag_count } else { 0 };
-        while i > 0 {
-            i -= 1;
-            if Some(self.tags[i].0) == id {
-                let mut lk = Key::new();
-                lk.put(b"(label ");
-                self.label_text(self.tags[i].1, &mut lk);
-                lk.put(b")");
-                let r = self.vreg();
-                let mut rk = Key::new();
-                rd(r, &mut rk);
-                self.line(system, out, &[b"addr", rk.get(), lk.get()])?;
-                return Ok(Value::Reg(r));
-            }
+        let fnode = nodes.get(system, f)?;
+        let mut name = [0u8; NAME_BYTES];
+        let n = text(system, nodes, &fnode, &mut name)?;
+        let fname = &name[..n];
+        let mut args = [Value::Unit; SWAP_ARGS + 1];
+        args[0] = old;
+        let mut i = 0;
+        while i < xs.len() {
+            args[i + 1] = xs[i];
+            i += 1;
         }
-        self.unsupported(
-            system,
-            nodes,
-            report,
-            index,
-            b"label-address of a tag not in an enclosing tagbody",
-        )?;
-        Ok(Value::Unit)
-    }
-
-    fn go_indirect(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let e = nodes.get(system, node.first)?.next;
-        let r = match self.expression(system, nodes, out, e, LABEL, report)? {
-            Value::Reg(r) => r,
-            Value::Never => return Ok(Value::Never),
-            _ => {
-                self.unsupported(system, nodes, report, e, b"this go-indirect operand")?;
-                return Ok(Value::Never);
-            }
+        let mut regs = true;
+        i = 0;
+        while i <= xs.len() {
+            regs = regs
+                && match args[i] {
+                    Value::Reg(r) => r < CAP_BASE,
+                    _ => false,
+                };
+            i += 1;
+        }
+        let function = match self.check.declarations.value(system, fname) {
+            Ok(Some(v)) if v.function => Some(v),
+            Ok(_) => None,
+            Err(e) => return Err(Error::Window(e)),
         };
-        if self.tag_count == 0 {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                index,
-                b"go-indirect outside a tagbody",
-            )?;
-            return Ok(Value::Never);
+        if let Some(v) = function {
+            let mut plain = regs && self.inline_root(system, fname)?.is_none();
+            i = 0;
+            while plain && i < v.params as usize {
+                let p = self.check.types.field(system, v.first + i as u64)?.ty;
+                plain =
+                    self.class(system, p)? == b"int" && self.info(system, p)?.shape != Shape::Float;
+                i += 1;
+            }
+            if !plain {
+                self.unsupported(
+                    system,
+                    nodes,
+                    report,
+                    f,
+                    b"a swap! function that is inline or takes other than integers",
+                )?;
+                return Ok(Value::Unit);
+            }
+            let d = self.vreg();
+            self.helper_call(system, out, fname, &args[..xs.len() + 1], Value::Reg(d))?;
+            return Ok(Value::Reg(d));
         }
-        let mark = self.tag_marks[self.tag_count - 1];
-        let any = self.tags[self.tag_count - 1].1;
-        self.release_scope(system, out, mark)?;
-        let mut target = Key::new();
-        if self.check.realisation.hardware() && self.check.types.purecap {
-            let c = self.cap_vreg();
-            let mut ck = Key::new();
-            rd(c, &mut ck);
-            let mut lk = Key::new();
-            lk.put(b"(label ");
-            self.label_text(any, &mut lk);
-            lk.put(b")");
-            self.line(system, out, &[b"addr", ck.get(), lk.get()])?;
-            let a = self.cap_address(system, out, c)?;
-            let d = self.register_op(system, out, b"sub", r, a)?;
-            let j = self.cap_step(system, out, c, d)?;
-            rd(j, &mut target);
-        } else {
-            rd(r, &mut target);
+        let mut operands = [Binding::new(), Binding::new(), Binding::new()];
+        if !regs || xs.len() > 2 {
+            self.unsupported(system, nodes, report, f, b"this swap! operator")?;
+            return Ok(Value::Unit);
         }
-        self.line(system, out, &[b"jalr", b"zero", target.get(), b"0"])?;
-        Ok(Value::Never)
+        i = 0;
+        while i <= xs.len() {
+            if let Value::Reg(r) = args[i] {
+                operands[i].reg = r;
+            }
+            i += 1;
+        }
+        let op = fname;
+        if self.rules.first(system, op)? == u32::MAX {
+            self.unsupported(system, nodes, report, f, b"this swap! operator")?;
+            return Ok(Value::Unit);
+        }
+        self.internal(system, out, op, ty, &operands[..xs.len() + 1])
     }
 
-    fn offsetof(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        match self.layout_value(system, nodes, index, b"offsetof")? {
-            Some(v) => {
-                let r = self.li(system, out, v as i128)?;
-                Ok(Value::Reg(r))
-            }
-            None => {
-                let first = nodes.get(system, index)?.first;
-                let t = nodes.get(system, first)?.next;
-                let f = nodes.get(system, t)?.next;
-                self.unsupported(system, nodes, report, f, b"offsetof of this field")?;
-                Ok(Value::Unit)
-            }
-        }
-    }
-
-    pub(super) fn layout_value(
+    fn asm_fits(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         index: u32,
-        h: &[u8],
-    ) -> Result<Option<u64>, Error> {
-        let node = nodes.get(system, index)?;
-        let t = nodes.get(system, node.first)?.next;
-        let ty = self.parse_type(system, nodes, t)?;
-        if h == b"offsetof" {
-            let f = nodes.get(system, t)?.next;
-            if f == NO_NODE {
-                return Ok(None);
+        depth: u32,
+    ) -> Result<bool, Error> {
+        let n = nodes.get(system, index)?;
+        if n.kind == Kind::List {
+            if depth == ASM_DEPTH {
+                return Ok(false);
             }
-            let fnode = nodes.get(system, f)?;
-            let mut ft = [0u8; NAME_BYTES];
-            let fl = text(system, nodes, &fnode, &mut ft)?;
-            return Ok(match self.check.types.select(system, ty, &ft[..fl])? {
-                Some((_, field)) if !field.bitfield => Some(field.offset / 8),
-                _ => None,
-            });
+            let mut at = n.first;
+            while at != NO_NODE {
+                if !self.asm_fits(system, nodes, at, depth + 1)? {
+                    return Ok(false);
+                }
+                at = nodes.get(system, at)?.next;
+            }
+            return Ok(true);
         }
-        let info = self.info(system, ty)?;
-        Ok(Some(if h == b"sizeof" {
-            if self.is_cpp
-                && info.size == 0
-                && (info.shape == Shape::Record || info.shape == Shape::Union)
-            {
-                1
-            } else {
-                info.size
-            }
-        } else {
-            info.align
-        }))
+        if n.kind == Kind::Integer {
+            return Ok(true);
+        }
+        let mut t = [0u8; ASM_TEXT];
+        Ok(nodes.text(system, &n, &mut t)? <= ASM_TEXT)
     }
 
     fn atom_form(
@@ -662,75 +625,6 @@ impl Lower {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_op(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        nodes: &mut Nodes,
-        h: &[u8],
-        f: u32,
-        ty: Ty,
-        base: u32,
-        amo: Amo,
-        v: u32,
-        order: u8,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let mut vk = Key::new();
-        rd(v, &mut vk);
-        if amo.negate {
-            let negated = self.vreg();
-            let mut nk = Key::new();
-            rd(negated, &mut nk);
-            self.line(system, out, &[b"sub", nk.get(), b"zero", vk.get()])?;
-            vk = nk;
-        }
-        let old = self.vreg();
-        let mut ok = Key::new();
-        rd(old, &mut ok);
-        let mut mk = Key::new();
-        Lower::mem_text(base, 0, &mut mk);
-        let (aq, rl) = order_bits(order);
-        self.line(
-            system,
-            out,
-            &[amo.name, ok.get(), vk.get(), mk.get(), aq, rl],
-        )?;
-        let new = self.apply(
-            system,
-            nodes,
-            out,
-            f,
-            ty,
-            Value::Reg(old),
-            &[Value::Reg(v)],
-            report,
-        )?;
-        if h == b"swap!" || new == Value::Unit {
-            return Ok(new);
-        }
-        self.two_values(system, out, ty, Value::Reg(old), ty, new)
-    }
-
-    pub(super) fn two_values(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        at: Ty,
-        a: Value,
-        bt: Ty,
-        b: Value,
-    ) -> Result<Value, Error> {
-        let pair = self.check.types.tuple_of(system, at, bt)?;
-        let pi = self.info(system, pair)?;
-        let t = self.temporary(system, out, pi.size, pi.align)?;
-        let second = self.check.types.part(system, pi.first + 1)?.offset / 8;
-        self.store_place(system, out, Place::new(t, 0, at), a)?;
-        self.store_place(system, out, Place::new(t, second, bt), b)?;
-        Ok(Value::Addr(t))
-    }
-
     fn atom_target(
         &mut self,
         system: &mut System,
@@ -769,84 +663,11 @@ impl Lower {
         Ok(Some(Target { place, ty, size: 0 }))
     }
 
-    pub(super) fn apply(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        f: u32,
-        ty: Ty,
-        old: Value,
-        xs: &[Value],
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let fnode = nodes.get(system, f)?;
-        let mut name = [0u8; NAME_BYTES];
-        let n = text(system, nodes, &fnode, &mut name)?;
-        let fname = &name[..n];
-        let mut args = [Value::Unit; SWAP_ARGS + 1];
-        args[0] = old;
-        let mut i = 0;
-        while i < xs.len() {
-            args[i + 1] = xs[i];
-            i += 1;
+    fn atom_word(&mut self, system: &mut System, out: &mut Output, r: u32) -> Result<u32, Error> {
+        if r >= CAP_BASE {
+            return self.cap_address(system, out, r);
         }
-        let mut regs = true;
-        i = 0;
-        while i <= xs.len() {
-            regs = regs
-                && match args[i] {
-                    Value::Reg(r) => r < CAP_BASE,
-                    _ => false,
-                };
-            i += 1;
-        }
-        let function = match self.check.declarations.value(system, fname) {
-            Ok(Some(v)) if v.function => Some(v),
-            Ok(_) => None,
-            Err(e) => return Err(Error::Window(e)),
-        };
-        if let Some(v) = function {
-            let mut plain = regs && self.inline_root(system, fname)?.is_none();
-            i = 0;
-            while plain && i < v.params as usize {
-                let p = self.check.types.field(system, v.first + i as u64)?.ty;
-                plain =
-                    self.class(system, p)? == b"int" && self.info(system, p)?.shape != Shape::Float;
-                i += 1;
-            }
-            if !plain {
-                self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    f,
-                    b"a swap! function that is inline or takes other than integers",
-                )?;
-                return Ok(Value::Unit);
-            }
-            let d = self.vreg();
-            self.helper_call(system, out, fname, &args[..xs.len() + 1], Value::Reg(d))?;
-            return Ok(Value::Reg(d));
-        }
-        let mut operands = [Binding::new(), Binding::new(), Binding::new()];
-        if !regs || xs.len() > 2 {
-            self.unsupported(system, nodes, report, f, b"this swap! operator")?;
-            return Ok(Value::Unit);
-        }
-        i = 0;
-        while i <= xs.len() {
-            if let Value::Reg(r) = args[i] {
-                operands[i].reg = r;
-            }
-            i += 1;
-        }
-        let op = fname;
-        if self.rules.first(system, op)? == u32::MAX {
-            self.unsupported(system, nodes, report, f, b"this swap! operator")?;
-            return Ok(Value::Unit);
-        }
-        self.internal(system, out, op, ty, &operands[..xs.len() + 1])
+        Ok(r)
     }
 
     fn compare_and_set(
@@ -940,142 +761,50 @@ impl Lower {
         self.narrow_canonical(system, out, moved, target.size, target.ty, Some(ones))
     }
 
-    fn atom_word(&mut self, system: &mut System, out: &mut Output, r: u32) -> Result<u32, Error> {
-        if r >= CAP_BASE {
-            return self.cap_address(system, out, r);
-        }
-        Ok(r)
-    }
-
-    pub(super) fn has_extension(&self, part: &[u8]) -> bool {
-        self.check.target.has(part)
-    }
-
-    fn fence(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        pred: &[u8],
-        succ: &[u8],
-    ) -> Result<(), Error> {
-        self.line(system, out, &[b"fence", pred, succ])
-    }
-
-    fn inline_asm(
+    fn copy_form(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         out: &mut Output,
         index: u32,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let node = nodes.get(system, index)?;
-        let (attrs, operands) = crate::shape::shape::asm_parts(system, nodes, node.first)?;
-        let mut gotos = Gotos::new();
-        if attrs != NO_NODE {
-            let mut at = nodes.get(system, attrs)?.first;
-            while at != NO_NODE {
-                let k = nodes.get(system, at)?;
-                if k.next == NO_NODE {
-                    break;
+        depth: u32,
+    ) -> Result<(), Error> {
+        let n = nodes.get(system, index)?;
+        match n.kind {
+            Kind::List => {
+                if depth == ASM_DEPTH {
+                    return Err(Error::BadToken);
                 }
-                let v = nodes.get(system, k.next)?;
-                if nodes.is(system, &k, b":goto")? && v.kind == Kind::List {
-                    let mut l = v.first;
-                    while l != NO_NODE {
-                        let ln = nodes.get(system, l)?;
-                        let mut tt = [0u8; NAME_BYTES];
-                        let tl = text(system, nodes, &ln, &mut tt)?;
-                        let label = match self.tag_label(system, &tt[..tl])? {
-                            Some(n) => n,
-                            None => {
-                                self.unsupported(
-                                    system,
-                                    nodes,
-                                    report,
-                                    l,
-                                    b"an asm :goto label that is not a tag of an enclosing tagbody",
-                                )?;
-                                return Ok(Value::Unit);
-                            }
-                        };
-                        if gotos.count == GOTOS {
-                            self.unsupported(
-                                system,
-                                nodes,
-                                report,
-                                l,
-                                b"more than 32 asm :goto labels",
-                            )?;
-                            return Ok(Value::Unit);
-                        }
-                        let mut lk = Key::new();
-                        self.label_text(label, &mut lk);
-                        gotos.add(&tt[..tl], lk.get());
-                        l = ln.next;
-                    }
+                match n.bracket {
+                    Bracket::Square => self.emitter.open_vector(system, out)?,
+                    Bracket::Curly => self.emitter.open_map(system, out)?,
+                    _ => self.emitter.open(system, out)?,
                 }
-                at = v.next;
+                let mut at = n.first;
+                while at != NO_NODE {
+                    self.copy_form(system, nodes, out, at, depth + 1)?;
+                    at = nodes.get(system, at)?.next;
+                }
+                self.emitter.close(system, out)
+            }
+            Kind::Integer => {
+                let v = n.value as i128;
+                self.emitter
+                    .number(system, out, if n.negative { -v } else { v })
+            }
+            Kind::Text => {
+                let mut t = [0u8; ASM_TEXT];
+                let l = nodes.text(system, &n, &mut t)?.min(ASM_TEXT);
+                let mut e = [0u8; ESCAPED];
+                let k = escaped(&t[..l], &mut e);
+                self.emitter.atom(system, out, &e[..k])
+            }
+            _ => {
+                let mut t = [0u8; ASM_TEXT];
+                let l = nodes.text(system, &n, &mut t)?.min(ASM_TEXT);
+                self.emitter.atom(system, out, &t[..l])
             }
         }
-        if operands == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        if nodes.get(system, operands)?.first != NO_NODE {
-            return self.extended_asm(system, nodes, out, operands, &gotos, report);
-        }
-        let mut at = nodes.get(system, operands)?.next;
-        while at != NO_NODE {
-            if !self.asm_fits(system, nodes, at, 0)? {
-                self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    at,
-                    b"an asm form with a string past 4096 bytes or nested past 32 lists",
-                )?;
-                return Ok(Value::Unit);
-            }
-            at = nodes.get(system, at)?.next;
-        }
-        let mut at = nodes.get(system, operands)?.next;
-        while at != NO_NODE {
-            let f = nodes.get(system, at)?;
-            if f.kind == Kind::Text {
-                self.emitter.open(system, out)?;
-                self.emitter.atom(system, out, b"asm-text")?;
-                self.emitter.open_map(system, out)?;
-                self.emitter.close(system, out)?;
-                if gotos.count == 0 {
-                    self.copy_form(system, nodes, out, at, 0)?;
-                } else {
-                    let mut t = [0u8; ASM_TEXT];
-                    let l = nodes.text(system, &f, &mut t)?.min(ASM_TEXT);
-                    let mut r = [0u8; ASM_TEXT];
-                    let rl = match gotos.substitute(&t[..l], 0, &mut r) {
-                        Some(n) => n,
-                        None => {
-                            self.unsupported(
-                                system,
-                                nodes,
-                                report,
-                                at,
-                                b"an asm %l operand naming no :goto label, or text past 4096 bytes",
-                            )?;
-                            return Ok(Value::Unit);
-                        }
-                    };
-                    let mut e = [0u8; ESCAPED];
-                    let k = escaped(&r[..rl], &mut e);
-                    self.emitter.atom(system, out, &e[..k])?;
-                }
-                self.emitter.close(system, out)?;
-            } else {
-                self.copy_form(system, nodes, out, at, 0)?;
-            }
-            at = f.next;
-        }
-        Ok(Value::Unit)
     }
 
     fn extended_asm(
@@ -1479,179 +1208,465 @@ impl Lower {
         Ok(Value::Unit)
     }
 
-    fn asm_fits(
+    fn fence(
         &mut self,
         system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        depth: u32,
-    ) -> Result<bool, Error> {
-        let n = nodes.get(system, index)?;
-        if n.kind == Kind::List {
-            if depth == ASM_DEPTH {
-                return Ok(false);
-            }
-            let mut at = n.first;
-            while at != NO_NODE {
-                if !self.asm_fits(system, nodes, at, depth + 1)? {
-                    return Ok(false);
-                }
-                at = nodes.get(system, at)?.next;
-            }
-            return Ok(true);
-        }
-        if n.kind == Kind::Integer {
-            return Ok(true);
-        }
-        let mut t = [0u8; ASM_TEXT];
-        Ok(nodes.text(system, &n, &mut t)? <= ASM_TEXT)
+        out: &mut Output,
+        pred: &[u8],
+        succ: &[u8],
+    ) -> Result<(), Error> {
+        self.line(system, out, &[b"fence", pred, succ])
     }
 
-    fn copy_form(
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_op(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        nodes: &mut Nodes,
+        h: &[u8],
+        f: u32,
+        ty: Ty,
+        base: u32,
+        amo: Amo,
+        v: u32,
+        order: u8,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let mut vk = Key::new();
+        rd(v, &mut vk);
+        if amo.negate {
+            let negated = self.vreg();
+            let mut nk = Key::new();
+            rd(negated, &mut nk);
+            self.line(system, out, &[b"sub", nk.get(), b"zero", vk.get()])?;
+            vk = nk;
+        }
+        let old = self.vreg();
+        let mut ok = Key::new();
+        rd(old, &mut ok);
+        let mut mk = Key::new();
+        Lower::mem_text(base, 0, &mut mk);
+        let (aq, rl) = order_bits(order);
+        self.line(
+            system,
+            out,
+            &[amo.name, ok.get(), vk.get(), mk.get(), aq, rl],
+        )?;
+        let new = self.apply(
+            system,
+            nodes,
+            out,
+            f,
+            ty,
+            Value::Reg(old),
+            &[Value::Reg(v)],
+            report,
+        )?;
+        if h == b"swap!" || new == Value::Unit {
+            return Ok(new);
+        }
+        self.two_values(system, out, ty, Value::Reg(old), ty, new)
+    }
+
+    fn go_indirect(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         out: &mut Output,
         index: u32,
-        depth: u32,
-    ) -> Result<(), Error> {
-        let n = nodes.get(system, index)?;
-        match n.kind {
-            Kind::List => {
-                if depth == ASM_DEPTH {
-                    return Err(Error::BadToken);
-                }
-                match n.bracket {
-                    Bracket::Square => self.emitter.open_vector(system, out)?,
-                    Bracket::Curly => self.emitter.open_map(system, out)?,
-                    _ => self.emitter.open(system, out)?,
-                }
-                let mut at = n.first;
-                while at != NO_NODE {
-                    self.copy_form(system, nodes, out, at, depth + 1)?;
-                    at = nodes.get(system, at)?.next;
-                }
-                self.emitter.close(system, out)
-            }
-            Kind::Integer => {
-                let v = n.value as i128;
-                self.emitter
-                    .number(system, out, if n.negative { -v } else { v })
-            }
-            Kind::Text => {
-                let mut t = [0u8; ASM_TEXT];
-                let l = nodes.text(system, &n, &mut t)?.min(ASM_TEXT);
-                let mut e = [0u8; ESCAPED];
-                let k = escaped(&t[..l], &mut e);
-                self.emitter.atom(system, out, &e[..k])
-            }
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let e = nodes.get(system, node.first)?.next;
+        let r = match self.expression(system, nodes, out, e, LABEL, report)? {
+            Value::Reg(r) => r,
+            Value::Never => return Ok(Value::Never),
             _ => {
-                let mut t = [0u8; ASM_TEXT];
-                let l = nodes.text(system, &n, &mut t)?.min(ASM_TEXT);
-                self.emitter.atom(system, out, &t[..l])
+                self.unsupported(system, nodes, report, e, b"this go-indirect operand")?;
+                return Ok(Value::Never);
             }
+        };
+        if self.tag_count == 0 {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                index,
+                b"go-indirect outside a tagbody",
+            )?;
+            return Ok(Value::Never);
         }
-    }
-}
-
-const GOTOS: usize = 32;
-const GOTO_NAME: usize = 128;
-
-struct Gotos {
-    names: [[u8; GOTO_NAME]; GOTOS],
-    name_lengths: [usize; GOTOS],
-    symbols: [[u8; GOTO_NAME]; GOTOS],
-    symbol_lengths: [usize; GOTOS],
-    count: usize,
-}
-
-impl Gotos {
-    fn new() -> Gotos {
-        Gotos {
-            names: [[0; GOTO_NAME]; GOTOS],
-            name_lengths: [0; GOTOS],
-            symbols: [[0; GOTO_NAME]; GOTOS],
-            symbol_lengths: [0; GOTOS],
-            count: 0,
+        let mark = self.tag_marks[self.tag_count - 1];
+        let any = self.tags[self.tag_count - 1].1;
+        self.release_scope(system, out, mark)?;
+        let mut target = Key::new();
+        if self.check.realisation.hardware() && self.check.types.purecap {
+            let c = self.cap_vreg();
+            let mut ck = Key::new();
+            rd(c, &mut ck);
+            let mut lk = Key::new();
+            lk.put(b"(label ");
+            self.label_text(any, &mut lk);
+            lk.put(b")");
+            self.line(system, out, &[b"addr", ck.get(), lk.get()])?;
+            let a = self.cap_address(system, out, c)?;
+            let d = self.register_op(system, out, b"sub", r, a)?;
+            let j = self.cap_step(system, out, c, d)?;
+            rd(j, &mut target);
+        } else {
+            rd(r, &mut target);
         }
+        self.line(system, out, &[b"jalr", b"zero", target.get(), b"0"])?;
+        Ok(Value::Never)
     }
 
-    fn add(&mut self, name: &[u8], symbol: &[u8]) {
-        let n = name.len().min(GOTO_NAME);
-        let s = symbol.len().min(GOTO_NAME);
-        self.names[self.count][..n].copy_from_slice(&name[..n]);
-        self.name_lengths[self.count] = n;
-        self.symbols[self.count][..s].copy_from_slice(&symbol[..s]);
-        self.symbol_lengths[self.count] = s;
-        self.count += 1;
+    pub(super) fn has_extension(&self, part: &[u8]) -> bool {
+        self.check.target.has(part)
     }
 
-    fn substitute(&self, text: &[u8], operand_count: usize, out: &mut [u8]) -> Option<usize> {
-        let mut o = 0;
-        let mut i = 0;
-        while i < text.len() {
-            let c = text[i];
-            if c == b'%' && i + 1 < text.len() && text[i + 1] == b'%' {
-                if o + 2 > out.len() {
-                    return None;
+    fn inline_asm(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let (attrs, operands) = crate::shape::shape::asm_parts(system, nodes, node.first)?;
+        let mut gotos = Gotos::new();
+        if attrs != NO_NODE {
+            let mut at = nodes.get(system, attrs)?.first;
+            while at != NO_NODE {
+                let k = nodes.get(system, at)?;
+                if k.next == NO_NODE {
+                    break;
                 }
-                out[o] = b'%';
-                out[o + 1] = b'%';
-                o += 2;
-                i += 2;
-                continue;
-            }
-            if c == b'%' && i + 1 < text.len() && text[i + 1] == b'l' {
-                let mut j = i + 2;
-                let mut which = GOTOS;
-                if j < text.len() && text[j] == b'[' {
-                    let start = j + 1;
-                    while j < text.len() && text[j] != b']' {
-                        j += 1;
-                    }
-                    if j == text.len() {
-                        return None;
-                    }
-                    let name = &text[start..j];
-                    j += 1;
-                    let mut k = 0;
-                    while k < self.count {
-                        if &self.names[k][..self.name_lengths[k]] == name {
-                            which = k;
+                let v = nodes.get(system, k.next)?;
+                if nodes.is(system, &k, b":goto")? && v.kind == Kind::List {
+                    let mut l = v.first;
+                    while l != NO_NODE {
+                        let ln = nodes.get(system, l)?;
+                        let mut tt = [0u8; NAME_BYTES];
+                        let tl = text(system, nodes, &ln, &mut tt)?;
+                        let label = match self.tag_label(system, &tt[..tl])? {
+                            Some(n) => n,
+                            None => {
+                                self.unsupported(
+                                    system,
+                                    nodes,
+                                    report,
+                                    l,
+                                    b"an asm :goto label that is not a tag of an enclosing tagbody",
+                                )?;
+                                return Ok(Value::Unit);
+                            }
+                        };
+                        if gotos.count == GOTOS {
+                            self.unsupported(
+                                system,
+                                nodes,
+                                report,
+                                l,
+                                b"more than 32 asm :goto labels",
+                            )?;
+                            return Ok(Value::Unit);
                         }
-                        k += 1;
+                        let mut lk = Key::new();
+                        self.label_text(label, &mut lk);
+                        gotos.add(&tt[..tl], lk.get());
+                        l = ln.next;
                     }
-                } else {
-                    let mut n = 0usize;
-                    let start = j;
-                    while j < text.len() && text[j].is_ascii_digit() && j - start < 3 {
-                        n = n * 10 + (text[j] - b'0') as usize;
-                        j += 1;
-                    }
-                    if j == start || n < operand_count {
-                        return None;
-                    }
-                    which = n - operand_count;
                 }
-                if which >= self.count {
-                    return None;
-                }
-                let s = &self.symbols[which][..self.symbol_lengths[which]];
-                if o + s.len() > out.len() {
-                    return None;
-                }
-                out[o..o + s.len()].copy_from_slice(s);
-                o += s.len();
-                i = j;
-                continue;
+                at = v.next;
             }
-            if o == out.len() {
-                return None;
-            }
-            out[o] = c;
-            o += 1;
-            i += 1;
         }
-        Some(o)
+        if operands == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        if nodes.get(system, operands)?.first != NO_NODE {
+            return self.extended_asm(system, nodes, out, operands, &gotos, report);
+        }
+        let mut at = nodes.get(system, operands)?.next;
+        while at != NO_NODE {
+            if !self.asm_fits(system, nodes, at, 0)? {
+                self.unsupported(
+                    system,
+                    nodes,
+                    report,
+                    at,
+                    b"an asm form with a string past 4096 bytes or nested past 32 lists",
+                )?;
+                return Ok(Value::Unit);
+            }
+            at = nodes.get(system, at)?.next;
+        }
+        let mut at = nodes.get(system, operands)?.next;
+        while at != NO_NODE {
+            let f = nodes.get(system, at)?;
+            if f.kind == Kind::Text {
+                self.emitter.open(system, out)?;
+                self.emitter.atom(system, out, b"asm-text")?;
+                self.emitter.open_map(system, out)?;
+                self.emitter.close(system, out)?;
+                if gotos.count == 0 {
+                    self.copy_form(system, nodes, out, at, 0)?;
+                } else {
+                    let mut t = [0u8; ASM_TEXT];
+                    let l = nodes.text(system, &f, &mut t)?.min(ASM_TEXT);
+                    let mut r = [0u8; ASM_TEXT];
+                    let rl = match gotos.substitute(&t[..l], 0, &mut r) {
+                        Some(n) => n,
+                        None => {
+                            self.unsupported(
+                                system,
+                                nodes,
+                                report,
+                                at,
+                                b"an asm %l operand naming no :goto label, or text past 4096 bytes",
+                            )?;
+                            return Ok(Value::Unit);
+                        }
+                    };
+                    let mut e = [0u8; ESCAPED];
+                    let k = escaped(&r[..rl], &mut e);
+                    self.emitter.atom(system, out, &e[..k])?;
+                }
+                self.emitter.close(system, out)?;
+            } else {
+                self.copy_form(system, nodes, out, at, 0)?;
+            }
+            at = f.next;
+        }
+        Ok(Value::Unit)
+    }
+
+    fn label_address(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let node = nodes.get(system, index)?;
+        let t = nodes.get(system, node.first)?.next;
+        let tag = nodes.get(system, t)?;
+        let mut tt = [0u8; NAME_BYTES];
+        let tl = text(system, nodes, &tag, &mut tt)?;
+        let id = self.check.spelled_as(system, &tt[..tl])?;
+        let mut i = if id.is_some() { self.tag_count } else { 0 };
+        while i > 0 {
+            i -= 1;
+            if Some(self.tags[i].0) == id {
+                let mut lk = Key::new();
+                lk.put(b"(label ");
+                self.label_text(self.tags[i].1, &mut lk);
+                lk.put(b")");
+                let r = self.vreg();
+                let mut rk = Key::new();
+                rd(r, &mut rk);
+                self.line(system, out, &[b"addr", rk.get(), lk.get()])?;
+                return Ok(Value::Reg(r));
+            }
+        }
+        self.unsupported(
+            system,
+            nodes,
+            report,
+            index,
+            b"label-address of a tag not in an enclosing tagbody",
+        )?;
+        Ok(Value::Unit)
+    }
+
+    pub(super) fn layout_value(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        h: &[u8],
+    ) -> Result<Option<u64>, Error> {
+        let node = nodes.get(system, index)?;
+        let t = nodes.get(system, node.first)?.next;
+        let ty = self.parse_type(system, nodes, t)?;
+        if h == b"offsetof" {
+            let f = nodes.get(system, t)?.next;
+            if f == NO_NODE {
+                return Ok(None);
+            }
+            let fnode = nodes.get(system, f)?;
+            let mut ft = [0u8; NAME_BYTES];
+            let fl = text(system, nodes, &fnode, &mut ft)?;
+            return Ok(match self.check.types.select(system, ty, &ft[..fl])? {
+                Some((_, field)) if !field.bitfield => Some(field.offset / 8),
+                _ => None,
+            });
+        }
+        let info = self.info(system, ty)?;
+        Ok(Some(if h == b"sizeof" {
+            if self.is_cpp
+                && info.size == 0
+                && (info.shape == Shape::Record || info.shape == Shape::Union)
+            {
+                1
+            } else {
+                info.size
+            }
+        } else {
+            info.align
+        }))
+    }
+
+    pub(super) fn memory_expression(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        h: &[u8],
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        match h {
+            b"go-indirect" => self.go_indirect(system, nodes, out, index, report),
+            b"label-address" => self.label_address(system, nodes, out, index, report),
+            b"offsetof" => self.offsetof(system, nodes, out, index, report),
+            b"asm" | b"asm-block" => self.inline_asm(system, nodes, out, index, report),
+            _ => self.atom_form(system, nodes, out, index, h, report),
+        }
+    }
+
+    fn offsetof(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        match self.layout_value(system, nodes, index, b"offsetof")? {
+            Some(v) => {
+                let r = self.li(system, out, v as i128)?;
+                Ok(Value::Reg(r))
+            }
+            None => {
+                let first = nodes.get(system, index)?.first;
+                let t = nodes.get(system, first)?.next;
+                let f = nodes.get(system, t)?.next;
+                self.unsupported(system, nodes, report, f, b"offsetof of this field")?;
+                Ok(Value::Unit)
+            }
+        }
+    }
+
+    fn tag_label(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u32>, Error> {
+        let id = self.check.spelled_as(system, name)?;
+        let mut i = if id.is_some() { self.tag_count } else { 0 };
+        while i > 0 {
+            i -= 1;
+            if Some(self.tags[i].0) == id {
+                return Ok(Some(self.tags[i].1));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn two_values(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        at: Ty,
+        a: Value,
+        bt: Ty,
+        b: Value,
+    ) -> Result<Value, Error> {
+        let pair = self.check.types.tuple_of(system, at, bt)?;
+        let pi = self.info(system, pair)?;
+        let t = self.temporary(system, out, pi.size, pi.align)?;
+        let second = self.check.types.part(system, pi.first + 1)?.offset / 8;
+        self.store_place(system, out, Place::new(t, 0, at), a)?;
+        self.store_place(system, out, Place::new(t, second, bt), b)?;
+        Ok(Value::Addr(t))
+    }
+
+    pub(super) fn wraps(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<bool, Error> {
+        self.check.atom_place = index;
+        let ty = self.type_of(system, nodes, index, UNKNOWN, report)?;
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        Ok(self.info(system, ty)?.mode >= ATOM)
+    }
+}
+
+fn amo_of(name: &[u8], wide: bool) -> Option<Amo> {
+    let mut i = 0;
+    while i < AMOS.len() {
+        let row = &AMOS[i];
+        if row.function == name {
+            let name = if wide { row.double } else { row.word };
+            return Some(Amo {
+                name,
+                negate: row.negate,
+            });
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn amo_row(
+    function: &'static [u8],
+    word: &'static [u8],
+    double: &'static [u8],
+    negate: bool,
+) -> AmoRow {
+    AmoRow {
+        function,
+        word,
+        double,
+        negate,
+    }
+}
+
+pub(crate) fn asm_letter(c: &[u8]) -> u8 {
+    let mut i = 0;
+    while i < c.len()
+        && (c[i] == b'='
+            || c[i] == b'+'
+            || c[i] == b'&'
+            || c[i] == b'%'
+            || c[i] == b'*'
+            || c[i] == b'!')
+    {
+        i += 1;
+    }
+    if i < c.len() { c[i] } else { 0 }
+}
+
+fn order_bits(order: u8) -> (&'static [u8], &'static [u8]) {
+    match order {
+        ORDER_RELAXED => (b"0", b"0"),
+        ORDER_ACQUIRE => (b"1", b"0"),
+        ORDER_RELEASE => (b"0", b"1"),
+        _ => (b"1", b"1"),
+    }
+}
+
+fn parse_order_keyword(word: &[u8]) -> Option<u8> {
+    match word {
+        b":relaxed" | b"relaxed" => Some(ORDER_RELAXED),
+        b":acquire" | b"acquire" | b":consume" | b"consume" => Some(ORDER_ACQUIRE),
+        b":release" | b"release" => Some(ORDER_RELEASE),
+        b":acq-rel" | b":acq_rel" | b"acq-rel" | b"acq_rel" => Some(ORDER_ACQ_REL),
+        b":seq-cst" | b":seq_cst" | b"seq-cst" | b"seq_cst" => Some(ORDER_SEQ_CST),
+        _ => None,
     }
 }

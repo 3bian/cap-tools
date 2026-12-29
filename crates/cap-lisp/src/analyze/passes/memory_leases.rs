@@ -7,10 +7,11 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-use super::{DEREF, HOLDER, NONE, READ, SUBSET, USE, WRITE};
 use crate::analyze::analyze::{Check, text};
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::UNKNOWN;
+
+use super::{DEREF, HOLDER, NONE, READ, SUBSET, USE, WRITE};
 
 impl Check {
     pub(super) fn flow_access(

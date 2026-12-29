@@ -1,107 +1,69 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod parsed;
+
 use cap_common::lisp::error::Error;
 use cap_common::lisp::kind::Kind;
-use cap_common::lisp::node::{NO_NODE, Node};
+use cap_common::lisp::node::NO_NODE;
+use cap_common::lisp::node::Node;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::target::target::Target;
 use cap_common::text::name::Name;
 use cap_common::text::names::Names;
+use cap_common::text::number::align_up;
+use cap_common::text::number::decimal;
 use cap_common::window::store::Store;
 
-use super::info::{
-    ATOM, DECIMAL, FIELD, Field, INFO, INTEGER, Info, NO_WORD, READ, Shape, Ty, UNKNOWN, VOLATILE,
-    WRITE,
-};
-use super::key::Key;
 use crate::macroexpand::macroexpand::Fault;
 use crate::shape::message::Message;
 use crate::shape::shape::NAME_BYTES;
-use cap_common::text::number::align_up;
-use cap_common::text::number::decimal;
+pub use crate::types::types::parsed::Parsed;
 
-pub const BUILT_IN: [&[u8]; 29] = cap_common::lisp::forms::BUILT_IN_TYPES;
-const ALL_OWNERS: u8 = 0;
-const VALUE_OWNERS: u8 = 1;
-const HEAP_OWNERS: u8 = 2;
+use super::info::ATOM;
+use super::info::DECIMAL;
+use super::info::FIELD;
+use super::info::Field;
+use super::info::INFO;
+use super::info::INTEGER;
+use super::info::Info;
+use super::info::NO_WORD;
+use super::info::READ;
+use super::info::Shape;
+use super::info::Ty;
+use super::info::UNKNOWN;
+use super::info::VOLATILE;
+use super::info::WRITE;
+use super::key::Key;
 
+pub const BF16: Ty = 25;
 pub const BOOL: Ty = 0;
-pub const U8: Ty = 6;
-pub const U32: Ty = 8;
-pub const USIZE: Ty = 13;
-pub const PTRADDR: Ty = 15;
-pub const UINTCAP: Ty = 16;
+pub const BUILT_IN: [&[u8]; 29] = cap_common::lisp::forms::BUILT_IN_TYPES;
+pub const CHAR16: Ty = 27;
+pub const F128: Ty = 26;
+pub const F16: Ty = 24;
+pub const FROM: u32 = 1 << 31;
 pub const INTCAP: Ty = 17;
 pub const ISIZE: Ty = 14;
-pub const UNIT: Ty = 18;
-pub const NEVER: Ty = 19;
 pub const LABEL: Ty = 22;
-pub const STR: Ty = 23;
-pub const F16: Ty = 24;
-pub const BF16: Ty = 25;
-pub const F128: Ty = 26;
-pub const CHAR16: Ty = 27;
+pub const NEVER: Ty = 19;
 pub const NULLPTR_T: Ty = 28;
-
+pub const PTRADDR: Ty = 15;
 pub const REGIONS: usize = 8;
-pub const FROM: u32 = 1 << 31;
-
-const C_WORDS: [&[u8]; 6] = [b"int", b"long", b"short", b"char", b"unsigned", b"double"];
-
-pub enum Parsed {
-    Type(Ty),
-    Bad(Fault),
-}
-
-pub fn bad(code: &'static [u8], node: u32, parts: &[&[u8]]) -> Parsed {
-    let mut message = Message::new();
-    let mut i = 0;
-    while i < parts.len() {
-        message.put(parts[i]);
-        i += 1;
-    }
-    Parsed::Bad(Fault {
-        code,
-        node,
-        message,
-    })
-}
-
-pub fn label_escapes(node: u32) -> Parsed {
-    bad(
-        b"E005",
-        node,
-        &[b"a label value never leaves its function: it may be held only in locals and their arrays and tuples"],
-    )
-}
-
-fn window(e: cap_common::window::error::Error) -> Error {
-    Error::Window(e)
-}
-
-pub fn tag_bytes(cases: u64) -> u64 {
-    if cases <= 256 {
-        1
-    } else if cases <= 65536 {
-        2
-    } else {
-        4
-    }
-}
-
 pub const SCOPED: usize = NAME_BYTES + 16;
+pub const STR: Ty = 23;
+pub const U32: Ty = 8;
+pub const U8: Ty = 6;
+pub const UINTCAP: Ty = 16;
+pub const UNIT: Ty = 18;
+pub const USIZE: Ty = 13;
 
-pub fn text(
-    system: &mut System,
-    nodes: &mut Nodes,
-    node: &Node,
-    out: &mut [u8; NAME_BYTES],
-) -> Result<usize, Error> {
-    let n = nodes.text(system, node, out)?;
-    Ok(if n > NAME_BYTES { NAME_BYTES } else { n })
-}
+const ALL_OWNERS: u8 = 0;
+const C_WORDS: [&[u8]; 6] = [b"int", b"long", b"short", b"char", b"unsigned", b"double"];
+const DESTRUCTOR: usize = 8;
+const HEAP_OWNERS: u8 = 2;
+const VALUE_OWNERS: u8 = 1;
 
 pub struct Types {
     keys: Names,
@@ -127,119 +89,94 @@ pub struct Types {
     directory_length: usize,
 }
 
-const DESTRUCTOR: usize = 8;
-
 impl Types {
-    pub fn new(system: &mut System, directory: &[u8], target: &Target) -> Result<Types, Error> {
-        let xlen = if target.has(b"rv32") { 4 } else { 8 };
-        let capabilities = target.has(b"cheri") || target.has(b"soft-caps");
-        let mut t = Types {
-            keys: Names::new(system, directory, 2).map_err(window)?,
-            info: Store::new(system, directory, INFO, 2).map_err(window)?,
-            fields: Store::new(system, directory, FIELD, 2).map_err(window)?,
-            parts: Store::new(system, directory, FIELD, 2).map_err(window)?,
-            cases: Store::new(system, directory, FIELD, 2).map_err(window)?,
-            destructors: Store::new(system, directory, DESTRUCTOR, 2).map_err(window)?,
-            enums: Store::new(system, directory, 12, 2).map_err(window)?,
-            words: Names::new(system, directory, 2).map_err(window)?,
-            users: Names::new(system, directory, 2).map_err(window)?,
-            user_types: Store::new(system, directory, 4, 2).map_err(window)?,
-            constants: Names::new(system, directory, 2).map_err(window)?,
-            constant_values: Store::new(system, directory, 8, 2).map_err(window)?,
-            xlen,
-            cap: if capabilities { 2 * xlen } else { xlen },
-            capabilities,
-            purecap: target.has(b"purecap"),
-            wide_atoms: xlen == 8
-                || (target.has(b"cheriot")
-                    && target.has(b"cheri")
-                    && !target.has(b"a")
-                    && !target.has(b"zalrsc")),
-            nil: UNKNOWN,
-            scope: 0,
-            directory: [0; 1024],
-            directory_length: 0,
-        };
-        let n = if directory.len() > 1024 {
-            1024
-        } else {
-            directory.len()
-        };
-        t.directory[..n].copy_from_slice(&directory[..n]);
-        t.directory_length = n;
-        let mut i = 0;
-        while i < BUILT_IN.len() {
-            let info = t.built_in(i);
-            t.intern(system, BUILT_IN[i], &info)?;
-            i += 1;
+    pub fn add_case(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
+        let mut b = [0u8; FIELD];
+        field.write(&mut b);
+        self.cases.add(system, &b).map_err(window)
+    }
+
+    pub fn add_field(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
+        let mut b = [0u8; FIELD];
+        field.write(&mut b);
+        self.fields.add(system, &b).map_err(window)
+    }
+
+    pub fn add_part(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
+        let mut b = [0u8; FIELD];
+        field.write(&mut b);
+        self.parts.add(system, &b).map_err(window)
+    }
+
+    pub fn alike(&mut self, system: &mut System, a: Ty, b: Ty) -> Result<bool, Error> {
+        if a == b {
+            return Ok(true);
         }
-        let nil = t.pointer(Shape::Ptr, false);
-        t.nil = t.intern(system, b"nil", &nil)?;
-        Ok(t)
-    }
-
-    pub fn finish(&mut self, system: &mut System) {
-        self.keys.finish(system);
-        self.info.finish(system);
-        self.fields.finish(system);
-        self.parts.finish(system);
-        self.cases.finish(system);
-        self.users.finish(system);
-        self.user_types.finish(system);
-        self.constants.finish(system);
-        self.constant_values.finish(system);
-        self.destructors.finish(system);
-        self.enums.finish(system);
-        self.words.finish(system);
-    }
-
-    pub fn word(&mut self, system: &mut System, name: &[u8]) -> Result<u32, Error> {
-        if name.is_empty() {
-            return Ok(NO_WORD);
+        if a == UNKNOWN
+            || b == UNKNOWN
+            || a == INTEGER
+            || b == INTEGER
+            || a == DECIMAL
+            || b == DECIMAL
+        {
+            return Ok(false);
         }
-        let directory = self.directory;
-        let n = self
-            .words
-            .add(system, &directory[..self.directory_length], name)
-            .map_err(window)?;
-        Ok(n.index())
-    }
-
-    pub fn find_word(&mut self, system: &mut System, name: &[u8]) -> Result<u32, Error> {
-        if name.is_empty() {
-            return Ok(NO_WORD);
+        let x = self.info(system, a)?;
+        let y = self.info(system, b)?;
+        if x.shape != y.shape || x.mode != y.mode || x.text != y.text {
+            return Ok(false);
         }
-        Ok(match self.words.find(system, name).map_err(window)? {
-            Some(n) => n.index(),
-            None => NO_WORD - 1,
-        })
-    }
-
-    pub fn field_name(
-        &mut self,
-        system: &mut System,
-        f: &Field,
-        out: &mut [u8],
-    ) -> Result<usize, Error> {
-        if f.name == NO_WORD {
-            return Ok(0);
+        match x.shape {
+            Shape::Record | Shape::Variant => Ok(self.base(system, a)? == self.base(system, b)?),
+            Shape::Lease
+            | Shape::Slice
+            | Shape::Option
+            | Shape::Interior
+            | Shape::Own
+            | Shape::Ptr
+            | Shape::Uninit => self.alike(system, x.element, y.element),
+            Shape::Array => Ok(x.count == y.count && self.alike(system, x.element, y.element)?),
+            Shape::Tuple => {
+                if x.fields != y.fields {
+                    return Ok(false);
+                }
+                let mut i = 0;
+                while i < x.fields as u64 {
+                    let f = self.part(system, x.first + i)?;
+                    let g = self.part(system, y.first + i)?;
+                    if !self.alike(system, f.ty, g.ty)? {
+                        return Ok(false);
+                    }
+                    i += 1;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        let n = self
-            .words
-            .get(system, Name { index: f.name }, out)
-            .map_err(window)?;
-        Ok(n.min(out.len()))
     }
 
-    fn scalar(&self, shape: Shape, size: u64) -> Info {
-        let align = if size > 2 * self.xlen {
-            2 * self.xlen
-        } else {
-            size
-        };
-        let mut info = Info::new(shape, size, align);
-        info.bits = (size * 8) as u32;
-        info
+    pub fn array_of(&mut self, system: &mut System, element: Ty, n: u64) -> Result<Ty, Error> {
+        let e = self.info(system, element)?;
+        let mut key = Key::new();
+        key.put(b"(array");
+        self.put_type(system, &mut key, element)?;
+        key.put(b" ").number(n as u128, false).put(b")");
+        let mut a = Info::new(Shape::Array, e.size.saturating_mul(n), e.align);
+        a.caps = e.caps;
+        a.element = element;
+        a.count = n;
+        self.intern(system, key.get(), &a)
+    }
+
+    pub fn base(&mut self, system: &mut System, ty: Ty) -> Result<Ty, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(ty);
+        }
+        let info = self.info(system, ty)?;
+        if (info.shape == Shape::Record || info.shape == Shape::Variant) && info.base != UNKNOWN {
+            return Ok(info.base);
+        }
+        Ok(ty)
     }
 
     fn built_in(&self, i: usize) -> Info {
@@ -281,35 +218,304 @@ impl Types {
         }
     }
 
-    fn str_info(&self) -> Info {
-        let mut s = Info::new(Shape::Slice, 2 * self.cap, self.cap);
-        s.caps = self.capabilities;
-        s.element = U8;
-        s.mode = READ;
-        s.text = true;
-        s
+    pub fn bytes(&mut self, system: &mut System, n: u64) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(b"(array u8 ").number(n as u128, false).put(b")");
+        let mut a = Info::new(Shape::Array, n, 1);
+        a.element = U8;
+        a.count = n;
+        self.intern(system, key.get(), &a)
     }
 
-    pub fn is_str(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
+    pub fn capability(
+        &mut self,
+        system: &mut System,
+        element: Ty,
+        sealed: bool,
+    ) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(if sealed { b"(sealed" } else { b"(cap" });
+        self.put_type(system, &mut key, element)?;
+        key.put(b")");
+        let mut info = self.pointer(if sealed { Shape::Sealed } else { Shape::Cap }, true);
+        info.element = element;
+        self.intern(system, key.get(), &info)
+    }
+
+    pub fn capability_to(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(b"(cap");
+        self.put_type(system, &mut key, element)?;
+        key.put(b")");
+        let mut info = self.pointer(Shape::Cap, true);
+        info.element = element;
+        self.intern(system, key.get(), &info)
+    }
+
+    pub fn case(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
+        let mut b = [0u8; FIELD];
+        self.cases.get(system, index, &mut b).map_err(window)?;
+        Ok(Field::read(&b))
+    }
+
+    pub fn case_count(&self) -> u64 {
+        self.cases.length()
+    }
+
+    pub fn complex(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
+        let e = self.info(system, element)?;
+        let mut key = Key::new();
+        key.put(b"(complex");
+        self.put_type(system, &mut key, element)?;
+        key.put(b")");
+        let mut c = Info::new(Shape::Tuple, e.size.saturating_mul(2), e.align);
+        c.element = element;
+        c.fields = 2;
+        self.intern(system, key.get(), &c)
+    }
+
+    pub fn constant(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u64>, Error> {
+        if let Some(v) = self.constant_in(system, self.scope, name)? {
+            return Ok(Some(v));
         }
-        Ok(self.info(system, ty)?.text)
+        Ok(match self.limit(name) {
+            Some((_, v)) if v >= 0 && v <= u64::MAX as i128 => Some(v as u64),
+            _ => None,
+        })
     }
 
-    pub fn intern(&mut self, system: &mut System, key: &[u8], info: &Info) -> Result<Ty, Error> {
-        let directory = self.directory;
-        let name = self
-            .keys
-            .add(system, &directory[..self.directory_length], key)
+    pub fn constant_in(
+        &mut self,
+        system: &mut System,
+        scope: u32,
+        name: &[u8],
+    ) -> Result<Option<u64>, Error> {
+        let mut key = [0u8; SCOPED];
+        let kl = Types::scoped(scope, name, &mut key);
+        let index = match self.constants.find(system, &key[..kl]).map_err(window)? {
+            Some(n) => n.index() as u64,
+            None => return Ok(None),
+        };
+        if index >= self.constant_values.length() {
+            return Ok(None);
+        }
+        let mut b = [0u8; 8];
+        self.constant_values
+            .get(system, index, &mut b)
             .map_err(window)?;
-        let index = name.index() as u64;
-        if index == self.info.length() {
-            let mut b = [0u8; INFO];
-            info.write(&mut b);
-            self.info.add(system, &b).map_err(window)?;
+        Ok(Some(u64::from_le_bytes(b)))
+    }
+
+    pub fn datum(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        key: &mut Key,
+    ) -> Result<(), Error> {
+        let node = nodes.get(system, index)?;
+        if node.kind == Kind::List {
+            key.put(node.quote.prefix()).put(b"(");
+            let mut at = node.first;
+            let mut first = true;
+            while at != NO_NODE {
+                if !first {
+                    key.put(b" ");
+                }
+                first = false;
+                self.datum(system, nodes, at, key)?;
+                at = nodes.get(system, at)?.next;
+            }
+            key.put(b")");
+            return Ok(());
         }
-        Ok(name.index())
+        if node.text_length == 0 && node.kind == Kind::Integer {
+            key.number(node.value, node.negative);
+            return Ok(());
+        }
+        let text = node.kind == Kind::Text;
+        if text {
+            key.put(b"\"");
+        }
+        let mut i = 0;
+        while i < node.text_length {
+            let b = nodes.value(system, &node, i)?;
+            if text && (b == b'"' || b == b'\\') {
+                key.put(b"\\");
+            }
+            key.put(&[b]);
+            i += 1;
+        }
+        if text {
+            key.put(b"\"");
+        }
+        Ok(())
+    }
+
+    pub fn destructor(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        out: &mut [u8; NAME_BYTES],
+    ) -> Result<usize, Error> {
+        let ty = self.base(system, ty)?;
+        let mut i = self.destructors.length();
+        let mut b = [0u8; DESTRUCTOR];
+        while i > 0 {
+            i -= 1;
+            self.destructors.get(system, i, &mut b).map_err(window)?;
+            let mut w = [0u8; 4];
+            w.copy_from_slice(&b[..4]);
+            if u32::from_le_bytes(w) == ty {
+                w.copy_from_slice(&b[4..8]);
+                let f = Field::new(u32::from_le_bytes(w), UNKNOWN);
+                return self.field_name(system, &f, out);
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn enum_case(
+        &mut self,
+        system: &mut System,
+        word: &[u8],
+    ) -> Result<Option<(Ty, Option<i128>)>, Error> {
+        let mut dot = word.len();
+        while dot > 0 && word[dot - 1] != b'.' {
+            dot -= 1;
+        }
+        if dot < 2 || dot == word.len() {
+            return Ok(None);
+        }
+        let ty = match self.user(system, &word[..dot - 1])? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let info = self.info(system, ty)?;
+        if info.shape != Shape::Enum {
+            return Ok(None);
+        }
+        let first = match self.enum_cases(system, ty)? {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let signed = self.info(system, info.element)?.shape == Shape::Signed;
+        let id = self.find_word(system, &word[dot..])?;
+        let mut i = 0u64;
+        while i < info.count {
+            let m = self.case(system, first + i)?;
+            if m.name == id {
+                let v = if signed {
+                    m.offset as i64 as i128
+                } else {
+                    m.offset as i128
+                };
+                return Ok(Some((ty, Some(v))));
+            }
+            i += 1;
+        }
+        Ok(Some((ty, None)))
+    }
+
+    pub fn enum_case_names(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let info = self.info(system, ty)?;
+        let first = match self.enum_cases(system, ty)? {
+            Some(f) => f,
+            None => return Ok(0),
+        };
+        let mut n = 0usize;
+        let mut i = 0u64;
+        while i < info.count {
+            let m = self.case(system, first + i)?;
+            let mut b = [0u8; NAME_BYTES];
+            let bl = self.field_name(system, &m, &mut b)?;
+            let name = &b[..bl];
+            if n + name.len() + 2 > out.len() {
+                break;
+            }
+            if i > 0 {
+                out[n] = b',';
+                out[n + 1] = b' ';
+                n += 2;
+            }
+            out[n..n + name.len()].copy_from_slice(name);
+            n += name.len();
+            i += 1;
+        }
+        Ok(n)
+    }
+
+    fn enum_cases(&mut self, system: &mut System, ty: Ty) -> Result<Option<u64>, Error> {
+        let mut i = self.enums.length();
+        let mut b = [0u8; 12];
+        while i > 0 {
+            i -= 1;
+            self.enums.get(system, i, &mut b).map_err(window)?;
+            let mut w = [0u8; 4];
+            w.copy_from_slice(&b[..4]);
+            if u32::from_le_bytes(w) == ty {
+                let mut f = [0u8; 8];
+                f.copy_from_slice(&b[4..]);
+                return Ok(Some(u64::from_le_bytes(f)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn field(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
+        let mut b = [0u8; FIELD];
+        self.fields.get(system, index, &mut b).map_err(window)?;
+        Ok(Field::read(&b))
+    }
+
+    pub fn field_count(&self) -> u64 {
+        self.fields.length()
+    }
+
+    pub fn field_name(
+        &mut self,
+        system: &mut System,
+        f: &Field,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if f.name == NO_WORD {
+            return Ok(0);
+        }
+        let n = self
+            .words
+            .get(system, Name { index: f.name }, out)
+            .map_err(window)?;
+        Ok(n.min(out.len()))
+    }
+
+    pub fn find_word(&mut self, system: &mut System, name: &[u8]) -> Result<u32, Error> {
+        if name.is_empty() {
+            return Ok(NO_WORD);
+        }
+        Ok(match self.words.find(system, name).map_err(window)? {
+            Some(n) => n.index(),
+            None => NO_WORD - 1,
+        })
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.keys.finish(system);
+        self.info.finish(system);
+        self.fields.finish(system);
+        self.parts.finish(system);
+        self.cases.finish(system);
+        self.users.finish(system);
+        self.user_types.finish(system);
+        self.constants.finish(system);
+        self.constant_values.finish(system);
+        self.destructors.finish(system);
+        self.enums.finish(system);
+        self.words.finish(system);
     }
 
     pub fn fn_type_from_decl(
@@ -358,400 +564,6 @@ impl Types {
         f.fields = count as u32;
         f.variadic = variadic;
         self.intern(system, key.get(), &f)
-    }
-
-    pub fn info(&mut self, system: &mut System, ty: Ty) -> Result<Info, Error> {
-        let mut b = [0u8; INFO];
-        self.info.get(system, ty as u64, &mut b).map_err(window)?;
-        Ok(Info::read(&b))
-    }
-
-    pub fn set_info(&mut self, system: &mut System, ty: Ty, info: &Info) -> Result<(), Error> {
-        let mut b = [0u8; INFO];
-        info.write(&mut b);
-        self.info.set(system, ty as u64, &b).map_err(window)
-    }
-
-    pub fn text(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        out: &mut [u8; 512],
-    ) -> Result<usize, Error> {
-        let n = self
-            .keys
-            .get(system, Name { index: ty }, out)
-            .map_err(window)?;
-        Ok(if n > 512 { 512 } else { n })
-    }
-
-    pub fn add_field(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
-        let mut b = [0u8; FIELD];
-        field.write(&mut b);
-        self.fields.add(system, &b).map_err(window)
-    }
-
-    pub fn field(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
-        let mut b = [0u8; FIELD];
-        self.fields.get(system, index, &mut b).map_err(window)?;
-        Ok(Field::read(&b))
-    }
-
-    pub fn add_part(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
-        let mut b = [0u8; FIELD];
-        field.write(&mut b);
-        self.parts.add(system, &b).map_err(window)
-    }
-
-    pub fn part(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
-        let mut b = [0u8; FIELD];
-        self.parts.get(system, index, &mut b).map_err(window)?;
-        Ok(Field::read(&b))
-    }
-
-    pub fn add_case(&mut self, system: &mut System, field: &Field) -> Result<u64, Error> {
-        let mut b = [0u8; FIELD];
-        field.write(&mut b);
-        self.cases.add(system, &b).map_err(window)
-    }
-
-    pub fn case(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
-        let mut b = [0u8; FIELD];
-        self.cases.get(system, index, &mut b).map_err(window)?;
-        Ok(Field::read(&b))
-    }
-
-    pub fn case_count(&self) -> u64 {
-        self.cases.length()
-    }
-
-    pub fn variant_case(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        name: &[u8],
-    ) -> Result<Option<(u64, u64, u32)>, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(None);
-        }
-        let info = self.info(system, ty)?;
-        if info.shape != Shape::Variant {
-            return Ok(None);
-        }
-        let id = self.find_word(system, name)?;
-        let mut i = 0u64;
-        while i < info.fields as u64 {
-            let m = self.case(system, info.first + i)?;
-            if m.name == id {
-                return Ok(Some((m.offset, i, m.width)));
-            }
-            i += 1 + m.width as u64;
-        }
-        Ok(None)
-    }
-
-    pub fn enum_case(
-        &mut self,
-        system: &mut System,
-        word: &[u8],
-    ) -> Result<Option<(Ty, Option<i128>)>, Error> {
-        let mut dot = word.len();
-        while dot > 0 && word[dot - 1] != b'.' {
-            dot -= 1;
-        }
-        if dot < 2 || dot == word.len() {
-            return Ok(None);
-        }
-        let ty = match self.user(system, &word[..dot - 1])? {
-            Some(t) => t,
-            None => return Ok(None),
-        };
-        let info = self.info(system, ty)?;
-        if info.shape != Shape::Enum {
-            return Ok(None);
-        }
-        let first = match self.enum_cases(system, ty)? {
-            Some(f) => f,
-            None => return Ok(None),
-        };
-        let signed = self.info(system, info.element)?.shape == Shape::Signed;
-        let id = self.find_word(system, &word[dot..])?;
-        let mut i = 0u64;
-        while i < info.count {
-            let m = self.case(system, first + i)?;
-            if m.name == id {
-                let v = if signed {
-                    m.offset as i64 as i128
-                } else {
-                    m.offset as i128
-                };
-                return Ok(Some((ty, Some(v))));
-            }
-            i += 1;
-        }
-        Ok(Some((ty, None)))
-    }
-
-    pub fn set_enum_cases(&mut self, system: &mut System, ty: Ty, first: u64) -> Result<(), Error> {
-        let mut b = [0u8; 12];
-        b[..4].copy_from_slice(&ty.to_le_bytes());
-        b[4..].copy_from_slice(&first.to_le_bytes());
-        self.enums.add(system, &b).map_err(window)?;
-        Ok(())
-    }
-
-    fn enum_cases(&mut self, system: &mut System, ty: Ty) -> Result<Option<u64>, Error> {
-        let mut i = self.enums.length();
-        let mut b = [0u8; 12];
-        while i > 0 {
-            i -= 1;
-            self.enums.get(system, i, &mut b).map_err(window)?;
-            let mut w = [0u8; 4];
-            w.copy_from_slice(&b[..4]);
-            if u32::from_le_bytes(w) == ty {
-                let mut f = [0u8; 8];
-                f.copy_from_slice(&b[4..]);
-                return Ok(Some(u64::from_le_bytes(f)));
-            }
-        }
-        Ok(None)
-    }
-
-    pub fn enum_case_names(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        out: &mut [u8],
-    ) -> Result<usize, Error> {
-        let info = self.info(system, ty)?;
-        let first = match self.enum_cases(system, ty)? {
-            Some(f) => f,
-            None => return Ok(0),
-        };
-        let mut n = 0usize;
-        let mut i = 0u64;
-        while i < info.count {
-            let m = self.case(system, first + i)?;
-            let mut b = [0u8; NAME_BYTES];
-            let bl = self.field_name(system, &m, &mut b)?;
-            let name = &b[..bl];
-            if n + name.len() + 2 > out.len() {
-                break;
-            }
-            if i > 0 {
-                out[n] = b',';
-                out[n + 1] = b' ';
-                n += 2;
-            }
-            out[n..n + name.len()].copy_from_slice(name);
-            n += name.len();
-            i += 1;
-        }
-        Ok(n)
-    }
-
-    pub fn nth_case(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        n: u64,
-    ) -> Result<Option<(u64, Field)>, Error> {
-        let info = self.info(system, ty)?;
-        let mut i = 0u64;
-        while i < info.fields as u64 {
-            let m = self.case(system, info.first + i)?;
-            if m.offset == n {
-                return Ok(Some((i, m)));
-            }
-            i += 1 + m.width as u64;
-        }
-        Ok(None)
-    }
-
-    pub fn tag_type(&mut self, system: &mut System, variant: Ty) -> Result<Ty, Error> {
-        let variant = self.base(system, variant)?;
-        let mut key = Key::new();
-        key.put(b"(tag");
-        self.put_type(system, &mut key, variant)?;
-        key.put(b")");
-        let v = self.info(system, variant)?;
-        let repr: &[u8] = match tag_bytes(v.count) {
-            1 => b"u8",
-            2 => b"u16",
-            _ => b"u32",
-        };
-        let element = match self.keys.find(system, repr).map_err(window)? {
-            Some(n) => n.index(),
-            None => return Ok(UNKNOWN),
-        };
-        let mut info = self.info(system, element)?;
-        info.shape = Shape::Enum;
-        info.element = element;
-        info.first = variant as u64;
-        info.count = v.count;
-        self.intern(system, key.get(), &info)
-    }
-
-    pub fn tag_variant(&mut self, system: &mut System, ty: Ty) -> Result<Option<Ty>, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(None);
-        }
-        let info = self.info(system, ty)?;
-        Ok(if info.shape == Shape::Enum && info.first != 0 {
-            Some(info.first as Ty)
-        } else {
-            None
-        })
-    }
-
-    pub fn set_destructor(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        name: &[u8],
-    ) -> Result<(), Error> {
-        let mut b = [0u8; DESTRUCTOR];
-        b[..4].copy_from_slice(&ty.to_le_bytes());
-        let w = self.word(system, name)?;
-        b[4..8].copy_from_slice(&w.to_le_bytes());
-        self.destructors.add(system, &b).map_err(window)?;
-        Ok(())
-    }
-
-    pub fn destructor(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        out: &mut [u8; NAME_BYTES],
-    ) -> Result<usize, Error> {
-        let ty = self.base(system, ty)?;
-        let mut i = self.destructors.length();
-        let mut b = [0u8; DESTRUCTOR];
-        while i > 0 {
-            i -= 1;
-            self.destructors.get(system, i, &mut b).map_err(window)?;
-            let mut w = [0u8; 4];
-            w.copy_from_slice(&b[..4]);
-            if u32::from_le_bytes(w) == ty {
-                w.copy_from_slice(&b[4..8]);
-                let f = Field::new(u32::from_le_bytes(w), UNKNOWN);
-                return self.field_name(system, &f, out);
-            }
-        }
-        Ok(0)
-    }
-
-    pub fn field_count(&self) -> u64 {
-        self.fields.length()
-    }
-
-    pub fn scoped(scope: u32, name: &[u8], out: &mut [u8; SCOPED]) -> usize {
-        let n = name.len().min(NAME_BYTES);
-        out[..n].copy_from_slice(&name[..n]);
-        if scope == 0 {
-            return n;
-        }
-        out[n] = b'@';
-        n + 1 + decimal(scope as u64, &mut out[n + 1..])
-    }
-
-    pub fn user(&mut self, system: &mut System, name: &[u8]) -> Result<Option<Ty>, Error> {
-        self.user_in(system, self.scope, name)
-    }
-
-    pub fn set_user(&mut self, system: &mut System, name: &[u8], ty: Ty) -> Result<(), Error> {
-        self.set_user_in(system, self.scope, name, ty)
-    }
-
-    pub fn set_constant_in(
-        &mut self,
-        system: &mut System,
-        scope: u32,
-        name: &[u8],
-        value: u64,
-    ) -> Result<(), Error> {
-        let mut key = [0u8; SCOPED];
-        let kl = Types::scoped(scope, name, &mut key);
-        let directory = self.directory;
-        let index = self
-            .constants
-            .add(system, &directory[..self.directory_length], &key[..kl])
-            .map_err(window)?
-            .index() as u64;
-        while self.constant_values.length() <= index {
-            self.constant_values
-                .add(system, &[0u8; 8])
-                .map_err(window)?;
-        }
-        self.constant_values
-            .set(system, index, &value.to_le_bytes())
-            .map_err(window)
-    }
-
-    pub fn constant(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u64>, Error> {
-        if let Some(v) = self.constant_in(system, self.scope, name)? {
-            return Ok(Some(v));
-        }
-        Ok(match self.limit(name) {
-            Some((_, v)) if v >= 0 && v <= u64::MAX as i128 => Some(v as u64),
-            _ => None,
-        })
-    }
-
-    pub fn limit(&self, name: &[u8]) -> Option<(Ty, i128)> {
-        let mut dot = name.len();
-        while dot > 0 && name[dot - 1] != b'.' {
-            dot -= 1;
-        }
-        if dot < 2 {
-            return None;
-        }
-        let (ty, what) = (&name[..dot - 1], &name[dot..]);
-        let mut i = 1;
-        while i < 15 && BUILT_IN[i] != ty {
-            i += 1;
-        }
-        let (signed, bits) = match i {
-            1..=5 => (true, 8u32 << (i - 1)),
-            6..=10 => (false, 8u32 << (i - 6)),
-            13 => (false, (self.xlen * 8) as u32),
-            14 => (true, (self.xlen * 8) as u32),
-            _ => return None,
-        };
-        let value: i128 = match what {
-            b"BITS" => return Some((8, bits as i128)),
-            b"MAX" if signed && bits == 128 => i128::MAX,
-            b"MAX" if signed => (1i128 << (bits - 1)) - 1,
-            b"MAX" if bits == 128 => -1,
-            b"MAX" => (1i128 << bits) - 1,
-            b"MIN" if signed && bits == 128 => i128::MIN,
-            b"MIN" if signed => -(1i128 << (bits - 1)),
-            b"MIN" => 0,
-            _ => return None,
-        };
-        Some((i as Ty, value))
-    }
-
-    pub fn constant_in(
-        &mut self,
-        system: &mut System,
-        scope: u32,
-        name: &[u8],
-    ) -> Result<Option<u64>, Error> {
-        let mut key = [0u8; SCOPED];
-        let kl = Types::scoped(scope, name, &mut key);
-        let index = match self.constants.find(system, &key[..kl]).map_err(window)? {
-            Some(n) => n.index() as u64,
-            None => return Ok(None),
-        };
-        if index >= self.constant_values.length() {
-            return Ok(None);
-        }
-        let mut b = [0u8; 8];
-        self.constant_values
-            .get(system, index, &mut b)
-            .map_err(window)?;
-        Ok(Some(u64::from_le_bytes(b)))
     }
 
     pub fn fold(
@@ -829,65 +641,494 @@ impl Types {
         })
     }
 
-    pub fn user_in(
-        &mut self,
-        system: &mut System,
-        scope: u32,
-        name: &[u8],
-    ) -> Result<Option<Ty>, Error> {
-        let mut key = [0u8; SCOPED];
-        let kl = Types::scoped(scope, name, &mut key);
-        let index = match self.users.find(system, &key[..kl]).map_err(window)? {
-            Some(n) => n.index() as u64,
-            None => return Ok(None),
-        };
-        if index >= self.user_types.length() {
-            return Ok(None);
-        }
-        let mut b = [0u8; 4];
-        self.user_types.get(system, index, &mut b).map_err(window)?;
-        Ok(Some(u32::from_le_bytes(b)))
+    pub fn has_destructor(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        let mut d = [0u8; NAME_BYTES];
+        Ok(self.destructor(system, ty, &mut d)? > 0)
     }
 
-    pub fn set_user_in(
+    pub fn holds_heap_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.owner_walk(system, ty, HEAP_OWNERS)
+    }
+
+    pub fn holds_label(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        match info.shape {
+            Shape::Label => Ok(true),
+            Shape::Array => self.holds_label(system, info.element),
+            Shape::Tuple => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.part(system, info.first + i)?;
+                    if self.holds_label(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn holds_lease(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        match info.shape {
+            Shape::Lease => Ok(true),
+            Shape::Slice => Ok(info.mode == READ || info.mode == WRITE),
+            Shape::Record => Ok(info.regions > 0),
+            Shape::Variant if info.regions > 0 => Ok(true),
+            Shape::Variant => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.case(system, info.first + i)?;
+                    if self.holds_lease(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit | Shape::Own => {
+                self.holds_lease(system, info.element)
+            }
+            Shape::Tuple => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.part(system, info.first + i)?;
+                    if self.holds_lease(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn holds_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.owner_walk(system, ty, ALL_OWNERS)
+    }
+
+    pub fn holds_shared(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        if info.mode >= ATOM {
+            return Ok(true);
+        }
+        match info.shape {
+            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit => {
+                self.holds_shared(system, info.element)
+            }
+            Shape::Record | Shape::Tuple | Shape::Union => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = if info.shape == Shape::Tuple {
+                        self.part(system, info.first + i)?
+                    } else {
+                        self.field(system, info.first + i)?
+                    };
+                    if !f.bitfield && self.holds_shared(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            Shape::Variant => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.case(system, info.first + i)?;
+                    if self.holds_shared(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn holds_tracked(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        if self.holds_heap_owner(system, ty)? || self.holds_lease(system, ty)? {
+            return Ok(true);
+        }
+        let info = self.info(system, ty)?;
+        match info.shape {
+            Shape::Cap | Shape::Sealed => Ok(true),
+            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit => {
+                self.holds_tracked(system, info.element)
+            }
+            Shape::Record if self.has_destructor(system, ty)? => Ok(false),
+            Shape::Record | Shape::Tuple => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = if info.shape == Shape::Tuple {
+                        self.part(system, info.first + i)?
+                    } else {
+                        self.field(system, info.first + i)?
+                    };
+                    if !f.bitfield && !f.ghost && self.holds_tracked(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            Shape::Variant => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = self.case(system, info.first + i)?;
+                    if self.holds_tracked(system, f.ty)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn holds_value_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.owner_walk(system, ty, VALUE_OWNERS)
+    }
+
+    fn in_region(
         &mut self,
         system: &mut System,
-        scope: u32,
-        name: &[u8],
-        ty: Ty,
-    ) -> Result<(), Error> {
-        let mut key = [0u8; SCOPED];
-        let kl = Types::scoped(scope, name, &mut key);
-        let directory = self.directory;
-        let index = self
-            .users
-            .add(system, &directory[..self.directory_length], &key[..kl])
-            .map_err(window)?
-            .index() as u64;
-        while self.user_types.length() <= index {
-            self.user_types
-                .add(system, &UNKNOWN.to_le_bytes())
-                .map_err(window)?;
+        nodes: &mut Nodes,
+        index: u32,
+        base: Ty,
+        args: u32,
+        first: u32,
+    ) -> Result<Parsed, Error> {
+        let info = self.info(system, base)?;
+        let mut bt = [0u8; 512];
+        let bn = self.text(system, base, &mut bt)?.min(512);
+        if (info.shape != Shape::Record && info.shape != Shape::Variant) || info.regions == 0 {
+            return Ok(bad(
+                b"E004",
+                index,
+                &[
+                    b"`",
+                    &bt[..bn],
+                    b"` declares no regions, so it takes none; a record holding a lease declares them, {:regions [a]}",
+                ],
+            ));
         }
-        self.user_types
-            .set(system, index, &ty.to_le_bytes())
-            .map_err(window)
+        if !args.is_multiple_of(2) || args == 0 || args / 2 > info.regions as u32 {
+            return Ok(bad(
+                b"E004",
+                index,
+                &[b"a record in a region is (R :region r), (R :from x), or one :region per declared region"],
+            ));
+        }
+        let mut key = Key::new();
+        key.put(b"(").put(&bt[..bn]);
+        let mut at = first;
+        while at != NO_NODE {
+            let k = nodes.get(system, at)?;
+            let from = nodes.is(system, &k, b":from")?;
+            if !from && !nodes.is(system, &k, b":region")? {
+                return Ok(bad(
+                    b"E004",
+                    at,
+                    &[b"a record in a region is (R :region r) or (R :from x)"],
+                ));
+            }
+            if k.next == NO_NODE || nodes.get(system, k.next)?.kind != Kind::Symbol {
+                return Ok(bad(b"E004", at, &[b"a region is a symbol"]));
+            }
+            key.put(if from { b" :from " } else { b" :region " });
+            self.datum(system, nodes, k.next, &mut key)?;
+            at = nodes.get(system, k.next)?.next;
+        }
+        key.put(b")");
+        if key.overflow {
+            return Ok(bad(
+                b"E004",
+                index,
+                &[b"a type's text is at most 512 bytes"],
+            ));
+        }
+        let mut r = info;
+        r.base = base;
+        Ok(Parsed::Type(self.intern(system, key.get(), &r)?))
+    }
+
+    pub fn info(&mut self, system: &mut System, ty: Ty) -> Result<Info, Error> {
+        let mut b = [0u8; INFO];
+        self.info.get(system, ty as u64, &mut b).map_err(window)?;
+        Ok(Info::read(&b))
+    }
+
+    pub fn intern(&mut self, system: &mut System, key: &[u8], info: &Info) -> Result<Ty, Error> {
+        let directory = self.directory;
+        let name = self
+            .keys
+            .add(system, &directory[..self.directory_length], key)
+            .map_err(window)?;
+        let index = name.index() as u64;
+        if index == self.info.length() {
+            let mut b = [0u8; INFO];
+            info.write(&mut b);
+            self.info.add(system, &b).map_err(window)?;
+        }
+        Ok(name.index())
     }
 
     pub fn is_built_in(name: &[u8]) -> bool {
         cap_common::lisp::forms::is_built_in_type(name)
     }
 
-    fn pointer(&self, shape: Shape, always_cap: bool) -> Info {
-        let mut info = if (always_cap && self.capabilities) || self.purecap {
-            let mut c = Info::new(shape, self.cap, self.cap);
-            c.caps = true;
-            c
+    pub fn is_send(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.thread_marker(system, ty, false, 0)
+    }
+
+    pub fn is_str(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        Ok(self.info(system, ty)?.text)
+    }
+
+    pub fn is_sync(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        self.thread_marker(system, ty, true, 0)
+    }
+
+    pub fn lease(&mut self, system: &mut System, element: Ty, write: bool) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(if write {
+            b"(lease write"
         } else {
-            Info::new(shape, self.xlen, self.xlen)
+            b"(lease read"
+        });
+        self.put_type(system, &mut key, element)?;
+        key.put(b")");
+        let mut info = self.pointer(Shape::Lease, true);
+        info.element = element;
+        info.mode = if write { WRITE } else { READ };
+        self.intern(system, key.get(), &info)
+    }
+
+    pub fn lease_in_region(
+        &mut self,
+        system: &mut System,
+        element: Ty,
+        write: bool,
+        region: &[u8],
+    ) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(if write {
+            b"(lease write"
+        } else {
+            b"(lease read"
+        });
+        self.put_type(system, &mut key, element)?;
+        key.put(b" :region ");
+        key.put(region);
+        key.put(b")");
+        let mut info = self.pointer(Shape::Lease, true);
+        info.element = element;
+        info.mode = if write { WRITE } else { READ };
+        self.intern(system, key.get(), &info)
+    }
+
+    pub fn lease_regions(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        out: &mut [u32; REGIONS],
+    ) -> Result<(usize, bool), Error> {
+        let mut count = 0;
+        let mut elided = false;
+        self.regions_into(system, ty, out, &mut count, &mut elided, 0)?;
+        Ok((count, elided))
+    }
+
+    pub fn limit(&self, name: &[u8]) -> Option<(Ty, i128)> {
+        let mut dot = name.len();
+        while dot > 0 && name[dot - 1] != b'.' {
+            dot -= 1;
+        }
+        if dot < 2 {
+            return None;
+        }
+        let (ty, what) = (&name[..dot - 1], &name[dot..]);
+        let mut i = 1;
+        while i < 15 && BUILT_IN[i] != ty {
+            i += 1;
+        }
+        let (signed, bits) = match i {
+            1..=5 => (true, 8u32 << (i - 1)),
+            6..=10 => (false, 8u32 << (i - 6)),
+            13 => (false, (self.xlen * 8) as u32),
+            14 => (true, (self.xlen * 8) as u32),
+            _ => return None,
         };
-        info.bits = (self.xlen * 8) as u32;
-        info
+        let value: i128 = match what {
+            b"BITS" => return Some((8, bits as i128)),
+            b"MAX" if signed && bits == 128 => i128::MAX,
+            b"MAX" if signed => (1i128 << (bits - 1)) - 1,
+            b"MAX" if bits == 128 => -1,
+            b"MAX" => (1i128 << bits) - 1,
+            b"MIN" if signed && bits == 128 => i128::MIN,
+            b"MIN" if signed => -(1i128 << (bits - 1)),
+            b"MIN" => 0,
+            _ => return None,
+        };
+        Some((i as Ty, value))
+    }
+
+    pub fn new(system: &mut System, directory: &[u8], target: &Target) -> Result<Types, Error> {
+        let xlen = if target.has(b"rv32") { 4 } else { 8 };
+        let capabilities = target.has(b"cheri") || target.has(b"soft-caps");
+        let mut t = Types {
+            keys: Names::new(system, directory, 2).map_err(window)?,
+            info: Store::new(system, directory, INFO, 2).map_err(window)?,
+            fields: Store::new(system, directory, FIELD, 2).map_err(window)?,
+            parts: Store::new(system, directory, FIELD, 2).map_err(window)?,
+            cases: Store::new(system, directory, FIELD, 2).map_err(window)?,
+            destructors: Store::new(system, directory, DESTRUCTOR, 2).map_err(window)?,
+            enums: Store::new(system, directory, 12, 2).map_err(window)?,
+            words: Names::new(system, directory, 2).map_err(window)?,
+            users: Names::new(system, directory, 2).map_err(window)?,
+            user_types: Store::new(system, directory, 4, 2).map_err(window)?,
+            constants: Names::new(system, directory, 2).map_err(window)?,
+            constant_values: Store::new(system, directory, 8, 2).map_err(window)?,
+            xlen,
+            cap: if capabilities { 2 * xlen } else { xlen },
+            capabilities,
+            purecap: target.has(b"purecap"),
+            wide_atoms: xlen == 8
+                || (target.has(b"cheriot")
+                    && target.has(b"cheri")
+                    && !target.has(b"a")
+                    && !target.has(b"zalrsc")),
+            nil: UNKNOWN,
+            scope: 0,
+            directory: [0; 1024],
+            directory_length: 0,
+        };
+        let n = if directory.len() > 1024 {
+            1024
+        } else {
+            directory.len()
+        };
+        t.directory[..n].copy_from_slice(&directory[..n]);
+        t.directory_length = n;
+        let mut i = 0;
+        while i < BUILT_IN.len() {
+            let info = t.built_in(i);
+            t.intern(system, BUILT_IN[i], &info)?;
+            i += 1;
+        }
+        let nil = t.pointer(Shape::Ptr, false);
+        t.nil = t.intern(system, b"nil", &nil)?;
+        Ok(t)
+    }
+
+    fn no_size(&self, index: u32, head: &[u8]) -> Parsed {
+        bad(
+            b"E006",
+            index,
+            &[
+                b"(",
+                head,
+                b" ...) needs a type of known size here, not an opaque, scalable or incomplete one",
+            ],
+        )
+    }
+
+    pub fn nth_case(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        n: u64,
+    ) -> Result<Option<(u64, Field)>, Error> {
+        let info = self.info(system, ty)?;
+        let mut i = 0u64;
+        while i < info.fields as u64 {
+            let m = self.case(system, info.first + i)?;
+            if m.offset == n {
+                return Ok(Some((i, m)));
+            }
+            i += 1 + m.width as u64;
+        }
+        Ok(None)
+    }
+
+    pub fn owner(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(b"(own");
+        self.put_type(system, &mut key, element)?;
+        key.put(b")");
+        let mut info = self.pointer(Shape::Own, true);
+        info.element = element;
+        self.intern(system, key.get(), &info)
+    }
+
+    fn owner_walk(&mut self, system: &mut System, ty: Ty, which: u8) -> Result<bool, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        match info.shape {
+            Shape::Own => Ok(which != VALUE_OWNERS),
+            Shape::Array | Shape::Option | Shape::Interior => {
+                self.owner_walk(system, info.element, which)
+            }
+            Shape::Record if self.has_destructor(system, ty)? => Ok(which != HEAP_OWNERS),
+            Shape::Record | Shape::Tuple => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let f = if info.shape == Shape::Record {
+                        self.field(system, info.first + i)?
+                    } else {
+                        self.part(system, info.first + i)?
+                    };
+                    if !f.bitfield && !f.ghost && self.owner_walk(system, f.ty, which)? {
+                        return Ok(true);
+                    }
+                    i += 1;
+                }
+                Ok(false)
+            }
+            Shape::Variant => {
+                let mut i = 0;
+                while i < info.fields as u64 {
+                    let m = self.case(system, info.first + i)?;
+                    let mut k = 0;
+                    while k < m.width as u64 {
+                        let f = self.case(system, info.first + i + 1 + k)?;
+                        if self.owner_walk(system, f.ty, which)? {
+                            return Ok(true);
+                        }
+                        k += 1;
+                    }
+                    i += 1 + m.width as u64;
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn pair_of(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
+        self.tuple_of(system, element, element)
     }
 
     pub fn parse(
@@ -1663,176 +1904,77 @@ impl Types {
         Ok(Parsed::Type(ty))
     }
 
-    fn in_region(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        base: Ty,
-        args: u32,
-        first: u32,
-    ) -> Result<Parsed, Error> {
-        let info = self.info(system, base)?;
-        let mut bt = [0u8; 512];
-        let bn = self.text(system, base, &mut bt)?.min(512);
-        if (info.shape != Shape::Record && info.shape != Shape::Variant) || info.regions == 0 {
-            return Ok(bad(
-                b"E004",
-                index,
-                &[
-                    b"`",
-                    &bt[..bn],
-                    b"` declares no regions, so it takes none; a record holding a lease declares them, {:regions [a]}",
-                ],
-            ));
-        }
-        if !args.is_multiple_of(2) || args == 0 || args / 2 > info.regions as u32 {
-            return Ok(bad(
-                b"E004",
-                index,
-                &[b"a record in a region is (R :region r), (R :from x), or one :region per declared region"],
-            ));
-        }
+    pub fn part(&mut self, system: &mut System, index: u64) -> Result<Field, Error> {
+        let mut b = [0u8; FIELD];
+        self.parts.get(system, index, &mut b).map_err(window)?;
+        Ok(Field::read(&b))
+    }
+
+    fn pointer(&self, shape: Shape, always_cap: bool) -> Info {
+        let mut info = if (always_cap && self.capabilities) || self.purecap {
+            let mut c = Info::new(shape, self.cap, self.cap);
+            c.caps = true;
+            c
+        } else {
+            Info::new(shape, self.xlen, self.xlen)
+        };
+        info.bits = (self.xlen * 8) as u32;
+        info
+    }
+
+    pub fn pointer_to(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
         let mut key = Key::new();
-        key.put(b"(").put(&bt[..bn]);
-        let mut at = first;
-        while at != NO_NODE {
-            let k = nodes.get(system, at)?;
-            let from = nodes.is(system, &k, b":from")?;
-            if !from && !nodes.is(system, &k, b":region")? {
-                return Ok(bad(
-                    b"E004",
-                    at,
-                    &[b"a record in a region is (R :region r) or (R :from x)"],
-                ));
-            }
-            if k.next == NO_NODE || nodes.get(system, k.next)?.kind != Kind::Symbol {
-                return Ok(bad(b"E004", at, &[b"a region is a symbol"]));
-            }
-            key.put(if from { b" :from " } else { b" :region " });
-            self.datum(system, nodes, k.next, &mut key)?;
-            at = nodes.get(system, k.next)?.next;
-        }
+        key.put(b"(ptr");
+        self.put_type(system, &mut key, element)?;
         key.put(b")");
-        if key.overflow {
-            return Ok(bad(
-                b"E004",
-                index,
-                &[b"a type's text is at most 512 bytes"],
-            ));
-        }
-        let mut r = info;
-        r.base = base;
-        Ok(Parsed::Type(self.intern(system, key.get(), &r)?))
+        let mut info = self.pointer(Shape::Ptr, false);
+        info.element = element;
+        self.intern(system, key.get(), &info)
     }
 
-    pub fn base(&mut self, system: &mut System, ty: Ty) -> Result<Ty, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(ty);
-        }
-        let info = self.info(system, ty)?;
-        if (info.shape == Shape::Record || info.shape == Shape::Variant) && info.base != UNKNOWN {
-            return Ok(info.base);
-        }
-        Ok(ty)
+    fn put_type(&mut self, system: &mut System, key: &mut Key, ty: Ty) -> Result<(), Error> {
+        let mut t = [0u8; 512];
+        let n = self.text(system, ty, &mut t)?;
+        key.put(b" ").put(&t[..n]);
+        Ok(())
     }
 
-    pub fn alike(&mut self, system: &mut System, a: Ty, b: Ty) -> Result<bool, Error> {
-        if a == b {
-            return Ok(true);
-        }
-        if a == UNKNOWN
-            || b == UNKNOWN
-            || a == INTEGER
-            || b == INTEGER
-            || a == DECIMAL
-            || b == DECIMAL
-        {
-            return Ok(false);
-        }
-        let x = self.info(system, a)?;
-        let y = self.info(system, b)?;
-        if x.shape != y.shape || x.mode != y.mode || x.text != y.text {
-            return Ok(false);
-        }
-        match x.shape {
-            Shape::Record | Shape::Variant => Ok(self.base(system, a)? == self.base(system, b)?),
-            Shape::Lease
-            | Shape::Slice
-            | Shape::Option
-            | Shape::Interior
-            | Shape::Own
-            | Shape::Ptr
-            | Shape::Uninit => self.alike(system, x.element, y.element),
-            Shape::Array => Ok(x.count == y.count && self.alike(system, x.element, y.element)?),
-            Shape::Tuple => {
-                if x.fields != y.fields {
-                    return Ok(false);
-                }
-                let mut i = 0;
-                while i < x.fields as u64 {
-                    let f = self.part(system, x.first + i)?;
-                    let g = self.part(system, y.first + i)?;
-                    if !self.alike(system, f.ty, g.ty)? {
-                        return Ok(false);
-                    }
-                    i += 1;
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn holds_lease(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        let info = self.info(system, ty)?;
-        match info.shape {
-            Shape::Lease => Ok(true),
-            Shape::Slice => Ok(info.mode == READ || info.mode == WRITE),
-            Shape::Record => Ok(info.regions > 0),
-            Shape::Variant if info.regions > 0 => Ok(true),
-            Shape::Variant => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = self.case(system, info.first + i)?;
-                    if self.holds_lease(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit | Shape::Own => {
-                self.holds_lease(system, info.element)
-            }
-            Shape::Tuple => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = self.part(system, info.first + i)?;
-                    if self.holds_lease(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn lease_regions(
+    pub fn region(
         &mut self,
         system: &mut System,
         ty: Ty,
-        out: &mut [u32; REGIONS],
-    ) -> Result<(usize, bool), Error> {
-        let mut count = 0;
-        let mut elided = false;
-        self.regions_into(system, ty, out, &mut count, &mut elided, 0)?;
-        Ok((count, elided))
+        out: &mut [u8; NAME_BYTES],
+    ) -> Result<(bool, usize), Error> {
+        let mut t = [0u8; 512];
+        let n = self.text(system, ty, &mut t)?;
+        let text = &t[..n];
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            if text[i] == b':' && i > 0 && text[i - 1] == b' ' {
+                let from = text[i..].starts_with(b":from ");
+                let region = text[i..].starts_with(b":region ");
+                if from || region {
+                    let start = i + if from { 6 } else { 8 };
+                    let mut end = start;
+                    while end < n && text[end] != b')' && text[end] != b' ' {
+                        end += 1;
+                    }
+                    let l = if end - start > NAME_BYTES {
+                        NAME_BYTES
+                    } else {
+                        end - start
+                    };
+                    out[..l].copy_from_slice(&text[start..start + l]);
+                    return Ok((from, l));
+                }
+                return Ok((false, 0));
+            }
+            if text[i] == b'(' || text[i] == b')' && i + 1 < n {
+                return Ok((false, 0));
+            }
+        }
+        Ok((false, 0))
     }
 
     fn regions_into(
@@ -1954,62 +2096,359 @@ impl Types {
         }
     }
 
-    pub fn complex(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
-        let e = self.info(system, element)?;
-        let mut key = Key::new();
-        key.put(b"(complex");
-        self.put_type(system, &mut key, element)?;
+    fn result_type(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        first: u32,
+        args: u32,
+        key: &mut Key,
+    ) -> Result<Parsed, Error> {
+        if args != 2 {
+            return Ok(self.shape(index, b"result"));
+        }
+        let second = nodes.get(system, first)?.next;
+        let mut tys = [UNKNOWN; 2];
+        let mut size = 0u64;
+        let mut align = 1u64;
+        let mut caps = false;
+        let mut k = 0;
+        while k < 2 {
+            let at = if k == 0 { first } else { second };
+            let t = match self.parse(system, nodes, at)? {
+                Parsed::Type(t) => t,
+                bad => return Ok(bad),
+            };
+            self.put_type(system, key, t)?;
+            if self.holds_label(system, t)? {
+                return Ok(label_escapes(at));
+            }
+            let e = self.info(system, t)?;
+            if !e.sized || !e.complete {
+                return Ok(self.no_size(at, b"result"));
+            }
+            if e.size > size {
+                size = e.size;
+            }
+            if e.align > align {
+                align = e.align;
+            }
+            caps = caps || e.caps;
+            tys[k] = t;
+            k += 1;
+        }
         key.put(b")");
-        let mut c = Info::new(Shape::Tuple, e.size.saturating_mul(2), e.align);
-        c.element = element;
-        c.fields = 2;
-        self.intern(system, key.get(), &c)
+        if key.overflow {
+            return Ok(bad(
+                b"E004",
+                index,
+                &[b"a type's text is at most 512 bytes"],
+            ));
+        }
+        if let Some(name) = self.keys.find(system, key.get()).map_err(window)? {
+            return Ok(Parsed::Type(name.index()));
+        }
+        let base = align_up(1, align);
+        let entries = self.cases.length();
+        let mut k = 0;
+        while k < 2 {
+            let word = self.word(system, if k == 0 { b"ok" } else { b"err" })?;
+            let mut m = Field::new(word, UNIT);
+            m.offset = k as u64;
+            m.width = 1;
+            self.add_case(system, &m)?;
+            let zero = self.word(system, b"0")?;
+            let mut f = Field::new(zero, tys[k]);
+            f.offset = base * 8;
+            self.add_case(system, &f)?;
+            k += 1;
+        }
+        let mut info = Info::new(Shape::Variant, align_up(base + size, align), align);
+        info.caps = caps;
+        info.count = 2;
+        info.first = entries;
+        info.fields = 4;
+        info.element = tys[0];
+        let ty = self.intern(system, key.get(), &info)?;
+        Ok(Parsed::Type(ty))
     }
 
-    pub fn lease(&mut self, system: &mut System, element: Ty, write: bool) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(if write {
-            b"(lease write"
+    fn scalar(&self, shape: Shape, size: u64) -> Info {
+        let align = if size > 2 * self.xlen {
+            2 * self.xlen
         } else {
-            b"(lease read"
-        });
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut info = self.pointer(Shape::Lease, true);
-        info.element = element;
-        info.mode = if write { WRITE } else { READ };
-        self.intern(system, key.get(), &info)
+            size
+        };
+        let mut info = Info::new(shape, size, align);
+        info.bits = (size * 8) as u32;
+        info
     }
 
-    pub fn lease_in_region(
+    pub fn scoped(scope: u32, name: &[u8], out: &mut [u8; SCOPED]) -> usize {
+        let n = name.len().min(NAME_BYTES);
+        out[..n].copy_from_slice(&name[..n]);
+        if scope == 0 {
+            return n;
+        }
+        out[n] = b'@';
+        n + 1 + decimal(scope as u64, &mut out[n + 1..])
+    }
+
+    pub fn select(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        selector: &[u8],
+    ) -> Result<Option<(u64, Field)>, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(None);
+        }
+        let info = self.info(system, ty)?;
+        if info.shape == Shape::Tuple {
+            if selector.is_empty() || selector.len() > 9 {
+                return Ok(None);
+            }
+            let mut n = 0u64;
+            let mut i = 0;
+            while i < selector.len() {
+                let c = selector[i];
+                if !c.is_ascii_digit() {
+                    return Ok(None);
+                }
+                n = n * 10 + (c - b'0') as u64;
+                i += 1;
+            }
+            if n >= info.fields as u64 {
+                return Ok(None);
+            }
+            return Ok(Some((n, self.part(system, info.first + n)?)));
+        }
+        if info.shape == Shape::Variant {
+            let mut dot = 0;
+            while dot < selector.len() && selector[dot] != b'.' {
+                dot += 1;
+            }
+            if dot + 1 >= selector.len() {
+                return Ok(None);
+            }
+            let (_, at, width) = match self.variant_case(system, ty, &selector[..dot])? {
+                Some(c) => c,
+                None => return Ok(None),
+            };
+            let rest = &selector[dot + 1..];
+            let mut n = 0u64;
+            let mut digits = rest.len() <= 9;
+            let mut i = 0;
+            while i < rest.len() {
+                if !rest[i].is_ascii_digit() {
+                    digits = false;
+                } else {
+                    n = n * 10 + (rest[i] - b'0') as u64;
+                }
+                i += 1;
+            }
+            let mut j = 0u64;
+            while j < width as u64 {
+                let f = self.case(system, info.first + at + 1 + j)?;
+                if f.name == self.find_word(system, rest)? || (digits && n == j) {
+                    return Ok(Some((at + 1 + j, f)));
+                }
+                j += 1;
+            }
+            return Ok(None);
+        }
+        if info.shape != Shape::Record && info.shape != Shape::Union {
+            return Ok(None);
+        }
+        let mut i = 0;
+        while i < info.fields as u64 {
+            let f = self.field(system, info.first + i)?;
+            if f.name == self.find_word(system, selector)? {
+                return Ok(Some((i, f)));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    pub fn set_constant_in(
+        &mut self,
+        system: &mut System,
+        scope: u32,
+        name: &[u8],
+        value: u64,
+    ) -> Result<(), Error> {
+        let mut key = [0u8; SCOPED];
+        let kl = Types::scoped(scope, name, &mut key);
+        let directory = self.directory;
+        let index = self
+            .constants
+            .add(system, &directory[..self.directory_length], &key[..kl])
+            .map_err(window)?
+            .index() as u64;
+        while self.constant_values.length() <= index {
+            self.constant_values
+                .add(system, &[0u8; 8])
+                .map_err(window)?;
+        }
+        self.constant_values
+            .set(system, index, &value.to_le_bytes())
+            .map_err(window)
+    }
+
+    pub fn set_destructor(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        let mut b = [0u8; DESTRUCTOR];
+        b[..4].copy_from_slice(&ty.to_le_bytes());
+        let w = self.word(system, name)?;
+        b[4..8].copy_from_slice(&w.to_le_bytes());
+        self.destructors.add(system, &b).map_err(window)?;
+        Ok(())
+    }
+
+    pub fn set_enum_cases(&mut self, system: &mut System, ty: Ty, first: u64) -> Result<(), Error> {
+        let mut b = [0u8; 12];
+        b[..4].copy_from_slice(&ty.to_le_bytes());
+        b[4..].copy_from_slice(&first.to_le_bytes());
+        self.enums.add(system, &b).map_err(window)?;
+        Ok(())
+    }
+
+    pub fn set_info(&mut self, system: &mut System, ty: Ty, info: &Info) -> Result<(), Error> {
+        let mut b = [0u8; INFO];
+        info.write(&mut b);
+        self.info.set(system, ty as u64, &b).map_err(window)
+    }
+
+    pub fn set_user(&mut self, system: &mut System, name: &[u8], ty: Ty) -> Result<(), Error> {
+        self.set_user_in(system, self.scope, name, ty)
+    }
+
+    pub fn set_user_in(
+        &mut self,
+        system: &mut System,
+        scope: u32,
+        name: &[u8],
+        ty: Ty,
+    ) -> Result<(), Error> {
+        let mut key = [0u8; SCOPED];
+        let kl = Types::scoped(scope, name, &mut key);
+        let directory = self.directory;
+        let index = self
+            .users
+            .add(system, &directory[..self.directory_length], &key[..kl])
+            .map_err(window)?
+            .index() as u64;
+        while self.user_types.length() <= index {
+            self.user_types
+                .add(system, &UNKNOWN.to_le_bytes())
+                .map_err(window)?;
+        }
+        self.user_types
+            .set(system, index, &ty.to_le_bytes())
+            .map_err(window)
+    }
+
+    fn shape(&self, index: u32, head: &[u8]) -> Parsed {
+        let shape: &[u8] = match head {
+            b"cap" => b"(cap T) or (cap T :permissions (p...))",
+            b"lease" => b"(lease read T) or (lease write T :region r)",
+            b"array" => b"(array T n)",
+            b"vec" => b"(vec T n) or (vec T scalable)",
+            b"fn" => b"(fn {attrs} [T...] R)",
+            b"opaque" => b"(opaque name) or (opaque name {:size N, :align A})",
+            b"result" => b"(result T E)",
+            b"tag" => b"(tag V)",
+            b"slice" => b"(slice T) or (slice T :region r)",
+            b"slice-mut" => b"(slice-mut T) or (slice-mut T :region r)",
+            b"str" => b"str or (str :region r)",
+            _ => b"(HEAD T)",
+        };
+        bad(
+            b"E004",
+            index,
+            &[b"this type has the wrong shape; write ", shape],
+        )
+    }
+
+    pub fn slice_type(
         &mut self,
         system: &mut System,
         element: Ty,
         write: bool,
-        region: &[u8],
     ) -> Result<Ty, Error> {
         let mut key = Key::new();
-        key.put(if write {
-            b"(lease write"
-        } else {
-            b"(lease read"
-        });
+        key.put(if write { b"(slice-mut" } else { b"(slice" });
         self.put_type(system, &mut key, element)?;
-        key.put(b" :region ");
-        key.put(region);
         key.put(b")");
-        let mut info = self.pointer(Shape::Lease, true);
+        let mut s = Info::new(Shape::Slice, 2 * self.cap, self.cap);
+        s.caps = self.capabilities;
+        s.element = element;
+        s.mode = if write { WRITE } else { READ };
+        self.intern(system, key.get(), &s)
+    }
+
+    fn str_info(&self) -> Info {
+        let mut s = Info::new(Shape::Slice, 2 * self.cap, self.cap);
+        s.caps = self.capabilities;
+        s.element = U8;
+        s.mode = READ;
+        s.text = true;
+        s
+    }
+
+    pub fn tag_type(&mut self, system: &mut System, variant: Ty) -> Result<Ty, Error> {
+        let variant = self.base(system, variant)?;
+        let mut key = Key::new();
+        key.put(b"(tag");
+        self.put_type(system, &mut key, variant)?;
+        key.put(b")");
+        let v = self.info(system, variant)?;
+        let repr: &[u8] = match tag_bytes(v.count) {
+            1 => b"u8",
+            2 => b"u16",
+            _ => b"u32",
+        };
+        let element = match self.keys.find(system, repr).map_err(window)? {
+            Some(n) => n.index(),
+            None => return Ok(UNKNOWN),
+        };
+        let mut info = self.info(system, element)?;
+        info.shape = Shape::Enum;
         info.element = element;
-        info.mode = if write { WRITE } else { READ };
+        info.first = variant as u64;
+        info.count = v.count;
         self.intern(system, key.get(), &info)
     }
 
-    pub fn is_send(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        self.thread_marker(system, ty, false, 0)
+    pub fn tag_variant(&mut self, system: &mut System, ty: Ty) -> Result<Option<Ty>, Error> {
+        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
+            return Ok(None);
+        }
+        let info = self.info(system, ty)?;
+        Ok(if info.shape == Shape::Enum && info.first != 0 {
+            Some(info.first as Ty)
+        } else {
+            None
+        })
     }
 
-    pub fn is_sync(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        self.thread_marker(system, ty, true, 0)
+    pub fn text(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        out: &mut [u8; 512],
+    ) -> Result<usize, Error> {
+        let n = self
+            .keys
+            .get(system, Name { index: ty }, out)
+            .map_err(window)?;
+        Ok(if n > 512 { 512 } else { n })
     }
 
     fn thread_marker(
@@ -2112,268 +2551,96 @@ impl Types {
         }
     }
 
-    pub fn capability(
+    pub fn tuple_of(&mut self, system: &mut System, a: Ty, b: Ty) -> Result<Ty, Error> {
+        let mut key = Key::new();
+        key.put(b"(tuple");
+        self.put_type(system, &mut key, a)?;
+        self.put_type(system, &mut key, b)?;
+        key.put(b")");
+        if let Some(name) = self.keys.find(system, key.get()).map_err(window)? {
+            return Ok(name.index());
+        }
+        let ea = self.info(system, a)?;
+        let eb = self.info(system, b)?;
+        let first = self.parts.length();
+        let mut f = Field::new(crate::types::info::NO_WORD, a);
+        self.add_part(system, &f)?;
+        let second = align_up(ea.size, eb.align);
+        f = Field::new(crate::types::info::NO_WORD, b);
+        f.offset = second * 8;
+        self.add_part(system, &f)?;
+        let wider = if ea.align > eb.align {
+            ea.align
+        } else {
+            eb.align
+        };
+        let align = if wider < 1 { 1 } else { wider };
+        let mut t = Info::new(Shape::Tuple, align_up(second + eb.size, align), align);
+        t.caps = ea.caps || eb.caps;
+        t.first = first;
+        t.fields = 2;
+        self.intern(system, key.get(), &t)
+    }
+
+    pub fn user(&mut self, system: &mut System, name: &[u8]) -> Result<Option<Ty>, Error> {
+        self.user_in(system, self.scope, name)
+    }
+
+    pub fn user_in(
         &mut self,
         system: &mut System,
-        element: Ty,
-        sealed: bool,
-    ) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(if sealed { b"(sealed" } else { b"(cap" });
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut info = self.pointer(if sealed { Shape::Sealed } else { Shape::Cap }, true);
-        info.element = element;
-        self.intern(system, key.get(), &info)
+        scope: u32,
+        name: &[u8],
+    ) -> Result<Option<Ty>, Error> {
+        let mut key = [0u8; SCOPED];
+        let kl = Types::scoped(scope, name, &mut key);
+        let index = match self.users.find(system, &key[..kl]).map_err(window)? {
+            Some(n) => n.index() as u64,
+            None => return Ok(None),
+        };
+        if index >= self.user_types.length() {
+            return Ok(None);
+        }
+        let mut b = [0u8; 4];
+        self.user_types.get(system, index, &mut b).map_err(window)?;
+        Ok(Some(u32::from_le_bytes(b)))
     }
 
-    pub fn holds_label(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        let info = self.info(system, ty)?;
-        match info.shape {
-            Shape::Label => Ok(true),
-            Shape::Array => self.holds_label(system, info.element),
-            Shape::Tuple => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = self.part(system, info.first + i)?;
-                    if self.holds_label(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn holds_tracked(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        if self.holds_heap_owner(system, ty)? || self.holds_lease(system, ty)? {
-            return Ok(true);
-        }
-        let info = self.info(system, ty)?;
-        match info.shape {
-            Shape::Cap | Shape::Sealed => Ok(true),
-            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit => {
-                self.holds_tracked(system, info.element)
-            }
-            Shape::Record if self.has_destructor(system, ty)? => Ok(false),
-            Shape::Record | Shape::Tuple => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = if info.shape == Shape::Tuple {
-                        self.part(system, info.first + i)?
-                    } else {
-                        self.field(system, info.first + i)?
-                    };
-                    if !f.bitfield && !f.ghost && self.holds_tracked(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            Shape::Variant => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = self.case(system, info.first + i)?;
-                    if self.holds_tracked(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn holds_shared(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        let info = self.info(system, ty)?;
-        if info.mode >= ATOM {
-            return Ok(true);
-        }
-        match info.shape {
-            Shape::Array | Shape::Option | Shape::Interior | Shape::Uninit => {
-                self.holds_shared(system, info.element)
-            }
-            Shape::Record | Shape::Tuple | Shape::Union => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = if info.shape == Shape::Tuple {
-                        self.part(system, info.first + i)?
-                    } else {
-                        self.field(system, info.first + i)?
-                    };
-                    if !f.bitfield && self.holds_shared(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            Shape::Variant => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = self.case(system, info.first + i)?;
-                    if self.holds_shared(system, f.ty)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn holds_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        self.owner_walk(system, ty, ALL_OWNERS)
-    }
-
-    pub fn holds_heap_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        self.owner_walk(system, ty, HEAP_OWNERS)
-    }
-
-    pub fn holds_value_owner(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        self.owner_walk(system, ty, VALUE_OWNERS)
-    }
-
-    pub fn has_destructor(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        let mut d = [0u8; NAME_BYTES];
-        Ok(self.destructor(system, ty, &mut d)? > 0)
-    }
-
-    fn owner_walk(&mut self, system: &mut System, ty: Ty, which: u8) -> Result<bool, Error> {
-        if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
-            return Ok(false);
-        }
-        let info = self.info(system, ty)?;
-        match info.shape {
-            Shape::Own => Ok(which != VALUE_OWNERS),
-            Shape::Array | Shape::Option | Shape::Interior => {
-                self.owner_walk(system, info.element, which)
-            }
-            Shape::Record if self.has_destructor(system, ty)? => Ok(which != HEAP_OWNERS),
-            Shape::Record | Shape::Tuple => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let f = if info.shape == Shape::Record {
-                        self.field(system, info.first + i)?
-                    } else {
-                        self.part(system, info.first + i)?
-                    };
-                    if !f.bitfield && !f.ghost && self.owner_walk(system, f.ty, which)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                Ok(false)
-            }
-            Shape::Variant => {
-                let mut i = 0;
-                while i < info.fields as u64 {
-                    let m = self.case(system, info.first + i)?;
-                    let mut k = 0;
-                    while k < m.width as u64 {
-                        let f = self.case(system, info.first + i + 1 + k)?;
-                        if self.owner_walk(system, f.ty, which)? {
-                            return Ok(true);
-                        }
-                        k += 1;
-                    }
-                    i += 1 + m.width as u64;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub fn select(
+    pub fn variant_case(
         &mut self,
         system: &mut System,
         ty: Ty,
-        selector: &[u8],
-    ) -> Result<Option<(u64, Field)>, Error> {
+        name: &[u8],
+    ) -> Result<Option<(u64, u64, u32)>, Error> {
         if ty == UNKNOWN || ty == INTEGER || ty == DECIMAL {
             return Ok(None);
         }
         let info = self.info(system, ty)?;
-        if info.shape == Shape::Tuple {
-            if selector.is_empty() || selector.len() > 9 {
-                return Ok(None);
-            }
-            let mut n = 0u64;
-            let mut i = 0;
-            while i < selector.len() {
-                let c = selector[i];
-                if !c.is_ascii_digit() {
-                    return Ok(None);
-                }
-                n = n * 10 + (c - b'0') as u64;
-                i += 1;
-            }
-            if n >= info.fields as u64 {
-                return Ok(None);
-            }
-            return Ok(Some((n, self.part(system, info.first + n)?)));
-        }
-        if info.shape == Shape::Variant {
-            let mut dot = 0;
-            while dot < selector.len() && selector[dot] != b'.' {
-                dot += 1;
-            }
-            if dot + 1 >= selector.len() {
-                return Ok(None);
-            }
-            let (_, at, width) = match self.variant_case(system, ty, &selector[..dot])? {
-                Some(c) => c,
-                None => return Ok(None),
-            };
-            let rest = &selector[dot + 1..];
-            let mut n = 0u64;
-            let mut digits = rest.len() <= 9;
-            let mut i = 0;
-            while i < rest.len() {
-                if !rest[i].is_ascii_digit() {
-                    digits = false;
-                } else {
-                    n = n * 10 + (rest[i] - b'0') as u64;
-                }
-                i += 1;
-            }
-            let mut j = 0u64;
-            while j < width as u64 {
-                let f = self.case(system, info.first + at + 1 + j)?;
-                if f.name == self.find_word(system, rest)? || (digits && n == j) {
-                    return Ok(Some((at + 1 + j, f)));
-                }
-                j += 1;
-            }
+        if info.shape != Shape::Variant {
             return Ok(None);
         }
-        if info.shape != Shape::Record && info.shape != Shape::Union {
-            return Ok(None);
-        }
-        let mut i = 0;
+        let id = self.find_word(system, name)?;
+        let mut i = 0u64;
         while i < info.fields as u64 {
-            let f = self.field(system, info.first + i)?;
-            if f.name == self.find_word(system, selector)? {
-                return Ok(Some((i, f)));
+            let m = self.case(system, info.first + i)?;
+            if m.name == id {
+                return Ok(Some((m.offset, i, m.width)));
             }
-            i += 1;
+            i += 1 + m.width as u64;
         }
         Ok(None)
+    }
+
+    pub fn word(&mut self, system: &mut System, name: &[u8]) -> Result<u32, Error> {
+        if name.is_empty() {
+            return Ok(NO_WORD);
+        }
+        let directory = self.directory;
+        let n = self
+            .words
+            .add(system, &directory[..self.directory_length], name)
+            .map_err(window)?;
+        Ok(n.index())
     }
 
     pub fn zeroable(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
@@ -2413,311 +2680,50 @@ impl Types {
             _ => Ok(false),
         }
     }
+}
 
-    fn result_type(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        first: u32,
-        args: u32,
-        key: &mut Key,
-    ) -> Result<Parsed, Error> {
-        if args != 2 {
-            return Ok(self.shape(index, b"result"));
-        }
-        let second = nodes.get(system, first)?.next;
-        let mut tys = [UNKNOWN; 2];
-        let mut size = 0u64;
-        let mut align = 1u64;
-        let mut caps = false;
-        let mut k = 0;
-        while k < 2 {
-            let at = if k == 0 { first } else { second };
-            let t = match self.parse(system, nodes, at)? {
-                Parsed::Type(t) => t,
-                bad => return Ok(bad),
-            };
-            self.put_type(system, key, t)?;
-            if self.holds_label(system, t)? {
-                return Ok(label_escapes(at));
-            }
-            let e = self.info(system, t)?;
-            if !e.sized || !e.complete {
-                return Ok(self.no_size(at, b"result"));
-            }
-            if e.size > size {
-                size = e.size;
-            }
-            if e.align > align {
-                align = e.align;
-            }
-            caps = caps || e.caps;
-            tys[k] = t;
-            k += 1;
-        }
-        key.put(b")");
-        if key.overflow {
-            return Ok(bad(
-                b"E004",
-                index,
-                &[b"a type's text is at most 512 bytes"],
-            ));
-        }
-        if let Some(name) = self.keys.find(system, key.get()).map_err(window)? {
-            return Ok(Parsed::Type(name.index()));
-        }
-        let base = align_up(1, align);
-        let entries = self.cases.length();
-        let mut k = 0;
-        while k < 2 {
-            let word = self.word(system, if k == 0 { b"ok" } else { b"err" })?;
-            let mut m = Field::new(word, UNIT);
-            m.offset = k as u64;
-            m.width = 1;
-            self.add_case(system, &m)?;
-            let zero = self.word(system, b"0")?;
-            let mut f = Field::new(zero, tys[k]);
-            f.offset = base * 8;
-            self.add_case(system, &f)?;
-            k += 1;
-        }
-        let mut info = Info::new(Shape::Variant, align_up(base + size, align), align);
-        info.caps = caps;
-        info.count = 2;
-        info.first = entries;
-        info.fields = 4;
-        info.element = tys[0];
-        let ty = self.intern(system, key.get(), &info)?;
-        Ok(Parsed::Type(ty))
+pub fn bad(code: &'static [u8], node: u32, parts: &[&[u8]]) -> Parsed {
+    let mut message = Message::new();
+    let mut i = 0;
+    while i < parts.len() {
+        message.put(parts[i]);
+        i += 1;
     }
+    Parsed::Bad(Fault {
+        code,
+        node,
+        message,
+    })
+}
 
-    pub fn owner(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(b"(own");
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut info = self.pointer(Shape::Own, true);
-        info.element = element;
-        self.intern(system, key.get(), &info)
-    }
+pub fn label_escapes(node: u32) -> Parsed {
+    bad(
+        b"E005",
+        node,
+        &[b"a label value never leaves its function: it may be held only in locals and their arrays and tuples"],
+    )
+}
 
-    pub fn pair_of(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
-        self.tuple_of(system, element, element)
+pub fn tag_bytes(cases: u64) -> u64 {
+    if cases <= 256 {
+        1
+    } else if cases <= 65536 {
+        2
+    } else {
+        4
     }
+}
 
-    pub fn tuple_of(&mut self, system: &mut System, a: Ty, b: Ty) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(b"(tuple");
-        self.put_type(system, &mut key, a)?;
-        self.put_type(system, &mut key, b)?;
-        key.put(b")");
-        if let Some(name) = self.keys.find(system, key.get()).map_err(window)? {
-            return Ok(name.index());
-        }
-        let ea = self.info(system, a)?;
-        let eb = self.info(system, b)?;
-        let first = self.parts.length();
-        let mut f = Field::new(crate::types::info::NO_WORD, a);
-        self.add_part(system, &f)?;
-        let second = align_up(ea.size, eb.align);
-        f = Field::new(crate::types::info::NO_WORD, b);
-        f.offset = second * 8;
-        self.add_part(system, &f)?;
-        let wider = if ea.align > eb.align {
-            ea.align
-        } else {
-            eb.align
-        };
-        let align = if wider < 1 { 1 } else { wider };
-        let mut t = Info::new(Shape::Tuple, align_up(second + eb.size, align), align);
-        t.caps = ea.caps || eb.caps;
-        t.first = first;
-        t.fields = 2;
-        self.intern(system, key.get(), &t)
-    }
+pub fn text(
+    system: &mut System,
+    nodes: &mut Nodes,
+    node: &Node,
+    out: &mut [u8; NAME_BYTES],
+) -> Result<usize, Error> {
+    let n = nodes.text(system, node, out)?;
+    Ok(if n > NAME_BYTES { NAME_BYTES } else { n })
+}
 
-    pub fn capability_to(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(b"(cap");
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut info = self.pointer(Shape::Cap, true);
-        info.element = element;
-        self.intern(system, key.get(), &info)
-    }
-
-    pub fn bytes(&mut self, system: &mut System, n: u64) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(b"(array u8 ").number(n as u128, false).put(b")");
-        let mut a = Info::new(Shape::Array, n, 1);
-        a.element = U8;
-        a.count = n;
-        self.intern(system, key.get(), &a)
-    }
-
-    pub fn slice_type(
-        &mut self,
-        system: &mut System,
-        element: Ty,
-        write: bool,
-    ) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(if write { b"(slice-mut" } else { b"(slice" });
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut s = Info::new(Shape::Slice, 2 * self.cap, self.cap);
-        s.caps = self.capabilities;
-        s.element = element;
-        s.mode = if write { WRITE } else { READ };
-        self.intern(system, key.get(), &s)
-    }
-
-    pub fn array_of(&mut self, system: &mut System, element: Ty, n: u64) -> Result<Ty, Error> {
-        let e = self.info(system, element)?;
-        let mut key = Key::new();
-        key.put(b"(array");
-        self.put_type(system, &mut key, element)?;
-        key.put(b" ").number(n as u128, false).put(b")");
-        let mut a = Info::new(Shape::Array, e.size.saturating_mul(n), e.align);
-        a.caps = e.caps;
-        a.element = element;
-        a.count = n;
-        self.intern(system, key.get(), &a)
-    }
-
-    pub fn pointer_to(&mut self, system: &mut System, element: Ty) -> Result<Ty, Error> {
-        let mut key = Key::new();
-        key.put(b"(ptr");
-        self.put_type(system, &mut key, element)?;
-        key.put(b")");
-        let mut info = self.pointer(Shape::Ptr, false);
-        info.element = element;
-        self.intern(system, key.get(), &info)
-    }
-
-    pub fn region(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        out: &mut [u8; NAME_BYTES],
-    ) -> Result<(bool, usize), Error> {
-        let mut t = [0u8; 512];
-        let n = self.text(system, ty, &mut t)?;
-        let text = &t[..n];
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            if text[i] == b':' && i > 0 && text[i - 1] == b' ' {
-                let from = text[i..].starts_with(b":from ");
-                let region = text[i..].starts_with(b":region ");
-                if from || region {
-                    let start = i + if from { 6 } else { 8 };
-                    let mut end = start;
-                    while end < n && text[end] != b')' && text[end] != b' ' {
-                        end += 1;
-                    }
-                    let l = if end - start > NAME_BYTES {
-                        NAME_BYTES
-                    } else {
-                        end - start
-                    };
-                    out[..l].copy_from_slice(&text[start..start + l]);
-                    return Ok((from, l));
-                }
-                return Ok((false, 0));
-            }
-            if text[i] == b'(' || text[i] == b')' && i + 1 < n {
-                return Ok((false, 0));
-            }
-        }
-        Ok((false, 0))
-    }
-
-    fn shape(&self, index: u32, head: &[u8]) -> Parsed {
-        let shape: &[u8] = match head {
-            b"cap" => b"(cap T) or (cap T :permissions (p...))",
-            b"lease" => b"(lease read T) or (lease write T :region r)",
-            b"array" => b"(array T n)",
-            b"vec" => b"(vec T n) or (vec T scalable)",
-            b"fn" => b"(fn {attrs} [T...] R)",
-            b"opaque" => b"(opaque name) or (opaque name {:size N, :align A})",
-            b"result" => b"(result T E)",
-            b"tag" => b"(tag V)",
-            b"slice" => b"(slice T) or (slice T :region r)",
-            b"slice-mut" => b"(slice-mut T) or (slice-mut T :region r)",
-            b"str" => b"str or (str :region r)",
-            _ => b"(HEAD T)",
-        };
-        bad(
-            b"E004",
-            index,
-            &[b"this type has the wrong shape; write ", shape],
-        )
-    }
-
-    fn no_size(&self, index: u32, head: &[u8]) -> Parsed {
-        bad(
-            b"E006",
-            index,
-            &[
-                b"(",
-                head,
-                b" ...) needs a type of known size here, not an opaque, scalable or incomplete one",
-            ],
-        )
-    }
-
-    fn put_type(&mut self, system: &mut System, key: &mut Key, ty: Ty) -> Result<(), Error> {
-        let mut t = [0u8; 512];
-        let n = self.text(system, ty, &mut t)?;
-        key.put(b" ").put(&t[..n]);
-        Ok(())
-    }
-
-    pub fn datum(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        key: &mut Key,
-    ) -> Result<(), Error> {
-        let node = nodes.get(system, index)?;
-        if node.kind == Kind::List {
-            key.put(node.quote.prefix()).put(b"(");
-            let mut at = node.first;
-            let mut first = true;
-            while at != NO_NODE {
-                if !first {
-                    key.put(b" ");
-                }
-                first = false;
-                self.datum(system, nodes, at, key)?;
-                at = nodes.get(system, at)?.next;
-            }
-            key.put(b")");
-            return Ok(());
-        }
-        if node.text_length == 0 && node.kind == Kind::Integer {
-            key.number(node.value, node.negative);
-            return Ok(());
-        }
-        let text = node.kind == Kind::Text;
-        if text {
-            key.put(b"\"");
-        }
-        let mut i = 0;
-        while i < node.text_length {
-            let b = nodes.value(system, &node, i)?;
-            if text && (b == b'"' || b == b'\\') {
-                key.put(b"\\");
-            }
-            key.put(&[b]);
-            i += 1;
-        }
-        if text {
-            key.put(b"\"");
-        }
-        Ok(())
-    }
+fn window(e: cap_common::window::error::Error) -> Error {
+    Error::Window(e)
 }

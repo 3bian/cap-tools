@@ -21,6 +21,23 @@ pub enum Register {
 }
 
 impl Register {
+    pub const FAR: Register = Register::A3;
+    pub const RESULT: Register = Register::A5;
+    pub const SPARE: Register = Register::T1;
+
+    pub fn argument(k: usize) -> Register {
+        match k {
+            0 => Register::A0,
+            1 => Register::A1,
+            2 => Register::A2,
+            3 => Register::A3,
+            4 => Register::A4,
+            5 => Register::A5,
+            6 => Register::A6,
+            _ => Register::A7,
+        }
+    }
+
     pub fn name(self) -> &'static [u8] {
         match self {
             Register::Zero => b"zero",
@@ -41,19 +58,6 @@ impl Register {
         }
     }
 
-    pub fn argument(k: usize) -> Register {
-        match k {
-            0 => Register::A0,
-            1 => Register::A1,
-            2 => Register::A2,
-            3 => Register::A3,
-            4 => Register::A4,
-            5 => Register::A5,
-            6 => Register::A6,
-            _ => Register::A7,
-        }
-    }
-
     pub fn source(k: usize) -> Option<Register> {
         match k {
             0 => Some(Register::T1),
@@ -62,8 +66,4 @@ impl Register {
             _ => None,
         }
     }
-
-    pub const RESULT: Register = Register::A5;
-    pub const FAR: Register = Register::A3;
-    pub const SPARE: Register = Register::T1;
 }

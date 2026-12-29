@@ -14,6 +14,59 @@ use cap_common_riscv::encoding::registers::{
 };
 use cap_common_riscv::mnemonic::{is_branch, is_store};
 
+const ABORT: [&[u8]; 6] = [
+    b"jalr",
+    b"jr",
+    b"cjalr",
+    b"cjr",
+    b"label-address",
+    b"tagbody",
+];
+
+const CALLER_REGS: [u8; 6] = [10, 11, 12, 13, 14, 5];
+
+const CAP_BIT: u32 = 1 << 31;
+
+const CAP_REMAT_NO: u32 = NON_FLOAT;
+
+const CAP_REMAT_OK: u32 = FLOAT_SEEN;
+
+const CAP_REMAT_SLOT_MAX: u32 = 255;
+
+const FLOAT_DOUBLE: u32 = 32;
+
+const FLOAT_SEEN: u32 = 8;
+
+const FLOAT_SINGLE: u32 = 64;
+
+const GC_ITEMS: usize = 4096;
+
+const GC_TABLE: usize = 8192;
+
+const GIVEN: u32 = 15;
+
+const INTERVAL: usize = 12;
+
+const IS_CALLER_ALLOC: u32 = 256;
+
+const IS_FLOAT_ALLOC: u32 = 128;
+
+const IS_SLOT_REMAP: u32 = 512;
+
+const LABEL_JUMPS: [&[u8]; 3] = [b"jal", b"j", b"cjal"];
+
+const LAST_REUSABLE: u32 = 1024;
+
+const LINE: usize = 16384;
+
+const MIN_ARG_MASK: u32 = 7 << MIN_ARG_SHIFT;
+
+const MIN_ARG_SHIFT: u32 = 12;
+
+const MOST: u32 = 1 << 20;
+
+const NON_FLOAT: u32 = 16;
+
 const OWN: [&[u8]; 19] = [
     b"param",
     b"slot",
@@ -36,307 +89,21 @@ const OWN: [&[u8]; 19] = [
     b"scope-pop",
 ];
 
-const CALLER_REGS: [u8; 6] = [10, 11, 12, 13, 14, 5];
+const OWNED: u32 = 2;
+
+const REGALLOC_INTERVAL_CAP: u32 = 16384;
+
+const REGALLOC_STEP_CAP: u64 = 2_000_000;
+
+const SEEN: u32 = 1;
+
+const SINGLE_CALL_ARG: u32 = 2048;
 
 const SLOT_POOL: usize = 512;
 
-const ABORT: [&[u8]; 6] = [
-    b"jalr",
-    b"jr",
-    b"cjalr",
-    b"cjr",
-    b"label-address",
-    b"tagbody",
-];
-
-const LABEL_JUMPS: [&[u8]; 3] = [b"jal", b"j", b"cjal"];
-
-const MOST: u32 = 1 << 20;
-const CAP_BIT: u32 = 1 << 31;
-const REGALLOC_STEP_CAP: u64 = 2_000_000;
-const REGALLOC_INTERVAL_CAP: u32 = 16384;
-
-const INTERVAL: usize = 12;
-const SEEN: u32 = 1;
-const OWNED: u32 = 2;
-const USED_FIRST: u32 = 4;
-const FLOAT_SEEN: u32 = 8;
-const NON_FLOAT: u32 = 16;
-const CAP_REMAT_OK: u32 = FLOAT_SEEN;
-const CAP_REMAT_NO: u32 = NON_FLOAT;
-const CAP_REMAT_SLOT_MAX: u32 = 255;
-const FLOAT_DOUBLE: u32 = 32;
-const FLOAT_SINGLE: u32 = 64;
-const IS_FLOAT_ALLOC: u32 = 128;
-const IS_CALLER_ALLOC: u32 = 256;
-const IS_SLOT_REMAP: u32 = 512;
-const LAST_REUSABLE: u32 = 1024;
-const MIN_ARG_SHIFT: u32 = 12;
-const MIN_ARG_MASK: u32 = 7 << MIN_ARG_SHIFT;
-const SINGLE_CALL_ARG: u32 = 2048;
-const GIVEN: u32 = 15;
-
-const GC_ITEMS: usize = 4096;
-const GC_TABLE: usize = 8192;
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    h | 1
-}
-
-fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return false;
-    }
-    let last = hay.len() - needle.len();
-    let mut i = 0;
-    while i <= last {
-        if &hay[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$'
-}
-
-fn is_root_function(name: &[u8], line: &[u8], keep_c_always_inline: bool) -> bool {
-    if has_bytes(line, b":entry true")
-        || has_bytes(line, b":libcall")
-        || has_bytes(line, b":export true")
-        || has_bytes(line, b":section ")
-        || has_bytes(line, b":constructor")
-        || has_bytes(line, b":destructor")
-        || has_bytes(line, b":interrupt")
-        || has_bytes(line, b":naked true")
-        || has_bytes(line, b":used true")
-    {
-        return true;
-    }
-    if has_bytes(line, b":private true")
-        || (!keep_c_always_inline && has_bytes(line, b":inline :always"))
-        || has_bytes(line, b":cpp/in-class true")
-        || has_bytes(line, b":cpp/template true")
-        || name.starts_with(b"_ZN12_GLOBAL__N_")
-        || name.starts_with(b"_ZNK12_GLOBAL__N_")
-        || has_bytes(name, b"__cap_lambda_")
-    {
-        return false;
-    }
-    true
-}
-
-fn is_root_global(name: &[u8], line: &[u8]) -> bool {
-    if has_bytes(line, b":section ")
-        || has_bytes(line, b":export true")
-        || has_bytes(line, b":init-array")
-        || has_bytes(line, b":used true")
-        || name.starts_with(b"__default_")
-        || name.starts_with(b"__export")
-    {
-        return true;
-    }
-    if has_bytes(line, b":private true")
-        || name.starts_with(b"_ZN12_GLOBAL__N_")
-        || name.starts_with(b"_ZNK12_GLOBAL__N_")
-        || name.starts_with(b"str.")
-    {
-        return false;
-    }
-    true
-}
-
-fn is_reusable_use_op(head: &[u8]) -> bool {
-    one_of(
-        head,
-        &[
-            b"add",
-            b"sub",
-            b"and",
-            b"or",
-            b"xor",
-            b"sll",
-            b"srl",
-            b"sra",
-            b"slt",
-            b"sltu",
-            b"mul",
-            b"div",
-            b"divu",
-            b"rem",
-            b"remu",
-            b"addi",
-            b"andi",
-            b"ori",
-            b"xori",
-            b"slli",
-            b"srli",
-            b"srai",
-            b"slti",
-            b"sltiu",
-            b"cincaddr",
-            b"cincaddrimm",
-            b"csetbounds",
-            b"csetboundsimm",
-            b"cmove",
-        ],
-    )
-}
-
-fn is_clobber_head(head: &[u8]) -> bool {
-    head == b"call"
-        || head == b"return"
-        || head == b"param"
-        || head == b"asm-text"
-        || head == b"asm-operands"
-        || head.starts_with(b"cmpxchg")
-        || head.starts_with(b"amo")
-        || head.starts_with(b"lr.")
-        || head.starts_with(b"sc.")
-}
-
-fn format_slot(cap: bool, n: u32, buf: &mut [u8; 16]) -> usize {
-    let mut i = 0;
-    buf[i] = b'%';
-    i += 1;
-    if cap {
-        buf[i] = b'c';
-        i += 1;
-    }
-    let mut digits = [0u8; 10];
-    let mut d = 0;
-    let mut v = n;
-    if v == 0 {
-        digits[0] = b'0';
-        d = 1;
-    } else {
-        while v > 0 {
-            digits[d] = b'0' + (v % 10) as u8;
-            v /= 10;
-            d += 1;
-        }
-    }
-    while d > 0 {
-        d -= 1;
-        buf[i] = digits[d];
-        i += 1;
-    }
-    i
-}
-
-fn integer_register(word: &[u8]) -> Option<u32> {
-    if word.len() < 2 || word.len() > 8 || word[0] != b'%' {
-        return None;
-    }
-    let mut n = 0u32;
-    let mut i = 1;
-    while i < word.len() {
-        if !word[i].is_ascii_digit() {
-            return None;
-        }
-        n = n * 10 + (word[i] - b'0') as u32;
-        i += 1;
-    }
-    Some(n)
-}
-
-fn capability_register(word: &[u8]) -> Option<u32> {
-    if word.len() < 3 || word.len() > 9 || word[0] != b'%' || word[1] != b'c' {
-        return None;
-    }
-    let mut n = 0u32;
-    let mut i = 2;
-    while i < word.len() {
-        if !word[i].is_ascii_digit() {
-            return None;
-        }
-        n = n * 10 + (word[i] - b'0') as u32;
-        i += 1;
-    }
-    Some(n)
-}
-
-fn is_float_move_head(head: &[u8]) -> Option<bool> {
-    match head {
-        b"fmv.x.d" | b"fmv.d.x" => Some(true),
-        b"fmv.x.w" | b"fmv.w.x" => Some(false),
-        _ => None,
-    }
-}
-
-fn is_float_only(flags: u32) -> bool {
-    flags & SEEN != 0
-        && flags & OWNED == 0
-        && flags & FLOAT_SEEN != 0
-        && flags & NON_FLOAT == 0
-        && ((flags & FLOAT_DOUBLE != 0) != (flags & FLOAT_SINGLE != 0))
-}
-
-fn delimiter(b: u8) -> bool {
-    b == b' '
-        || b == b'\t'
-        || b == b'('
-        || b == b')'
-        || b == b'['
-        || b == b']'
-        || b == b'{'
-        || b == b'}'
-        || b == b','
-}
-
-const LINE: usize = 16384;
-
 const TOKENS: usize = 512;
 
-struct Tokens {
-    start: [u16; TOKENS],
-    end: [u16; TOKENS],
-    count: usize,
-}
-
-fn tokens(line: &[u8], t: &mut Tokens) {
-    t.count = 0;
-    let mut i = 0;
-    while i < line.len() {
-        let b = line[i];
-        if b == b';' {
-            return;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < line.len() && line[i] != b'"' {
-                if line[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if delimiter(b) {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < line.len() && !delimiter(line[i]) && line[i] != b'"' {
-            i += 1;
-        }
-        if t.count < TOKENS {
-            t.start[t.count] = s as u16;
-            t.end[t.count] = i as u16;
-            t.count += 1;
-        }
-    }
-}
+const USED_FIRST: u32 = 4;
 
 pub struct Allocate {
     text: Bytes,
@@ -366,56 +133,440 @@ pub struct Allocate {
     out_length: usize,
 }
 
+struct Tokens {
+    start: [u16; TOKENS],
+    end: [u16; TOKENS],
+    count: usize,
+}
+
 impl Allocate {
-    pub fn new(
+    fn analyse(
+        &mut self,
         system: &mut System,
-        directory: &[u8],
-        registers: usize,
-        xlen: u64,
-        entry_align: u64,
-    ) -> Result<Allocate, Error> {
+        orig_max_int: u32,
+        orig_max_cap: u32,
+        init_caller_busy: [u64; 6],
+    ) -> Result<bool, Error> {
         let w = Error::Window;
-        Ok(Allocate {
-            text: Bytes::new(system, directory, 4).map_err(w)?,
-            lines: Store::new(system, directory, 8, 2).map_err(w)?,
-            intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
-            cap_intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
-            labels: Store::new(system, directory, 16, 2).map_err(w)?,
-            label_index: HashIndex::new(system, directory, DEFAULT_INDEX_PAGES).map_err(w)?,
-            jumps: Store::new(system, directory, 16, 2).map_err(w)?,
-            loops: Store::new(system, directory, 8, 2).map_err(w)?,
-            clobbers: [0; 4096],
-            clobber_count: 0,
-            gc_hashes: [0; GC_ITEMS],
-            gc_head: [u32::MAX; GC_ITEMS],
-            gc_live: [0; GC_ITEMS],
-            gc_table: [0; GC_TABLE],
-            gc_count: 0,
-            gc_edges: Store::new(system, directory, 12, 2).map_err(w)?,
-            gc_enabled: false,
-            starts: Store::new(system, directory, 4, 2).map_err(w)?,
-            order: Store::new(system, directory, 4, 2).map_err(w)?,
-            registers: if registers > 11 { 11 } else { registers },
-            xlen,
-            entry_align,
-            line: [0; LINE],
-            out: [0; 65536],
-            out_length: 0,
-        })
+        self.intervals.truncate(0);
+        self.cap_intervals.truncate(0);
+        self.labels.truncate(0);
+        self.jumps.truncate(0);
+        self.loops.truncate(0);
+        self.clobber_count = 0;
+        let count = self.lines.length();
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut most_int = 0u32;
+        let mut most_cap = 0u32;
+        let mut has_float_result = false;
+        let mut has_asm = false;
+        let mut has_dynamic_sp = false;
+        let mut max_slot_align = 1u64;
+        let mut prev_addr_tok = [0u8; 24];
+        let mut prev_addr_len = 0usize;
+        let mut i = 0u64;
+        while i < count {
+            let n = match self.load(system, i)? {
+                Some(n) => n,
+                None => return Ok(false),
+            };
+            let line = self.line;
+            let line = &line[..n];
+            tokens(line, &mut t);
+            if t.count == 0 || t.count == TOKENS {
+                if t.count == TOKENS {
+                    return Ok(false);
+                }
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            if one_of(head, &ABORT) {
+                return Ok(false);
+            }
+            if head == b"asm-text" || head == b"asm-operands" {
+                has_asm = true;
+            }
+            if t.count >= 2
+                && &line[t.start[1] as usize..t.end[1] as usize] == b"sp"
+                && (head == b"add"
+                    || head == b"addi"
+                    || head == b"sub"
+                    || head == b"cincaddr"
+                    || head == b"cincaddrimm"
+                    || head == b"cmove"
+                    || head == b"yadd"
+                    || head == b"yaddi"
+                    || head == b"ymv")
+            {
+                has_dynamic_sp = true;
+            }
+            if (head == b"slot" || head == b"param") && t.count >= 4 {
+                let aw = &line[t.start[3] as usize..t.end[3] as usize];
+                let mut a = 0u64;
+                let mut ai = 0;
+                let mut ok = !aw.is_empty();
+                while ai < aw.len() {
+                    if aw[ai].is_ascii_digit() {
+                        a = a.saturating_mul(10).saturating_add((aw[ai] - b'0') as u64);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    ai += 1;
+                }
+                if ok && a > max_slot_align {
+                    max_slot_align = a;
+                }
+            }
+            if head == b"result" && t.count >= 2 {
+                let rk = &line[t.start[1] as usize..t.end[1] as usize];
+                if rk == b"float" || (rk == b"flat" && has_bytes(line, b"float")) {
+                    has_float_result = true;
+                }
+            }
+            if is_clobber_head(head) {
+                if self.clobber_count >= self.clobbers.len() {
+                    return Ok(false);
+                }
+                self.clobbers[self.clobber_count] = i as u32;
+                self.clobber_count += 1;
+            }
+            let owned = one_of(head, &OWN) || head.starts_with(b".");
+            let cheriot_pair_ok = self.xlen == 4 && self.registers <= 2;
+            let ret_unowned = head == b"return"
+                && !has_float_result
+                && (t.count == 2 || (cheriot_pair_ok && t.count == 3));
+            let mut call_arg_k = usize::MAX;
+            let mut call_multi_args = false;
+            let mut call_bracket_end = 0usize;
+            let mut call_res_k = usize::MAX;
+            let mut call_multi_res = false;
+            if head == b"call" && t.count >= 2 {
+                let mut bracket_end = line.len();
+                let mut bi = t.end[1] as usize;
+                while bi < line.len() {
+                    if line[bi] == b']' {
+                        bracket_end = bi;
+                        break;
+                    }
+                    bi += 1;
+                }
+                call_bracket_end = bracket_end;
+                let callee_word = &line[t.start[1] as usize..t.end[1] as usize];
+                let direct_call = integer_register(callee_word).is_none()
+                    && capability_register(callee_word).is_none();
+                if direct_call && bracket_end < line.len() {
+                    let mut bad_arg = false;
+                    let mut arg_regs = 0usize;
+                    let mut arg_idx = usize::MAX;
+                    let mut ak = 2;
+                    while ak < t.count && (t.start[ak] as usize) < bracket_end {
+                        let aw = &line[t.start[ak] as usize..t.end[ak] as usize];
+                        if aw == b"float" || aw == b"pair" || aw == b"va" {
+                            bad_arg = true;
+                        } else if integer_register(aw).is_some()
+                            || capability_register(aw).is_some()
+                        {
+                            arg_regs += 1;
+                            arg_idx = ak;
+                        }
+                        ak += 1;
+                    }
+                    if !bad_arg && arg_regs == 1 && arg_idx > 2 {
+                        let prev =
+                            &line[t.start[arg_idx - 1] as usize..t.end[arg_idx - 1] as usize];
+                        if prev == b"int" || prev == b"cap" {
+                            call_arg_k = arg_idx;
+                        }
+                    } else if !bad_arg && arg_regs > 1 {
+                        call_multi_args = true;
+                    }
+                }
+                if bracket_end < line.len() {
+                    let mut bad_res = false;
+                    let mut res_regs = 0usize;
+                    let mut res_idx = usize::MAX;
+                    let mut rk = 2;
+                    while rk < t.count {
+                        if (t.start[rk] as usize) > bracket_end {
+                            let rw = &line[t.start[rk] as usize..t.end[rk] as usize];
+                            if rw == b"float" || rw == b"pair" {
+                                bad_res = true;
+                            } else if integer_register(rw).is_some()
+                                || capability_register(rw).is_some()
+                            {
+                                res_regs += 1;
+                                res_idx = rk;
+                            }
+                        }
+                        rk += 1;
+                    }
+                    if !bad_res && res_regs == 1 && res_idx > 2 {
+                        let prev =
+                            &line[t.start[res_idx - 1] as usize..t.end[res_idx - 1] as usize];
+                        if prev == b"int" || prev == b"cap" {
+                            call_res_k = res_idx;
+                        }
+                    } else if !bad_res && res_regs == 2 && cheriot_pair_ok {
+                        call_multi_res = true;
+                    }
+                }
+            }
+            let mut record = [0u8; 16];
+            if head == b"label" && t.count >= 2 {
+                let mut lr = [0u8; 8];
+                self.lines.get(system, i, &mut lr).map_err(w)?;
+                Field::put32(&mut record, 0, i as u32);
+                let off = Field::get32(&lr, 0) as u64 + t.start[1] as u64;
+                record[4..12].copy_from_slice(&off.to_le_bytes());
+                Field::put32(&mut record, 12, (t.end[1] - t.start[1]) as u32);
+                self.labels.add(system, &record).map_err(w)?;
+            }
+            if (is_branch(head) || one_of(head, &LABEL_JUMPS)) && t.count >= 2 {
+                let last = t.count - 1;
+                let mut lr = [0u8; 8];
+                self.lines.get(system, i, &mut lr).map_err(w)?;
+                Field::put32(&mut record, 0, i as u32);
+                let off = Field::get32(&lr, 0) as u64 + t.start[last] as u64;
+                record[4..12].copy_from_slice(&off.to_le_bytes());
+                Field::put32(&mut record, 12, (t.end[last] - t.start[last]) as u32);
+                self.jumps.add(system, &record).map_err(w)?;
+            }
+            let defines = !owned && !is_store(head) && head != b"jal" && !head.starts_with(b"b");
+            let fmv_kind = if t.count == 3 {
+                is_float_move_head(head)
+            } else {
+                None
+            };
+            let mut k = 1;
+            let mut multi_arg_pos = 0u32;
+            let mut multi_res_pos = 0u32;
+            while k < t.count {
+                let word = &line[t.start[k] as usize..t.end[k] as usize];
+                let is_multi_arg =
+                    call_multi_args && k > 2 && (t.start[k] as usize) < call_bracket_end && {
+                        let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
+                        prev == b"int" || prev == b"cap"
+                    };
+                let is_multi_res =
+                    call_multi_res && k > 2 && (t.start[k] as usize) > call_bracket_end && {
+                        let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
+                        prev == b"int" || prev == b"cap"
+                    };
+                let is_ret_second = ret_unowned && t.count == 3 && k == 2;
+                let arg_min_g = if is_multi_arg {
+                    let pos = if multi_arg_pos >= 5 { 5 } else { multi_arg_pos };
+                    multi_arg_pos += 1;
+                    pos
+                } else if is_multi_res {
+                    let pos = if multi_res_pos == 0 { 2 } else { 3 };
+                    multi_res_pos += 1;
+                    pos
+                } else if is_ret_second {
+                    1
+                } else {
+                    0
+                };
+                let tok_owned = owned
+                    && !(ret_unowned && (k == 1 || (t.count == 3 && k == 2)))
+                    && !(head == b"call"
+                        && (k == call_arg_k || k == call_res_k || is_multi_arg || is_multi_res));
+                let asm_out_def = head == b"asm-operands" && k >= 3 && {
+                    let prev2 = &line[t.start[k - 2] as usize..t.end[k - 2] as usize];
+                    let prev3 = &line[t.start[k - 3] as usize..t.end[k - 3] as usize];
+                    prev3 == b"out" || prev2 == b"out"
+                };
+                let tok_defines = (defines && k == 1)
+                    || (head == b"call" && (t.start[k] as usize) > call_bracket_end)
+                    || asm_out_def;
+                if let Some(v) = integer_register(word)
+                    && v > 0
+                    && v < MOST
+                {
+                    let mut r = self.interval(system, v)?;
+                    let mut flags = Field::get32(&r, 8);
+                    if flags & SEEN == 0 {
+                        flags |= SEEN;
+                        Field::put32(&mut r, 0, i as u32);
+                        if !tok_defines || v > orig_max_int {
+                            flags |= USED_FIRST;
+                        }
+                    }
+                    Field::put32(&mut r, 4, i as u32);
+                    if tok_owned {
+                        flags |= OWNED;
+                    }
+                    if is_multi_arg || is_multi_res || is_ret_second {
+                        let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
+                        if arg_min_g > cur_min {
+                            flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
+                        }
+                    }
+                    if head == b"call" && k == call_arg_k {
+                        flags |= SINGLE_CALL_ARG;
+                    } else {
+                        flags &= !SINGLE_CALL_ARG;
+                    }
+                    if !tok_defines && is_reusable_use_op(head) {
+                        flags |= LAST_REUSABLE;
+                    } else {
+                        flags &= !LAST_REUSABLE;
+                    }
+                    match fmv_kind {
+                        Some(is_double) => {
+                            flags |= FLOAT_SEEN;
+                            flags |= if is_double {
+                                FLOAT_DOUBLE
+                            } else {
+                                FLOAT_SINGLE
+                            };
+                        }
+                        None => {
+                            flags |= NON_FLOAT;
+                        }
+                    }
+                    Field::put32(&mut r, 8, flags);
+                    self.set_interval(system, v, &r)?;
+                    if v > most_int {
+                        most_int = v;
+                    }
+                } else if let Some(v) = capability_register(word)
+                    && v > 0
+                    && v < MOST
+                {
+                    let mut r = self.cap_interval(system, v)?;
+                    let mut flags = Field::get32(&r, 8);
+                    if flags & SEEN == 0 {
+                        flags |= SEEN;
+                        Field::put32(&mut r, 0, i as u32);
+                        if !tok_defines || v > orig_max_cap {
+                            flags |= USED_FIRST;
+                        }
+                    }
+                    Field::put32(&mut r, 4, i as u32);
+                    if tok_owned {
+                        flags |= OWNED;
+                    }
+                    if is_multi_arg || is_multi_res || is_ret_second {
+                        let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
+                        if arg_min_g > cur_min {
+                            flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
+                        }
+                    }
+                    if head == b"call" && k == call_arg_k {
+                        flags |= SINGLE_CALL_ARG;
+                    } else {
+                        flags &= !SINGLE_CALL_ARG;
+                    }
+                    if !tok_defines && is_reusable_use_op(head) {
+                        flags |= LAST_REUSABLE;
+                    } else {
+                        flags &= !LAST_REUSABLE;
+                    }
+                    if tok_defines {
+                        let is_remat_def = if head == b"addr"
+                            && k == 1
+                            && t.count >= 4
+                            && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
+                        {
+                            true
+                        } else if head == b"csetboundsimm"
+                            && k == 1
+                            && t.count == 4
+                            && prev_addr_len > 0
+                            && line[t.start[2] as usize..t.end[2] as usize]
+                                == prev_addr_tok[..prev_addr_len]
+                        {
+                            let iw = &line[t.start[3] as usize..t.end[3] as usize];
+                            let mut iv = 0u64;
+                            let mut ii = 0usize;
+                            let mut iok = !iw.is_empty();
+                            while ii < iw.len() {
+                                if iw[ii].is_ascii_digit() {
+                                    iv = iv
+                                        .saturating_mul(10)
+                                        .saturating_add((iw[ii] - b'0') as u64);
+                                } else {
+                                    iok = false;
+                                    break;
+                                }
+                                ii += 1;
+                            }
+                            iok && iv <= 2047
+                        } else {
+                            false
+                        };
+                        if is_remat_def && (flags & (CAP_REMAT_OK | CAP_REMAT_NO) == 0) {
+                            flags |= CAP_REMAT_OK;
+                        } else {
+                            flags = (flags & !CAP_REMAT_OK) | CAP_REMAT_NO;
+                        }
+                    }
+                    Field::put32(&mut r, 8, flags);
+                    self.set_cap_interval(system, v, &r)?;
+                    if v > most_cap {
+                        most_cap = v;
+                    }
+                }
+                k += 1;
+            }
+            if head == b"addr"
+                && t.count >= 4
+                && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
+            {
+                let dst = &line[t.start[1] as usize..t.end[1] as usize];
+                if dst.len() <= prev_addr_tok.len() {
+                    prev_addr_tok[..dst.len()].copy_from_slice(dst);
+                    prev_addr_len = dst.len();
+                } else {
+                    prev_addr_len = 0;
+                }
+            } else if head != b"loc" {
+                prev_addr_len = 0;
+            }
+            i += 1;
+        }
+        if most_int.saturating_add(most_cap) > REGALLOC_INTERVAL_CAP {
+            return Ok(false);
+        }
+        self.find_loops(system)?;
+        let mut steps = 0u64;
+        if !self.stretch(system, most_int, false, &mut steps)?
+            || !self.stretch(system, most_cap, true, &mut steps)?
+        {
+            return Ok(false);
+        }
+        let max_s0_align = if self.entry_align < 8 {
+            self.entry_align
+        } else {
+            8
+        };
+        self.scan(
+            system,
+            most_int,
+            most_cap,
+            count,
+            has_asm,
+            !has_dynamic_sp && max_slot_align <= max_s0_align,
+            init_caller_busy,
+            &mut steps,
+        )?;
+        Ok(true)
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.text.finish(system);
-        self.lines.finish(system);
-        self.intervals.finish(system);
-        self.cap_intervals.finish(system);
-        self.labels.finish(system);
-        self.label_index.finish(system);
-        self.jumps.finish(system);
-        self.loops.finish(system);
-        self.gc_edges.finish(system);
-        self.starts.finish(system);
-        self.order.finish(system);
+    fn cap_interval(&mut self, system: &mut System, n: u32) -> Result<[u8; INTERVAL], Error> {
+        let mut r = [0u8; INTERVAL];
+        if (n as u64) < self.cap_intervals.length() {
+            self.cap_intervals
+                .get(system, n as u64, &mut r)
+                .map_err(Error::Window)?;
+        }
+        Ok(r)
     }
 
     fn emit(&mut self, system: &mut System, output: File, bytes: &[u8]) -> Result<(), Error> {
@@ -433,6 +584,85 @@ impl Allocate {
         Ok(())
     }
 
+    fn find_loops(&mut self, system: &mut System) -> Result<(), Error> {
+        let w = Error::Window;
+        self.label_index.clear(system).map_err(w)?;
+        let mut l = 0u64;
+        while l < self.labels.length() {
+            let mut lr = [0u8; 16];
+            self.labels.get(system, l, &mut lr).map_err(w)?;
+            let at = Field::get32(&lr, 0);
+            let loff =
+                u64::from_le_bytes([lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11]]);
+            let llen = Field::get32(&lr, 12) as usize;
+            if llen <= 256 {
+                let mut b = [0u8; 256];
+                self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
+                let h = hash_bytes(&b[..llen]);
+                self.label_index
+                    .insert(system, h, l, at as u64)
+                    .map_err(w)?;
+            }
+            l += 1;
+        }
+        let mut j = 0u64;
+        while j < self.jumps.length() {
+            let mut jr = [0u8; 16];
+            self.jumps.get(system, j, &mut jr).map_err(w)?;
+            let branch = Field::get32(&jr, 0);
+            let joff =
+                u64::from_le_bytes([jr[4], jr[5], jr[6], jr[7], jr[8], jr[9], jr[10], jr[11]]);
+            let jlen = Field::get32(&jr, 12) as usize;
+            if jlen <= 256 {
+                let mut a = [0u8; 256];
+                self.text.copy(system, joff, &mut a[..jlen]).map_err(w)?;
+                let h = hash_bytes(&a[..jlen]);
+                let mut probe = self.label_index.probe(h);
+                while let Some((lbl_idx, at_val)) = self
+                    .label_index
+                    .probe_next(system, h, &mut probe)
+                    .map_err(w)?
+                {
+                    let at = at_val as u32;
+                    if at <= branch {
+                        let mut lr = [0u8; 16];
+                        self.labels.get(system, lbl_idx, &mut lr).map_err(w)?;
+                        let loff = u64::from_le_bytes([
+                            lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11],
+                        ]);
+                        let llen = Field::get32(&lr, 12) as usize;
+                        if llen == jlen {
+                            let mut b = [0u8; 256];
+                            self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
+                            if a[..jlen] == b[..llen] {
+                                let mut loop_record = [0u8; 8];
+                                Field::put32(&mut loop_record, 0, at);
+                                Field::put32(&mut loop_record, 4, branch);
+                                self.loops.add(system, &loop_record).map_err(w)?;
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.text.finish(system);
+        self.lines.finish(system);
+        self.intervals.finish(system);
+        self.cap_intervals.finish(system);
+        self.labels.finish(system);
+        self.label_index.finish(system);
+        self.jumps.finish(system);
+        self.loops.finish(system);
+        self.gc_edges.finish(system);
+        self.starts.finish(system);
+        self.order.finish(system);
+    }
+
     fn flush(&mut self, system: &mut System, output: File) -> Result<(), Error> {
         if self.out_length > 0 {
             let n = self.out_length;
@@ -442,517 +672,6 @@ impl Allocate {
             }
         }
         Ok(())
-    }
-
-    fn gc_find(&self, h: u64) -> Option<usize> {
-        let mask = GC_TABLE - 1;
-        let mut idx = (h as usize) & mask;
-        let mut step = 0;
-        while step < GC_TABLE {
-            let e = self.gc_table[idx];
-            if e == 0 {
-                return None;
-            }
-            let id = (e - 1) as usize;
-            if self.gc_hashes[id] == h {
-                return Some(id);
-            }
-            idx = (idx + 1) & mask;
-            step += 1;
-        }
-        None
-    }
-
-    fn gc_add_item(&mut self, h: u64, is_root: bool) -> Option<usize> {
-        if let Some(id) = self.gc_find(h) {
-            if is_root {
-                self.gc_live[id] = 1;
-            }
-            return Some(id);
-        }
-        if self.gc_count >= GC_ITEMS {
-            self.gc_enabled = false;
-            return None;
-        }
-        let id = self.gc_count;
-        self.gc_count += 1;
-        self.gc_hashes[id] = h;
-        self.gc_head[id] = u32::MAX;
-        self.gc_live[id] = if is_root { 1 } else { 0 };
-        let mask = GC_TABLE - 1;
-        let mut idx = (h as usize) & mask;
-        let mut step = 0;
-        while step < GC_TABLE {
-            if self.gc_table[idx] == 0 {
-                self.gc_table[idx] = (id + 1) as u16;
-                return Some(id);
-            }
-            idx = (idx + 1) & mask;
-            step += 1;
-        }
-        self.gc_enabled = false;
-        None
-    }
-
-    fn gc_add_edge(&mut self, system: &mut System, from: usize, to_hash: u64) -> Result<(), Error> {
-        let mut rec = [0u8; 12];
-        rec[..8].copy_from_slice(&to_hash.to_le_bytes());
-        Field::put32(&mut rec, 8, self.gc_head[from]);
-        let idx = self.gc_edges.length() as u32;
-        self.gc_edges.add(system, &rec).map_err(Error::Window)?;
-        self.gc_head[from] = idx;
-        Ok(())
-    }
-
-    fn gc_scan_file(&mut self, system: &mut System, input: File) -> Result<(), Error> {
-        self.gc_count = 0;
-        self.gc_edges.truncate(0);
-        let mut ti = 0;
-        while ti < GC_TABLE {
-            self.gc_table[ti] = 0;
-            ti += 1;
-        }
-        self.gc_enabled = true;
-        let mut chunk = [0u8; 4096];
-        let mut length = 0usize;
-        let mut cur_fn: Option<usize> = None;
-        let mut cur_global: Option<usize> = None;
-        let mut is_c_module = false;
-        let mut root_refs = [0u64; 2048];
-        let mut root_ref_count = 0usize;
-        let mut t = Tokens {
-            start: [0; TOKENS],
-            end: [0; TOKENS],
-            count: 0,
-        };
-        loop {
-            let n = match system.read(input, &mut chunk) {
-                Ok(n) => n,
-                Err(e) => return Err(Error::Window(cap_common::window::error::Error::System(e))),
-            };
-            let mut i = 0;
-            while i < n {
-                let b = chunk[i];
-                i += 1;
-                if b != b'\n' {
-                    if length < LINE {
-                        self.line[length] = b;
-                        length += 1;
-                    }
-                    continue;
-                }
-                let line = self.line;
-                let text = &line[..length];
-                length = 0;
-                if !self.gc_enabled || text.is_empty() {
-                    continue;
-                }
-                tokens(text, &mut t);
-                if t.count == 0 {
-                    continue;
-                }
-                let head = &text[t.start[0] as usize..t.end[0] as usize];
-                if head == b"ns" {
-                    is_c_module =
-                        has_bytes(text, b":language :c") || has_bytes(text, b":language :c++");
-                } else if head == b"function" && t.count >= 2 {
-                    let name = &text[t.start[1] as usize..t.end[1] as usize];
-                    cur_global = None;
-                    cur_fn =
-                        self.gc_add_item(fnv1a(name), is_root_function(name, text, is_c_module));
-                } else if head == b"end-function" {
-                    cur_fn = None;
-                } else if head == b"global" && t.count >= 2 {
-                    let name = &text[t.start[1] as usize..t.end[1] as usize];
-                    cur_fn = None;
-                    cur_global = self.gc_add_item(fnv1a(name), is_root_global(name, text));
-                } else if (head == b"address" || head == b"capability") && t.count >= 2 {
-                    if let Some(g) = cur_global {
-                        let tok1 = &text[t.start[1] as usize..t.end[1] as usize];
-                        let sym = if tok1 == b"+" && t.count >= 3 {
-                            &text[t.start[2] as usize..t.end[2] as usize]
-                        } else {
-                            tok1
-                        };
-                        self.gc_add_edge(system, g, fnv1a(sym))?;
-                    }
-                } else if head == b"part" && t.count >= 3 {
-                    let sub = &text[t.start[1] as usize..t.end[1] as usize];
-                    let arr = &text[t.start[2] as usize..t.end[2] as usize];
-                    if let Some(sid) = self.gc_add_item(fnv1a(sub), false) {
-                        self.gc_add_edge(system, sid, fnv1a(arr))?;
-                    }
-                } else if head == b"bytes" {
-                } else if head == b"defalias" && t.count >= 3 {
-                    cur_global = None;
-                    let last = t.count - 1;
-                    let tgt = &text[t.start[last] as usize..t.end[last] as usize];
-                    if root_ref_count < root_refs.len() {
-                        root_refs[root_ref_count] = fnv1a(tgt);
-                        root_ref_count += 1;
-                    }
-                } else if head == b"asm-text" || head == b"asm-global" {
-                    if cur_fn.is_none() {
-                        cur_global = None;
-                    }
-                    let mut p = 0;
-                    while p < text.len() {
-                        if is_ident_byte(text[p]) {
-                            let s = p;
-                            while p < text.len() && is_ident_byte(text[p]) {
-                                p += 1;
-                            }
-                            if p - s >= 2 {
-                                let h = fnv1a(&text[s..p]);
-                                if let Some(f) = cur_fn {
-                                    self.gc_add_edge(system, f, h)?;
-                                } else if root_ref_count < root_refs.len() {
-                                    root_refs[root_ref_count] = h;
-                                    root_ref_count += 1;
-                                }
-                            }
-                        } else {
-                            p += 1;
-                        }
-                    }
-                } else if let Some(f) = cur_fn {
-                    if head == b"call" && t.count >= 2 {
-                        let sym = &text[t.start[1] as usize..t.end[1] as usize];
-                        if !sym.starts_with(b"%") {
-                            self.gc_add_edge(system, f, fnv1a(sym))?;
-                        }
-                    } else if head == b"addr" && t.count >= 4 {
-                        let kind = &text[t.start[2] as usize..t.end[2] as usize];
-                        if kind == b"global" || kind == b"function" || kind == b"entry" {
-                            let sym = &text[t.start[3] as usize..t.end[3] as usize];
-                            self.gc_add_edge(system, f, fnv1a(sym))?;
-                        }
-                    }
-                } else {
-                    cur_global = None;
-                }
-            }
-            if n == 0 {
-                break;
-            }
-        }
-        if system.seek(input, 0).is_err() {
-            self.gc_enabled = false;
-            return Ok(());
-        }
-        if !self.gc_enabled || self.gc_count == 0 {
-            self.gc_enabled = false;
-            return Ok(());
-        }
-        let mut r = 0;
-        while r < root_ref_count {
-            if let Some(id) = self.gc_find(root_refs[r]) {
-                self.gc_live[id] = 1;
-            }
-            r += 1;
-        }
-        let mut queue = [0u16; GC_ITEMS];
-        let mut qh = 0usize;
-        let mut qt = 0usize;
-        let mut id = 0;
-        while id < self.gc_count {
-            if self.gc_live[id] != 0 {
-                queue[qt] = id as u16;
-                qt += 1;
-            }
-            id += 1;
-        }
-        if qt == 0 {
-            self.gc_enabled = false;
-            return Ok(());
-        }
-        while qh < qt {
-            let u = queue[qh] as usize;
-            qh += 1;
-            let mut e = self.gc_head[u];
-            while e != u32::MAX {
-                let mut rec = [0u8; 12];
-                self.gc_edges
-                    .get(system, e as u64, &mut rec)
-                    .map_err(Error::Window)?;
-                let target_h = u64::from_le_bytes([
-                    rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
-                ]);
-                let next_e = Field::get32(&rec, 8);
-                if let Some(v) = self.gc_find(target_h)
-                    && self.gc_live[v] == 0
-                {
-                    self.gc_live[v] = 1;
-                    queue[qt] = v as u16;
-                    qt += 1;
-                }
-                e = next_e;
-            }
-        }
-        Ok(())
-    }
-
-    fn gc_is_live(&self, name: &[u8]) -> bool {
-        if !self.gc_enabled {
-            return true;
-        }
-        match self.gc_find(fnv1a(name)) {
-            Some(id) => self.gc_live[id] != 0,
-            None => true,
-        }
-    }
-
-    pub fn run(&mut self, system: &mut System, input: File, output: File) -> Result<(), Error> {
-        self.gc_scan_file(system, input)?;
-        let mut chunk = [0u8; 4096];
-        let mut length = 0usize;
-        let mut long = false;
-        let mut inside = false;
-        let mut skipping_fn = false;
-        let mut skipping_global = false;
-        loop {
-            let n = match system.read(input, &mut chunk) {
-                Ok(n) => n,
-                Err(e) => return Err(Error::Window(cap_common::window::error::Error::System(e))),
-            };
-            let mut i = 0;
-            while i < n {
-                let b = chunk[i];
-                i += 1;
-                if b != b'\n' {
-                    if length < LINE {
-                        self.line[length] = b;
-                        length += 1;
-                    } else {
-                        long = true;
-                    }
-                    continue;
-                }
-                if skipping_fn {
-                    if self.line[..length].starts_with(b"(end-function") {
-                        skipping_fn = false;
-                    }
-                    length = 0;
-                    long = false;
-                    continue;
-                }
-                if !inside && self.gc_enabled {
-                    let text = &self.line[..length];
-                    if text.starts_with(b"(function ") {
-                        skipping_global = false;
-                        let mut t = Tokens {
-                            start: [0; TOKENS],
-                            end: [0; TOKENS],
-                            count: 0,
-                        };
-                        tokens(text, &mut t);
-                        if t.count >= 2
-                            && !self.gc_is_live(&text[t.start[1] as usize..t.end[1] as usize])
-                        {
-                            skipping_fn = true;
-                            length = 0;
-                            long = false;
-                            continue;
-                        }
-                    } else if text.starts_with(b"(global ") {
-                        let mut t = Tokens {
-                            start: [0; TOKENS],
-                            end: [0; TOKENS],
-                            count: 0,
-                        };
-                        tokens(text, &mut t);
-                        if t.count >= 2
-                            && !self.gc_is_live(&text[t.start[1] as usize..t.end[1] as usize])
-                        {
-                            skipping_global = true;
-                            length = 0;
-                            long = false;
-                            continue;
-                        }
-                        skipping_global = false;
-                    } else if skipping_global
-                        && (text.starts_with(b"(bytes ")
-                            || text.starts_with(b"(address ")
-                            || text.starts_with(b"(capability ")
-                            || text.starts_with(b"(part "))
-                    {
-                        length = 0;
-                        long = false;
-                        continue;
-                    } else {
-                        skipping_global = false;
-                    }
-                }
-                inside = self.one_line(system, output, length, long, inside, true)?;
-                length = 0;
-                long = false;
-            }
-            if n == 0 {
-                break;
-            }
-        }
-        if length > 0 && !skipping_fn && !skipping_global {
-            inside = self.one_line(system, output, length, long, inside, false)?;
-        }
-        if inside {
-            self.write_function(system, output, false)?;
-        }
-        self.flush(system, output)
-    }
-
-    fn one_line(
-        &mut self,
-        system: &mut System,
-        output: File,
-        length: usize,
-        long: bool,
-        inside: bool,
-        newline: bool,
-    ) -> Result<bool, Error> {
-        let w = Error::Window;
-        let line = self.line;
-        let text = &line[..length];
-        if !inside && !text.starts_with(b"(function ") {
-            self.emit(system, output, text)?;
-            if newline {
-                self.emit(system, output, b"\n")?;
-            }
-            return Ok(false);
-        }
-        if !inside {
-            self.text.clear();
-            self.lines.truncate(0);
-        }
-        let mut record = [0u8; 8];
-        let at = self.text.length();
-        record[..4].copy_from_slice(&(at as u32).to_le_bytes());
-        let mark: u32 = if long { 1 << 31 } else { 0 };
-        Field::put32(&mut record, 4, length as u32 | mark);
-        self.lines.add(system, &record).map_err(w)?;
-        self.text.add(system, text).map_err(w)?;
-        if text.starts_with(b"(end-function") {
-            self.write_function(system, output, true)?;
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    fn load(&mut self, system: &mut System, i: u64) -> Result<Option<usize>, Error> {
-        let mut record = [0u8; 8];
-        self.lines
-            .get(system, i, &mut record)
-            .map_err(Error::Window)?;
-        let at = Field::get32(&record, 0) as u64;
-        let n = Field::get32(&record, 4);
-        if n & (1 << 31) != 0 {
-            return Ok(None);
-        }
-        let n = n as usize;
-        let mut line = [0u8; LINE];
-        self.text
-            .copy(system, at, &mut line[..n])
-            .map_err(Error::Window)?;
-        self.line[..n].copy_from_slice(&line[..n]);
-        Ok(Some(n))
-    }
-
-    fn interval(&mut self, system: &mut System, n: u32) -> Result<[u8; INTERVAL], Error> {
-        let mut r = [0u8; INTERVAL];
-        if (n as u64) < self.intervals.length() {
-            self.intervals
-                .get(system, n as u64, &mut r)
-                .map_err(Error::Window)?;
-        }
-        Ok(r)
-    }
-
-    fn set_interval(
-        &mut self,
-        system: &mut System,
-        n: u32,
-        r: &[u8; INTERVAL],
-    ) -> Result<(), Error> {
-        let zero = [0u8; INTERVAL];
-        while self.intervals.length() <= n as u64 {
-            self.intervals.add(system, &zero).map_err(Error::Window)?;
-        }
-        self.intervals
-            .set(system, n as u64, r)
-            .map_err(Error::Window)
-    }
-
-    fn cap_interval(&mut self, system: &mut System, n: u32) -> Result<[u8; INTERVAL], Error> {
-        let mut r = [0u8; INTERVAL];
-        if (n as u64) < self.cap_intervals.length() {
-            self.cap_intervals
-                .get(system, n as u64, &mut r)
-                .map_err(Error::Window)?;
-        }
-        Ok(r)
-    }
-
-    fn set_cap_interval(
-        &mut self,
-        system: &mut System,
-        n: u32,
-        r: &[u8; INTERVAL],
-    ) -> Result<(), Error> {
-        let zero = [0u8; INTERVAL];
-        while self.cap_intervals.length() <= n as u64 {
-            self.cap_intervals
-                .add(system, &zero)
-                .map_err(Error::Window)?;
-        }
-        self.cap_intervals
-            .set(system, n as u64, r)
-            .map_err(Error::Window)
-    }
-
-    fn get_any_interval(
-        &mut self,
-        system: &mut System,
-        cap: bool,
-        n: u32,
-    ) -> Result<[u8; INTERVAL], Error> {
-        if cap {
-            self.cap_interval(system, n)
-        } else {
-            self.interval(system, n)
-        }
-    }
-
-    fn set_any_interval(
-        &mut self,
-        system: &mut System,
-        cap: bool,
-        n: u32,
-        r: &[u8; INTERVAL],
-    ) -> Result<(), Error> {
-        if cap {
-            self.set_cap_interval(system, n, r)
-        } else {
-            self.set_interval(system, n, r)
-        }
-    }
-
-    fn parse_nonneg_u32(tok: &[u8]) -> Option<u32> {
-        if tok.is_empty() {
-            return None;
-        }
-        let mut v = 0u64;
-        let mut i = 0usize;
-        while i < tok.len() {
-            let b = tok[i];
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
-            if v > u32::MAX as u64 {
-                return None;
-            }
-            i += 1;
-        }
-        Some(v as u32)
     }
 
     fn fold_slot_addrs(&mut self, system: &mut System) -> Result<(), Error> {
@@ -1466,6 +1185,400 @@ impl Allocate {
             i += 1;
         }
         Ok(())
+    }
+
+    fn gc_add_edge(&mut self, system: &mut System, from: usize, to_hash: u64) -> Result<(), Error> {
+        let mut rec = [0u8; 12];
+        rec[..8].copy_from_slice(&to_hash.to_le_bytes());
+        Field::put32(&mut rec, 8, self.gc_head[from]);
+        let idx = self.gc_edges.length() as u32;
+        self.gc_edges.add(system, &rec).map_err(Error::Window)?;
+        self.gc_head[from] = idx;
+        Ok(())
+    }
+
+    fn gc_add_item(&mut self, h: u64, is_root: bool) -> Option<usize> {
+        if let Some(id) = self.gc_find(h) {
+            if is_root {
+                self.gc_live[id] = 1;
+            }
+            return Some(id);
+        }
+        if self.gc_count >= GC_ITEMS {
+            self.gc_enabled = false;
+            return None;
+        }
+        let id = self.gc_count;
+        self.gc_count += 1;
+        self.gc_hashes[id] = h;
+        self.gc_head[id] = u32::MAX;
+        self.gc_live[id] = if is_root { 1 } else { 0 };
+        let mask = GC_TABLE - 1;
+        let mut idx = (h as usize) & mask;
+        let mut step = 0;
+        while step < GC_TABLE {
+            if self.gc_table[idx] == 0 {
+                self.gc_table[idx] = (id + 1) as u16;
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+            step += 1;
+        }
+        self.gc_enabled = false;
+        None
+    }
+
+    fn gc_find(&self, h: u64) -> Option<usize> {
+        let mask = GC_TABLE - 1;
+        let mut idx = (h as usize) & mask;
+        let mut step = 0;
+        while step < GC_TABLE {
+            let e = self.gc_table[idx];
+            if e == 0 {
+                return None;
+            }
+            let id = (e - 1) as usize;
+            if self.gc_hashes[id] == h {
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+            step += 1;
+        }
+        None
+    }
+
+    fn gc_is_live(&self, name: &[u8]) -> bool {
+        if !self.gc_enabled {
+            return true;
+        }
+        match self.gc_find(fnv1a(name)) {
+            Some(id) => self.gc_live[id] != 0,
+            None => true,
+        }
+    }
+
+    fn gc_scan_file(&mut self, system: &mut System, input: File) -> Result<(), Error> {
+        self.gc_count = 0;
+        self.gc_edges.truncate(0);
+        let mut ti = 0;
+        while ti < GC_TABLE {
+            self.gc_table[ti] = 0;
+            ti += 1;
+        }
+        self.gc_enabled = true;
+        let mut chunk = [0u8; 4096];
+        let mut length = 0usize;
+        let mut cur_fn: Option<usize> = None;
+        let mut cur_global: Option<usize> = None;
+        let mut is_c_module = false;
+        let mut root_refs = [0u64; 2048];
+        let mut root_ref_count = 0usize;
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        loop {
+            let n = match system.read(input, &mut chunk) {
+                Ok(n) => n,
+                Err(e) => return Err(Error::Window(cap_common::window::error::Error::System(e))),
+            };
+            let mut i = 0;
+            while i < n {
+                let b = chunk[i];
+                i += 1;
+                if b != b'\n' {
+                    if length < LINE {
+                        self.line[length] = b;
+                        length += 1;
+                    }
+                    continue;
+                }
+                let line = self.line;
+                let text = &line[..length];
+                length = 0;
+                if !self.gc_enabled || text.is_empty() {
+                    continue;
+                }
+                tokens(text, &mut t);
+                if t.count == 0 {
+                    continue;
+                }
+                let head = &text[t.start[0] as usize..t.end[0] as usize];
+                if head == b"ns" {
+                    is_c_module =
+                        has_bytes(text, b":language :c") || has_bytes(text, b":language :c++");
+                } else if head == b"function" && t.count >= 2 {
+                    let name = &text[t.start[1] as usize..t.end[1] as usize];
+                    cur_global = None;
+                    cur_fn =
+                        self.gc_add_item(fnv1a(name), is_root_function(name, text, is_c_module));
+                } else if head == b"end-function" {
+                    cur_fn = None;
+                } else if head == b"global" && t.count >= 2 {
+                    let name = &text[t.start[1] as usize..t.end[1] as usize];
+                    cur_fn = None;
+                    cur_global = self.gc_add_item(fnv1a(name), is_root_global(name, text));
+                } else if (head == b"address" || head == b"capability") && t.count >= 2 {
+                    if let Some(g) = cur_global {
+                        let tok1 = &text[t.start[1] as usize..t.end[1] as usize];
+                        let sym = if tok1 == b"+" && t.count >= 3 {
+                            &text[t.start[2] as usize..t.end[2] as usize]
+                        } else {
+                            tok1
+                        };
+                        self.gc_add_edge(system, g, fnv1a(sym))?;
+                    }
+                } else if head == b"part" && t.count >= 3 {
+                    let sub = &text[t.start[1] as usize..t.end[1] as usize];
+                    let arr = &text[t.start[2] as usize..t.end[2] as usize];
+                    if let Some(sid) = self.gc_add_item(fnv1a(sub), false) {
+                        self.gc_add_edge(system, sid, fnv1a(arr))?;
+                    }
+                } else if head == b"bytes" {
+                } else if head == b"defalias" && t.count >= 3 {
+                    cur_global = None;
+                    let last = t.count - 1;
+                    let tgt = &text[t.start[last] as usize..t.end[last] as usize];
+                    if root_ref_count < root_refs.len() {
+                        root_refs[root_ref_count] = fnv1a(tgt);
+                        root_ref_count += 1;
+                    }
+                } else if head == b"asm-text" || head == b"asm-global" {
+                    if cur_fn.is_none() {
+                        cur_global = None;
+                    }
+                    let mut p = 0;
+                    while p < text.len() {
+                        if is_ident_byte(text[p]) {
+                            let s = p;
+                            while p < text.len() && is_ident_byte(text[p]) {
+                                p += 1;
+                            }
+                            if p - s >= 2 {
+                                let h = fnv1a(&text[s..p]);
+                                if let Some(f) = cur_fn {
+                                    self.gc_add_edge(system, f, h)?;
+                                } else if root_ref_count < root_refs.len() {
+                                    root_refs[root_ref_count] = h;
+                                    root_ref_count += 1;
+                                }
+                            }
+                        } else {
+                            p += 1;
+                        }
+                    }
+                } else if let Some(f) = cur_fn {
+                    if head == b"call" && t.count >= 2 {
+                        let sym = &text[t.start[1] as usize..t.end[1] as usize];
+                        if !sym.starts_with(b"%") {
+                            self.gc_add_edge(system, f, fnv1a(sym))?;
+                        }
+                    } else if head == b"addr" && t.count >= 4 {
+                        let kind = &text[t.start[2] as usize..t.end[2] as usize];
+                        if kind == b"global" || kind == b"function" || kind == b"entry" {
+                            let sym = &text[t.start[3] as usize..t.end[3] as usize];
+                            self.gc_add_edge(system, f, fnv1a(sym))?;
+                        }
+                    }
+                } else {
+                    cur_global = None;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        if system.seek(input, 0).is_err() {
+            self.gc_enabled = false;
+            return Ok(());
+        }
+        if !self.gc_enabled || self.gc_count == 0 {
+            self.gc_enabled = false;
+            return Ok(());
+        }
+        let mut r = 0;
+        while r < root_ref_count {
+            if let Some(id) = self.gc_find(root_refs[r]) {
+                self.gc_live[id] = 1;
+            }
+            r += 1;
+        }
+        let mut queue = [0u16; GC_ITEMS];
+        let mut qh = 0usize;
+        let mut qt = 0usize;
+        let mut id = 0;
+        while id < self.gc_count {
+            if self.gc_live[id] != 0 {
+                queue[qt] = id as u16;
+                qt += 1;
+            }
+            id += 1;
+        }
+        if qt == 0 {
+            self.gc_enabled = false;
+            return Ok(());
+        }
+        while qh < qt {
+            let u = queue[qh] as usize;
+            qh += 1;
+            let mut e = self.gc_head[u];
+            while e != u32::MAX {
+                let mut rec = [0u8; 12];
+                self.gc_edges
+                    .get(system, e as u64, &mut rec)
+                    .map_err(Error::Window)?;
+                let target_h = u64::from_le_bytes([
+                    rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+                ]);
+                let next_e = Field::get32(&rec, 8);
+                if let Some(v) = self.gc_find(target_h)
+                    && self.gc_live[v] == 0
+                {
+                    self.gc_live[v] = 1;
+                    queue[qt] = v as u16;
+                    qt += 1;
+                }
+                e = next_e;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_any_interval(
+        &mut self,
+        system: &mut System,
+        cap: bool,
+        n: u32,
+    ) -> Result<[u8; INTERVAL], Error> {
+        if cap {
+            self.cap_interval(system, n)
+        } else {
+            self.interval(system, n)
+        }
+    }
+
+    fn interval(&mut self, system: &mut System, n: u32) -> Result<[u8; INTERVAL], Error> {
+        let mut r = [0u8; INTERVAL];
+        if (n as u64) < self.intervals.length() {
+            self.intervals
+                .get(system, n as u64, &mut r)
+                .map_err(Error::Window)?;
+        }
+        Ok(r)
+    }
+
+    fn load(&mut self, system: &mut System, i: u64) -> Result<Option<usize>, Error> {
+        let mut record = [0u8; 8];
+        self.lines
+            .get(system, i, &mut record)
+            .map_err(Error::Window)?;
+        let at = Field::get32(&record, 0) as u64;
+        let n = Field::get32(&record, 4);
+        if n & (1 << 31) != 0 {
+            return Ok(None);
+        }
+        let n = n as usize;
+        let mut line = [0u8; LINE];
+        self.text
+            .copy(system, at, &mut line[..n])
+            .map_err(Error::Window)?;
+        self.line[..n].copy_from_slice(&line[..n]);
+        Ok(Some(n))
+    }
+
+    pub fn new(
+        system: &mut System,
+        directory: &[u8],
+        registers: usize,
+        xlen: u64,
+        entry_align: u64,
+    ) -> Result<Allocate, Error> {
+        let w = Error::Window;
+        Ok(Allocate {
+            text: Bytes::new(system, directory, 4).map_err(w)?,
+            lines: Store::new(system, directory, 8, 2).map_err(w)?,
+            intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
+            cap_intervals: Store::new(system, directory, INTERVAL, 4).map_err(w)?,
+            labels: Store::new(system, directory, 16, 2).map_err(w)?,
+            label_index: HashIndex::new(system, directory, DEFAULT_INDEX_PAGES).map_err(w)?,
+            jumps: Store::new(system, directory, 16, 2).map_err(w)?,
+            loops: Store::new(system, directory, 8, 2).map_err(w)?,
+            clobbers: [0; 4096],
+            clobber_count: 0,
+            gc_hashes: [0; GC_ITEMS],
+            gc_head: [u32::MAX; GC_ITEMS],
+            gc_live: [0; GC_ITEMS],
+            gc_table: [0; GC_TABLE],
+            gc_count: 0,
+            gc_edges: Store::new(system, directory, 12, 2).map_err(w)?,
+            gc_enabled: false,
+            starts: Store::new(system, directory, 4, 2).map_err(w)?,
+            order: Store::new(system, directory, 4, 2).map_err(w)?,
+            registers: if registers > 11 { 11 } else { registers },
+            xlen,
+            entry_align,
+            line: [0; LINE],
+            out: [0; 65536],
+            out_length: 0,
+        })
+    }
+
+    fn one_line(
+        &mut self,
+        system: &mut System,
+        output: File,
+        length: usize,
+        long: bool,
+        inside: bool,
+        newline: bool,
+    ) -> Result<bool, Error> {
+        let w = Error::Window;
+        let line = self.line;
+        let text = &line[..length];
+        if !inside && !text.starts_with(b"(function ") {
+            self.emit(system, output, text)?;
+            if newline {
+                self.emit(system, output, b"\n")?;
+            }
+            return Ok(false);
+        }
+        if !inside {
+            self.text.clear();
+            self.lines.truncate(0);
+        }
+        let mut record = [0u8; 8];
+        let at = self.text.length();
+        record[..4].copy_from_slice(&(at as u32).to_le_bytes());
+        let mark: u32 = if long { 1 << 31 } else { 0 };
+        Field::put32(&mut record, 4, length as u32 | mark);
+        self.lines.add(system, &record).map_err(w)?;
+        self.text.add(system, text).map_err(w)?;
+        if text.starts_with(b"(end-function") {
+            self.write_function(system, output, true)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn parse_nonneg_u32(tok: &[u8]) -> Option<u32> {
+        if tok.is_empty() {
+            return None;
+        }
+        let mut v = 0u64;
+        let mut i = 0usize;
+        while i < tok.len() {
+            let b = tok[i];
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+            if v > u32::MAX as u64 {
+                return None;
+            }
+            i += 1;
+        }
+        Some(v as u32)
     }
 
     fn promote_slots(&mut self, system: &mut System) -> Result<(u32, u32, [u64; 6]), Error> {
@@ -2368,10 +2481,9 @@ impl Allocate {
                         }
                     } else if let Some(v) = capability_register(tok)
                         && (v as usize) < COPY_MAX
+                        && li < cap_first_use[v as usize]
                     {
-                        if li < cap_first_use[v as usize] {
-                            cap_first_use[v as usize] = li;
-                        }
+                        cap_first_use[v as usize] = li;
                     }
                     k += 1;
                 }
@@ -2424,10 +2536,9 @@ impl Allocate {
                         }
                     } else if let Some(v) = capability_register(tok)
                         && (v as usize) < COPY_MAX
+                        && li < cap_first_use[v as usize]
                     {
-                        if li < cap_first_use[v as usize] {
-                            cap_first_use[v as usize] = li;
-                        }
+                        cap_first_use[v as usize] = li;
                     }
                     k += 1;
                 }
@@ -2447,10 +2558,9 @@ impl Allocate {
                         }
                     } else if let Some(v) = capability_register(tok)
                         && (v as usize) < COPY_MAX
+                        && li < cap_first_use[v as usize]
                     {
-                        if li < cap_first_use[v as usize] {
-                            cap_first_use[v as usize] = li;
-                        }
+                        cap_first_use[v as usize] = li;
                     }
                     k += 1;
                 }
@@ -2668,730 +2778,102 @@ impl Allocate {
         Ok(())
     }
 
-    fn write_function(
-        &mut self,
-        system: &mut System,
-        output: File,
-        allocate: bool,
-    ) -> Result<(), Error> {
-        let (orig_max_int, orig_max_cap, init_caller_busy) = if allocate && self.registers > 0 {
-            if self.xlen == 4 && self.registers <= 2 {
-                self.fold_slot_addrs(system)?;
-                let (mi1, mc1, icb1) = self.promote_slots(system)?;
-                self.propagate_copies(system)?;
-                self.fold_slot_addrs(system)?;
-                let before_r2 = self.lines.length();
-                let (mi2, mc2, icb2) = self.promote_slots(system)?;
-                let shift_r2 = self.lines.length().saturating_sub(before_r2);
-                self.propagate_copies(system)?;
-                let mut icb = icb1;
-                let mut ri = 0usize;
-                while ri < 6 {
-                    if icb[ri] > 0 {
-                        icb[ri] += shift_r2;
-                    }
-                    if icb2[ri] > icb[ri] {
-                        icb[ri] = icb2[ri];
-                    }
-                    ri += 1;
-                }
-                let mi = if mi2 != u32::MAX { mi2 } else { mi1 };
-                let mc = if mc2 != u32::MAX { mc2 } else { mc1 };
-                (mi, mc, icb)
-            } else {
-                self.promote_slots(system)?
-            }
-        } else {
-            (u32::MAX, u32::MAX, [0u64; 6])
-        };
-        let given = allocate
-            && self.registers > 0
-            && self.analyse(system, orig_max_int, orig_max_cap, init_caller_busy)?;
-        let count = self.lines.length();
-        let mut t = Tokens {
-            start: [0; TOKENS],
-            end: [0; TOKENS],
-            count: 0,
-        };
-        let mut i = 0;
-        while i < count {
-            let mut record = [0u8; 8];
-            self.lines
-                .get(system, i, &mut record)
-                .map_err(Error::Window)?;
-            let at = Field::get32(&record, 0) as u64;
-            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
-            if n == 0 {
-                i += 1;
-                continue;
-            }
-            let mut line = [0u8; LINE];
-            let n = self
-                .text
-                .copy(system, at, &mut line[..n.min(LINE)])
-                .map_err(Error::Window)?;
-            if !given {
-                self.emit(system, output, &line[..n])?;
-                self.emit(system, output, b"\n")?;
-                i += 1;
-                continue;
-            }
-            tokens(&line[..n], &mut t);
-            if t.count == 3 {
-                let head = &line[t.start[0] as usize..t.end[0] as usize];
-                let t1 = &line[t.start[1] as usize..t.end[1] as usize];
-                let t2 = &line[t.start[2] as usize..t.end[2] as usize];
-                if head == b"fmv.x.d" || head == b"fmv.x.w" {
-                    if let Some(v) = integer_register(t1) {
-                        let r = self.interval(system, v)?;
-                        let flags = Field::get32(&r, 8);
-                        if flags & IS_FLOAT_ALLOC != 0 && flags >> GIVEN != 0 {
-                            let fname =
-                                float_name(FLOAT_CALLEE_SAVED[((flags >> GIVEN) - 1) as usize]);
-                            let op: &[u8] = if head == b"fmv.x.d" {
-                                b"(fsgnj.d "
-                            } else {
-                                b"(fsgnj.s "
-                            };
-                            self.emit(system, output, op)?;
-                            self.emit(system, output, fname)?;
-                            self.emit(system, output, b" ")?;
-                            self.emit(system, output, t2)?;
-                            self.emit(system, output, b" ")?;
-                            self.emit(system, output, t2)?;
-                            self.emit(system, output, b")\n")?;
-                            i += 1;
-                            continue;
-                        }
-                    }
-                } else if (head == b"fmv.d.x" || head == b"fmv.w.x")
-                    && let Some(v) = integer_register(t2)
-                {
-                    let r = self.interval(system, v)?;
-                    let flags = Field::get32(&r, 8);
-                    if flags & IS_FLOAT_ALLOC != 0 && flags >> GIVEN != 0 {
-                        let fname = float_name(FLOAT_CALLEE_SAVED[((flags >> GIVEN) - 1) as usize]);
-                        let op: &[u8] = if head == b"fmv.d.x" {
-                            b"(fsgnj.d "
-                        } else {
-                            b"(fsgnj.s "
-                        };
-                        self.emit(system, output, op)?;
-                        self.emit(system, output, t1)?;
-                        self.emit(system, output, b" ")?;
-                        self.emit(system, output, fname)?;
-                        self.emit(system, output, b" ")?;
-                        self.emit(system, output, fname)?;
-                        self.emit(system, output, b")\n")?;
-                        i += 1;
-                        continue;
-                    }
-                }
-            }
-            let mut from = 0usize;
-            let mut k = 0;
-            while k < t.count {
-                let s = t.start[k] as usize;
-                let e = t.end[k] as usize;
-                if let Some(v) = integer_register(&line[s..e]) {
-                    let r = self.interval(system, v)?;
-                    let flags = Field::get32(&r, 8);
-                    let given = flags >> GIVEN;
-                    if flags & IS_FLOAT_ALLOC == 0 && given != 0 {
-                        self.emit(system, output, &line[from..s])?;
-                        if flags & IS_SLOT_REMAP != 0 {
-                            let mut buf = [0u8; 16];
-                            let n = format_slot(false, given, &mut buf);
-                            self.emit(system, output, &buf[..n])?;
-                        } else if flags & IS_CALLER_ALLOC != 0 {
-                            let name = integer_name(CALLER_REGS[(given - 1) as usize]);
-                            self.emit(system, output, name)?;
-                        } else {
-                            let idx = (given - 1) as usize;
-                            let reg = if idx < self.registers {
-                                CALLEE_SAVED[idx]
-                            } else {
-                                8
-                            };
-                            let name = integer_name(reg);
-                            self.emit(system, output, name)?;
-                        }
-                        from = e;
-                    }
-                } else if let Some(v) = capability_register(&line[s..e]) {
-                    let r = self.cap_interval(system, v)?;
-                    let flags = Field::get32(&r, 8);
-                    let given = flags >> GIVEN;
-                    if given != 0 {
-                        self.emit(system, output, &line[from..s])?;
-                        if flags & IS_SLOT_REMAP != 0 {
-                            let mut buf = [0u8; 16];
-                            let n = format_slot(true, given, &mut buf);
-                            self.emit(system, output, &buf[..n])?;
-                        } else if flags & IS_CALLER_ALLOC != 0 {
-                            let name = integer_name(CALLER_REGS[(given - 1) as usize]);
-                            self.emit(system, output, name)?;
-                        } else {
-                            let idx = (given - 1) as usize;
-                            let reg = if idx < self.registers {
-                                CALLEE_SAVED[idx]
-                            } else {
-                                8
-                            };
-                            let name = integer_name(reg);
-                            self.emit(system, output, name)?;
-                        }
-                        from = e;
-                    }
-                }
-                k += 1;
-            }
-            self.emit(system, output, &line[from..n])?;
-            self.emit(system, output, b"\n")?;
-            i += 1;
-        }
-        Ok(())
-    }
-
-    fn analyse(
-        &mut self,
-        system: &mut System,
-        orig_max_int: u32,
-        orig_max_cap: u32,
-        init_caller_busy: [u64; 6],
-    ) -> Result<bool, Error> {
-        let w = Error::Window;
-        self.intervals.truncate(0);
-        self.cap_intervals.truncate(0);
-        self.labels.truncate(0);
-        self.jumps.truncate(0);
-        self.loops.truncate(0);
-        self.clobber_count = 0;
-        let count = self.lines.length();
-        let mut t = Tokens {
-            start: [0; TOKENS],
-            end: [0; TOKENS],
-            count: 0,
-        };
-        let mut most_int = 0u32;
-        let mut most_cap = 0u32;
-        let mut has_float_result = false;
-        let mut has_asm = false;
-        let mut has_dynamic_sp = false;
-        let mut max_slot_align = 1u64;
-        let mut prev_addr_tok = [0u8; 24];
-        let mut prev_addr_len = 0usize;
-        let mut i = 0u64;
-        while i < count {
-            let n = match self.load(system, i)? {
-                Some(n) => n,
-                None => return Ok(false),
+    pub fn run(&mut self, system: &mut System, input: File, output: File) -> Result<(), Error> {
+        self.gc_scan_file(system, input)?;
+        let mut chunk = [0u8; 4096];
+        let mut length = 0usize;
+        let mut long = false;
+        let mut inside = false;
+        let mut skipping_fn = false;
+        let mut skipping_global = false;
+        loop {
+            let n = match system.read(input, &mut chunk) {
+                Ok(n) => n,
+                Err(e) => return Err(Error::Window(cap_common::window::error::Error::System(e))),
             };
-            let line = self.line;
-            let line = &line[..n];
-            tokens(line, &mut t);
-            if t.count == 0 || t.count == TOKENS {
-                if t.count == TOKENS {
-                    return Ok(false);
-                }
+            let mut i = 0;
+            while i < n {
+                let b = chunk[i];
                 i += 1;
-                continue;
-            }
-            let head = &line[t.start[0] as usize..t.end[0] as usize];
-            if one_of(head, &ABORT) {
-                return Ok(false);
-            }
-            if head == b"asm-text" || head == b"asm-operands" {
-                has_asm = true;
-            }
-            if t.count >= 2
-                && &line[t.start[1] as usize..t.end[1] as usize] == b"sp"
-                && (head == b"add"
-                    || head == b"addi"
-                    || head == b"sub"
-                    || head == b"cincaddr"
-                    || head == b"cincaddrimm"
-                    || head == b"cmove"
-                    || head == b"yadd"
-                    || head == b"yaddi"
-                    || head == b"ymv")
-            {
-                has_dynamic_sp = true;
-            }
-            if (head == b"slot" || head == b"param") && t.count >= 4 {
-                let aw = &line[t.start[3] as usize..t.end[3] as usize];
-                let mut a = 0u64;
-                let mut ai = 0;
-                let mut ok = !aw.is_empty();
-                while ai < aw.len() {
-                    if aw[ai].is_ascii_digit() {
-                        a = a.saturating_mul(10).saturating_add((aw[ai] - b'0') as u64);
+                if b != b'\n' {
+                    if length < LINE {
+                        self.line[length] = b;
+                        length += 1;
                     } else {
-                        ok = false;
-                        break;
+                        long = true;
                     }
-                    ai += 1;
-                }
-                if ok && a > max_slot_align {
-                    max_slot_align = a;
-                }
-            }
-            if head == b"result" && t.count >= 2 {
-                let rk = &line[t.start[1] as usize..t.end[1] as usize];
-                if rk == b"float" || (rk == b"flat" && has_bytes(line, b"float")) {
-                    has_float_result = true;
-                }
-            }
-            if is_clobber_head(head) {
-                if self.clobber_count >= self.clobbers.len() {
-                    return Ok(false);
-                }
-                self.clobbers[self.clobber_count] = i as u32;
-                self.clobber_count += 1;
-            }
-            let owned = one_of(head, &OWN) || head.starts_with(b".");
-            let cheriot_pair_ok = self.xlen == 4 && self.registers <= 2;
-            let ret_unowned = head == b"return"
-                && !has_float_result
-                && (t.count == 2 || (cheriot_pair_ok && t.count == 3));
-            let mut call_arg_k = usize::MAX;
-            let mut call_multi_args = false;
-            let mut call_bracket_end = 0usize;
-            let mut call_res_k = usize::MAX;
-            let mut call_multi_res = false;
-            if head == b"call" && t.count >= 2 {
-                let mut bracket_end = line.len();
-                let mut bi = t.end[1] as usize;
-                while bi < line.len() {
-                    if line[bi] == b']' {
-                        bracket_end = bi;
-                        break;
-                    }
-                    bi += 1;
-                }
-                call_bracket_end = bracket_end;
-                let callee_word = &line[t.start[1] as usize..t.end[1] as usize];
-                let direct_call = integer_register(callee_word).is_none()
-                    && capability_register(callee_word).is_none();
-                if direct_call && bracket_end < line.len() {
-                    let mut bad_arg = false;
-                    let mut arg_regs = 0usize;
-                    let mut arg_idx = usize::MAX;
-                    let mut ak = 2;
-                    while ak < t.count && (t.start[ak] as usize) < bracket_end {
-                        let aw = &line[t.start[ak] as usize..t.end[ak] as usize];
-                        if aw == b"float" || aw == b"pair" || aw == b"va" {
-                            bad_arg = true;
-                        } else if integer_register(aw).is_some()
-                            || capability_register(aw).is_some()
-                        {
-                            arg_regs += 1;
-                            arg_idx = ak;
-                        }
-                        ak += 1;
-                    }
-                    if !bad_arg && arg_regs == 1 && arg_idx > 2 {
-                        let prev =
-                            &line[t.start[arg_idx - 1] as usize..t.end[arg_idx - 1] as usize];
-                        if prev == b"int" || prev == b"cap" {
-                            call_arg_k = arg_idx;
-                        }
-                    } else if !bad_arg && arg_regs > 1 {
-                        call_multi_args = true;
-                    }
-                }
-                if bracket_end < line.len() {
-                    let mut bad_res = false;
-                    let mut res_regs = 0usize;
-                    let mut res_idx = usize::MAX;
-                    let mut rk = 2;
-                    while rk < t.count {
-                        if (t.start[rk] as usize) > bracket_end {
-                            let rw = &line[t.start[rk] as usize..t.end[rk] as usize];
-                            if rw == b"float" || rw == b"pair" {
-                                bad_res = true;
-                            } else if integer_register(rw).is_some()
-                                || capability_register(rw).is_some()
-                            {
-                                res_regs += 1;
-                                res_idx = rk;
-                            }
-                        }
-                        rk += 1;
-                    }
-                    if !bad_res && res_regs == 1 && res_idx > 2 {
-                        let prev =
-                            &line[t.start[res_idx - 1] as usize..t.end[res_idx - 1] as usize];
-                        if prev == b"int" || prev == b"cap" {
-                            call_res_k = res_idx;
-                        }
-                    } else if !bad_res && res_regs == 2 && cheriot_pair_ok {
-                        call_multi_res = true;
-                    }
-                }
-            }
-            let mut record = [0u8; 16];
-            if head == b"label" && t.count >= 2 {
-                let mut lr = [0u8; 8];
-                self.lines.get(system, i, &mut lr).map_err(w)?;
-                Field::put32(&mut record, 0, i as u32);
-                let off = Field::get32(&lr, 0) as u64 + t.start[1] as u64;
-                record[4..12].copy_from_slice(&off.to_le_bytes());
-                Field::put32(&mut record, 12, (t.end[1] - t.start[1]) as u32);
-                self.labels.add(system, &record).map_err(w)?;
-            }
-            if (is_branch(head) || one_of(head, &LABEL_JUMPS)) && t.count >= 2 {
-                let last = t.count - 1;
-                let mut lr = [0u8; 8];
-                self.lines.get(system, i, &mut lr).map_err(w)?;
-                Field::put32(&mut record, 0, i as u32);
-                let off = Field::get32(&lr, 0) as u64 + t.start[last] as u64;
-                record[4..12].copy_from_slice(&off.to_le_bytes());
-                Field::put32(&mut record, 12, (t.end[last] - t.start[last]) as u32);
-                self.jumps.add(system, &record).map_err(w)?;
-            }
-            let defines = !owned && !is_store(head) && head != b"jal" && !head.starts_with(b"b");
-            let fmv_kind = if t.count == 3 {
-                is_float_move_head(head)
-            } else {
-                None
-            };
-            let mut k = 1;
-            let mut multi_arg_pos = 0u32;
-            let mut multi_res_pos = 0u32;
-            while k < t.count {
-                let word = &line[t.start[k] as usize..t.end[k] as usize];
-                let is_multi_arg =
-                    call_multi_args && k > 2 && (t.start[k] as usize) < call_bracket_end && {
-                        let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
-                        prev == b"int" || prev == b"cap"
-                    };
-                let is_multi_res =
-                    call_multi_res && k > 2 && (t.start[k] as usize) > call_bracket_end && {
-                        let prev = &line[t.start[k - 1] as usize..t.end[k - 1] as usize];
-                        prev == b"int" || prev == b"cap"
-                    };
-                let is_ret_second = ret_unowned && t.count == 3 && k == 2;
-                let arg_min_g = if is_multi_arg {
-                    let pos = if multi_arg_pos >= 5 { 5 } else { multi_arg_pos };
-                    multi_arg_pos += 1;
-                    pos
-                } else if is_multi_res {
-                    let pos = if multi_res_pos == 0 { 2 } else { 3 };
-                    multi_res_pos += 1;
-                    pos
-                } else if is_ret_second {
-                    1
-                } else {
-                    0
-                };
-                let tok_owned = owned
-                    && !(ret_unowned && (k == 1 || (t.count == 3 && k == 2)))
-                    && !(head == b"call"
-                        && (k == call_arg_k || k == call_res_k || is_multi_arg || is_multi_res));
-                let asm_out_def = head == b"asm-operands" && k >= 3 && {
-                    let prev2 = &line[t.start[k - 2] as usize..t.end[k - 2] as usize];
-                    let prev3 = &line[t.start[k - 3] as usize..t.end[k - 3] as usize];
-                    prev3 == b"out" || prev2 == b"out"
-                };
-                let tok_defines = (defines && k == 1)
-                    || (head == b"call" && (t.start[k] as usize) > call_bracket_end)
-                    || asm_out_def;
-                if let Some(v) = integer_register(word)
-                    && v > 0
-                    && v < MOST
-                {
-                    let mut r = self.interval(system, v)?;
-                    let mut flags = Field::get32(&r, 8);
-                    if flags & SEEN == 0 {
-                        flags |= SEEN;
-                        Field::put32(&mut r, 0, i as u32);
-                        if !tok_defines || v > orig_max_int {
-                            flags |= USED_FIRST;
-                        }
-                    }
-                    Field::put32(&mut r, 4, i as u32);
-                    if tok_owned {
-                        flags |= OWNED;
-                    }
-                    if is_multi_arg || is_multi_res || is_ret_second {
-                        let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
-                        if arg_min_g > cur_min {
-                            flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
-                        }
-                    }
-                    if head == b"call" && k == call_arg_k {
-                        flags |= SINGLE_CALL_ARG;
-                    } else {
-                        flags &= !SINGLE_CALL_ARG;
-                    }
-                    if !tok_defines && is_reusable_use_op(head) {
-                        flags |= LAST_REUSABLE;
-                    } else {
-                        flags &= !LAST_REUSABLE;
-                    }
-                    match fmv_kind {
-                        Some(is_double) => {
-                            flags |= FLOAT_SEEN;
-                            flags |= if is_double {
-                                FLOAT_DOUBLE
-                            } else {
-                                FLOAT_SINGLE
-                            };
-                        }
-                        None => {
-                            flags |= NON_FLOAT;
-                        }
-                    }
-                    Field::put32(&mut r, 8, flags);
-                    self.set_interval(system, v, &r)?;
-                    if v > most_int {
-                        most_int = v;
-                    }
-                } else if let Some(v) = capability_register(word)
-                    && v > 0
-                    && v < MOST
-                {
-                    let mut r = self.cap_interval(system, v)?;
-                    let mut flags = Field::get32(&r, 8);
-                    if flags & SEEN == 0 {
-                        flags |= SEEN;
-                        Field::put32(&mut r, 0, i as u32);
-                        if !tok_defines || v > orig_max_cap {
-                            flags |= USED_FIRST;
-                        }
-                    }
-                    Field::put32(&mut r, 4, i as u32);
-                    if tok_owned {
-                        flags |= OWNED;
-                    }
-                    if is_multi_arg || is_multi_res || is_ret_second {
-                        let cur_min = (flags & MIN_ARG_MASK) >> MIN_ARG_SHIFT;
-                        if arg_min_g > cur_min {
-                            flags = (flags & !MIN_ARG_MASK) | (arg_min_g << MIN_ARG_SHIFT);
-                        }
-                    }
-                    if head == b"call" && k == call_arg_k {
-                        flags |= SINGLE_CALL_ARG;
-                    } else {
-                        flags &= !SINGLE_CALL_ARG;
-                    }
-                    if !tok_defines && is_reusable_use_op(head) {
-                        flags |= LAST_REUSABLE;
-                    } else {
-                        flags &= !LAST_REUSABLE;
-                    }
-                    if tok_defines {
-                        let is_remat_def = if head == b"addr"
-                            && k == 1
-                            && t.count >= 4
-                            && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
-                        {
-                            true
-                        } else if head == b"csetboundsimm"
-                            && k == 1
-                            && t.count == 4
-                            && prev_addr_len > 0
-                            && &line[t.start[2] as usize..t.end[2] as usize]
-                                == &prev_addr_tok[..prev_addr_len]
-                        {
-                            let iw = &line[t.start[3] as usize..t.end[3] as usize];
-                            let mut iv = 0u64;
-                            let mut ii = 0usize;
-                            let mut iok = !iw.is_empty();
-                            while ii < iw.len() {
-                                if iw[ii].is_ascii_digit() {
-                                    iv = iv
-                                        .saturating_mul(10)
-                                        .saturating_add((iw[ii] - b'0') as u64);
-                                } else {
-                                    iok = false;
-                                    break;
-                                }
-                                ii += 1;
-                            }
-                            iok && iv <= 2047
-                        } else {
-                            false
-                        };
-                        if is_remat_def && (flags & (CAP_REMAT_OK | CAP_REMAT_NO) == 0) {
-                            flags |= CAP_REMAT_OK;
-                        } else {
-                            flags = (flags & !CAP_REMAT_OK) | CAP_REMAT_NO;
-                        }
-                    }
-                    Field::put32(&mut r, 8, flags);
-                    self.set_cap_interval(system, v, &r)?;
-                    if v > most_cap {
-                        most_cap = v;
-                    }
-                }
-                k += 1;
-            }
-            if head == b"addr"
-                && t.count >= 4
-                && &line[t.start[2] as usize..t.end[2] as usize] == b"slot"
-            {
-                let dst = &line[t.start[1] as usize..t.end[1] as usize];
-                if dst.len() <= prev_addr_tok.len() {
-                    prev_addr_tok[..dst.len()].copy_from_slice(dst);
-                    prev_addr_len = dst.len();
-                } else {
-                    prev_addr_len = 0;
-                }
-            } else if head != b"loc" {
-                prev_addr_len = 0;
-            }
-            i += 1;
-        }
-        if most_int.saturating_add(most_cap) > REGALLOC_INTERVAL_CAP {
-            return Ok(false);
-        }
-        self.find_loops(system)?;
-        let mut steps = 0u64;
-        if !self.stretch(system, most_int, false, &mut steps)?
-            || !self.stretch(system, most_cap, true, &mut steps)?
-        {
-            return Ok(false);
-        }
-        let max_s0_align = if self.entry_align < 8 {
-            self.entry_align
-        } else {
-            8
-        };
-        self.scan(
-            system,
-            most_int,
-            most_cap,
-            count,
-            has_asm,
-            !has_dynamic_sp && max_slot_align <= max_s0_align,
-            init_caller_busy,
-            &mut steps,
-        )?;
-        Ok(true)
-    }
-
-    fn find_loops(&mut self, system: &mut System) -> Result<(), Error> {
-        let w = Error::Window;
-        self.label_index.clear(system).map_err(w)?;
-        let mut l = 0u64;
-        while l < self.labels.length() {
-            let mut lr = [0u8; 16];
-            self.labels.get(system, l, &mut lr).map_err(w)?;
-            let at = Field::get32(&lr, 0);
-            let loff =
-                u64::from_le_bytes([lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11]]);
-            let llen = Field::get32(&lr, 12) as usize;
-            if llen <= 256 {
-                let mut b = [0u8; 256];
-                self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
-                let h = hash_bytes(&b[..llen]);
-                self.label_index
-                    .insert(system, h, l, at as u64)
-                    .map_err(w)?;
-            }
-            l += 1;
-        }
-        let mut j = 0u64;
-        while j < self.jumps.length() {
-            let mut jr = [0u8; 16];
-            self.jumps.get(system, j, &mut jr).map_err(w)?;
-            let branch = Field::get32(&jr, 0);
-            let joff =
-                u64::from_le_bytes([jr[4], jr[5], jr[6], jr[7], jr[8], jr[9], jr[10], jr[11]]);
-            let jlen = Field::get32(&jr, 12) as usize;
-            if jlen <= 256 {
-                let mut a = [0u8; 256];
-                self.text.copy(system, joff, &mut a[..jlen]).map_err(w)?;
-                let h = hash_bytes(&a[..jlen]);
-                let mut probe = self.label_index.probe(h);
-                while let Some((lbl_idx, at_val)) = self
-                    .label_index
-                    .probe_next(system, h, &mut probe)
-                    .map_err(w)?
-                {
-                    let at = at_val as u32;
-                    if at <= branch {
-                        let mut lr = [0u8; 16];
-                        self.labels.get(system, lbl_idx, &mut lr).map_err(w)?;
-                        let loff = u64::from_le_bytes([
-                            lr[4], lr[5], lr[6], lr[7], lr[8], lr[9], lr[10], lr[11],
-                        ]);
-                        let llen = Field::get32(&lr, 12) as usize;
-                        if llen == jlen {
-                            let mut b = [0u8; 256];
-                            self.text.copy(system, loff, &mut b[..llen]).map_err(w)?;
-                            if a[..jlen] == b[..llen] {
-                                let mut loop_record = [0u8; 8];
-                                Field::put32(&mut loop_record, 0, at);
-                                Field::put32(&mut loop_record, 4, branch);
-                                self.loops.add(system, &loop_record).map_err(w)?;
-                            }
-                        }
-                    }
-                }
-            }
-            j += 1;
-        }
-        Ok(())
-    }
-
-    fn stretch(
-        &mut self,
-        system: &mut System,
-        most: u32,
-        cap: bool,
-        steps: &mut u64,
-    ) -> Result<bool, Error> {
-        let w = Error::Window;
-        let mut changed = true;
-        let mut rounds = 0;
-        while changed && rounds < 64 {
-            changed = false;
-            rounds += 1;
-            let mut v = 1;
-            while v <= most {
-                let mut r = self.get_any_interval(system, cap, v)?;
-                let flags = Field::get32(&r, 8);
-                if flags & SEEN == 0 {
-                    v += 1;
                     continue;
                 }
-                let mut first = Field::get32(&r, 0);
-                let mut last = Field::get32(&r, 4);
-                let mut l = 0;
-                while l < self.loops.length() {
-                    *steps += 1;
-                    if *steps >= REGALLOC_STEP_CAP {
-                        return Ok(false);
+                if skipping_fn {
+                    if self.line[..length].starts_with(b"(end-function") {
+                        skipping_fn = false;
                     }
-                    let mut lr = [0u8; 8];
-                    self.loops.get(system, l, &mut lr).map_err(w)?;
-                    let top = Field::get32(&lr, 0);
-                    let bottom = Field::get32(&lr, 4);
-                    let meets = first <= bottom && last >= top;
-                    let inside = first >= top && last <= bottom;
-                    if meets && (!inside || flags & USED_FIRST != 0) {
-                        if top < first {
-                            first = top;
-                            changed = true;
-                        }
-                        if bottom > last {
-                            last = bottom;
-                            changed = true;
-                            Field::put32(&mut r, 8, flags & !LAST_REUSABLE);
-                        }
-                    }
-                    l += 1;
+                    length = 0;
+                    long = false;
+                    continue;
                 }
-                Field::put32(&mut r, 0, first);
-                Field::put32(&mut r, 4, last);
-                self.set_any_interval(system, cap, v, &r)?;
-                v += 1;
+                if !inside && self.gc_enabled {
+                    let text = &self.line[..length];
+                    if text.starts_with(b"(function ") {
+                        skipping_global = false;
+                        let mut t = Tokens {
+                            start: [0; TOKENS],
+                            end: [0; TOKENS],
+                            count: 0,
+                        };
+                        tokens(text, &mut t);
+                        if t.count >= 2
+                            && !self.gc_is_live(&text[t.start[1] as usize..t.end[1] as usize])
+                        {
+                            skipping_fn = true;
+                            length = 0;
+                            long = false;
+                            continue;
+                        }
+                    } else if text.starts_with(b"(global ") {
+                        let mut t = Tokens {
+                            start: [0; TOKENS],
+                            end: [0; TOKENS],
+                            count: 0,
+                        };
+                        tokens(text, &mut t);
+                        if t.count >= 2
+                            && !self.gc_is_live(&text[t.start[1] as usize..t.end[1] as usize])
+                        {
+                            skipping_global = true;
+                            length = 0;
+                            long = false;
+                            continue;
+                        }
+                        skipping_global = false;
+                    } else if skipping_global
+                        && (text.starts_with(b"(bytes ")
+                            || text.starts_with(b"(address ")
+                            || text.starts_with(b"(capability ")
+                            || text.starts_with(b"(part "))
+                    {
+                        length = 0;
+                        long = false;
+                        continue;
+                    } else {
+                        skipping_global = false;
+                    }
+                }
+                inside = self.one_line(system, output, length, long, inside, true)?;
+                length = 0;
+                long = false;
+            }
+            if n == 0 {
+                break;
             }
         }
-        Ok(!changed)
+        if length > 0 && !skipping_fn && !skipping_global {
+            inside = self.one_line(system, output, length, long, inside, false)?;
+        }
+        if inside {
+            self.write_function(system, output, false)?;
+        }
+        self.flush(system, output)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3700,5 +3182,546 @@ impl Allocate {
             ri += 1;
         }
         Ok(())
+    }
+
+    fn set_any_interval(
+        &mut self,
+        system: &mut System,
+        cap: bool,
+        n: u32,
+        r: &[u8; INTERVAL],
+    ) -> Result<(), Error> {
+        if cap {
+            self.set_cap_interval(system, n, r)
+        } else {
+            self.set_interval(system, n, r)
+        }
+    }
+
+    fn set_cap_interval(
+        &mut self,
+        system: &mut System,
+        n: u32,
+        r: &[u8; INTERVAL],
+    ) -> Result<(), Error> {
+        let zero = [0u8; INTERVAL];
+        while self.cap_intervals.length() <= n as u64 {
+            self.cap_intervals
+                .add(system, &zero)
+                .map_err(Error::Window)?;
+        }
+        self.cap_intervals
+            .set(system, n as u64, r)
+            .map_err(Error::Window)
+    }
+
+    fn set_interval(
+        &mut self,
+        system: &mut System,
+        n: u32,
+        r: &[u8; INTERVAL],
+    ) -> Result<(), Error> {
+        let zero = [0u8; INTERVAL];
+        while self.intervals.length() <= n as u64 {
+            self.intervals.add(system, &zero).map_err(Error::Window)?;
+        }
+        self.intervals
+            .set(system, n as u64, r)
+            .map_err(Error::Window)
+    }
+
+    fn stretch(
+        &mut self,
+        system: &mut System,
+        most: u32,
+        cap: bool,
+        steps: &mut u64,
+    ) -> Result<bool, Error> {
+        let w = Error::Window;
+        let mut changed = true;
+        let mut rounds = 0;
+        while changed && rounds < 64 {
+            changed = false;
+            rounds += 1;
+            let mut v = 1;
+            while v <= most {
+                let mut r = self.get_any_interval(system, cap, v)?;
+                let flags = Field::get32(&r, 8);
+                if flags & SEEN == 0 {
+                    v += 1;
+                    continue;
+                }
+                let mut first = Field::get32(&r, 0);
+                let mut last = Field::get32(&r, 4);
+                let mut l = 0;
+                while l < self.loops.length() {
+                    *steps += 1;
+                    if *steps >= REGALLOC_STEP_CAP {
+                        return Ok(false);
+                    }
+                    let mut lr = [0u8; 8];
+                    self.loops.get(system, l, &mut lr).map_err(w)?;
+                    let top = Field::get32(&lr, 0);
+                    let bottom = Field::get32(&lr, 4);
+                    let meets = first <= bottom && last >= top;
+                    let inside = first >= top && last <= bottom;
+                    if meets && (!inside || flags & USED_FIRST != 0) {
+                        if top < first {
+                            first = top;
+                            changed = true;
+                        }
+                        if bottom > last {
+                            last = bottom;
+                            changed = true;
+                            Field::put32(&mut r, 8, flags & !LAST_REUSABLE);
+                        }
+                    }
+                    l += 1;
+                }
+                Field::put32(&mut r, 0, first);
+                Field::put32(&mut r, 4, last);
+                self.set_any_interval(system, cap, v, &r)?;
+                v += 1;
+            }
+        }
+        Ok(!changed)
+    }
+
+    fn write_function(
+        &mut self,
+        system: &mut System,
+        output: File,
+        allocate: bool,
+    ) -> Result<(), Error> {
+        let (orig_max_int, orig_max_cap, init_caller_busy) = if allocate && self.registers > 0 {
+            if self.xlen == 4 && self.registers <= 2 {
+                self.fold_slot_addrs(system)?;
+                let (mi1, mc1, icb1) = self.promote_slots(system)?;
+                self.propagate_copies(system)?;
+                self.fold_slot_addrs(system)?;
+                let before_r2 = self.lines.length();
+                let (mi2, mc2, icb2) = self.promote_slots(system)?;
+                let shift_r2 = self.lines.length().saturating_sub(before_r2);
+                self.propagate_copies(system)?;
+                let mut icb = icb1;
+                let mut ri = 0usize;
+                while ri < 6 {
+                    if icb[ri] > 0 {
+                        icb[ri] += shift_r2;
+                    }
+                    if icb2[ri] > icb[ri] {
+                        icb[ri] = icb2[ri];
+                    }
+                    ri += 1;
+                }
+                let mi = if mi2 != u32::MAX { mi2 } else { mi1 };
+                let mc = if mc2 != u32::MAX { mc2 } else { mc1 };
+                (mi, mc, icb)
+            } else {
+                self.promote_slots(system)?
+            }
+        } else {
+            (u32::MAX, u32::MAX, [0u64; 6])
+        };
+        let given = allocate
+            && self.registers > 0
+            && self.analyse(system, orig_max_int, orig_max_cap, init_caller_busy)?;
+        let count = self.lines.length();
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut i = 0;
+        while i < count {
+            let mut record = [0u8; 8];
+            self.lines
+                .get(system, i, &mut record)
+                .map_err(Error::Window)?;
+            let at = Field::get32(&record, 0) as u64;
+            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+            if n == 0 {
+                i += 1;
+                continue;
+            }
+            let mut line = [0u8; LINE];
+            let n = self
+                .text
+                .copy(system, at, &mut line[..n.min(LINE)])
+                .map_err(Error::Window)?;
+            if !given {
+                self.emit(system, output, &line[..n])?;
+                self.emit(system, output, b"\n")?;
+                i += 1;
+                continue;
+            }
+            tokens(&line[..n], &mut t);
+            if t.count == 3 {
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                let t1 = &line[t.start[1] as usize..t.end[1] as usize];
+                let t2 = &line[t.start[2] as usize..t.end[2] as usize];
+                if head == b"fmv.x.d" || head == b"fmv.x.w" {
+                    if let Some(v) = integer_register(t1) {
+                        let r = self.interval(system, v)?;
+                        let flags = Field::get32(&r, 8);
+                        if flags & IS_FLOAT_ALLOC != 0 && flags >> GIVEN != 0 {
+                            let fname =
+                                float_name(FLOAT_CALLEE_SAVED[((flags >> GIVEN) - 1) as usize]);
+                            let op: &[u8] = if head == b"fmv.x.d" {
+                                b"(fsgnj.d "
+                            } else {
+                                b"(fsgnj.s "
+                            };
+                            self.emit(system, output, op)?;
+                            self.emit(system, output, fname)?;
+                            self.emit(system, output, b" ")?;
+                            self.emit(system, output, t2)?;
+                            self.emit(system, output, b" ")?;
+                            self.emit(system, output, t2)?;
+                            self.emit(system, output, b")\n")?;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                } else if (head == b"fmv.d.x" || head == b"fmv.w.x")
+                    && let Some(v) = integer_register(t2)
+                {
+                    let r = self.interval(system, v)?;
+                    let flags = Field::get32(&r, 8);
+                    if flags & IS_FLOAT_ALLOC != 0 && flags >> GIVEN != 0 {
+                        let fname = float_name(FLOAT_CALLEE_SAVED[((flags >> GIVEN) - 1) as usize]);
+                        let op: &[u8] = if head == b"fmv.d.x" {
+                            b"(fsgnj.d "
+                        } else {
+                            b"(fsgnj.s "
+                        };
+                        self.emit(system, output, op)?;
+                        self.emit(system, output, t1)?;
+                        self.emit(system, output, b" ")?;
+                        self.emit(system, output, fname)?;
+                        self.emit(system, output, b" ")?;
+                        self.emit(system, output, fname)?;
+                        self.emit(system, output, b")\n")?;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            let mut from = 0usize;
+            let mut k = 0;
+            while k < t.count {
+                let s = t.start[k] as usize;
+                let e = t.end[k] as usize;
+                if let Some(v) = integer_register(&line[s..e]) {
+                    let r = self.interval(system, v)?;
+                    let flags = Field::get32(&r, 8);
+                    let given = flags >> GIVEN;
+                    if flags & IS_FLOAT_ALLOC == 0 && given != 0 {
+                        self.emit(system, output, &line[from..s])?;
+                        if flags & IS_SLOT_REMAP != 0 {
+                            let mut buf = [0u8; 16];
+                            let n = format_slot(false, given, &mut buf);
+                            self.emit(system, output, &buf[..n])?;
+                        } else if flags & IS_CALLER_ALLOC != 0 {
+                            let name = integer_name(CALLER_REGS[(given - 1) as usize]);
+                            self.emit(system, output, name)?;
+                        } else {
+                            let idx = (given - 1) as usize;
+                            let reg = if idx < self.registers {
+                                CALLEE_SAVED[idx]
+                            } else {
+                                8
+                            };
+                            let name = integer_name(reg);
+                            self.emit(system, output, name)?;
+                        }
+                        from = e;
+                    }
+                } else if let Some(v) = capability_register(&line[s..e]) {
+                    let r = self.cap_interval(system, v)?;
+                    let flags = Field::get32(&r, 8);
+                    let given = flags >> GIVEN;
+                    if given != 0 {
+                        self.emit(system, output, &line[from..s])?;
+                        if flags & IS_SLOT_REMAP != 0 {
+                            let mut buf = [0u8; 16];
+                            let n = format_slot(true, given, &mut buf);
+                            self.emit(system, output, &buf[..n])?;
+                        } else if flags & IS_CALLER_ALLOC != 0 {
+                            let name = integer_name(CALLER_REGS[(given - 1) as usize]);
+                            self.emit(system, output, name)?;
+                        } else {
+                            let idx = (given - 1) as usize;
+                            let reg = if idx < self.registers {
+                                CALLEE_SAVED[idx]
+                            } else {
+                                8
+                            };
+                            let name = integer_name(reg);
+                            self.emit(system, output, name)?;
+                        }
+                        from = e;
+                    }
+                }
+                k += 1;
+            }
+            self.emit(system, output, &line[from..n])?;
+            self.emit(system, output, b"\n")?;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn capability_register(word: &[u8]) -> Option<u32> {
+    if word.len() < 3 || word.len() > 9 || word[0] != b'%' || word[1] != b'c' {
+        return None;
+    }
+    let mut n = 0u32;
+    let mut i = 2;
+    while i < word.len() {
+        if !word[i].is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (word[i] - b'0') as u32;
+        i += 1;
+    }
+    Some(n)
+}
+
+fn delimiter(b: u8) -> bool {
+    b == b' '
+        || b == b'\t'
+        || b == b'('
+        || b == b')'
+        || b == b'['
+        || b == b']'
+        || b == b'{'
+        || b == b'}'
+        || b == b','
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h | 1
+}
+
+fn format_slot(cap: bool, n: u32, buf: &mut [u8; 16]) -> usize {
+    let mut i = 0;
+    buf[i] = b'%';
+    i += 1;
+    if cap {
+        buf[i] = b'c';
+        i += 1;
+    }
+    let mut digits = [0u8; 10];
+    let mut d = 0;
+    let mut v = n;
+    if v == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while v > 0 {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[i] = digits[d];
+        i += 1;
+    }
+    i
+}
+
+fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let last = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn integer_register(word: &[u8]) -> Option<u32> {
+    if word.len() < 2 || word.len() > 8 || word[0] != b'%' {
+        return None;
+    }
+    let mut n = 0u32;
+    let mut i = 1;
+    while i < word.len() {
+        if !word[i].is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (word[i] - b'0') as u32;
+        i += 1;
+    }
+    Some(n)
+}
+
+fn is_clobber_head(head: &[u8]) -> bool {
+    head == b"call"
+        || head == b"return"
+        || head == b"param"
+        || head == b"asm-text"
+        || head == b"asm-operands"
+        || head.starts_with(b"cmpxchg")
+        || head.starts_with(b"amo")
+        || head.starts_with(b"lr.")
+        || head.starts_with(b"sc.")
+}
+
+fn is_float_move_head(head: &[u8]) -> Option<bool> {
+    match head {
+        b"fmv.x.d" | b"fmv.d.x" => Some(true),
+        b"fmv.x.w" | b"fmv.w.x" => Some(false),
+        _ => None,
+    }
+}
+
+fn is_float_only(flags: u32) -> bool {
+    flags & SEEN != 0
+        && flags & OWNED == 0
+        && flags & FLOAT_SEEN != 0
+        && flags & NON_FLOAT == 0
+        && ((flags & FLOAT_DOUBLE != 0) != (flags & FLOAT_SINGLE != 0))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$'
+}
+
+fn is_reusable_use_op(head: &[u8]) -> bool {
+    one_of(
+        head,
+        &[
+            b"add",
+            b"sub",
+            b"and",
+            b"or",
+            b"xor",
+            b"sll",
+            b"srl",
+            b"sra",
+            b"slt",
+            b"sltu",
+            b"mul",
+            b"div",
+            b"divu",
+            b"rem",
+            b"remu",
+            b"addi",
+            b"andi",
+            b"ori",
+            b"xori",
+            b"slli",
+            b"srli",
+            b"srai",
+            b"slti",
+            b"sltiu",
+            b"cincaddr",
+            b"cincaddrimm",
+            b"csetbounds",
+            b"csetboundsimm",
+            b"cmove",
+        ],
+    )
+}
+
+fn is_root_function(name: &[u8], line: &[u8], keep_c_always_inline: bool) -> bool {
+    if has_bytes(line, b":entry true")
+        || has_bytes(line, b":libcall")
+        || has_bytes(line, b":export true")
+        || has_bytes(line, b":section ")
+        || has_bytes(line, b":constructor")
+        || has_bytes(line, b":destructor")
+        || has_bytes(line, b":interrupt")
+        || has_bytes(line, b":naked true")
+        || has_bytes(line, b":used true")
+    {
+        return true;
+    }
+    if has_bytes(line, b":private true")
+        || has_bytes(line, b":visibility :internal")
+        || (!keep_c_always_inline
+            && (has_bytes(line, b":inline :always")
+                || has_bytes(line, b":inline :hint")
+                || has_bytes(line, b":inline true")))
+        || has_bytes(line, b":cpp/in-class true")
+        || has_bytes(line, b":cpp/template true")
+        || name.starts_with(b"_ZN12_GLOBAL__N_")
+        || name.starts_with(b"_ZNK12_GLOBAL__N_")
+        || has_bytes(name, b"__cap_lambda_")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_root_global(name: &[u8], line: &[u8]) -> bool {
+    if has_bytes(line, b":section ")
+        || has_bytes(line, b":export true")
+        || has_bytes(line, b":init-array")
+        || has_bytes(line, b":used true")
+        || name.starts_with(b"__default_")
+        || name.starts_with(b"__export")
+    {
+        return true;
+    }
+    if has_bytes(line, b":private true")
+        || name.starts_with(b"_ZN12_GLOBAL__N_")
+        || name.starts_with(b"_ZNK12_GLOBAL__N_")
+        || name.starts_with(b"str.")
+    {
+        return false;
+    }
+    true
+}
+
+fn tokens(line: &[u8], t: &mut Tokens) {
+    t.count = 0;
+    let mut i = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b == b';' {
+            return;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < line.len() && line[i] != b'"' {
+                if line[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if delimiter(b) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < line.len() && !delimiter(line[i]) && line[i] != b'"' {
+            i += 1;
+        }
+        if t.count < TOKENS {
+            t.start[t.count] = s as u16;
+            t.end[t.count] = i as u16;
+            t.count += 1;
+        }
     }
 }

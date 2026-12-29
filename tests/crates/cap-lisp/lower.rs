@@ -3001,7 +3001,7 @@ fn cap_ref_let_inside_begin_keeps_slot_alive_for_enclosing_call() {
     let init_call = position(&body, "(call init_wrap ");
     let use_call = position(&body, "(call use_wrap ");
     assert!(
-        !body[init_call..use_call].iter().any(|l| *l == "(scope-pop)"),
+        !body[init_call..use_call].contains(&"(scope-pop)"),
         "__cap_ref.1 slot must not be popped between init_wrap and enclosing call use_wrap: {body:#?}"
     );
 }
@@ -3179,5 +3179,59 @@ fn cheriot_cse_pure_capability_is_valid_but_not_is_valid_temporal() {
     assert_eq!(
         temp_tags, 2,
         "Capability::is_valid_temporal() must NOT be CSE'd:\n{temp:#?}"
+    );
+}
+
+#[test]
+fn static_inline_void_inlines_into_init_caller_and_drops_out_of_line_section() {
+    let source = "(ns linux_init {:language :c})\n\
+        (def ^:mut initcall_debug i32 0)\n\
+        (def ^:mut initcall_calltime i64 0)\n\
+        (declare trace_initcall_start_cb {:section \".init.text\"} [t (ptr i64), f i64] unit)\n\
+        (defn do_trace_initcall_start {:private true} [f i64] unit\n\
+          (if (eq initcall_debug 0) (return))\n\
+          (trace_initcall_start_cb (addr-of initcall_calltime) f))\n\
+        (defn do_trace_initcall_level {:private true, :inline :hint} [lvl i64] unit\n\
+          (if (eq initcall_debug 0) (return))\n\
+          (trace_initcall_start_cb (addr-of initcall_calltime) lvl))\n\
+        (defn do_one_initcall {:section \".init.text\"} [f i64] i32\n\
+          (do_trace_initcall_start f)\n\
+          (do_trace_initcall_level f)\n\
+          (return 0))\n";
+    let lowered = lower("rv64imac", source);
+    assert_eq!(lowered.status, 0, "{}", lowered.stderr);
+    let caller = function(&lowered.stdout, "do_one_initcall");
+    assert!(
+        caller
+            .iter()
+            .any(|l| l.contains("trace_initcall_start_cb")),
+        "do_trace_initcall_start must be inlined into do_one_initcall:\n{caller:#?}"
+    );
+    assert!(
+        !caller.iter().any(|l| l.contains("do_trace_initcall_start")
+            || l.contains("do_trace_initcall_level")),
+        "do_one_initcall must not keep an out-of-line call to do_trace_initcall_*:\n{caller:#?}"
+    );
+    let emitted = cap_lisp(
+        &[
+            "emit",
+            "--target",
+            "rv64imac",
+            "--function-sections",
+        ],
+        &lowered.stdout,
+    );
+    assert_eq!(emitted.status, 0, "{}", emitted.stderr);
+    assert!(
+        !emitted.stdout.contains("do_trace_initcall_start")
+            && !emitted.stdout.contains("do_trace_initcall_level"),
+        "dead-stripped static inline void helpers must not emit out-of-line .text sections:\n{}",
+        emitted.stdout
+    );
+    assert!(
+        emitted.stdout.contains("do_one_initcall")
+            && emitted.stdout.contains("trace_initcall_start_cb"),
+        "caller in .init.text must directly reference trace_initcall_start_cb:\n{}",
+        emitted.stdout
     );
 }

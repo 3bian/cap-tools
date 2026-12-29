@@ -8,78 +8,16 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Lower, NO_DESCRIPTOR, Place, Value, matches_value, rd, v_next};
 use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{Shape, Ty, UNKNOWN};
 use crate::types::key::Key;
 use crate::types::types::{NEVER, UNIT, text};
 
-impl Lower {
-    pub(super) fn zero_fill(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        base: u32,
-        size: u64,
-        align: u64,
-    ) -> Result<(), Error> {
-        if self.check.realisation == crate::emit::realisation::Realisation::Cheriot
-            && align >= 8
-            && size >= 8
-            && size <= 128
-            && size % 8 == 0
-        {
-            let mut at = 0u64;
-            while at < size {
-                let mut mk = Key::new();
-                mk.put(b"(mem ");
-                rd(base, &mut mk);
-                mk.put(b" ").number(at as u128, false).put(b")");
-                self.line(system, out, &[b"sc", b"zero", mk.get()])?;
-                at += 8;
-            }
-            return Ok(());
-        }
-        let zero = self.li(system, out, 0)?;
-        let mut unit = if align < self.xlen { align } else { self.xlen };
-        if unit < 1 {
-            unit = 1;
-        }
-        let mut at = 0;
-        let words = size / unit;
-        if words > 16 {
-            let pointer = self.pointer_copy(system, out, base)?;
-            let mut pk = Key::new();
-            rd(pointer, &mut pk);
-            let n = self.li(system, out, words as i128)?;
-            let mut nk = Key::new();
-            rd(n, &mut nk);
-            let top = self.label();
-            self.put_label(system, out, top)?;
-            self.raw_store(system, out, unit, zero, pointer, 0)?;
-            let step = self.pointer_step(pointer);
-            let mut ek = Key::new();
-            ek.number(unit as u128, false);
-            self.line(system, out, &[step, pk.get(), pk.get(), ek.get()])?;
-            self.line(system, out, &[b"addi", nk.get(), nk.get(), b"-1"])?;
-            let mut tk = Key::new();
-            self.label_text(top, &mut tk);
-            self.line(system, out, &[b"bne", nk.get(), b"zero", tk.get()])?;
-            at = words * unit;
-        }
-        while at < size {
-            while at + unit > size {
-                unit /= 2;
-            }
-            self.raw_store(system, out, unit, zero, base, at)?;
-            at += unit;
-        }
-        Ok(())
-    }
+use super::{Lower, NO_DESCRIPTOR, Place, Value, matches_value, rd, v_next};
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn repeat_array(
+impl Lower {
+    pub(super) fn if_some(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
@@ -89,86 +27,149 @@ impl Lower {
         want: Ty,
         report: &mut Report,
     ) -> Result<Value, Error> {
-        let ty = self.type_of(system, nodes, index, want, report)?;
         let head = nodes.get(system, node.first)?;
-        let x = nodes.get(system, head.next)?.next;
-        if ty == UNKNOWN || x == NO_NODE {
-            return Ok(Value::Unit);
-        }
-        let info = self.info(system, ty)?;
-        if self.class(system, ty)? == b"memory"
-            && self.refuse_memory(system, nodes, report, index, ty)?
-        {
-            return Ok(Value::Unit);
-        }
-        let e = self.info(system, info.element)?;
-        let align = if info.align < self.xlen {
-            self.xlen
-        } else {
-            info.align
+        let ty = self.type_of(system, nodes, index, want, report)?;
+        let has_value = ty != UNIT && ty != NEVER && ty != UNKNOWN;
+        let b = nodes.get(system, head.next)?;
+        let lease = self.check.lease_binder(system, nodes, b.last)?;
+        let mut soft = None;
+        let found = match lease {
+            Some(write) => {
+                let x = nodes.get(system, b.last)?.last;
+                let errors = report.errors;
+                let found = if self.check.realisation.soft() {
+                    match self.soft_option_lease(system, nodes, out, x, write, report)? {
+                        Some((a, flag, ty, d)) => {
+                            soft = Some(d);
+                            Some((a, flag, ty))
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.option_in_place(system, nodes, out, x, report)?
+                };
+                match found {
+                    Some(f) => Some(f),
+                    None => {
+                        if report.errors == errors {
+                            self.unsupported(
+                                system,
+                                nodes,
+                                report,
+                                x,
+                                b"if-some over a lease of an option that is not a place",
+                            )?;
+                        }
+                        return Ok(Value::Unit);
+                    }
+                }
+            }
+            None => self.option_flag(system, nodes, out, b.last, false, report)?,
         };
-        let dst = self.temporary(system, out, info.size, align)?;
-        let v = self.expression(system, nodes, out, x, info.element, report)?;
-        if v == Value::Never {
+        let (a, flag, oty) = match found {
+            Some(x) => x,
+            None => return Ok(Value::Never),
+        };
+        let oinfo = self.info(system, oty)?;
+        let payload = oinfo.element;
+        let inner = match lease {
+            Some(write) => self.check.types.lease(system, payload, write)?,
+            None => payload,
+        };
+        let e = self.info(system, inner)?;
+        let pinfo = self.info(system, payload)?;
+        let offset = if oinfo.size == pinfo.size {
+            0
+        } else if pinfo.align < 1 {
+            1
+        } else {
+            pinfo.align
+        };
+        let other = self.label();
+        let end = self.label();
+        let dest = if !has_value {
+            Value::Unit
+        } else if self.class(system, ty)? == b"memory" {
+            if self.refuse_memory(system, nodes, report, index, ty)? {
+                return Ok(Value::Unit);
+            }
+            let info = self.info(system, ty)?;
+            Value::Addr(self.temporary(system, out, info.size, info.align)?)
+        } else if self.class(system, ty)? == b"pair" {
+            let l = self.vreg();
+            let h = self.vreg();
+            Value::Pair(l, h)
+        } else if self.class(system, ty)? == b"cap" {
+            Value::Reg(self.cap_vreg())
+        } else {
+            Value::Reg(self.vreg())
+        };
+        self.branch_zero(system, out, flag, other)?;
+        let name = nodes.get(system, b.first)?;
+        let mut t = [0u8; NAME_BYTES];
+        let l = text(system, nodes, &name, &mut t)?;
+        let mark = self.scope.mark();
+        let typed_mark = self.check.typed.mark();
+        let value = match lease {
+            Some(write) => {
+                let at = self.add_offset(system, out, a, offset)?;
+                match soft {
+                    Some(d) => self.soft_payload_lease(system, out, at, d, pinfo.size)?,
+                    None => Value::Reg(self.payload_lease(system, out, at, pinfo.size, write)?),
+                }
+            }
+            None => self.load_place(system, out, Place::new(a, offset, inner))?,
+        };
+        let mut slot = Key::new();
+        if !self.scope.bind(&t[..l], inner, &mut slot) {
+            self.slots_full = true;
+        }
+        self.slot_line(system, out, b"slot", &slot, e.size, e.align, b"")?;
+        if let Value::Reg(_) | Value::Pair(..) | Value::Addr(_) = value {
+            self.store(system, out, &slot, inner, value)?;
+        }
+        self.check.typed.bind_typed(&t[..l], inner);
+        let then = b.next;
+        let mut v = if then == NO_NODE {
+            Value::Unit
+        } else {
+            self.expression(system, nodes, out, then, ty, report)?
+        };
+        if !has_value && then != NO_NODE {
+            self.discard(system, nodes, out, then, v, report)?;
+        }
+        if v != Value::Never && self.scope_owns(system, mark)? {
+            if let Value::Addr(_) = v {
+                v = self.kept(system, out, v, ty)?;
+            }
+            self.release_scope(system, out, mark)?;
+        }
+        self.scope.leave(mark);
+        self.check.typed.leave(typed_mark);
+        self.copy_to(system, out, dest, v, ty)?;
+        if v != Value::Never {
+            self.jump(system, out, end)?;
+        }
+        self.put_label(system, out, other)?;
+        let otherwise = if then == NO_NODE {
+            NO_NODE
+        } else {
+            nodes.get(system, then)?.next
+        };
+        let w = if otherwise == NO_NODE {
+            Value::Unit
+        } else {
+            self.expression(system, nodes, out, otherwise, ty, report)?
+        };
+        if !has_value && otherwise != NO_NODE {
+            self.discard(system, nodes, out, otherwise, w, report)?;
+        }
+        self.copy_to(system, out, dest, w, ty)?;
+        self.put_label(system, out, end)?;
+        if v == Value::Never && w == Value::Never {
             return Ok(Value::Never);
         }
-        let stored = matches_value(v);
-        if !stored && e.size > 0 {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                x,
-                b"a repeated element that lowers to no value",
-            )?;
-            return Ok(Value::Unit);
-        }
-        if info.count > 16 && e.size > 0 && (e.size <= 2047 || !self.check.realisation.hardware()) {
-            let pointer = self.pointer_copy(system, out, dst)?;
-            let mut pk = Key::new();
-            rd(pointer, &mut pk);
-            let stride = if e.size > 2047 {
-                Some(self.li(system, out, e.size as i128)?)
-            } else {
-                None
-            };
-            let n = self.li(system, out, info.count as i128)?;
-            let mut nk = Key::new();
-            rd(n, &mut nk);
-            let top = self.label();
-            self.put_label(system, out, top)?;
-            self.store_place(system, out, Place::new(pointer, 0, info.element), v)?;
-            if let Some(sr) = stride {
-                let mut sk = Key::new();
-                rd(sr, &mut sk);
-                self.line(system, out, &[b"add", pk.get(), pk.get(), sk.get()])?;
-            } else {
-                let step = self.pointer_step(pointer);
-                let mut ek = Key::new();
-                ek.number(e.size as u128, false);
-                self.line(system, out, &[step, pk.get(), pk.get(), ek.get()])?;
-            }
-            self.line(system, out, &[b"addi", nk.get(), nk.get(), b"-1"])?;
-            let mut tk = Key::new();
-            self.label_text(top, &mut tk);
-            self.line(system, out, &[b"bne", nk.get(), b"zero", tk.get()])?;
-        } else if info.count > 16 && e.size > 0 {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                index,
-                b"a repeat of elements this large",
-            )?;
-            return Ok(Value::Unit);
-        } else if e.size > 0 {
-            let mut i = 0;
-            while i < info.count {
-                self.store_place(system, out, Place::new(dst, i * e.size, info.element), v)?;
-                i += 1;
-            }
-        }
-        self.load_place(system, out, Place::new(dst, 0, ty))
+        Ok(dest)
     }
 
     pub(super) fn make(
@@ -450,6 +451,128 @@ impl Lower {
         Ok(Some((a, flag, ty)))
     }
 
+    pub(super) fn place_root(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<bool, Error> {
+        let mut at = index;
+        loop {
+            let n = nodes.get(system, at)?;
+            if n.kind == Kind::Symbol {
+                return Ok(true);
+            }
+            if n.kind != Kind::List || n.first == NO_NODE {
+                return Ok(false);
+            }
+            let h = nodes.get(system, n.first)?;
+            if !(nodes.is(system, &h, b"field")?
+                || nodes.is(system, &h, b"index")?
+                || nodes.is(system, &h, b"deref")?)
+            {
+                return Ok(false);
+            }
+            if nodes.is(system, &h, b"deref")? {
+                return Ok(true);
+            }
+            at = h.next;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn repeat_array(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        node: &Node,
+        want: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let ty = self.type_of(system, nodes, index, want, report)?;
+        let head = nodes.get(system, node.first)?;
+        let x = nodes.get(system, head.next)?.next;
+        if ty == UNKNOWN || x == NO_NODE {
+            return Ok(Value::Unit);
+        }
+        let info = self.info(system, ty)?;
+        if self.class(system, ty)? == b"memory"
+            && self.refuse_memory(system, nodes, report, index, ty)?
+        {
+            return Ok(Value::Unit);
+        }
+        let e = self.info(system, info.element)?;
+        let align = if info.align < self.xlen {
+            self.xlen
+        } else {
+            info.align
+        };
+        let dst = self.temporary(system, out, info.size, align)?;
+        let v = self.expression(system, nodes, out, x, info.element, report)?;
+        if v == Value::Never {
+            return Ok(Value::Never);
+        }
+        let stored = matches_value(v);
+        if !stored && e.size > 0 {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                x,
+                b"a repeated element that lowers to no value",
+            )?;
+            return Ok(Value::Unit);
+        }
+        if info.count > 16 && e.size > 0 && (e.size <= 2047 || !self.check.realisation.hardware()) {
+            let pointer = self.pointer_copy(system, out, dst)?;
+            let mut pk = Key::new();
+            rd(pointer, &mut pk);
+            let stride = if e.size > 2047 {
+                Some(self.li(system, out, e.size as i128)?)
+            } else {
+                None
+            };
+            let n = self.li(system, out, info.count as i128)?;
+            let mut nk = Key::new();
+            rd(n, &mut nk);
+            let top = self.label();
+            self.put_label(system, out, top)?;
+            self.store_place(system, out, Place::new(pointer, 0, info.element), v)?;
+            if let Some(sr) = stride {
+                let mut sk = Key::new();
+                rd(sr, &mut sk);
+                self.line(system, out, &[b"add", pk.get(), pk.get(), sk.get()])?;
+            } else {
+                let step = self.pointer_step(pointer);
+                let mut ek = Key::new();
+                ek.number(e.size as u128, false);
+                self.line(system, out, &[step, pk.get(), pk.get(), ek.get()])?;
+            }
+            self.line(system, out, &[b"addi", nk.get(), nk.get(), b"-1"])?;
+            let mut tk = Key::new();
+            self.label_text(top, &mut tk);
+            self.line(system, out, &[b"bne", nk.get(), b"zero", tk.get()])?;
+        } else if info.count > 16 && e.size > 0 {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                index,
+                b"a repeat of elements this large",
+            )?;
+            return Ok(Value::Unit);
+        } else if e.size > 0 {
+            let mut i = 0;
+            while i < info.count {
+                self.store_place(system, out, Place::new(dst, i * e.size, info.element), v)?;
+                i += 1;
+            }
+        }
+        self.load_place(system, out, Place::new(dst, 0, ty))
+    }
+
     pub(super) fn soft_option_lease(
         &mut self,
         system: &mut System,
@@ -494,35 +617,6 @@ impl Lower {
         })
     }
 
-    pub(super) fn place_root(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-    ) -> Result<bool, Error> {
-        let mut at = index;
-        loop {
-            let n = nodes.get(system, at)?;
-            if n.kind == Kind::Symbol {
-                return Ok(true);
-            }
-            if n.kind != Kind::List || n.first == NO_NODE {
-                return Ok(false);
-            }
-            let h = nodes.get(system, n.first)?;
-            if !(nodes.is(system, &h, b"field")?
-                || nodes.is(system, &h, b"index")?
-                || nodes.is(system, &h, b"deref")?)
-            {
-                return Ok(false);
-            }
-            if nodes.is(system, &h, b"deref")? {
-                return Ok(true);
-            }
-            at = h.next;
-        }
-    }
-
     pub(super) fn some_test(
         &mut self,
         system: &mut System,
@@ -546,158 +640,65 @@ impl Lower {
         }
     }
 
-    pub(super) fn if_some(
+    pub(super) fn zero_fill(
         &mut self,
         system: &mut System,
-        nodes: &mut Nodes,
         out: &mut Output,
-        index: u32,
-        node: &Node,
-        want: Ty,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let head = nodes.get(system, node.first)?;
-        let ty = self.type_of(system, nodes, index, want, report)?;
-        let has_value = ty != UNIT && ty != NEVER && ty != UNKNOWN;
-        let b = nodes.get(system, head.next)?;
-        let lease = self.check.lease_binder(system, nodes, b.last)?;
-        let mut soft = None;
-        let found = match lease {
-            Some(write) => {
-                let x = nodes.get(system, b.last)?.last;
-                let errors = report.errors;
-                let found = if self.check.realisation.soft() {
-                    match self.soft_option_lease(system, nodes, out, x, write, report)? {
-                        Some((a, flag, ty, d)) => {
-                            soft = Some(d);
-                            Some((a, flag, ty))
-                        }
-                        None => None,
-                    }
-                } else {
-                    self.option_in_place(system, nodes, out, x, report)?
-                };
-                match found {
-                    Some(f) => Some(f),
-                    None => {
-                        if report.errors == errors {
-                            self.unsupported(
-                                system,
-                                nodes,
-                                report,
-                                x,
-                                b"if-some over a lease of an option that is not a place",
-                            )?;
-                        }
-                        return Ok(Value::Unit);
-                    }
-                }
+        base: u32,
+        size: u64,
+        align: u64,
+    ) -> Result<(), Error> {
+        if self.check.realisation == crate::emit::realisation::Realisation::Cheriot
+            && align >= 8
+            && size >= 8
+            && size <= 128
+            && size.is_multiple_of(8)
+        {
+            let mut at = 0u64;
+            while at < size {
+                let mut mk = Key::new();
+                mk.put(b"(mem ");
+                rd(base, &mut mk);
+                mk.put(b" ").number(at as u128, false).put(b")");
+                self.line(system, out, &[b"sc", b"zero", mk.get()])?;
+                at += 8;
             }
-            None => self.option_flag(system, nodes, out, b.last, false, report)?,
-        };
-        let (a, flag, oty) = match found {
-            Some(x) => x,
-            None => return Ok(Value::Never),
-        };
-        let oinfo = self.info(system, oty)?;
-        let payload = oinfo.element;
-        let inner = match lease {
-            Some(write) => self.check.types.lease(system, payload, write)?,
-            None => payload,
-        };
-        let e = self.info(system, inner)?;
-        let pinfo = self.info(system, payload)?;
-        let offset = if oinfo.size == pinfo.size {
-            0
-        } else if pinfo.align < 1 {
-            1
-        } else {
-            pinfo.align
-        };
-        let other = self.label();
-        let end = self.label();
-        let dest = if !has_value {
-            Value::Unit
-        } else if self.class(system, ty)? == b"memory" {
-            if self.refuse_memory(system, nodes, report, index, ty)? {
-                return Ok(Value::Unit);
+            return Ok(());
+        }
+        let zero = self.li(system, out, 0)?;
+        let mut unit = if align < self.xlen { align } else { self.xlen };
+        if unit < 1 {
+            unit = 1;
+        }
+        let mut at = 0;
+        let words = size / unit;
+        if words > 16 {
+            let pointer = self.pointer_copy(system, out, base)?;
+            let mut pk = Key::new();
+            rd(pointer, &mut pk);
+            let n = self.li(system, out, words as i128)?;
+            let mut nk = Key::new();
+            rd(n, &mut nk);
+            let top = self.label();
+            self.put_label(system, out, top)?;
+            self.raw_store(system, out, unit, zero, pointer, 0)?;
+            let step = self.pointer_step(pointer);
+            let mut ek = Key::new();
+            ek.number(unit as u128, false);
+            self.line(system, out, &[step, pk.get(), pk.get(), ek.get()])?;
+            self.line(system, out, &[b"addi", nk.get(), nk.get(), b"-1"])?;
+            let mut tk = Key::new();
+            self.label_text(top, &mut tk);
+            self.line(system, out, &[b"bne", nk.get(), b"zero", tk.get()])?;
+            at = words * unit;
+        }
+        while at < size {
+            while at + unit > size {
+                unit /= 2;
             }
-            let info = self.info(system, ty)?;
-            Value::Addr(self.temporary(system, out, info.size, info.align)?)
-        } else if self.class(system, ty)? == b"pair" {
-            let l = self.vreg();
-            let h = self.vreg();
-            Value::Pair(l, h)
-        } else if self.class(system, ty)? == b"cap" {
-            Value::Reg(self.cap_vreg())
-        } else {
-            Value::Reg(self.vreg())
-        };
-        self.branch_zero(system, out, flag, other)?;
-        let name = nodes.get(system, b.first)?;
-        let mut t = [0u8; NAME_BYTES];
-        let l = text(system, nodes, &name, &mut t)?;
-        let mark = self.scope.mark();
-        let typed_mark = self.check.typed.mark();
-        let value = match lease {
-            Some(write) => {
-                let at = self.add_offset(system, out, a, offset)?;
-                match soft {
-                    Some(d) => self.soft_payload_lease(system, out, at, d, pinfo.size)?,
-                    None => Value::Reg(self.payload_lease(system, out, at, pinfo.size, write)?),
-                }
-            }
-            None => self.load_place(system, out, Place::new(a, offset, inner))?,
-        };
-        let mut slot = Key::new();
-        if !self.scope.bind(&t[..l], inner, &mut slot) {
-            self.slots_full = true;
+            self.raw_store(system, out, unit, zero, base, at)?;
+            at += unit;
         }
-        self.slot_line(system, out, b"slot", &slot, e.size, e.align, b"")?;
-        if let Value::Reg(_) | Value::Pair(..) | Value::Addr(_) = value {
-            self.store(system, out, &slot, inner, value)?;
-        }
-        self.check.typed.bind_typed(&t[..l], inner);
-        let then = b.next;
-        let mut v = if then == NO_NODE {
-            Value::Unit
-        } else {
-            self.expression(system, nodes, out, then, ty, report)?
-        };
-        if !has_value && then != NO_NODE {
-            self.discard(system, nodes, out, then, v, report)?;
-        }
-        if v != Value::Never && self.scope_owns(system, mark)? {
-            if let Value::Addr(_) = v {
-                v = self.kept(system, out, v, ty)?;
-            }
-            self.release_scope(system, out, mark)?;
-        }
-        self.scope.leave(mark);
-        self.check.typed.leave(typed_mark);
-        self.copy_to(system, out, dest, v, ty)?;
-        if v != Value::Never {
-            self.jump(system, out, end)?;
-        }
-        self.put_label(system, out, other)?;
-        let otherwise = if then == NO_NODE {
-            NO_NODE
-        } else {
-            nodes.get(system, then)?.next
-        };
-        let w = if otherwise == NO_NODE {
-            Value::Unit
-        } else {
-            self.expression(system, nodes, out, otherwise, ty, report)?
-        };
-        if !has_value && otherwise != NO_NODE {
-            self.discard(system, nodes, out, otherwise, w, report)?;
-        }
-        self.copy_to(system, out, dest, w, ty)?;
-        self.put_label(system, out, end)?;
-        if v == Value::Never && w == Value::Never {
-            return Ok(Value::Never);
-        }
-        Ok(dest)
+        Ok(())
     }
 }

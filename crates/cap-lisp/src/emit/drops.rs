@@ -5,15 +5,15 @@ use cap_common::lisp::error::Error;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-use super::Lower;
 use crate::report::Report;
 use crate::types::info::{Shape, Ty};
 use crate::types::types::UNIT;
 
-pub(super) const CHECKED: usize = 64;
+use super::Lower;
 
-const UNDECLARED: u8 = 1;
+pub(super) const CHECKED: usize = 64;
 const SIGNATURE: u8 = 2;
+const UNDECLARED: u8 = 1;
 
 impl Lower {
     pub(super) fn check_destructor(

@@ -13,14 +13,18 @@ pub enum Realisation {
 }
 
 impl Realisation {
-    pub fn of(capabilities: Capabilities) -> Realisation {
-        match (capabilities.format, capabilities.checked) {
-            (Format::Cheriot, Checked::Hardware) => Realisation::Cheriot,
-            (Format::Y, Checked::Hardware) => Realisation::Rvy,
-            (Format::Y, Checked::Software) => Realisation::SoftY,
-            (Format::Cheriot, Checked::Software) => Realisation::SoftCheriot,
-            _ => Realisation::Plain,
+    pub fn describe(self) -> &'static [u8] {
+        match self {
+            Realisation::Rvy => b"RVY",
+            Realisation::Cheriot => b"CHERIoT",
+            Realisation::SoftY => b"RVY in software (-softcaps: compiler checks)",
+            Realisation::SoftCheriot => b"CHERIoT in software (-softcaps: compiler checks)",
+            Realisation::Plain => b"plain pointers (capabilities erased)",
         }
+    }
+
+    pub fn hardware(self) -> bool {
+        self == Realisation::Rvy || self == Realisation::Cheriot
     }
 
     pub fn index(self) -> usize {
@@ -42,22 +46,14 @@ impl Realisation {
         }
     }
 
-    pub fn describe(self) -> &'static [u8] {
-        match self {
-            Realisation::Rvy => b"RVY",
-            Realisation::Cheriot => b"CHERIoT",
-            Realisation::SoftY => b"RVY in software (-softcaps: compiler checks)",
-            Realisation::SoftCheriot => b"CHERIoT in software (-softcaps: compiler checks)",
-            Realisation::Plain => b"plain pointers (capabilities erased)",
+    pub fn of(capabilities: Capabilities) -> Realisation {
+        match (capabilities.format, capabilities.checked) {
+            (Format::Cheriot, Checked::Hardware) => Realisation::Cheriot,
+            (Format::Y, Checked::Hardware) => Realisation::Rvy,
+            (Format::Y, Checked::Software) => Realisation::SoftY,
+            (Format::Cheriot, Checked::Software) => Realisation::SoftCheriot,
+            _ => Realisation::Plain,
         }
-    }
-
-    pub fn hardware(self) -> bool {
-        self == Realisation::Rvy || self == Realisation::Cheriot
-    }
-
-    pub fn soft(self) -> bool {
-        self == Realisation::SoftY || self == Realisation::SoftCheriot
     }
 
     pub fn rules(self) -> Realisation {
@@ -66,5 +62,9 @@ impl Realisation {
             Realisation::SoftCheriot => Realisation::Cheriot,
             r => r,
         }
+    }
+
+    pub fn soft(self) -> bool {
+        self == Realisation::SoftY || self == Realisation::SoftCheriot
     }
 }

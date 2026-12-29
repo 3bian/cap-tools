@@ -6,12 +6,13 @@ use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
+use cap_common::text::number::align_up;
+
+use crate::macroexpand::macroexpand::Fault;
+use crate::shape::shape::NAME_BYTES;
 
 use super::info::{Field, Info, MARKER_AUTO, MARKER_NO, MARKER_YES, Shape, Ty};
 use super::types::{FROM, Parsed, REGIONS, Types, UNIT, bad, label_escapes, tag_bytes, text};
-use crate::macroexpand::macroexpand::Fault;
-use crate::shape::shape::NAME_BYTES;
-use cap_common::text::number::align_up;
 
 struct Attributes {
     packed: u64,
@@ -20,237 +21,30 @@ struct Attributes {
     sync: u8,
 }
 
-fn power_of_two(v: u128) -> bool {
-    v != 0 && v & (v - 1) == 0
-}
-
-fn long_field(node: &cap_common::lisp::node::Node, at: u32) -> Option<Fault> {
-    if node.text_length > crate::shape::shape::NAME {
-        fault(bad(
-            b"R010",
-            at,
-            &[b"a field or case name longer than 260 bytes"],
-        ))
-    } else {
-        None
-    }
-}
-
-fn repeated(
-    system: &mut System,
-    nodes: &mut Nodes,
-    first: u32,
-    at: u32,
-    field: bool,
-    what: &[u8],
-) -> Result<Option<Fault>, Error> {
-    let (at_inner, _) = if field {
-        crate::shape::shape::binding_ghost(system, nodes, at)?
-    } else {
-        (at, false)
-    };
-    let n = nodes.get(system, at_inner)?;
-    let mut t = [0u8; NAME_BYTES];
-    let l = text(system, nodes, &n, &mut t)?;
-    let mut e = [0u8; NAME_BYTES];
-    let mut k = first;
-    while k != at && k != NO_NODE {
-        let (k_inner, _) = if field {
-            crate::shape::shape::binding_ghost(system, nodes, k)?
-        } else {
-            (k, false)
-        };
-        let earlier = nodes.get(system, k_inner)?;
-        if earlier.text_length == n.text_length
-            && text(system, nodes, &earlier, &mut e)? == l
-            && e[..l] == t[..l]
-        {
-            return Ok(fault(bad(
-                b"E002",
-                at,
-                &[what, b" `", &t[..l], b"` is named twice"],
-            )));
-        }
-        k = if field {
-            crate::shape::shape::next_field(system, nodes, k)?
-        } else {
-            crate::shape::shape::next_pair(system, nodes, k)?
-        };
-    }
-    Ok(None)
-}
-
-fn region_fault(node: u32, parts: &[&[u8]]) -> Fault {
-    lease_fault(b"E004", node, parts)
-}
-
-fn lease_fault(code: &'static [u8], node: u32, parts: &[&[u8]]) -> Fault {
-    match bad(code, node, parts) {
-        Parsed::Bad(f) => f,
-        Parsed::Type(_) => Fault {
-            code,
-            node,
-            message: crate::shape::message::Message::new(),
-        },
-    }
-}
-
-fn fault(parsed: Parsed) -> Option<Fault> {
-    match parsed {
-        Parsed::Bad(f) => Some(f),
-        Parsed::Type(_) => None,
-    }
-}
-
 impl Types {
-    pub(crate) fn declared_regions(
+    pub fn alias(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        attrs: u32,
-        out: &mut [u32; REGIONS],
-    ) -> Result<Result<usize, Fault>, Error> {
-        if attrs == NO_NODE || !crate::shape::shape::is_map(&nodes.get(system, attrs)?) {
-            return Ok(Ok(0));
-        }
-        let mut k = nodes.get(system, attrs)?.first;
-        while k != NO_NODE {
-            let key = nodes.get(system, k)?;
-            if key.next == NO_NODE {
-                break;
-            }
-            if nodes.is(system, &key, b":regions")? {
-                let list = nodes.get(system, key.next)?;
-                if list.kind != Kind::List {
-                    return Ok(Err(region_fault(
-                        key.next,
-                        &[b"regions are a vector of names, {:regions [a b]}"],
-                    )));
-                }
-                let mut count = 0;
-                let mut at = list.first;
-                while at != NO_NODE {
-                    let n = nodes.get(system, at)?;
-                    if n.kind != Kind::Symbol {
-                        return Ok(Err(region_fault(at, &[b"a region is a symbol"])));
-                    }
-                    if count == REGIONS {
-                        return Ok(Err(region_fault(
-                            at,
-                            &[b"a record declares at most 8 regions"],
-                        )));
-                    }
-                    let mut t = [0u8; NAME_BYTES];
-                    let l = text(system, nodes, &n, &mut t)?;
-                    let w = self.word(system, &t[..l])?;
-                    let mut i = 0;
-                    while i < count {
-                        if out[i] == w {
-                            return Ok(Err(region_fault(
-                                at,
-                                &[b"region `", &t[..l], b"` is declared twice"],
-                            )));
-                        }
-                        i += 1;
-                    }
-                    out[count] = w;
-                    count += 1;
-                    at = n.next;
-                }
-                return Ok(Ok(count));
-            }
-            k = crate::shape::shape::next_pair(system, nodes, k)?;
-        }
-        Ok(Ok(0))
-    }
-
-    pub(crate) fn field_regions(
-        &mut self,
-        system: &mut System,
-        ty: Ty,
-        declared: &[u32],
-        union: bool,
-        field: &[u8],
-        node: u32,
+        form: u32,
     ) -> Result<Option<Fault>, Error> {
-        if !self.holds_lease(system, ty)? {
-            return Ok(None);
-        }
-        if union {
-            return Ok(Some(lease_fault(
-                b"E005",
-                node,
-                &[
-                    b"union member `",
-                    field,
-                    b"` holds a lease, which a union cannot track; use a variant",
-                ],
+        let root = nodes.get(system, form)?;
+        let name = nodes.get(system, root.first)?.next;
+        let n = nodes.get(system, name)?;
+        let mut t = [0u8; NAME_BYTES];
+        let l = text(system, nodes, &n, &mut t)?;
+        if Types::is_built_in(&t[..l]) {
+            return Ok(fault(bad(
+                b"E006",
+                name,
+                &[b"`", &t[..l], b"` is a built-in type"],
             )));
         }
-        let mut regions = [0u32; REGIONS];
-        let (count, elided) = self.lease_regions(system, ty, &mut regions)?;
-        let static_word = self.word(system, b"static")?;
-        let mut all_static = !elided && count > 0;
-        let mut s = 0;
-        while s < count {
-            if regions[s] != static_word {
-                all_static = false;
-            }
-            s += 1;
-        }
-        if all_static {
-            return Ok(None);
-        }
-        if declared.is_empty() {
-            return Ok(Some(lease_fault(b"L006", node, &[b"field `", field, b"` holds a lease, so its type declares regions, as Rust's struct S<'a>: {:regions [a]}"])));
-        }
-        if elided && declared.len() > 1 {
-            return Ok(Some(lease_fault(
-                b"L006",
-                node,
-                &[
-                    b"field `",
-                    field,
-                    b"`: with several regions declared, each lease names one, :region r",
-                ],
-            )));
-        }
-        let mut i = 0;
-        while i < count {
-            if regions[i] == static_word {
-                i += 1;
-                continue;
-            }
-            if regions[i] & FROM != 0 {
-                return Ok(Some(lease_fault(
-                    b"E004",
-                    node,
-                    &[
-                        b"field `",
-                        field,
-                        b"`: a field's lease names a region, :region r, not :from",
-                    ],
-                )));
-            }
-            let mut found = false;
-            let mut j = 0;
-            while j < declared.len() {
-                found = found || declared[j] == regions[i];
-                j += 1;
-            }
-            if !found {
-                return Ok(Some(lease_fault(
-                    b"L006",
-                    node,
-                    &[
-                        b"field `",
-                        field,
-                        b"` names a region its type does not declare in {:regions [...]}",
-                    ],
-                )));
-            }
-            i += 1;
-        }
+        let ty = match self.parse(system, nodes, n.next)? {
+            Parsed::Type(t) => t,
+            Parsed::Bad(f) => return Ok(Some(f)),
+        };
+        self.set_user(system, &t[..l], ty)?;
         Ok(None)
     }
 
@@ -348,6 +142,232 @@ impl Types {
             return Ok(None);
         }
         Ok(self.begin(system, nodes, name, Shape::Record)?.err())
+    }
+
+    pub(crate) fn declared_regions(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        attrs: u32,
+        out: &mut [u32; REGIONS],
+    ) -> Result<Result<usize, Fault>, Error> {
+        if attrs == NO_NODE || !crate::shape::shape::is_map(&nodes.get(system, attrs)?) {
+            return Ok(Ok(0));
+        }
+        let mut k = nodes.get(system, attrs)?.first;
+        while k != NO_NODE {
+            let key = nodes.get(system, k)?;
+            if key.next == NO_NODE {
+                break;
+            }
+            if nodes.is(system, &key, b":regions")? {
+                let list = nodes.get(system, key.next)?;
+                if list.kind != Kind::List {
+                    return Ok(Err(region_fault(
+                        key.next,
+                        &[b"regions are a vector of names, {:regions [a b]}"],
+                    )));
+                }
+                let mut count = 0;
+                let mut at = list.first;
+                while at != NO_NODE {
+                    let n = nodes.get(system, at)?;
+                    if n.kind != Kind::Symbol {
+                        return Ok(Err(region_fault(at, &[b"a region is a symbol"])));
+                    }
+                    if count == REGIONS {
+                        return Ok(Err(region_fault(
+                            at,
+                            &[b"a record declares at most 8 regions"],
+                        )));
+                    }
+                    let mut t = [0u8; NAME_BYTES];
+                    let l = text(system, nodes, &n, &mut t)?;
+                    let w = self.word(system, &t[..l])?;
+                    let mut i = 0;
+                    while i < count {
+                        if out[i] == w {
+                            return Ok(Err(region_fault(
+                                at,
+                                &[b"region `", &t[..l], b"` is declared twice"],
+                            )));
+                        }
+                        i += 1;
+                    }
+                    out[count] = w;
+                    count += 1;
+                    at = n.next;
+                }
+                return Ok(Ok(count));
+            }
+            k = crate::shape::shape::next_pair(system, nodes, k)?;
+        }
+        Ok(Ok(0))
+    }
+
+    pub fn enumeration(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        form: u32,
+    ) -> Result<Option<Fault>, Error> {
+        let root = nodes.get(system, form)?;
+        let name = nodes.get(system, root.first)?.next;
+        let attrs = nodes.get(system, name)?.next;
+        let repr_index = nodes.get(system, attrs)?.next;
+        let ty = match self.begin(system, nodes, name, Shape::Enum)? {
+            Ok(t) => t,
+            Err(f) => return Ok(Some(f)),
+        };
+        let repr = match self.parse(system, nodes, repr_index)? {
+            Parsed::Type(t) => t,
+            Parsed::Bad(f) => return Ok(Some(f)),
+        };
+        let r = self.info(system, repr)?;
+        if (!r.integral() && r.shape != Shape::Bool) || r.caps {
+            return Ok(fault(bad(
+                b"E006",
+                repr_index,
+                &[b"an enum is represented by an integer type such as u8 or i32"],
+            )));
+        }
+        let mut count = 0u64;
+        let first = self.case_count();
+        let cases = nodes.get(system, repr_index)?.next;
+        let listed = nodes.get(system, cases)?.first;
+        let mut at = listed;
+        while at != NO_NODE {
+            let case_node = nodes.get(system, at)?;
+            if let Some(f) = long_field(&case_node, at) {
+                return Ok(Some(f));
+            }
+            if let Some(f) = repeated(system, nodes, listed, at, false, b"case")? {
+                return Ok(Some(f));
+            }
+            let value = case_node.next;
+            let v = nodes.get(system, value)?;
+            if v.kind == Kind::Integer && r.fits(v.value, v.negative) {
+                let mut t = [0u8; NAME_BYTES];
+                let case_node = nodes.get(system, at)?;
+                let n = text(system, nodes, &case_node, &mut t)?;
+                let mut m = Field::new(self.word(system, &t[..n])?, ty);
+                m.offset = if v.negative {
+                    (v.value as u64).wrapping_neg()
+                } else {
+                    v.value as u64
+                };
+                self.add_case(system, &m)?;
+            }
+            if v.kind != Kind::Integer || !r.fits(v.value, v.negative) {
+                let mut rt = [0u8; 512];
+                let n = self.text(system, repr, &mut rt)?;
+                return Ok(fault(bad(
+                    b"E005",
+                    value,
+                    &[b"this case's value does not fit the enum's type ", &rt[..n]],
+                )));
+            }
+            count += 1;
+            at = crate::shape::shape::next_pair(system, nodes, at)?;
+        }
+        let mut info = r;
+        info.shape = Shape::Enum;
+        info.element = repr;
+        info.count = count;
+        info.complete = true;
+        self.set_info(system, ty, &info)?;
+        self.set_enum_cases(system, ty, first)?;
+        Ok(None)
+    }
+
+    pub(crate) fn field_regions(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+        declared: &[u32],
+        union: bool,
+        field: &[u8],
+        node: u32,
+    ) -> Result<Option<Fault>, Error> {
+        if !self.holds_lease(system, ty)? {
+            return Ok(None);
+        }
+        if union {
+            return Ok(Some(lease_fault(
+                b"E005",
+                node,
+                &[
+                    b"union member `",
+                    field,
+                    b"` holds a lease, which a union cannot track; use a variant",
+                ],
+            )));
+        }
+        let mut regions = [0u32; REGIONS];
+        let (count, elided) = self.lease_regions(system, ty, &mut regions)?;
+        let static_word = self.word(system, b"static")?;
+        let mut all_static = !elided && count > 0;
+        let mut s = 0;
+        while s < count {
+            if regions[s] != static_word {
+                all_static = false;
+            }
+            s += 1;
+        }
+        if all_static {
+            return Ok(None);
+        }
+        if declared.is_empty() {
+            return Ok(Some(lease_fault(b"L006", node, &[b"field `", field, b"` holds a lease, so its type declares regions, as Rust's struct S<'a>: {:regions [a]}"])));
+        }
+        if elided && declared.len() > 1 {
+            return Ok(Some(lease_fault(
+                b"L006",
+                node,
+                &[
+                    b"field `",
+                    field,
+                    b"`: with several regions declared, each lease names one, :region r",
+                ],
+            )));
+        }
+        let mut i = 0;
+        while i < count {
+            if regions[i] == static_word {
+                i += 1;
+                continue;
+            }
+            if regions[i] & FROM != 0 {
+                return Ok(Some(lease_fault(
+                    b"E004",
+                    node,
+                    &[
+                        b"field `",
+                        field,
+                        b"`: a field's lease names a region, :region r, not :from",
+                    ],
+                )));
+            }
+            let mut found = false;
+            let mut j = 0;
+            while j < declared.len() {
+                found = found || declared[j] == regions[i];
+                j += 1;
+            }
+            if !found {
+                return Ok(Some(lease_fault(
+                    b"L006",
+                    node,
+                    &[
+                        b"field `",
+                        field,
+                        b"` names a region its type does not declare in {:regions [...]}",
+                    ],
+                )));
+            }
+            i += 1;
+        }
+        Ok(None)
     }
 
     pub fn record(
@@ -632,81 +652,6 @@ impl Types {
         Ok(None)
     }
 
-    pub fn enumeration(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        form: u32,
-    ) -> Result<Option<Fault>, Error> {
-        let root = nodes.get(system, form)?;
-        let name = nodes.get(system, root.first)?.next;
-        let attrs = nodes.get(system, name)?.next;
-        let repr_index = nodes.get(system, attrs)?.next;
-        let ty = match self.begin(system, nodes, name, Shape::Enum)? {
-            Ok(t) => t,
-            Err(f) => return Ok(Some(f)),
-        };
-        let repr = match self.parse(system, nodes, repr_index)? {
-            Parsed::Type(t) => t,
-            Parsed::Bad(f) => return Ok(Some(f)),
-        };
-        let r = self.info(system, repr)?;
-        if (!r.integral() && r.shape != Shape::Bool) || r.caps {
-            return Ok(fault(bad(
-                b"E006",
-                repr_index,
-                &[b"an enum is represented by an integer type such as u8 or i32"],
-            )));
-        }
-        let mut count = 0u64;
-        let first = self.case_count();
-        let cases = nodes.get(system, repr_index)?.next;
-        let listed = nodes.get(system, cases)?.first;
-        let mut at = listed;
-        while at != NO_NODE {
-            let case_node = nodes.get(system, at)?;
-            if let Some(f) = long_field(&case_node, at) {
-                return Ok(Some(f));
-            }
-            if let Some(f) = repeated(system, nodes, listed, at, false, b"case")? {
-                return Ok(Some(f));
-            }
-            let value = case_node.next;
-            let v = nodes.get(system, value)?;
-            if v.kind == Kind::Integer && r.fits(v.value, v.negative) {
-                let mut t = [0u8; NAME_BYTES];
-                let case_node = nodes.get(system, at)?;
-                let n = text(system, nodes, &case_node, &mut t)?;
-                let mut m = Field::new(self.word(system, &t[..n])?, ty);
-                m.offset = if v.negative {
-                    (v.value as u64).wrapping_neg()
-                } else {
-                    v.value as u64
-                };
-                self.add_case(system, &m)?;
-            }
-            if v.kind != Kind::Integer || !r.fits(v.value, v.negative) {
-                let mut rt = [0u8; 512];
-                let n = self.text(system, repr, &mut rt)?;
-                return Ok(fault(bad(
-                    b"E005",
-                    value,
-                    &[b"this case's value does not fit the enum's type ", &rt[..n]],
-                )));
-            }
-            count += 1;
-            at = crate::shape::shape::next_pair(system, nodes, at)?;
-        }
-        let mut info = r;
-        info.shape = Shape::Enum;
-        info.element = repr;
-        info.count = count;
-        info.complete = true;
-        self.set_info(system, ty, &info)?;
-        self.set_enum_cases(system, ty, first)?;
-        Ok(None)
-    }
-
     pub fn variant(
         &mut self,
         system: &mut System,
@@ -862,30 +807,86 @@ impl Types {
         self.set_info(system, ty, &info)?;
         Ok(None)
     }
+}
 
-    pub fn alias(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        form: u32,
-    ) -> Result<Option<Fault>, Error> {
-        let root = nodes.get(system, form)?;
-        let name = nodes.get(system, root.first)?.next;
-        let n = nodes.get(system, name)?;
-        let mut t = [0u8; NAME_BYTES];
-        let l = text(system, nodes, &n, &mut t)?;
-        if Types::is_built_in(&t[..l]) {
+fn fault(parsed: Parsed) -> Option<Fault> {
+    match parsed {
+        Parsed::Bad(f) => Some(f),
+        Parsed::Type(_) => None,
+    }
+}
+
+fn lease_fault(code: &'static [u8], node: u32, parts: &[&[u8]]) -> Fault {
+    match bad(code, node, parts) {
+        Parsed::Bad(f) => f,
+        Parsed::Type(_) => Fault {
+            code,
+            node,
+            message: crate::shape::message::Message::new(),
+        },
+    }
+}
+
+fn long_field(node: &cap_common::lisp::node::Node, at: u32) -> Option<Fault> {
+    if node.text_length > crate::shape::shape::NAME {
+        fault(bad(
+            b"R010",
+            at,
+            &[b"a field or case name longer than 260 bytes"],
+        ))
+    } else {
+        None
+    }
+}
+
+fn power_of_two(v: u128) -> bool {
+    v != 0 && v & (v - 1) == 0
+}
+
+fn region_fault(node: u32, parts: &[&[u8]]) -> Fault {
+    lease_fault(b"E004", node, parts)
+}
+
+fn repeated(
+    system: &mut System,
+    nodes: &mut Nodes,
+    first: u32,
+    at: u32,
+    field: bool,
+    what: &[u8],
+) -> Result<Option<Fault>, Error> {
+    let (at_inner, _) = if field {
+        crate::shape::shape::binding_ghost(system, nodes, at)?
+    } else {
+        (at, false)
+    };
+    let n = nodes.get(system, at_inner)?;
+    let mut t = [0u8; NAME_BYTES];
+    let l = text(system, nodes, &n, &mut t)?;
+    let mut e = [0u8; NAME_BYTES];
+    let mut k = first;
+    while k != at && k != NO_NODE {
+        let (k_inner, _) = if field {
+            crate::shape::shape::binding_ghost(system, nodes, k)?
+        } else {
+            (k, false)
+        };
+        let earlier = nodes.get(system, k_inner)?;
+        if earlier.text_length == n.text_length
+            && text(system, nodes, &earlier, &mut e)? == l
+            && e[..l] == t[..l]
+        {
             return Ok(fault(bad(
-                b"E006",
-                name,
-                &[b"`", &t[..l], b"` is a built-in type"],
+                b"E002",
+                at,
+                &[what, b" `", &t[..l], b"` is named twice"],
             )));
         }
-        let ty = match self.parse(system, nodes, n.next)? {
-            Parsed::Type(t) => t,
-            Parsed::Bad(f) => return Ok(Some(f)),
+        k = if field {
+            crate::shape::shape::next_field(system, nodes, k)?
+        } else {
+            crate::shape::shape::next_pair(system, nodes, k)?
         };
-        self.set_user(system, &t[..l], ty)?;
-        Ok(None)
     }
+    Ok(None)
 }

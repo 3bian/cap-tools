@@ -8,12 +8,13 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Lower, Place, Value};
 use crate::emit::trap::Trap;
 use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{Shape, Ty, UNKNOWN};
 use crate::types::types::{tag_bytes, text};
+
+use super::{Lower, Place, Value};
 
 impl Lower {
     pub(super) fn keyword_case(
@@ -43,69 +44,26 @@ impl Lower {
         )
     }
 
-    pub(super) fn tag_value(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        report: &mut Report,
-    ) -> Result<Value, Error> {
-        let ty = self.type_of(system, nodes, index, UNKNOWN, report)?;
-        let head = nodes.get(system, index)?.first;
-        let e = nodes.get(system, head)?.next;
-        if ty == UNKNOWN {
-            return Ok(Value::Unit);
-        }
-        let mut base = match self.aggregate(system, nodes, out, e, report)? {
-            Some(b) => b,
-            None => {
-                self.unsupported(system, nodes, report, e, b"a variant not in memory here")?;
-                return Ok(Value::Unit);
-            }
-        };
-        base.ty = ty;
-        self.load_place(system, out, base)
+    fn made_zero(&mut self, system: &mut System, out: &mut Output, ty: Ty) -> Result<Value, Error> {
+        let dst = self.made_zero_at(system, out, ty)?;
+        self.load_place(system, out, Place::new(dst, 0, ty))
     }
 
-    pub(super) fn variant_field(
+    fn made_zero_at(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        base: Place,
-        selector: &[u8],
-    ) -> Result<Option<Place>, Error> {
-        let (_, f) = match self.check.types.select(system, base.ty, selector)? {
-            Some(x) => x,
-            None => return Ok(None),
+        ty: Ty,
+    ) -> Result<u32, Error> {
+        let info = self.info(system, ty)?;
+        let align = if info.align < self.xlen {
+            self.xlen
+        } else {
+            info.align
         };
-        let mut dot = 0;
-        while dot < selector.len() && selector[dot] != b'.' {
-            dot += 1;
-        }
-        let number = match self
-            .check
-            .types
-            .variant_case(system, base.ty, &selector[..dot])?
-        {
-            Some(c) => c.0,
-            None => return Ok(None),
-        };
-        let tag_ty = self.check.types.tag_type(system, base.ty)?;
-        let mut tag_place = base;
-        tag_place.ty = tag_ty;
-        if let Value::Reg(tag) = self.load_place(system, out, tag_place)? {
-            let k = if number == 0 {
-                0
-            } else {
-                self.li(system, out, number as i128)?
-            };
-            self.trap_branch(system, out, b"bne", tag, k, Trap::T11)?;
-        }
-        let mut p = base;
-        p.ty = f.ty;
-        p.offset += f.offset / 8;
-        Ok(Some(p))
+        let dst = self.temporary(system, out, info.size, align)?;
+        self.zero_fill(system, out, dst, info.size, align)?;
+        Ok(dst)
     }
 
     pub(super) fn make_variant(
@@ -263,25 +221,68 @@ impl Lower {
         self.load_place(system, out, p)
     }
 
-    fn made_zero_at(
+    pub(super) fn tag_value(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let ty = self.type_of(system, nodes, index, UNKNOWN, report)?;
+        let head = nodes.get(system, index)?.first;
+        let e = nodes.get(system, head)?.next;
+        if ty == UNKNOWN {
+            return Ok(Value::Unit);
+        }
+        let mut base = match self.aggregate(system, nodes, out, e, report)? {
+            Some(b) => b,
+            None => {
+                self.unsupported(system, nodes, report, e, b"a variant not in memory here")?;
+                return Ok(Value::Unit);
+            }
+        };
+        base.ty = ty;
+        self.load_place(system, out, base)
+    }
+
+    pub(super) fn variant_field(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        ty: Ty,
-    ) -> Result<u32, Error> {
-        let info = self.info(system, ty)?;
-        let align = if info.align < self.xlen {
-            self.xlen
-        } else {
-            info.align
+        base: Place,
+        selector: &[u8],
+    ) -> Result<Option<Place>, Error> {
+        let (_, f) = match self.check.types.select(system, base.ty, selector)? {
+            Some(x) => x,
+            None => return Ok(None),
         };
-        let dst = self.temporary(system, out, info.size, align)?;
-        self.zero_fill(system, out, dst, info.size, align)?;
-        Ok(dst)
-    }
-
-    fn made_zero(&mut self, system: &mut System, out: &mut Output, ty: Ty) -> Result<Value, Error> {
-        let dst = self.made_zero_at(system, out, ty)?;
-        self.load_place(system, out, Place::new(dst, 0, ty))
+        let mut dot = 0;
+        while dot < selector.len() && selector[dot] != b'.' {
+            dot += 1;
+        }
+        let number = match self
+            .check
+            .types
+            .variant_case(system, base.ty, &selector[..dot])?
+        {
+            Some(c) => c.0,
+            None => return Ok(None),
+        };
+        let tag_ty = self.check.types.tag_type(system, base.ty)?;
+        let mut tag_place = base;
+        tag_place.ty = tag_ty;
+        if let Value::Reg(tag) = self.load_place(system, out, tag_place)? {
+            let k = if number == 0 {
+                0
+            } else {
+                self.li(system, out, number as i128)?
+            };
+            self.trap_branch(system, out, b"bne", tag, k, Trap::T11)?;
+        }
+        let mut p = base;
+        p.ty = f.ty;
+        p.offset += f.offset / 8;
+        Ok(Some(p))
     }
 }

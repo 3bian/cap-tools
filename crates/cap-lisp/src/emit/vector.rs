@@ -7,14 +7,15 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::emit::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, VEC_BASE, Value, rd};
-use super::rules::{INTEGER, LIST, Record};
-use super::trap::Trap;
 use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::Ty;
 use crate::types::key::Key;
 use crate::types::types::USIZE;
+
+use super::emit::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, VEC_BASE, Value, rd};
+use super::rules::{INTEGER, LIST, Record};
+use super::trap::Trap;
 
 const OPERANDS: [&[u8]; 3] = [b"?a", b"?b", b"?c"];
 
@@ -31,120 +32,198 @@ struct Frame {
 }
 
 impl Lower {
-    pub(crate) fn vector(
+    fn body_step(
         &mut self,
         system: &mut System,
-        nodes: &mut Nodes,
         out: &mut Output,
-        index: u32,
-        op: &[u8],
-        ty: Ty,
-        report: &mut Report,
+        at: u64,
+        f: &mut Frame,
+    ) -> Result<(), Error> {
+        let r = self.rules.record(system, at)?;
+        if self.is_head(system, &r, at, b"store")? {
+            let target = self.child(system, at, 1)?;
+            let tr = self.rules.record(system, target)?;
+            let (base, desc) = self.vector_of(system, &tr, f)?;
+            let value_at = self.child(system, at, 3)?;
+            let v = self.body_value(system, out, value_at, f)?;
+            let a = self.element_address(system, out, base, f)?;
+            let p = if desc != 0 {
+                Place::with_descriptor(a, 0, f.element, desc)
+            } else {
+                Place::new(a, 0, f.element)
+            };
+            return self.store_place(system, out, p, v);
+        }
+        if self.is_head(system, &r, at, b"when")? {
+            let c = self.child(system, at, 1)?;
+            let v = match self.body_value(system, out, c, f)? {
+                Value::Reg(r) => r,
+                _ => return Err(Error::BadToken),
+            };
+            let skip = self.label();
+            let mut sk = Key::new();
+            self.label_text(skip, &mut sk);
+            self.line(system, out, &[b"beq", reg(v).get(), b"zero", sk.get()])?;
+            let s = self.child(system, at, 2)?;
+            self.body_step(system, out, s, f)?;
+            return self.put_label(system, out, skip);
+        }
+        Err(Error::BadToken)
+    }
+
+    fn body_value(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        at: u64,
+        f: &mut Frame,
     ) -> Result<Value, Error> {
-        let info = self.info(system, ty)?;
-        if !info.sized {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                index,
-                b"a value of a scalable vector type",
-            )?;
-            return Ok(Value::Unit);
+        let r = self.rules.record(system, at)?;
+        if r.kind == INTEGER {
+            let v = if r.negative {
+                (r.value as i128).wrapping_neg()
+            } else {
+                r.value as i128
+            };
+            return Ok(Value::Reg(self.li(system, out, v)?));
         }
-        let family = match family_of(op) {
-            Some(n) => &op[..n],
-            None => {
-                self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    index,
-                    b"a vector operation other than .wrap",
-                )?;
-                return Ok(Value::Unit);
+        if r.kind != LIST || r.children == 0 {
+            return Err(Error::BadToken);
+        }
+        if self.is_head(system, &r, at, b"load")? {
+            let source = self.child(system, at, 1)?;
+            let sr = self.rules.record(system, source)?;
+            let (base, desc) = self.vector_of(system, &sr, f)?;
+            let a = self.element_address(system, out, base, f)?;
+            let p = if desc != 0 {
+                Place::with_descriptor(a, 0, f.element, desc)
+            } else {
+                Place::new(a, 0, f.element)
+            };
+            return self.load_place(system, out, p);
+        }
+        if self.is_head(system, &r, at, b"select")? && r.children == 4 {
+            let cond_at = self.child(system, at, 1)?;
+            let then_at = self.child(system, at, 2)?;
+            let else_at = self.child(system, at, 3)?;
+            let cond = match self.body_value(system, out, cond_at, f)? {
+                Value::Reg(r) => r,
+                _ => return Err(Error::BadToken),
+            };
+            let tv = self.body_value(system, out, then_at, f)?;
+            let ev = self.body_value(system, out, else_at, f)?;
+            let else_lbl = self.label();
+            let end_lbl = self.label();
+            let mut ek = Key::new();
+            self.label_text(else_lbl, &mut ek);
+            match (tv, ev) {
+                (Value::Reg(a), Value::Reg(b)) => {
+                    let d = self.vreg();
+                    self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
+                    self.line(system, out, &[b"addi", reg(d).get(), reg(a).get(), b"0"])?;
+                    self.jump(system, out, end_lbl)?;
+                    self.put_label(system, out, else_lbl)?;
+                    self.line(system, out, &[b"addi", reg(d).get(), reg(b).get(), b"0"])?;
+                    self.put_label(system, out, end_lbl)?;
+                    return Ok(Value::Reg(d));
+                }
+                (Value::Pair(al, ah), Value::Pair(bl, bh)) => {
+                    let dl = self.vreg();
+                    let dh = self.vreg();
+                    self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
+                    self.line(system, out, &[b"addi", reg(dl).get(), reg(al).get(), b"0"])?;
+                    self.line(system, out, &[b"addi", reg(dh).get(), reg(ah).get(), b"0"])?;
+                    self.jump(system, out, end_lbl)?;
+                    self.put_label(system, out, else_lbl)?;
+                    self.line(system, out, &[b"addi", reg(dl).get(), reg(bl).get(), b"0"])?;
+                    self.line(system, out, &[b"addi", reg(dh).get(), reg(bh).get(), b"0"])?;
+                    self.put_label(system, out, end_lbl)?;
+                    return Ok(Value::Pair(dl, dh));
+                }
+                _ => return Err(Error::BadToken),
             }
-        };
-        let mut et = [0u8; 512];
-        let el = self.check.types.text(system, info.element, &mut et)?;
-        let mut key = Key::new();
-        key.put(family).put(b"/").put(&et[..el]).put(b"/");
-        key.number(info.count as u128, false).put(b"/unmasked");
-        let mut r = self.rules.first(system, key.get())?;
-        if r == u32::MAX {
-            let mut key = Key::new();
-            key.put(family)
-                .put(b"/")
-                .put(&et[..el])
-                .put(b"/scalable/unmasked");
-            r = self.rules.first(system, key.get())?;
         }
-        if r == u32::MAX {
-            let mut m = Key::new();
-            m.put(b"no vector row for `")
-                .put(family)
-                .put(b"` on ")
-                .put(&et[..el]);
-            self.unsupported(system, nodes, report, index, m.get())?;
-            return Ok(Value::Unit);
-        }
-        let rule = self.rules.rule(system, r)?;
-        let node = nodes.get(system, index)?;
-        let head = nodes.get(system, node.first)?;
-        let mut operands = [0u32; 3];
-        let mut count = 0;
-        let mut at = head.next;
-        while at != NO_NODE && count < 3 {
-            match self.expression(system, nodes, out, at, ty, report)? {
-                Value::Addr(a) => operands[count] = a,
-                Value::Never => return Ok(Value::Never),
-                _ => return Ok(Value::Unit),
+        let h = self.rules.record(system, at + 1)?;
+        let mut op = [0u8; NAME_BYTES];
+        let ol = self.rules.text(system, &h, &mut op)?;
+        let mut bindings = [Binding::new(); 3];
+        let mut k = 1;
+        while k < r.children && k <= 3 {
+            let c = self.child(system, at, k)?;
+            match self.body_value(system, out, c, f)? {
+                Value::Reg(v) => bindings[k as usize - 1].reg = v,
+                Value::Pair(lo, hi) => {
+                    bindings[k as usize - 1].reg = lo;
+                    bindings[k as usize - 1].reg_hi = hi;
+                }
+                _ => return Err(Error::BadToken),
             }
-            count += 1;
-            at = nodes.get(system, at)?.next;
+            k += 1;
         }
-        let esize = self.info(system, info.element)?.size;
-        let elem_class = self.class(system, info.element)?;
-        if elem_class != b"int" && elem_class != b"pair" {
-            self.unsupported(
+        let used = (r.children - 1).min(3) as usize;
+        self.internal(system, out, &op[..ol], f.element, &bindings[..used])
+    }
+
+    fn child(&mut self, system: &mut System, at: u64, k: u32) -> Result<u64, Error> {
+        let mut c = at + 1;
+        let mut i = 0;
+        while i < k {
+            c += self.rules.record(system, c)?.size as u64;
+            i += 1;
+        }
+        Ok(c)
+    }
+
+    fn element_address(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        base: u32,
+        f: &Frame,
+    ) -> Result<u32, Error> {
+        let scaled = if f.size == 1 {
+            f.index
+        } else if f.size.is_power_of_two() {
+            self.emit_imm(
                 system,
-                nodes,
-                report,
-                index,
-                b"a vector of elements wider than two registers",
-            )?;
-            return Ok(Value::Unit);
-        }
-        let dest = self.temporary(system, out, info.size, info.align)?;
-        let n = self.li(system, out, info.count as i128)?;
-        let mut f = Frame {
-            dest,
-            dest_desc: NO_DESCRIPTOR,
-            operands,
-            operand_descs: [NO_DESCRIPTOR; 3],
-            count,
-            index: 0,
-            n,
-            element: info.element,
-            size: esize,
-        };
-        let first = self.rules.record(system, rule.steps)?;
-        if self.is_head(system, &first, rule.steps, b"scalar-loop")? {
-            self.scalar_loop(system, out, rule.steps, &mut f)?;
+                out,
+                b"slli",
+                f.index,
+                f.size.trailing_zeros() as i128,
+            )?
         } else {
-            if self.check.realisation.hardware() {
-                self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    index,
-                    b"vector instructions on a CHERI target",
-                )?;
-                return Ok(Value::Unit);
+            let s = self.li(system, out, f.size as i128)?;
+            match self.internal_registers(
+                system,
+                out,
+                b"mul.wrap",
+                crate::types::types::USIZE,
+                &[f.index, s],
+            )? {
+                Value::Reg(r) => r,
+                _ => return Err(Error::BadToken),
             }
-            self.strip_mined(system, out, &rule, &mut f)?;
+        };
+        if base >= CAP_BASE {
+            return self.cap_step(system, out, base, scaled);
         }
-        Ok(Value::Addr(dest))
+        self.register_op(system, out, b"add", base, scaled)
+    }
+
+    fn is_head(
+        &mut self,
+        system: &mut System,
+        r: &Record,
+        at: u64,
+        word: &[u8],
+    ) -> Result<bool, Error> {
+        if r.kind != LIST || r.children == 0 {
+            return Ok(false);
+        }
+        let h = self.rules.record(system, at + 1)?;
+        let mut t = [0u8; NAME_BYTES];
+        let n = self.rules.text(system, &h, &mut t)?;
+        Ok(&t[..n] == word)
     }
 
     pub(crate) fn scalable(
@@ -309,32 +388,6 @@ impl Lower {
         Ok(result)
     }
 
-    fn is_head(
-        &mut self,
-        system: &mut System,
-        r: &Record,
-        at: u64,
-        word: &[u8],
-    ) -> Result<bool, Error> {
-        if r.kind != LIST || r.children == 0 {
-            return Ok(false);
-        }
-        let h = self.rules.record(system, at + 1)?;
-        let mut t = [0u8; NAME_BYTES];
-        let n = self.rules.text(system, &h, &mut t)?;
-        Ok(&t[..n] == word)
-    }
-
-    fn child(&mut self, system: &mut System, at: u64, k: u32) -> Result<u64, Error> {
-        let mut c = at + 1;
-        let mut i = 0;
-        while i < k {
-            c += self.rules.record(system, c)?.size as u64;
-            i += 1;
-        }
-        Ok(c)
-    }
-
     fn scalar_loop(
         &mut self,
         system: &mut System,
@@ -359,195 +412,6 @@ impl Lower {
         self.line(system, out, &[b"addi", reg(i).get(), reg(i).get(), b"1"])?;
         self.jump(system, out, top)?;
         self.put_label(system, out, end)
-    }
-
-    fn element_address(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        base: u32,
-        f: &Frame,
-    ) -> Result<u32, Error> {
-        let scaled = if f.size == 1 {
-            f.index
-        } else if f.size.is_power_of_two() {
-            self.emit_imm(
-                system,
-                out,
-                b"slli",
-                f.index,
-                f.size.trailing_zeros() as i128,
-            )?
-        } else {
-            let s = self.li(system, out, f.size as i128)?;
-            match self.internal_registers(
-                system,
-                out,
-                b"mul.wrap",
-                crate::types::types::USIZE,
-                &[f.index, s],
-            )? {
-                Value::Reg(r) => r,
-                _ => return Err(Error::BadToken),
-            }
-        };
-        if base >= CAP_BASE {
-            return self.cap_step(system, out, base, scaled);
-        }
-        self.register_op(system, out, b"add", base, scaled)
-    }
-
-    fn vector_of(
-        &mut self,
-        system: &mut System,
-        r: &Record,
-        f: &Frame,
-    ) -> Result<(u32, u32), Error> {
-        let mut t = [0u8; NAME_BYTES];
-        let n = self.rules.text(system, r, &mut t)?;
-        if &t[..n] == b"?d" {
-            return Ok((f.dest, f.dest_desc));
-        }
-        let mut k = 0;
-        while k < f.count {
-            if &t[..n] == OPERANDS[k] {
-                return Ok((f.operands[k], f.operand_descs[k]));
-            }
-            k += 1;
-        }
-        Err(Error::BadToken)
-    }
-
-    fn body_step(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        at: u64,
-        f: &mut Frame,
-    ) -> Result<(), Error> {
-        let r = self.rules.record(system, at)?;
-        if self.is_head(system, &r, at, b"store")? {
-            let target = self.child(system, at, 1)?;
-            let tr = self.rules.record(system, target)?;
-            let (base, desc) = self.vector_of(system, &tr, f)?;
-            let value_at = self.child(system, at, 3)?;
-            let v = self.body_value(system, out, value_at, f)?;
-            let a = self.element_address(system, out, base, f)?;
-            let p = if desc != 0 {
-                Place::with_descriptor(a, 0, f.element, desc)
-            } else {
-                Place::new(a, 0, f.element)
-            };
-            return self.store_place(system, out, p, v);
-        }
-        if self.is_head(system, &r, at, b"when")? {
-            let c = self.child(system, at, 1)?;
-            let v = match self.body_value(system, out, c, f)? {
-                Value::Reg(r) => r,
-                _ => return Err(Error::BadToken),
-            };
-            let skip = self.label();
-            let mut sk = Key::new();
-            self.label_text(skip, &mut sk);
-            self.line(system, out, &[b"beq", reg(v).get(), b"zero", sk.get()])?;
-            let s = self.child(system, at, 2)?;
-            self.body_step(system, out, s, f)?;
-            return self.put_label(system, out, skip);
-        }
-        Err(Error::BadToken)
-    }
-
-    fn body_value(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        at: u64,
-        f: &mut Frame,
-    ) -> Result<Value, Error> {
-        let r = self.rules.record(system, at)?;
-        if r.kind == INTEGER {
-            let v = if r.negative {
-                (r.value as i128).wrapping_neg()
-            } else {
-                r.value as i128
-            };
-            return Ok(Value::Reg(self.li(system, out, v)?));
-        }
-        if r.kind != LIST || r.children == 0 {
-            return Err(Error::BadToken);
-        }
-        if self.is_head(system, &r, at, b"load")? {
-            let source = self.child(system, at, 1)?;
-            let sr = self.rules.record(system, source)?;
-            let (base, desc) = self.vector_of(system, &sr, f)?;
-            let a = self.element_address(system, out, base, f)?;
-            let p = if desc != 0 {
-                Place::with_descriptor(a, 0, f.element, desc)
-            } else {
-                Place::new(a, 0, f.element)
-            };
-            return self.load_place(system, out, p);
-        }
-        if self.is_head(system, &r, at, b"select")? && r.children == 4 {
-            let cond_at = self.child(system, at, 1)?;
-            let then_at = self.child(system, at, 2)?;
-            let else_at = self.child(system, at, 3)?;
-            let cond = match self.body_value(system, out, cond_at, f)? {
-                Value::Reg(r) => r,
-                _ => return Err(Error::BadToken),
-            };
-            let tv = self.body_value(system, out, then_at, f)?;
-            let ev = self.body_value(system, out, else_at, f)?;
-            let else_lbl = self.label();
-            let end_lbl = self.label();
-            let mut ek = Key::new();
-            self.label_text(else_lbl, &mut ek);
-            match (tv, ev) {
-                (Value::Reg(a), Value::Reg(b)) => {
-                    let d = self.vreg();
-                    self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
-                    self.line(system, out, &[b"addi", reg(d).get(), reg(a).get(), b"0"])?;
-                    self.jump(system, out, end_lbl)?;
-                    self.put_label(system, out, else_lbl)?;
-                    self.line(system, out, &[b"addi", reg(d).get(), reg(b).get(), b"0"])?;
-                    self.put_label(system, out, end_lbl)?;
-                    return Ok(Value::Reg(d));
-                }
-                (Value::Pair(al, ah), Value::Pair(bl, bh)) => {
-                    let dl = self.vreg();
-                    let dh = self.vreg();
-                    self.line(system, out, &[b"beq", reg(cond).get(), b"zero", ek.get()])?;
-                    self.line(system, out, &[b"addi", reg(dl).get(), reg(al).get(), b"0"])?;
-                    self.line(system, out, &[b"addi", reg(dh).get(), reg(ah).get(), b"0"])?;
-                    self.jump(system, out, end_lbl)?;
-                    self.put_label(system, out, else_lbl)?;
-                    self.line(system, out, &[b"addi", reg(dl).get(), reg(bl).get(), b"0"])?;
-                    self.line(system, out, &[b"addi", reg(dh).get(), reg(bh).get(), b"0"])?;
-                    self.put_label(system, out, end_lbl)?;
-                    return Ok(Value::Pair(dl, dh));
-                }
-                _ => return Err(Error::BadToken),
-            }
-        }
-        let h = self.rules.record(system, at + 1)?;
-        let mut op = [0u8; NAME_BYTES];
-        let ol = self.rules.text(system, &h, &mut op)?;
-        let mut bindings = [Binding::new(); 3];
-        let mut k = 1;
-        while k < r.children && k <= 3 {
-            let c = self.child(system, at, k)?;
-            match self.body_value(system, out, c, f)? {
-                Value::Reg(v) => bindings[k as usize - 1].reg = v,
-                Value::Pair(lo, hi) => {
-                    bindings[k as usize - 1].reg = lo;
-                    bindings[k as usize - 1].reg_hi = hi;
-                }
-                _ => return Err(Error::BadToken),
-            }
-            k += 1;
-        }
-        let used = (r.children - 1).min(3) as usize;
-        self.internal(system, out, &op[..ol], f.element, &bindings[..used])
     }
 
     fn strip_mined(
@@ -715,6 +579,143 @@ impl Lower {
         self.put_label(system, out, end)
     }
 
+    pub(crate) fn vector(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        op: &[u8],
+        ty: Ty,
+        report: &mut Report,
+    ) -> Result<Value, Error> {
+        let info = self.info(system, ty)?;
+        if !info.sized {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                index,
+                b"a value of a scalable vector type",
+            )?;
+            return Ok(Value::Unit);
+        }
+        let family = match family_of(op) {
+            Some(n) => &op[..n],
+            None => {
+                self.unsupported(
+                    system,
+                    nodes,
+                    report,
+                    index,
+                    b"a vector operation other than .wrap",
+                )?;
+                return Ok(Value::Unit);
+            }
+        };
+        let mut et = [0u8; 512];
+        let el = self.check.types.text(system, info.element, &mut et)?;
+        let mut key = Key::new();
+        key.put(family).put(b"/").put(&et[..el]).put(b"/");
+        key.number(info.count as u128, false).put(b"/unmasked");
+        let mut r = self.rules.first(system, key.get())?;
+        if r == u32::MAX {
+            let mut key = Key::new();
+            key.put(family)
+                .put(b"/")
+                .put(&et[..el])
+                .put(b"/scalable/unmasked");
+            r = self.rules.first(system, key.get())?;
+        }
+        if r == u32::MAX {
+            let mut m = Key::new();
+            m.put(b"no vector row for `")
+                .put(family)
+                .put(b"` on ")
+                .put(&et[..el]);
+            self.unsupported(system, nodes, report, index, m.get())?;
+            return Ok(Value::Unit);
+        }
+        let rule = self.rules.rule(system, r)?;
+        let node = nodes.get(system, index)?;
+        let head = nodes.get(system, node.first)?;
+        let mut operands = [0u32; 3];
+        let mut count = 0;
+        let mut at = head.next;
+        while at != NO_NODE && count < 3 {
+            match self.expression(system, nodes, out, at, ty, report)? {
+                Value::Addr(a) => operands[count] = a,
+                Value::Never => return Ok(Value::Never),
+                _ => return Ok(Value::Unit),
+            }
+            count += 1;
+            at = nodes.get(system, at)?.next;
+        }
+        let esize = self.info(system, info.element)?.size;
+        let elem_class = self.class(system, info.element)?;
+        if elem_class != b"int" && elem_class != b"pair" {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                index,
+                b"a vector of elements wider than two registers",
+            )?;
+            return Ok(Value::Unit);
+        }
+        let dest = self.temporary(system, out, info.size, info.align)?;
+        let n = self.li(system, out, info.count as i128)?;
+        let mut f = Frame {
+            dest,
+            dest_desc: NO_DESCRIPTOR,
+            operands,
+            operand_descs: [NO_DESCRIPTOR; 3],
+            count,
+            index: 0,
+            n,
+            element: info.element,
+            size: esize,
+        };
+        let first = self.rules.record(system, rule.steps)?;
+        if self.is_head(system, &first, rule.steps, b"scalar-loop")? {
+            self.scalar_loop(system, out, rule.steps, &mut f)?;
+        } else {
+            if self.check.realisation.hardware() {
+                self.unsupported(
+                    system,
+                    nodes,
+                    report,
+                    index,
+                    b"vector instructions on a CHERI target",
+                )?;
+                return Ok(Value::Unit);
+            }
+            self.strip_mined(system, out, &rule, &mut f)?;
+        }
+        Ok(Value::Addr(dest))
+    }
+
+    fn vector_of(
+        &mut self,
+        system: &mut System,
+        r: &Record,
+        f: &Frame,
+    ) -> Result<(u32, u32), Error> {
+        let mut t = [0u8; NAME_BYTES];
+        let n = self.rules.text(system, r, &mut t)?;
+        if &t[..n] == b"?d" {
+            return Ok((f.dest, f.dest_desc));
+        }
+        let mut k = 0;
+        while k < f.count {
+            if &t[..n] == OPERANDS[k] {
+                return Ok((f.operands[k], f.operand_descs[k]));
+            }
+            k += 1;
+        }
+        Err(Error::BadToken)
+    }
+
     fn vector_vreg(&mut self) -> u32 {
         self.vec_vregs += 1;
         VEC_BASE + self.vec_vregs
@@ -732,16 +733,16 @@ fn family_of(op: &[u8]) -> Option<usize> {
     Some(op.len())
 }
 
-fn reg(n: u32) -> Key {
-    let mut k = Key::new();
-    rd(n, &mut k);
-    k
-}
-
 fn mem(n: u32) -> Key {
     let mut k = Key::new();
     k.put(b"(mem ");
     rd(n, &mut k);
     k.put(b" 0)");
+    k
+}
+
+fn reg(n: u32) -> Key {
+    let mut k = Key::new();
+    rd(n, &mut k);
     k
 }

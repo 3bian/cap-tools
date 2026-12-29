@@ -6,44 +6,35 @@ use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
-
-use super::fills::{bare, head, is_name};
-use crate::analyze::analyze::{Check, text};
-use crate::shape::shape::NAME_BYTES;
 use cap_common::text::words::one_of;
 
-const NOTHING: u8 = 0;
+use crate::analyze::analyze::{Check, text};
+use crate::shape::shape::NAME_BYTES;
+
+use super::fills::{bare, head, is_name};
+
 const BELOW: u8 = 1;
-const UP_TO: u8 = 2;
-const GONE: u8 = 3;
 
 const DEPTH: usize = 16;
 
-fn meet(a: u8, b: u8) -> u8 {
-    if a < b { a } else { b }
-}
+const GONE: u8 = 3;
 
-struct Prefix {
-    b: [u8; NAME_BYTES],
-    b_length: usize,
-    k: [u8; NAME_BYTES],
-    k_length: usize,
-    live: bool,
-    bound: u32,
-    failed: bool,
-    frames: [(u8, u8); DEPTH],
-    depth: usize,
-}
+const NOTHING: u8 = 0;
 
-impl Prefix {
-    fn b(&self) -> &[u8] {
-        &self.b[..self.b_length]
-    }
-
-    fn k(&self) -> &[u8] {
-        &self.k[..self.k_length]
-    }
-}
+const OPAQUE: [&[u8]; 12] = [
+    b"switch",
+    b"case",
+    b"default",
+    b"fallthrough",
+    b"tagbody",
+    b"go",
+    b"go-indirect",
+    b"label-address",
+    b"return-address",
+    b"if-some",
+    b"?",
+    b"subslice",
+];
 
 const PLACES: [&[u8]; 18] = [
     b"addr-of",
@@ -66,102 +57,48 @@ const PLACES: [&[u8]; 18] = [
     b"asm",
 ];
 
-const OPAQUE: [&[u8]; 12] = [
-    b"switch",
-    b"case",
-    b"default",
-    b"fallthrough",
-    b"tagbody",
-    b"go",
-    b"go-indirect",
-    b"label-address",
-    b"return-address",
-    b"if-some",
-    b"?",
-    b"subslice",
-];
+const UP_TO: u8 = 2;
 
-fn mentions(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    name: &[u8],
-    jumps: bool,
-) -> Result<bool, Error> {
-    let n = nodes.get(system, index)?;
-    if n.kind == Kind::Symbol {
-        let mut t = [0u8; NAME_BYTES];
-        let l = text(system, nodes, &n, &mut t)?;
-        return Ok(&t[..l] == name
-            || (jumps && (&t[..l] == b"break" || &t[..l] == b"continue" || &t[..l] == b"go")));
-    }
-    if n.kind != Kind::List {
-        return Ok(false);
-    }
-    let mut at = n.first;
-    while at != NO_NODE {
-        if mentions(system, nodes, at, name, jumps)? {
-            return Ok(true);
-        }
-        at = nodes.get(system, at)?.next;
-    }
-    Ok(false)
+struct Prefix {
+    b: [u8; NAME_BYTES],
+    b_length: usize,
+    k: [u8; NAME_BYTES],
+    k_length: usize,
+    live: bool,
+    bound: u32,
+    failed: bool,
+    frames: [(u8, u8); DEPTH],
+    depth: usize,
 }
 
 impl Check {
-    pub(super) fn prefix_proof(
+    fn assigns(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        binding: u32,
-        name: &[u8],
+        p: &Prefix,
+        index: u32,
     ) -> Result<bool, Error> {
-        let mut p = Prefix {
-            b: [0; NAME_BYTES],
-            b_length: name.len().min(NAME_BYTES),
-            k: [0; NAME_BYTES],
-            k_length: 0,
-            live: false,
-            bound: 0,
-            failed: false,
-            frames: [(GONE, GONE); DEPTH],
-            depth: 0,
-        };
-        p.b[..p.b_length].copy_from_slice(&name[..p.b_length]);
-        let value = nodes.get(system, binding)?.next;
-        let after = nodes.get(system, value)?.next;
-        let vector = nodes.get(system, binding)?.parent;
-        let body = nodes.get(system, vector)?.next;
-        let mut found = false;
-        let mut at = after;
-        while at != NO_NODE && !found {
-            found = self.counter(system, nodes, &mut p, at)?;
-            at = nodes.get(system, at)?.next;
-        }
-        let mut at = body;
-        while at != NO_NODE && !found {
-            found = self.counter(system, nodes, &mut p, at)?;
-            at = nodes.get(system, at)?.next;
-        }
-        if !found {
+        let n = nodes.get(system, index)?;
+        if n.kind != Kind::List {
             return Ok(false);
         }
-        let mut s = NOTHING;
-        let mut at = after;
-        while at != NO_NODE {
-            let v = nodes.get(system, at)?.next;
-            if v == NO_NODE {
-                break;
+        let mut h = [0u8; NAME_BYTES];
+        let l = head(system, nodes, index, &mut h)?;
+        if &h[..l] == b"set!" && n.first != NO_NODE {
+            let target = nodes.get(system, n.first)?.next;
+            if is_name(system, nodes, target, p.k())? {
+                return Ok(true);
             }
-            s = self.prefix_bind(system, nodes, &mut p, at, v, s)?;
-            at = nodes.get(system, v)?.next;
         }
-        let mut at = body;
+        let mut at = n.first;
         while at != NO_NODE {
-            s = self.prefix_walk(system, nodes, &mut p, at, s)?;
+            if self.assigns(system, nodes, p, at)? {
+                return Ok(true);
+            }
             at = nodes.get(system, at)?.next;
         }
-        Ok(!p.failed && p.bound == 1)
+        Ok(false)
     }
 
     fn counter(
@@ -243,6 +180,139 @@ impl Check {
             }
         }
         Ok(s)
+    }
+
+    fn prefix_loop(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        p: &mut Prefix,
+        index: u32,
+        test: bool,
+        entry: u8,
+    ) -> Result<u8, Error> {
+        if entry == GONE {
+            return Ok(GONE);
+        }
+        if p.depth == DEPTH {
+            p.failed = true;
+            return Ok(NOTHING);
+        }
+        let n = nodes.get(system, index)?;
+        let first = nodes.get(system, n.first)?.next;
+        let mut top = entry;
+        let mut rounds = 0;
+        loop {
+            p.frames[p.depth] = (GONE, GONE);
+            p.depth += 1;
+            let mut s = top;
+            let mut exit = GONE;
+            let mut at = first;
+            if test && at != NO_NODE {
+                s = self.prefix_walk(system, nodes, p, at, s)?;
+                exit = s;
+                at = nodes.get(system, at)?.next;
+            }
+            s = self.prefix_walk_from(system, nodes, p, at, s)?;
+            p.depth -= 1;
+            let (out, back) = p.frames[p.depth];
+            let next = meet(entry, meet(s, back));
+            rounds += 1;
+            if next == top {
+                return Ok(meet(exit, out));
+            }
+            if rounds > 8 {
+                p.failed = true;
+                return Ok(NOTHING);
+            }
+            top = next;
+        }
+    }
+
+    pub(super) fn prefix_proof(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        binding: u32,
+        name: &[u8],
+    ) -> Result<bool, Error> {
+        let mut p = Prefix {
+            b: [0; NAME_BYTES],
+            b_length: name.len().min(NAME_BYTES),
+            k: [0; NAME_BYTES],
+            k_length: 0,
+            live: false,
+            bound: 0,
+            failed: false,
+            frames: [(GONE, GONE); DEPTH],
+            depth: 0,
+        };
+        p.b[..p.b_length].copy_from_slice(&name[..p.b_length]);
+        let value = nodes.get(system, binding)?.next;
+        let after = nodes.get(system, value)?.next;
+        let vector = nodes.get(system, binding)?.parent;
+        let body = nodes.get(system, vector)?.next;
+        let mut found = false;
+        let mut at = after;
+        while at != NO_NODE && !found {
+            found = self.counter(system, nodes, &mut p, at)?;
+            at = nodes.get(system, at)?.next;
+        }
+        let mut at = body;
+        while at != NO_NODE && !found {
+            found = self.counter(system, nodes, &mut p, at)?;
+            at = nodes.get(system, at)?.next;
+        }
+        if !found {
+            return Ok(false);
+        }
+        let mut s = NOTHING;
+        let mut at = after;
+        while at != NO_NODE {
+            let v = nodes.get(system, at)?.next;
+            if v == NO_NODE {
+                break;
+            }
+            s = self.prefix_bind(system, nodes, &mut p, at, v, s)?;
+            at = nodes.get(system, v)?.next;
+        }
+        let mut at = body;
+        while at != NO_NODE {
+            s = self.prefix_walk(system, nodes, &mut p, at, s)?;
+            at = nodes.get(system, at)?.next;
+        }
+        Ok(!p.failed && p.bound == 1)
+    }
+
+    fn prefix_set(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        p: &mut Prefix,
+        target: u32,
+        value: u32,
+        s: u8,
+    ) -> Result<u8, Error> {
+        if is_name(system, nodes, target, p.k())? {
+            let s = self.prefix_walk(system, nodes, p, value, s)?;
+            if s == GONE || !p.live {
+                return Ok(s);
+            }
+            return self.step(system, nodes, p, value, s);
+        }
+        if let Some(j) = self.indexes_b(system, nodes, p, target)? {
+            let s = self.prefix_walk(system, nodes, p, j, s)?;
+            if self.assigns(system, nodes, p, value)? {
+                p.failed = true;
+            }
+            let s = self.prefix_walk(system, nodes, p, value, s)?;
+            if s != GONE && p.live && is_name(system, nodes, j, p.k())? && s == BELOW {
+                return Ok(UP_TO);
+            }
+            return Ok(s);
+        }
+        let s = self.prefix_walk(system, nodes, p, target, s)?;
+        self.prefix_walk(system, nodes, p, value, s)
     }
 
     fn prefix_walk(
@@ -399,102 +469,6 @@ impl Check {
         Ok(s)
     }
 
-    fn prefix_set(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        p: &mut Prefix,
-        target: u32,
-        value: u32,
-        s: u8,
-    ) -> Result<u8, Error> {
-        if is_name(system, nodes, target, p.k())? {
-            let s = self.prefix_walk(system, nodes, p, value, s)?;
-            if s == GONE || !p.live {
-                return Ok(s);
-            }
-            return self.step(system, nodes, p, value, s);
-        }
-        if let Some(j) = self.indexes_b(system, nodes, p, target)? {
-            let s = self.prefix_walk(system, nodes, p, j, s)?;
-            if self.assigns(system, nodes, p, value)? {
-                p.failed = true;
-            }
-            let s = self.prefix_walk(system, nodes, p, value, s)?;
-            if s != GONE && p.live && is_name(system, nodes, j, p.k())? && s == BELOW {
-                return Ok(UP_TO);
-            }
-            return Ok(s);
-        }
-        let s = self.prefix_walk(system, nodes, p, target, s)?;
-        self.prefix_walk(system, nodes, p, value, s)
-    }
-
-    fn step(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        p: &mut Prefix,
-        value: u32,
-        s: u8,
-    ) -> Result<u8, Error> {
-        if self.amount(system, nodes, value)? == Some(0) {
-            return Ok(BELOW);
-        }
-        let v = bare(system, nodes, value)?;
-        let mut hw = [0u8; NAME_BYTES];
-        let hl = head(system, nodes, v, &mut hw)?;
-        let h = &hw[..hl];
-        let n = nodes.get(system, v)?;
-        if n.kind != Kind::List || n.children != 3 {
-            return Ok(NOTHING);
-        }
-        let x = nodes.get(system, n.first)?.next;
-        let y = n.last;
-        if h == b"add" || h.starts_with(b"add.") {
-            let one = (is_name(system, nodes, x, p.k())?
-                && self.amount(system, nodes, y)? == Some(1))
-                || (is_name(system, nodes, y, p.k())? && self.amount(system, nodes, x)? == Some(1));
-            return Ok(if one && s == UP_TO { BELOW } else { NOTHING });
-        }
-        if (h == b"sub" || h == b"sub.trap") && is_name(system, nodes, x, p.k())? {
-            return Ok(match self.amount(system, nodes, y)? {
-                Some(c) if c >= 1 && s >= BELOW => UP_TO,
-                _ => NOTHING,
-            });
-        }
-        Ok(NOTHING)
-    }
-
-    fn assigns(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        p: &Prefix,
-        index: u32,
-    ) -> Result<bool, Error> {
-        let n = nodes.get(system, index)?;
-        if n.kind != Kind::List {
-            return Ok(false);
-        }
-        let mut h = [0u8; NAME_BYTES];
-        let l = head(system, nodes, index, &mut h)?;
-        if &h[..l] == b"set!" && n.first != NO_NODE {
-            let target = nodes.get(system, n.first)?.next;
-            if is_name(system, nodes, target, p.k())? {
-                return Ok(true);
-            }
-        }
-        let mut at = n.first;
-        while at != NO_NODE {
-            if self.assigns(system, nodes, p, at)? {
-                return Ok(true);
-            }
-            at = nodes.get(system, at)?.next;
-        }
-        Ok(false)
-    }
-
     fn read_shown(
         &mut self,
         system: &mut System,
@@ -536,50 +510,80 @@ impl Check {
         Ok(false)
     }
 
-    fn prefix_loop(
+    fn step(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         p: &mut Prefix,
-        index: u32,
-        test: bool,
-        entry: u8,
+        value: u32,
+        s: u8,
     ) -> Result<u8, Error> {
-        if entry == GONE {
-            return Ok(GONE);
+        if self.amount(system, nodes, value)? == Some(0) {
+            return Ok(BELOW);
         }
-        if p.depth == DEPTH {
-            p.failed = true;
+        let v = bare(system, nodes, value)?;
+        let mut hw = [0u8; NAME_BYTES];
+        let hl = head(system, nodes, v, &mut hw)?;
+        let h = &hw[..hl];
+        let n = nodes.get(system, v)?;
+        if n.kind != Kind::List || n.children != 3 {
             return Ok(NOTHING);
         }
-        let n = nodes.get(system, index)?;
-        let first = nodes.get(system, n.first)?.next;
-        let mut top = entry;
-        let mut rounds = 0;
-        loop {
-            p.frames[p.depth] = (GONE, GONE);
-            p.depth += 1;
-            let mut s = top;
-            let mut exit = GONE;
-            let mut at = first;
-            if test && at != NO_NODE {
-                s = self.prefix_walk(system, nodes, p, at, s)?;
-                exit = s;
-                at = nodes.get(system, at)?.next;
-            }
-            s = self.prefix_walk_from(system, nodes, p, at, s)?;
-            p.depth -= 1;
-            let (out, back) = p.frames[p.depth];
-            let next = meet(entry, meet(s, back));
-            rounds += 1;
-            if next == top {
-                return Ok(meet(exit, out));
-            }
-            if rounds > 8 {
-                p.failed = true;
-                return Ok(NOTHING);
-            }
-            top = next;
+        let x = nodes.get(system, n.first)?.next;
+        let y = n.last;
+        if h == b"add" || h.starts_with(b"add.") {
+            let one = (is_name(system, nodes, x, p.k())?
+                && self.amount(system, nodes, y)? == Some(1))
+                || (is_name(system, nodes, y, p.k())? && self.amount(system, nodes, x)? == Some(1));
+            return Ok(if one && s == UP_TO { BELOW } else { NOTHING });
         }
+        if (h == b"sub" || h == b"sub.trap") && is_name(system, nodes, x, p.k())? {
+            return Ok(match self.amount(system, nodes, y)? {
+                Some(c) if c >= 1 && s >= BELOW => UP_TO,
+                _ => NOTHING,
+            });
+        }
+        Ok(NOTHING)
     }
+}
+
+impl Prefix {
+    fn b(&self) -> &[u8] {
+        &self.b[..self.b_length]
+    }
+
+    fn k(&self) -> &[u8] {
+        &self.k[..self.k_length]
+    }
+}
+
+fn meet(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+fn mentions(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    name: &[u8],
+    jumps: bool,
+) -> Result<bool, Error> {
+    let n = nodes.get(system, index)?;
+    if n.kind == Kind::Symbol {
+        let mut t = [0u8; NAME_BYTES];
+        let l = text(system, nodes, &n, &mut t)?;
+        return Ok(&t[..l] == name
+            || (jumps && (&t[..l] == b"break" || &t[..l] == b"continue" || &t[..l] == b"go")));
+    }
+    if n.kind != Kind::List {
+        return Ok(false);
+    }
+    let mut at = n.first;
+    while at != NO_NODE {
+        if mentions(system, nodes, at, name, jumps)? {
+            return Ok(true);
+        }
+        at = nodes.get(system, at)?.next;
+    }
+    Ok(false)
 }

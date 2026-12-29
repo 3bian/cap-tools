@@ -7,11 +7,15 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-use super::NONE;
 use crate::analyze::analyze::{Check, text};
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{Shape, UNKNOWN};
 use crate::types::types::Parsed;
+
+use super::NONE;
+
+pub(crate) const COUNT: u32 = 4;
+pub(crate) const WRITES: u32 = 2;
 
 struct Element {
     whole: u32,
@@ -21,139 +25,7 @@ struct Element {
     member_length: u128,
 }
 
-pub(crate) const WRITES: u32 = 2;
-pub(crate) const COUNT: u32 = 4;
-
-pub(crate) fn writes_width(count: bool, p: Option<usize>, c: u64) -> u32 {
-    let unit = if count { COUNT } else { 0 };
-    match p {
-        Some(k) => WRITES | unit | (((k as u32 + 1) & 0xff) << 8),
-        None => WRITES | unit | ((c.min(0xffff) as u32) << 16),
-    }
-}
-
-pub(super) fn head(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    out: &mut [u8; NAME_BYTES],
-) -> Result<usize, Error> {
-    let n = nodes.get(system, index)?;
-    if n.kind != Kind::List || n.first == NO_NODE {
-        return Ok(0);
-    }
-    let h = nodes.get(system, n.first)?;
-    if h.kind != Kind::Symbol {
-        return Ok(0);
-    }
-    text(system, nodes, &h, out)
-}
-
-fn argument(system: &mut System, nodes: &mut Nodes, call: u32, k: usize) -> Result<u32, Error> {
-    let c = nodes.get(system, call)?;
-    let mut at = nodes.get(system, c.first)?.next;
-    let mut i = 0;
-    while at != NO_NODE && i < k {
-        at = nodes.get(system, at)?.next;
-        i += 1;
-    }
-    Ok(at)
-}
-
-pub(super) fn is_name(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    name: &[u8],
-) -> Result<bool, Error> {
-    if index == NO_NODE {
-        return Ok(false);
-    }
-    let n = nodes.get(system, index)?;
-    if n.kind != Kind::Symbol {
-        return Ok(false);
-    }
-    let mut t = [0u8; NAME_BYTES];
-    let l = text(system, nodes, &n, &mut t)?;
-    Ok(&t[..l] == name)
-}
-
-pub(super) fn bare(system: &mut System, nodes: &mut Nodes, mut index: u32) -> Result<u32, Error> {
-    let mut h = [0u8; NAME_BYTES];
-    loop {
-        let l = head(system, nodes, index, &mut h)?;
-        let n = nodes.get(system, index)?;
-        if (&h[..l] == b"the" || &h[..l] == b"cast") && n.children == 3 {
-            index = n.last;
-        } else {
-            return Ok(index);
-        }
-    }
-}
-
 impl Check {
-    pub(crate) fn mark_writes(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        attrs: u32,
-        fields: &mut [crate::types::info::Field],
-    ) -> Result<(), Error> {
-        if attrs == NO_NODE || !crate::shape::shape::is_map(&nodes.get(system, attrs)?) {
-            return Ok(());
-        }
-        let list = match crate::shape::shape::get(system, nodes, attrs, b":writes")? {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let mut at = nodes.get(system, list)?.first;
-        while at != NO_NODE {
-            let amount = nodes.get(system, at)?.next;
-            if amount == NO_NODE {
-                break;
-            }
-            let mut name = [0u8; NAME_BYTES];
-            let nn = nodes.get(system, at)?;
-            let nl = text(system, nodes, &nn, &mut name)?;
-            let mut h = [0u8; NAME_BYTES];
-            let hl = head(system, nodes, amount, &mut h)?;
-            let a = nodes.get(system, amount)?;
-            if (&h[..hl] == b"bytes" || &h[..hl] == b"count") && a.children == 2 {
-                let e = nodes.get(system, a.last)?;
-                let mut by = None;
-                let mut constant = None;
-                if e.kind == Kind::Symbol {
-                    let mut t = [0u8; NAME_BYTES];
-                    let tl = text(system, nodes, &e, &mut t)?;
-                    let mut k = 0;
-                    while k < fields.len() {
-                        if fields[k].name == self.types.find_word(system, &t[..tl])? {
-                            by = Some(k);
-                        }
-                        k += 1;
-                    }
-                } else {
-                    constant = self.amount(system, nodes, a.last)?;
-                }
-                let mut k = 0;
-                while k < fields.len() {
-                    if fields[k].name == self.types.find_word(system, &name[..nl])?
-                        && (by.is_some() || constant.is_some())
-                    {
-                        let c = match constant {
-                            Some(c) => c as u64,
-                            None => 0,
-                        };
-                        fields[k].width |= writes_width(&h[..hl] == b"count", by, c);
-                    }
-                    k += 1;
-                }
-            }
-            at = nodes.get(system, amount)?.next;
-        }
-        Ok(())
-    }
-
     pub(crate) fn amount(
         &mut self,
         system: &mut System,
@@ -273,90 +145,6 @@ impl Check {
         Ok(local)
     }
 
-    pub(super) fn contract_fill(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        first: u64,
-        k: usize,
-        call: u32,
-    ) -> Result<u32, Error> {
-        let f = self.types.field(system, first + k as u64)?;
-        if f.width & WRITES == 0 {
-            return Ok(NONE);
-        }
-        let arg = argument(system, nodes, call, k)?;
-        if arg == NO_NODE {
-            return Ok(NONE);
-        }
-        let local = self.array_start(system, nodes, arg)?;
-        if local == NONE {
-            return Ok(NONE);
-        }
-        let amount = self.contract_amount(system, nodes, first, k, call)?;
-        let ty = self.leases.local_type(system, local)?;
-        let size = self.types.info(system, ty)?.size as u128;
-        Ok(match amount {
-            Some(a) if a >= size => local,
-            _ => NONE,
-        })
-    }
-
-    pub(super) fn contract_covers(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        first: u64,
-        k: usize,
-        call: u32,
-        root: u32,
-    ) -> Result<bool, Error> {
-        if self.types.field(system, first + k as u64)?.width & WRITES == 0 {
-            return Ok(false);
-        }
-        let amount = self.contract_amount(system, nodes, first, k, call)?;
-        let ty = self.leases.local_type(system, root)?;
-        Ok(match (amount, self.pointee_size(system, ty)?) {
-            (Some(a), Some(size)) => a >= size,
-            _ => false,
-        })
-    }
-
-    pub(super) fn parameter_covers(
-        &mut self,
-        system: &mut System,
-        first: u64,
-        k: usize,
-        root: u32,
-    ) -> Result<bool, Error> {
-        let param = self.types.field(system, first + k as u64)?.ty;
-        let ty = self.leases.local_type(system, root)?;
-        Ok(
-            match (
-                self.pointee_size(system, param)?,
-                self.pointee_size(system, ty)?,
-            ) {
-                (Some(p), Some(r)) => p >= r,
-                _ => false,
-            },
-        )
-    }
-
-    fn pointee_size(
-        &mut self,
-        system: &mut System,
-        ty: crate::types::info::Ty,
-    ) -> Result<Option<u128>, Error> {
-        if ty == crate::types::info::UNKNOWN {
-            return Ok(None);
-        }
-        let element = self.types.info(system, ty)?.element;
-        if element == crate::types::info::UNKNOWN {
-            return Ok(None);
-        }
-        Ok(Some(self.types.info(system, element)?.size as u128))
-    }
-
     fn contract_amount(
         &mut self,
         system: &mut System,
@@ -390,6 +178,55 @@ impl Check {
             };
         }
         Ok(amount)
+    }
+
+    pub(super) fn contract_covers(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        first: u64,
+        k: usize,
+        call: u32,
+        root: u32,
+    ) -> Result<bool, Error> {
+        if self.types.field(system, first + k as u64)?.width & WRITES == 0 {
+            return Ok(false);
+        }
+        let amount = self.contract_amount(system, nodes, first, k, call)?;
+        let ty = self.leases.local_type(system, root)?;
+        Ok(match (amount, self.pointee_size(system, ty)?) {
+            (Some(a), Some(size)) => a >= size,
+            _ => false,
+        })
+    }
+
+    pub(super) fn contract_fill(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        first: u64,
+        k: usize,
+        call: u32,
+    ) -> Result<u32, Error> {
+        let f = self.types.field(system, first + k as u64)?;
+        if f.width & WRITES == 0 {
+            return Ok(NONE);
+        }
+        let arg = argument(system, nodes, call, k)?;
+        if arg == NO_NODE {
+            return Ok(NONE);
+        }
+        let local = self.array_start(system, nodes, arg)?;
+        if local == NONE {
+            return Ok(NONE);
+        }
+        let amount = self.contract_amount(system, nodes, first, k, call)?;
+        let ty = self.leases.local_type(system, local)?;
+        let size = self.types.info(system, ty)?.size as u128;
+        Ok(match amount {
+            Some(a) if a >= size => local,
+            _ => NONE,
+        })
     }
 
     pub(super) fn counted_fill(
@@ -499,6 +336,228 @@ impl Check {
         Ok(None)
     }
 
+    fn is_step(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        i: &[u8],
+    ) -> Result<bool, Error> {
+        let mut h = [0u8; NAME_BYTES];
+        let l = head(system, nodes, index, &mut h)?;
+        let s = nodes.get(system, index)?;
+        if &h[..l] != b"set!" || s.children != 3 {
+            return Ok(false);
+        }
+        let target = nodes.get(system, s.first)?.next;
+        if !is_name(system, nodes, target, i)? {
+            return Ok(false);
+        }
+        let value = bare(system, nodes, s.last)?;
+        let l = head(system, nodes, value, &mut h)?;
+        let v = nodes.get(system, value)?;
+        if !(&h[..l] == b"add" || h[..l].starts_with(b"add.")) || v.children != 3 {
+            return Ok(false);
+        }
+        let x = nodes.get(system, v.first)?.next;
+        let y = v.last;
+        Ok(
+            (is_name(system, nodes, x, i)? && self.amount(system, nodes, y)? == Some(1))
+                || (is_name(system, nodes, y, i)? && self.amount(system, nodes, x)? == Some(1)),
+        )
+    }
+
+    pub(crate) fn mark_writes(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        attrs: u32,
+        fields: &mut [crate::types::info::Field],
+    ) -> Result<(), Error> {
+        if attrs == NO_NODE || !crate::shape::shape::is_map(&nodes.get(system, attrs)?) {
+            return Ok(());
+        }
+        let list = match crate::shape::shape::get(system, nodes, attrs, b":writes")? {
+            Some(v) => v,
+            None => return Ok(()),
+        };
+        let mut at = nodes.get(system, list)?.first;
+        while at != NO_NODE {
+            let amount = nodes.get(system, at)?.next;
+            if amount == NO_NODE {
+                break;
+            }
+            let mut name = [0u8; NAME_BYTES];
+            let nn = nodes.get(system, at)?;
+            let nl = text(system, nodes, &nn, &mut name)?;
+            let mut h = [0u8; NAME_BYTES];
+            let hl = head(system, nodes, amount, &mut h)?;
+            let a = nodes.get(system, amount)?;
+            if (&h[..hl] == b"bytes" || &h[..hl] == b"count") && a.children == 2 {
+                let e = nodes.get(system, a.last)?;
+                let mut by = None;
+                let mut constant = None;
+                if e.kind == Kind::Symbol {
+                    let mut t = [0u8; NAME_BYTES];
+                    let tl = text(system, nodes, &e, &mut t)?;
+                    let mut k = 0;
+                    while k < fields.len() {
+                        if fields[k].name == self.types.find_word(system, &t[..tl])? {
+                            by = Some(k);
+                        }
+                        k += 1;
+                    }
+                } else {
+                    constant = self.amount(system, nodes, a.last)?;
+                }
+                let mut k = 0;
+                while k < fields.len() {
+                    if fields[k].name == self.types.find_word(system, &name[..nl])?
+                        && (by.is_some() || constant.is_some())
+                    {
+                        let c = match constant {
+                            Some(c) => c as u64,
+                            None => 0,
+                        };
+                        fields[k].width |= writes_width(&h[..hl] == b"count", by, c);
+                    }
+                    k += 1;
+                }
+            }
+            at = nodes.get(system, amount)?.next;
+        }
+        Ok(())
+    }
+
+    fn member_write(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        base: u32,
+        w: &mut Element,
+    ) -> Result<(), Error> {
+        let mut h = [0u8; NAME_BYTES];
+        let l = head(system, nodes, base, &mut h)?;
+        let f = nodes.get(system, base)?;
+        if &h[..l] != b"field" || f.children != 3 {
+            return Ok(());
+        }
+        let d = nodes.get(system, f.first)?.next;
+        let dl = head(system, nodes, d, &mut h)?;
+        let dn = nodes.get(system, d)?;
+        if &h[..dl] != b"deref" || dn.children != 2 {
+            return Ok(());
+        }
+        let p = nodes.get(system, dn.last)?;
+        let name = nodes.get(system, f.last)?;
+        if p.kind != Kind::Symbol || name.kind != Kind::Symbol {
+            return Ok(());
+        }
+        let mut pw = [0u8; NAME_BYTES];
+        let pl = text(system, nodes, &p, &mut pw)?;
+        let root = self.leases.find(system, &pw[..pl])?;
+        if root == NONE {
+            return Ok(());
+        }
+        let pointer = self.leases.local_type(system, root)?;
+        if pointer == UNKNOWN {
+            return Ok(());
+        }
+        let pointee = self.types.info(system, pointer)?.element;
+        let mut fw = [0u8; NAME_BYTES];
+        let fl = text(system, nodes, &name, &mut fw)?;
+        let (k, field) = match self.types.select(system, pointee, &fw[..fl])? {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let array = self.types.info(system, field.ty)?;
+        if array.shape != Shape::Array {
+            return Ok(());
+        }
+        let run = self
+            .leases
+            .pointee_field_run(system, &mut self.types, root, pointee, k)?;
+        if run.is_some() {
+            w.member = run;
+            w.member_length = array.count as u128;
+        }
+        Ok(())
+    }
+
+    pub(super) fn parameter_covers(
+        &mut self,
+        system: &mut System,
+        first: u64,
+        k: usize,
+        root: u32,
+    ) -> Result<bool, Error> {
+        let param = self.types.field(system, first + k as u64)?.ty;
+        let ty = self.leases.local_type(system, root)?;
+        Ok(
+            match (
+                self.pointee_size(system, param)?,
+                self.pointee_size(system, ty)?,
+            ) {
+                (Some(p), Some(r)) => p >= r,
+                _ => false,
+            },
+        )
+    }
+
+    fn plain(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        i: &[u8],
+        step: u32,
+    ) -> Result<bool, Error> {
+        let n = nodes.get(system, index)?;
+        if n.kind != Kind::List {
+            return Ok(true);
+        }
+        let mut h = [0u8; NAME_BYTES];
+        let l = head(system, nodes, index, &mut h)?;
+        match &h[..l] {
+            b"break" | b"continue" | b"return" | b"go" | b"go-indirect" | b"tagbody" | b"asm" => {
+                return Ok(false);
+            }
+            b"set!" if index != step => {
+                let target = nodes.get(system, n.first)?.next;
+                if is_name(system, nodes, target, i)? {
+                    return Ok(false);
+                }
+            }
+            b"addr-of" | b"borrow" | b"borrow-mut" if is_name(system, nodes, n.last, i)? => {
+                return Ok(false);
+            }
+            _ => {}
+        }
+        let mut at = n.first;
+        while at != NO_NODE {
+            if !self.plain(system, nodes, at, i, step)? {
+                return Ok(false);
+            }
+            at = nodes.get(system, at)?.next;
+        }
+        Ok(true)
+    }
+
+    fn pointee_size(
+        &mut self,
+        system: &mut System,
+        ty: crate::types::info::Ty,
+    ) -> Result<Option<u128>, Error> {
+        if ty == crate::types::info::UNKNOWN {
+            return Ok(None);
+        }
+        let element = self.types.info(system, ty)?.element;
+        if element == crate::types::info::UNKNOWN {
+            return Ok(None);
+        }
+        Ok(Some(self.types.info(system, element)?.size as u128))
+    }
+
     fn starts_at_zero(
         &mut self,
         system: &mut System,
@@ -549,76 +608,6 @@ impl Check {
                 && self.amount(system, nodes, b.last)? == Some(0));
         }
         Ok(false)
-    }
-
-    fn is_step(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        i: &[u8],
-    ) -> Result<bool, Error> {
-        let mut h = [0u8; NAME_BYTES];
-        let l = head(system, nodes, index, &mut h)?;
-        let s = nodes.get(system, index)?;
-        if &h[..l] != b"set!" || s.children != 3 {
-            return Ok(false);
-        }
-        let target = nodes.get(system, s.first)?.next;
-        if !is_name(system, nodes, target, i)? {
-            return Ok(false);
-        }
-        let value = bare(system, nodes, s.last)?;
-        let l = head(system, nodes, value, &mut h)?;
-        let v = nodes.get(system, value)?;
-        if !(&h[..l] == b"add" || h[..l].starts_with(b"add.")) || v.children != 3 {
-            return Ok(false);
-        }
-        let x = nodes.get(system, v.first)?.next;
-        let y = v.last;
-        Ok(
-            (is_name(system, nodes, x, i)? && self.amount(system, nodes, y)? == Some(1))
-                || (is_name(system, nodes, y, i)? && self.amount(system, nodes, x)? == Some(1)),
-        )
-    }
-
-    fn plain(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        i: &[u8],
-        step: u32,
-    ) -> Result<bool, Error> {
-        let n = nodes.get(system, index)?;
-        if n.kind != Kind::List {
-            return Ok(true);
-        }
-        let mut h = [0u8; NAME_BYTES];
-        let l = head(system, nodes, index, &mut h)?;
-        match &h[..l] {
-            b"break" | b"continue" | b"return" | b"go" | b"go-indirect" | b"tagbody" | b"asm" => {
-                return Ok(false);
-            }
-            b"set!" if index != step => {
-                let target = nodes.get(system, n.first)?.next;
-                if is_name(system, nodes, target, i)? {
-                    return Ok(false);
-                }
-            }
-            b"addr-of" | b"borrow" | b"borrow-mut" if is_name(system, nodes, n.last, i)? => {
-                return Ok(false);
-            }
-            _ => {}
-        }
-        let mut at = n.first;
-        while at != NO_NODE {
-            if !self.plain(system, nodes, at, i, step)? {
-                return Ok(false);
-            }
-            at = nodes.get(system, at)?.next;
-        }
-        Ok(true)
     }
 
     fn top_write(
@@ -713,59 +702,71 @@ impl Check {
         }
         Ok(())
     }
+}
 
-    fn member_write(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        base: u32,
-        w: &mut Element,
-    ) -> Result<(), Error> {
-        let mut h = [0u8; NAME_BYTES];
-        let l = head(system, nodes, base, &mut h)?;
-        let f = nodes.get(system, base)?;
-        if &h[..l] != b"field" || f.children != 3 {
-            return Ok(());
+fn argument(system: &mut System, nodes: &mut Nodes, call: u32, k: usize) -> Result<u32, Error> {
+    let c = nodes.get(system, call)?;
+    let mut at = nodes.get(system, c.first)?.next;
+    let mut i = 0;
+    while at != NO_NODE && i < k {
+        at = nodes.get(system, at)?.next;
+        i += 1;
+    }
+    Ok(at)
+}
+
+pub(super) fn bare(system: &mut System, nodes: &mut Nodes, mut index: u32) -> Result<u32, Error> {
+    let mut h = [0u8; NAME_BYTES];
+    loop {
+        let l = head(system, nodes, index, &mut h)?;
+        let n = nodes.get(system, index)?;
+        if (&h[..l] == b"the" || &h[..l] == b"cast") && n.children == 3 {
+            index = n.last;
+        } else {
+            return Ok(index);
         }
-        let d = nodes.get(system, f.first)?.next;
-        let dl = head(system, nodes, d, &mut h)?;
-        let dn = nodes.get(system, d)?;
-        if &h[..dl] != b"deref" || dn.children != 2 {
-            return Ok(());
-        }
-        let p = nodes.get(system, dn.last)?;
-        let name = nodes.get(system, f.last)?;
-        if p.kind != Kind::Symbol || name.kind != Kind::Symbol {
-            return Ok(());
-        }
-        let mut pw = [0u8; NAME_BYTES];
-        let pl = text(system, nodes, &p, &mut pw)?;
-        let root = self.leases.find(system, &pw[..pl])?;
-        if root == NONE {
-            return Ok(());
-        }
-        let pointer = self.leases.local_type(system, root)?;
-        if pointer == UNKNOWN {
-            return Ok(());
-        }
-        let pointee = self.types.info(system, pointer)?.element;
-        let mut fw = [0u8; NAME_BYTES];
-        let fl = text(system, nodes, &name, &mut fw)?;
-        let (k, field) = match self.types.select(system, pointee, &fw[..fl])? {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let array = self.types.info(system, field.ty)?;
-        if array.shape != Shape::Array {
-            return Ok(());
-        }
-        let run = self
-            .leases
-            .pointee_field_run(system, &mut self.types, root, pointee, k)?;
-        if run.is_some() {
-            w.member = run;
-            w.member_length = array.count as u128;
-        }
-        Ok(())
+    }
+}
+
+pub(super) fn head(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    out: &mut [u8; NAME_BYTES],
+) -> Result<usize, Error> {
+    let n = nodes.get(system, index)?;
+    if n.kind != Kind::List || n.first == NO_NODE {
+        return Ok(0);
+    }
+    let h = nodes.get(system, n.first)?;
+    if h.kind != Kind::Symbol {
+        return Ok(0);
+    }
+    text(system, nodes, &h, out)
+}
+
+pub(super) fn is_name(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    name: &[u8],
+) -> Result<bool, Error> {
+    if index == NO_NODE {
+        return Ok(false);
+    }
+    let n = nodes.get(system, index)?;
+    if n.kind != Kind::Symbol {
+        return Ok(false);
+    }
+    let mut t = [0u8; NAME_BYTES];
+    let l = text(system, nodes, &n, &mut t)?;
+    Ok(&t[..l] == name)
+}
+
+pub(crate) fn writes_width(count: bool, p: Option<usize>, c: u64) -> u32 {
+    let unit = if count { COUNT } else { 0 };
+    match p {
+        Some(k) => WRITES | unit | (((k as u32 + 1) & 0xff) << 8),
+        None => WRITES | unit | ((c.min(0xffff) as u32) << 16),
     }
 }

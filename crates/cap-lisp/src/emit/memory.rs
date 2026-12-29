@@ -8,7 +8,6 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
-use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, SLOT_SIZE, Value, linker, rd, signed};
 use crate::emit::realisation::Realisation;
 use crate::emit::scope::SLOT_NAME;
 use crate::emit::trap::Trap;
@@ -18,327 +17,9 @@ use crate::types::info::{Shape, Ty, UNKNOWN};
 use crate::types::key::Key;
 use crate::types::types::{NEVER, UNIT, USIZE, text};
 
+use super::{Binding, CAP_BASE, Lower, NO_DESCRIPTOR, Place, SLOT_SIZE, Value, linker, rd, signed};
+
 impl Lower {
-    pub(crate) fn passing(&mut self, system: &mut System, ty: Ty) -> Result<&'static [u8], Error> {
-        let class = self.class(system, ty)?;
-        if class != b"memory" {
-            return Ok(class);
-        }
-        let info = self.info(system, ty)?;
-        if !info.sized || !info.complete {
-            return Ok(b"unsized");
-        }
-        if info.caps && self.check.realisation.hardware() {
-            return Ok(if info.size == 0 { b"none" } else { b"ref" });
-        }
-        if !info.sized || !info.complete {
-            return Ok(b"unsized");
-        }
-        if info.size == 0 {
-            return Ok(b"none");
-        }
-        if Lower::scalar(&info) || info.size > 2 * self.xlen {
-            return Ok(b"ref");
-        }
-        if info.size <= self.xlen {
-            return Ok(b"int");
-        }
-        Ok(b"pair")
-    }
-
-    pub(super) fn refuse_memory(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        report: &mut Report,
-        index: u32,
-        ty: Ty,
-    ) -> Result<bool, Error> {
-        let p = self.passing(system, ty)?;
-        if p == b"caps" {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                index,
-                b"a value holding capabilities (task 7.7)",
-            )?;
-            return Ok(true);
-        }
-        if p == b"unsized" {
-            self.unsupported(system, nodes, report, index, b"a value of unknown size")?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub(super) fn slot_line(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        head: &[u8],
-        slot: &Key,
-        size: u64,
-        align: u64,
-        class: &[u8],
-    ) -> Result<(), Error> {
-        let (size, align) = self.padded(size, align);
-        if self.check.realisation.hardware() {
-            let mut b = [0u8; SLOT_SIZE];
-            let n = slot.get().len().min(SLOT_NAME);
-            b[0] = n as u8;
-            b[1..1 + n].copy_from_slice(&slot.get()[..n]);
-            b[1 + SLOT_NAME..SLOT_SIZE].copy_from_slice(&size.to_le_bytes());
-            self.slot_sizes.add(system, &b).map_err(Error::Window)?;
-        }
-        let mut sk = Key::new();
-        sk.number(size as u128, false);
-        let mut ak = Key::new();
-        ak.number(align as u128, false);
-        if class.is_empty() {
-            self.line(system, out, &[head, slot.get(), sk.get(), ak.get()])
-        } else {
-            self.line(system, out, &[head, slot.get(), sk.get(), ak.get(), class])
-        }
-    }
-
-    pub(super) fn reference_type(&mut self, system: &mut System) -> Result<Ty, Error> {
-        if self.check.realisation.hardware() && self.check.types.purecap {
-            return self.check.types.pointer_to(system, USIZE);
-        }
-        Ok(USIZE)
-    }
-
-    pub(super) fn capability_class(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        if ty == UNIT || ty == NEVER || ty == UNKNOWN {
-            return Ok(false);
-        }
-        let info = self.info(system, ty)?;
-        Ok(info.caps && Lower::one_capability(&info, self.check.types.cap))
-    }
-
-    pub(crate) fn soft_pointers(&self) -> bool {
-        self.check.realisation.soft() && self.check.types.purecap
-    }
-
-    pub(crate) fn scope_has(&self, name: &[u8]) -> bool {
-        let mut slot = Key::new();
-        if self.scope.find_value(name).is_some() {
-            return true;
-        }
-        self.scope.find(name, &mut slot).is_some()
-    }
-
-    pub(crate) fn padded(&self, size: u64, align: u64) -> (u64, u64) {
-        let r = self.check.realisation;
-        if r == Realisation::Plain {
-            return (size, align);
-        }
-        let m = crate::emit::capabilities::representable_mask(r, size);
-        let need = 1u64 << (!m).trailing_ones().min(63);
-        (
-            crate::emit::capabilities::representable_length(r, size),
-            align.max(need),
-        )
-    }
-
-    pub(super) fn slot_size(
-        &mut self,
-        system: &mut System,
-        slot: &[u8],
-    ) -> Result<Option<u64>, Error> {
-        let mut i = self.slot_sizes.length();
-        let mut b = [0u8; SLOT_SIZE];
-        while i > 0 {
-            i -= 1;
-            self.slot_sizes
-                .get(system, i, &mut b)
-                .map_err(Error::Window)?;
-            let n = b[0] as usize;
-            if &b[1..1 + n] == slot {
-                let mut s = [0u8; 8];
-                s.copy_from_slice(&b[1 + SLOT_NAME..SLOT_SIZE]);
-                return Ok(Some(u64::from_le_bytes(s)));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(super) fn slot_address_raw(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        slot: &[u8],
-    ) -> Result<u32, Error> {
-        let r = if self.check.realisation.hardware() && self.check.types.purecap {
-            self.cap_vreg()
-        } else {
-            self.vreg()
-        };
-        let mut d = Key::new();
-        rd(r, &mut d);
-        let mut s = Key::new();
-        s.put(b"(slot ").put(slot).put(b" 0)");
-        self.line(system, out, &[b"addr", d.get(), s.get()])?;
-        Ok(r)
-    }
-
-    pub(super) fn slot_address(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        slot: &[u8],
-    ) -> Result<u32, Error> {
-        if self.check.realisation.hardware() && self.check.types.purecap {
-            let c = self.cap_vreg();
-            let mut d = Key::new();
-            rd(c, &mut d);
-            let mut s = Key::new();
-            s.put(b"(slot ").put(slot).put(b" 0)");
-            self.line(system, out, &[b"addr", d.get(), s.get()])?;
-            return match self.slot_size(system, slot)? {
-                Some(size) => self.bounded(system, out, c, size),
-                None => Ok(c),
-            };
-        }
-        let r = self.vreg();
-        let mut d = Key::new();
-        rd(r, &mut d);
-        let mut s = Key::new();
-        s.put(b"(slot ").put(slot).put(b" 0)");
-        self.line(system, out, &[b"addr", d.get(), s.get()])?;
-        Ok(r)
-    }
-
-    pub(super) fn named_address(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        kind: &[u8],
-        name: &[u8],
-    ) -> Result<u32, Error> {
-        let r = if self.check.realisation.hardware() && self.check.types.purecap {
-            self.cap_vreg()
-        } else {
-            self.vreg()
-        };
-        let mut d = Key::new();
-        rd(r, &mut d);
-        if kind == b"global"
-            && let Some(m) = self.check.declarations.import(name)
-        {
-            let mut s = Key::new();
-            s.put(if m.shared { b"(shared " } else { b"(mmio " })
-                .put(&m.target[..m.target_length])
-                .put(b" ")
-                .put(&m.permissions[..m.permission_length])
-                .put(b")");
-            self.line(system, out, &[b"addr", d.get(), s.get()])?;
-            return Ok(r);
-        }
-        if kind == b"global" && self.check.declarations.sealed(name).is_some() {
-            let mut real = [0u8; NAME_BYTES];
-            let rl = self.link_name(system, name, &mut real)?;
-            let total = if let Ok(Some(v)) = self.check.declarations.value(system, name) {
-                let info = self.info(system, v.ty)?;
-                let a = if info.align < 8 { 8 } else { info.align };
-                let (padded, _) = self.padded(8 + info.size, a);
-                padded
-            } else {
-                8
-            };
-            let mut s = Key::new();
-            s.put(b"(sealed ")
-                .put(linker(&real[..rl]))
-                .put(b" ")
-                .number(total as u128, false)
-                .put(b")");
-            self.line(system, out, &[b"addr", d.get(), s.get()])?;
-            return Ok(r);
-        }
-        let mut real = [0u8; NAME_BYTES];
-        let rl = self.link_name(system, name, &mut real)?;
-        let mut s = Key::new();
-        s.put(b"(")
-            .put(kind)
-            .put(b" ")
-            .put(linker(&real[..rl]))
-            .put(b")");
-        self.line(system, out, &[b"addr", d.get(), s.get()])?;
-        if r >= CAP_BASE
-            && kind == b"global"
-            && !self.place_unbounded
-            && let Ok(Some(v)) = self.check.declarations.value(system, name)
-            && (!v.external
-                || self.check.realisation == crate::emit::realisation::Realisation::Cheriot)
-        {
-            let size = self.info(system, v.ty)?.size;
-            if size != 0 && !self.has_fam(system, v.ty)? {
-                let (padded, _) = self.padded(size, 1);
-                return self.bounded(system, out, r, padded);
-            }
-        }
-        Ok(r)
-    }
-
-    fn has_fam(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
-        let info = self.info(system, ty)?;
-        if info.shape != Shape::Record || info.fields == 0 {
-            return Ok(false);
-        }
-        let last = self
-            .check
-            .types
-            .field(system, info.first + info.fields as u64 - 1)?;
-        let finfo = self.info(system, last.ty)?;
-        Ok(finfo.shape == Shape::Array && finfo.count == 0)
-    }
-
-    pub(crate) fn temporary(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        size: u64,
-        align: u64,
-    ) -> Result<u32, Error> {
-        let (_, addr) = self.temporary_slot(system, out, size, align)?;
-        Ok(addr)
-    }
-
-    pub(crate) fn temporary_slot(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        size: u64,
-        align: u64,
-    ) -> Result<(Option<u32>, u32), Error> {
-        let mut slot = Key::new();
-        let idx = self.scope.reserve(b"tmp", &mut slot);
-        if idx.is_none() {
-            self.slots_full = true;
-            slot.put(b"tmp");
-        }
-        self.slot_line(system, out, b"slot", &slot, size, align, b"")?;
-        let addr = self.slot_address_raw(system, out, slot.get())?;
-        Ok((idx, addr))
-    }
-
-    pub(crate) fn temporary_bounded(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        size: u64,
-        align: u64,
-    ) -> Result<u32, Error> {
-        let mut slot = Key::new();
-        if !self.scope.fresh(b"tmp", &mut slot) {
-            self.slots_full = true;
-            slot.put(b"tmp");
-        }
-        self.slot_line(system, out, b"slot", &slot, size, align, b"")?;
-        self.slot_address(system, out, slot.get())
-    }
-
     pub(crate) fn add_offset(
         &mut self,
         system: &mut System,
@@ -370,127 +51,56 @@ impl Lower {
         Ok(r)
     }
 
-    pub(super) fn mem_text(base: u32, offset: u64, out: &mut Key) {
-        out.put(b"(mem ");
-        rd(base, out);
-        out.put(b" ").number(offset as u128, false).put(b")");
-    }
-
-    pub(crate) fn mem_operand(
+    pub(super) fn aggregate(
         &mut self,
         system: &mut System,
+        nodes: &mut Nodes,
         out: &mut Output,
-        base: u32,
-        offset: u64,
-        out_key: &mut Key,
-    ) -> Result<(), Error> {
-        if offset < 2048 {
-            Lower::mem_text(base, offset, out_key);
-        } else {
-            let shifted = self.add_offset(system, out, base, offset)?;
-            Lower::mem_text(shifted, 0, out_key);
+        e: u32,
+        report: &mut Report,
+    ) -> Result<Option<Place>, Error> {
+        let et = self.type_of(system, nodes, e, UNKNOWN, report)?;
+        if et == UNKNOWN {
+            return Ok(None);
         }
-        Ok(())
-    }
-
-    pub(crate) fn raw_load(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        unit: u64,
-        base: u32,
-        offset: u64,
-    ) -> Result<u32, Error> {
-        let d = self.vreg();
-        let op: &[u8] = match unit {
-            1 => b"lbu",
-            2 => b"lhu",
-            4 => {
-                if self.xlen == 8 {
-                    b"lwu"
-                } else {
-                    b"lw"
-                }
+        let einfo = self.info(system, et)?;
+        let pointer = match einfo.shape {
+            Shape::Ptr | Shape::Cap | Shape::Own | Shape::Lease => true,
+            _ => false,
+        };
+        let through_capability = pointer && self.class(system, et)? == b"cap";
+        let base = if (pointer && !einfo.caps) || through_capability {
+            match self.expression(system, nodes, out, e, et, report)? {
+                Value::Reg(p) => Place::new(p, 0, einfo.element),
+                _ => return Ok(None),
             }
-            _ => b"ld",
+        } else if pointer && einfo.caps {
+            match self.expression(system, nodes, out, e, et, report)? {
+                Value::Pair(a, d) => {
+                    let mut p = Place::new(a, 0, einfo.element);
+                    p.descriptor = d;
+                    p
+                }
+                _ => return Ok(None),
+            }
+        } else {
+            match self.place(system, nodes, out, e, report)? {
+                Some(p) => p,
+                None => match self.expression(system, nodes, out, e, et, report)? {
+                    Value::Addr(a) => Place::new(a, 0, et),
+                    _ => return Ok(None),
+                },
+            }
         };
-        let mut dk = Key::new();
-        rd(d, &mut dk);
-        let mut m = Key::new();
-        self.mem_operand(system, out, base, offset, &mut m)?;
-        self.line(system, out, &[op, dk.get(), m.get()])?;
-        Ok(d)
+        Ok(Some(base))
     }
 
-    pub(crate) fn raw_store(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        unit: u64,
-        value: u32,
-        base: u32,
-        offset: u64,
-    ) -> Result<(), Error> {
-        let op: &[u8] = match unit {
-            1 => b"sb",
-            2 => b"sh",
-            4 => b"sw",
-            _ => b"sd",
-        };
-        let mut v = Key::new();
-        rd(value, &mut v);
-        let mut m = Key::new();
-        self.mem_operand(system, out, base, offset, &mut m)?;
-        self.line(system, out, &[op, v.get(), m.get()])
-    }
-
-    pub(super) fn immediate(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        op: &[u8],
-        a: u32,
-        n: i128,
-    ) -> Result<u32, Error> {
-        let d = self.vreg();
-        let mut dk = Key::new();
-        rd(d, &mut dk);
-        let mut ak = Key::new();
-        rd(a, &mut ak);
-        let mut nk = Key::new();
-        nk.number(n.unsigned_abs(), n < 0);
-        self.line(system, out, &[op, dk.get(), ak.get(), nk.get()])?;
-        Ok(d)
-    }
-
-    pub(crate) fn register_op(
-        &mut self,
-        system: &mut System,
-        out: &mut Output,
-        op: &[u8],
-        a: u32,
-        b: u32,
-    ) -> Result<u32, Error> {
-        let d = self.vreg();
-        let mut dk = Key::new();
-        rd(d, &mut dk);
-        let mut ak = Key::new();
-        rd(a, &mut ak);
-        let mut bk = Key::new();
-        rd(b, &mut bk);
-        self.line(system, out, &[op, dk.get(), ak.get(), bk.get()])?;
-        Ok(d)
-    }
-
-    pub(super) fn unit(&self, align: u64) -> u64 {
-        let mut u = if align == 0 { 1 } else { align };
-        if u > self.xlen {
-            u = self.xlen;
+    pub(super) fn capability_class(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        if ty == UNIT || ty == NEVER || ty == UNKNOWN {
+            return Ok(false);
         }
-        while u & (u - 1) != 0 {
-            u &= u - 1;
-        }
-        u
+        let info = self.info(system, ty)?;
+        Ok(info.caps && Lower::one_capability(&info, self.check.types.cap))
     }
 
     pub(super) fn copy(
@@ -568,6 +178,212 @@ impl Lower {
         self.put_label(system, out, end)
     }
 
+    fn has_fam(&mut self, system: &mut System, ty: Ty) -> Result<bool, Error> {
+        let info = self.info(system, ty)?;
+        if info.shape != Shape::Record || info.fields == 0 {
+            return Ok(false);
+        }
+        let last = self
+            .check
+            .types
+            .field(system, info.first + info.fields as u64 - 1)?;
+        let finfo = self.info(system, last.ty)?;
+        Ok(finfo.shape == Shape::Array && finfo.count == 0)
+    }
+
+    pub(super) fn immediate(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        op: &[u8],
+        a: u32,
+        n: i128,
+    ) -> Result<u32, Error> {
+        let d = self.vreg();
+        let mut dk = Key::new();
+        rd(d, &mut dk);
+        let mut ak = Key::new();
+        rd(a, &mut ak);
+        let mut nk = Key::new();
+        nk.number(n.unsigned_abs(), n < 0);
+        self.line(system, out, &[op, dk.get(), ak.get(), nk.get()])?;
+        Ok(d)
+    }
+
+    pub(crate) fn load_place(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        p: Place,
+    ) -> Result<Value, Error> {
+        let class = self.class(system, p.ty)?;
+        if p.descriptor != NO_DESCRIPTOR {
+            self.soft_access(system, out, p.base, p.descriptor, p.offset, p.ty, false)?;
+        }
+        if p.width != 0 {
+            let info = self.info(system, p.ty)?;
+            let xbits = (self.xlen * 8) as i128;
+            let t = self.raw_load(system, out, info.size, p.base, p.offset)?;
+            let up = self.immediate(
+                system,
+                out,
+                b"slli",
+                t,
+                xbits - p.bit as i128 - p.width as i128,
+            )?;
+            let signed = info.shape == Shape::Signed
+                || (info.shape == Shape::Enum
+                    && info.first != 0
+                    && self.info(system, info.first as u32)?.shape == Shape::Signed);
+            let op: &[u8] = if signed { b"srai" } else { b"srli" };
+            let mut d = self.immediate(system, out, op, up, xbits - p.width as i128)?;
+            if !signed && p.width == 32 && self.xlen == 8 {
+                d = self.immediate(system, out, b"addiw", d, 0)?;
+            }
+            return Ok(Value::Reg(d));
+        }
+        if class == b"int" || class == b"cap" {
+            let mut a = Binding::new();
+            let mut k = Key::new();
+            self.mem_operand(system, out, p.base, p.offset, &mut k)?;
+            let n = k.get().len();
+            a.text[..n].copy_from_slice(k.get());
+            a.text_length = n;
+            return self.internal(system, out, b"load", p.ty, &[a]);
+        }
+        if class == b"pair" {
+            let mut halves = [0u32; 2];
+            let mut i = 0;
+            while i < 2 {
+                let mut a = Binding::new();
+                let mut k = Key::new();
+                self.mem_operand(system, out, p.base, p.offset + i as u64 * self.xlen, &mut k)?;
+                let n = k.get().len();
+                a.text[..n].copy_from_slice(k.get());
+                a.text_length = n;
+                if let Value::Reg(r) = self.internal(system, out, b"load", USIZE, &[a])? {
+                    halves[i] = r;
+                }
+                i += 1;
+            }
+            if p.descriptor != NO_DESCRIPTOR && self.info(system, p.ty)?.caps {
+                let filtered = Value::Pair(self.vreg(), self.vreg());
+                self.helper_call(
+                    system,
+                    out,
+                    b"__cap_soft_load_filter",
+                    &[Value::Pair(halves[0], halves[1]), Value::Reg(p.descriptor)],
+                    filtered,
+                )?;
+                return Ok(filtered);
+            }
+            return Ok(Value::Pair(halves[0], halves[1]));
+        }
+        let a = self.add_offset(system, out, p.base, p.offset)?;
+        if p.descriptor != NO_DESCRIPTOR && self.info(system, p.ty)?.caps {
+            let v = self.kept(system, out, Value::Addr(a), p.ty)?;
+            if let Value::Addr(t) = v {
+                self.filter_capabilities(system, out, t, p.ty, p.descriptor, false)?;
+            }
+            return Ok(v);
+        }
+        Ok(Value::Addr(a))
+    }
+
+    pub(crate) fn mem_operand(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        base: u32,
+        offset: u64,
+        out_key: &mut Key,
+    ) -> Result<(), Error> {
+        if offset < 2048 {
+            Lower::mem_text(base, offset, out_key);
+        } else {
+            let shifted = self.add_offset(system, out, base, offset)?;
+            Lower::mem_text(shifted, 0, out_key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mem_text(base: u32, offset: u64, out: &mut Key) {
+        out.put(b"(mem ");
+        rd(base, out);
+        out.put(b" ").number(offset as u128, false).put(b")");
+    }
+
+    pub(super) fn named_address(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        kind: &[u8],
+        name: &[u8],
+    ) -> Result<u32, Error> {
+        let r = if self.check.realisation.hardware() && self.check.types.purecap {
+            self.cap_vreg()
+        } else {
+            self.vreg()
+        };
+        let mut d = Key::new();
+        rd(r, &mut d);
+        if kind == b"global"
+            && let Some(m) = self.check.declarations.import(name)
+        {
+            let mut s = Key::new();
+            s.put(if m.shared { b"(shared " } else { b"(mmio " })
+                .put(&m.target[..m.target_length])
+                .put(b" ")
+                .put(&m.permissions[..m.permission_length])
+                .put(b")");
+            self.line(system, out, &[b"addr", d.get(), s.get()])?;
+            return Ok(r);
+        }
+        if kind == b"global" && self.check.declarations.sealed(name).is_some() {
+            let mut real = [0u8; NAME_BYTES];
+            let rl = self.link_name(system, name, &mut real)?;
+            let total = if let Ok(Some(v)) = self.check.declarations.value(system, name) {
+                let info = self.info(system, v.ty)?;
+                let a = if info.align < 8 { 8 } else { info.align };
+                let (padded, _) = self.padded(8 + info.size, a);
+                padded
+            } else {
+                8
+            };
+            let mut s = Key::new();
+            s.put(b"(sealed ")
+                .put(linker(&real[..rl]))
+                .put(b" ")
+                .number(total as u128, false)
+                .put(b")");
+            self.line(system, out, &[b"addr", d.get(), s.get()])?;
+            return Ok(r);
+        }
+        let mut real = [0u8; NAME_BYTES];
+        let rl = self.link_name(system, name, &mut real)?;
+        let mut s = Key::new();
+        s.put(b"(")
+            .put(kind)
+            .put(b" ")
+            .put(linker(&real[..rl]))
+            .put(b")");
+        self.line(system, out, &[b"addr", d.get(), s.get()])?;
+        if r >= CAP_BASE
+            && kind == b"global"
+            && !self.place_unbounded
+            && let Ok(Some(v)) = self.check.declarations.value(system, name)
+            && (!v.external
+                || self.check.realisation == crate::emit::realisation::Realisation::Cheriot)
+        {
+            let size = self.info(system, v.ty)?.size;
+            if size != 0 && !self.has_fam(system, v.ty)? {
+                let (padded, _) = self.padded(size, 1);
+                return self.bounded(system, out, r, padded);
+            }
+        }
+        Ok(r)
+    }
+
     pub(super) fn pack(
         &mut self,
         system: &mut System,
@@ -616,6 +432,19 @@ impl Lower {
         Ok(Value::Reg(regs[0]))
     }
 
+    pub(crate) fn padded(&self, size: u64, align: u64) -> (u64, u64) {
+        let r = self.check.realisation;
+        if r == Realisation::Plain {
+            return (size, align);
+        }
+        let m = crate::emit::capabilities::representable_mask(r, size);
+        let need = 1u64 << (!m).trailing_ones().min(63);
+        (
+            crate::emit::capabilities::representable_length(r, size),
+            align.max(need),
+        )
+    }
+
     pub(super) fn pass(
         &mut self,
         system: &mut System,
@@ -644,63 +473,31 @@ impl Lower {
         Ok(Value::Unit)
     }
 
-    pub(super) fn aggregate(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        e: u32,
-        report: &mut Report,
-    ) -> Result<Option<Place>, Error> {
-        let et = self.type_of(system, nodes, e, UNKNOWN, report)?;
-        if et == UNKNOWN {
-            return Ok(None);
+    pub(crate) fn passing(&mut self, system: &mut System, ty: Ty) -> Result<&'static [u8], Error> {
+        let class = self.class(system, ty)?;
+        if class != b"memory" {
+            return Ok(class);
         }
-        let einfo = self.info(system, et)?;
-        let pointer = match einfo.shape {
-            Shape::Ptr | Shape::Cap | Shape::Own | Shape::Lease => true,
-            _ => false,
-        };
-        let through_capability = pointer && self.class(system, et)? == b"cap";
-        let base = if (pointer && !einfo.caps) || through_capability {
-            match self.expression(system, nodes, out, e, et, report)? {
-                Value::Reg(p) => Place::new(p, 0, einfo.element),
-                _ => return Ok(None),
-            }
-        } else if pointer && einfo.caps {
-            match self.expression(system, nodes, out, e, et, report)? {
-                Value::Pair(a, d) => {
-                    let mut p = Place::new(a, 0, einfo.element);
-                    p.descriptor = d;
-                    p
-                }
-                _ => return Ok(None),
-            }
-        } else {
-            match self.place(system, nodes, out, e, report)? {
-                Some(p) => p,
-                None => match self.expression(system, nodes, out, e, et, report)? {
-                    Value::Addr(a) => Place::new(a, 0, et),
-                    _ => return Ok(None),
-                },
-            }
-        };
-        Ok(Some(base))
-    }
-
-    pub(super) fn place_raw(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        out: &mut Output,
-        index: u32,
-        report: &mut Report,
-    ) -> Result<Option<Place>, Error> {
-        let saved = self.place_unbounded;
-        self.place_unbounded = true;
-        let res = self.place(system, nodes, out, index, report);
-        self.place_unbounded = saved;
-        res
+        let info = self.info(system, ty)?;
+        if !info.sized || !info.complete {
+            return Ok(b"unsized");
+        }
+        if info.caps && self.check.realisation.hardware() {
+            return Ok(if info.size == 0 { b"none" } else { b"ref" });
+        }
+        if !info.sized || !info.complete {
+            return Ok(b"unsized");
+        }
+        if info.size == 0 {
+            return Ok(b"none");
+        }
+        if Lower::scalar(&info) || info.size > 2 * self.xlen {
+            return Ok(b"ref");
+        }
+        if info.size <= self.xlen {
+            return Ok(b"int");
+        }
+        Ok(b"pair")
     }
 
     pub(super) fn place(
@@ -990,84 +787,301 @@ impl Lower {
         Ok(Some(p))
     }
 
-    pub(crate) fn load_place(
+    pub(super) fn place_raw(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        index: u32,
+        report: &mut Report,
+    ) -> Result<Option<Place>, Error> {
+        let saved = self.place_unbounded;
+        self.place_unbounded = true;
+        let res = self.place(system, nodes, out, index, report);
+        self.place_unbounded = saved;
+        res
+    }
+
+    pub(crate) fn raw_load(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        p: Place,
-    ) -> Result<Value, Error> {
-        let class = self.class(system, p.ty)?;
-        if p.descriptor != NO_DESCRIPTOR {
-            self.soft_access(system, out, p.base, p.descriptor, p.offset, p.ty, false)?;
-        }
-        if p.width != 0 {
-            let info = self.info(system, p.ty)?;
-            let xbits = (self.xlen * 8) as i128;
-            let t = self.raw_load(system, out, info.size, p.base, p.offset)?;
-            let up = self.immediate(
-                system,
-                out,
-                b"slli",
-                t,
-                xbits - p.bit as i128 - p.width as i128,
-            )?;
-            let signed = info.shape == Shape::Signed
-                || (info.shape == Shape::Enum
-                    && info.first != 0
-                    && self.info(system, info.first as u32)?.shape == Shape::Signed);
-            let op: &[u8] = if signed { b"srai" } else { b"srli" };
-            let mut d = self.immediate(system, out, op, up, xbits - p.width as i128)?;
-            if !signed && p.width == 32 && self.xlen == 8 {
-                d = self.immediate(system, out, b"addiw", d, 0)?;
+        unit: u64,
+        base: u32,
+        offset: u64,
+    ) -> Result<u32, Error> {
+        let d = self.vreg();
+        let op: &[u8] = match unit {
+            1 => b"lbu",
+            2 => b"lhu",
+            4 => {
+                if self.xlen == 8 {
+                    b"lwu"
+                } else {
+                    b"lw"
+                }
             }
-            return Ok(Value::Reg(d));
+            _ => b"ld",
+        };
+        let mut dk = Key::new();
+        rd(d, &mut dk);
+        let mut m = Key::new();
+        self.mem_operand(system, out, base, offset, &mut m)?;
+        self.line(system, out, &[op, dk.get(), m.get()])?;
+        Ok(d)
+    }
+
+    pub(crate) fn raw_store(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        unit: u64,
+        value: u32,
+        base: u32,
+        offset: u64,
+    ) -> Result<(), Error> {
+        let op: &[u8] = match unit {
+            1 => b"sb",
+            2 => b"sh",
+            4 => b"sw",
+            _ => b"sd",
+        };
+        let mut v = Key::new();
+        rd(value, &mut v);
+        let mut m = Key::new();
+        self.mem_operand(system, out, base, offset, &mut m)?;
+        self.line(system, out, &[op, v.get(), m.get()])
+    }
+
+    pub(super) fn reference_type(&mut self, system: &mut System) -> Result<Ty, Error> {
+        if self.check.realisation.hardware() && self.check.types.purecap {
+            return self.check.types.pointer_to(system, USIZE);
         }
-        if class == b"int" || class == b"cap" {
-            let mut a = Binding::new();
-            let mut k = Key::new();
-            self.mem_operand(system, out, p.base, p.offset, &mut k)?;
-            let n = k.get().len();
-            a.text[..n].copy_from_slice(k.get());
-            a.text_length = n;
-            return self.internal(system, out, b"load", p.ty, &[a]);
+        Ok(USIZE)
+    }
+
+    pub(super) fn refuse_memory(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        report: &mut Report,
+        index: u32,
+        ty: Ty,
+    ) -> Result<bool, Error> {
+        let p = self.passing(system, ty)?;
+        if p == b"caps" {
+            self.unsupported(
+                system,
+                nodes,
+                report,
+                index,
+                b"a value holding capabilities (task 7.7)",
+            )?;
+            return Ok(true);
         }
-        if class == b"pair" {
-            let mut halves = [0u32; 2];
-            let mut i = 0;
-            while i < 2 {
-                let mut a = Binding::new();
-                let mut k = Key::new();
-                self.mem_operand(system, out, p.base, p.offset + i as u64 * self.xlen, &mut k)?;
-                let n = k.get().len();
-                a.text[..n].copy_from_slice(k.get());
-                a.text_length = n;
-                if let Value::Reg(r) = self.internal(system, out, b"load", USIZE, &[a])? {
-                    halves[i] = r;
+        if p == b"unsized" {
+            self.unsupported(system, nodes, report, index, b"a value of unknown size")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn register_op(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        op: &[u8],
+        a: u32,
+        b: u32,
+    ) -> Result<u32, Error> {
+        let d = self.vreg();
+        let mut dk = Key::new();
+        rd(d, &mut dk);
+        let mut ak = Key::new();
+        rd(a, &mut ak);
+        let mut bk = Key::new();
+        rd(b, &mut bk);
+        self.line(system, out, &[op, dk.get(), ak.get(), bk.get()])?;
+        Ok(d)
+    }
+
+    pub(crate) fn scope_has(&self, name: &[u8]) -> bool {
+        let mut slot = Key::new();
+        if self.scope.find_value(name).is_some() {
+            return true;
+        }
+        self.scope.find(name, &mut slot).is_some()
+    }
+
+    pub(super) fn shift_amount(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        v: Value,
+        ty: Ty,
+        to_pair: bool,
+        trap: bool,
+    ) -> Result<Value, Error> {
+        let words: [u32; 4] = match v {
+            Value::Reg(r) => {
+                if !to_pair {
+                    return Ok(v);
+                }
+                let signed = ty != UNKNOWN && self.info(system, ty)?.shape == Shape::Signed;
+                let hi = if signed {
+                    self.immediate(system, out, b"srai", r, (self.xlen * 8 - 1) as i128)?
+                } else {
+                    self.li(system, out, 0)?
+                };
+                return Ok(Value::Pair(r, hi));
+            }
+            Value::Pair(l, h) => {
+                if to_pair {
+                    return Ok(v);
+                }
+                [l, h, 0, 0]
+            }
+            Value::Addr(a) => {
+                let mut w = [0u32; 4];
+                let count = 16 / self.xlen;
+                let mut i = 0;
+                while i < count {
+                    w[i as usize] = self.raw_load(system, out, self.xlen, a, i * self.xlen)?;
+                    i += 1;
+                }
+                w
+            }
+            _ => return Ok(v),
+        };
+        let keep = if to_pair { 2 } else { 1 };
+        if trap {
+            let mut high = 0u32;
+            let mut i = keep;
+            while i < 4 {
+                if words[i] != 0 {
+                    high = if high == 0 {
+                        words[i]
+                    } else {
+                        self.register_op(system, out, b"or", high, words[i])?
+                    };
                 }
                 i += 1;
             }
-            if p.descriptor != NO_DESCRIPTOR && self.info(system, p.ty)?.caps {
-                let filtered = Value::Pair(self.vreg(), self.vreg());
-                self.helper_call(
-                    system,
-                    out,
-                    b"__cap_soft_load_filter",
-                    &[Value::Pair(halves[0], halves[1]), Value::Reg(p.descriptor)],
-                    filtered,
-                )?;
-                return Ok(filtered);
+            if high != 0 {
+                let mut hk = Key::new();
+                rd(high, &mut hk);
+                let mut l = Key::new();
+                self.trap_label(Trap::T05, &mut l);
+                self.traps |= 1 << (Trap::T05.number() - 1);
+                self.line(system, out, &[b"bne", hk.get(), b"zero", l.get()])?;
             }
-            return Ok(Value::Pair(halves[0], halves[1]));
         }
-        let a = self.add_offset(system, out, p.base, p.offset)?;
-        if p.descriptor != NO_DESCRIPTOR && self.info(system, p.ty)?.caps {
-            let v = self.kept(system, out, Value::Addr(a), p.ty)?;
-            if let Value::Addr(t) = v {
-                self.filter_capabilities(system, out, t, p.ty, p.descriptor, false)?;
+        if to_pair {
+            return Ok(Value::Pair(words[0], words[1]));
+        }
+        Ok(Value::Reg(words[0]))
+    }
+
+    pub(super) fn slot_address(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        slot: &[u8],
+    ) -> Result<u32, Error> {
+        if self.check.realisation.hardware() && self.check.types.purecap {
+            let c = self.cap_vreg();
+            let mut d = Key::new();
+            rd(c, &mut d);
+            let mut s = Key::new();
+            s.put(b"(slot ").put(slot).put(b" 0)");
+            self.line(system, out, &[b"addr", d.get(), s.get()])?;
+            return match self.slot_size(system, slot)? {
+                Some(size) => self.bounded(system, out, c, size),
+                None => Ok(c),
+            };
+        }
+        let r = self.vreg();
+        let mut d = Key::new();
+        rd(r, &mut d);
+        let mut s = Key::new();
+        s.put(b"(slot ").put(slot).put(b" 0)");
+        self.line(system, out, &[b"addr", d.get(), s.get()])?;
+        Ok(r)
+    }
+
+    pub(super) fn slot_address_raw(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        slot: &[u8],
+    ) -> Result<u32, Error> {
+        let r = if self.check.realisation.hardware() && self.check.types.purecap {
+            self.cap_vreg()
+        } else {
+            self.vreg()
+        };
+        let mut d = Key::new();
+        rd(r, &mut d);
+        let mut s = Key::new();
+        s.put(b"(slot ").put(slot).put(b" 0)");
+        self.line(system, out, &[b"addr", d.get(), s.get()])?;
+        Ok(r)
+    }
+
+    pub(super) fn slot_line(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        head: &[u8],
+        slot: &Key,
+        size: u64,
+        align: u64,
+        class: &[u8],
+    ) -> Result<(), Error> {
+        let (size, align) = self.padded(size, align);
+        if self.check.realisation.hardware() {
+            let mut b = [0u8; SLOT_SIZE];
+            let n = slot.get().len().min(SLOT_NAME);
+            b[0] = n as u8;
+            b[1..1 + n].copy_from_slice(&slot.get()[..n]);
+            b[1 + SLOT_NAME..SLOT_SIZE].copy_from_slice(&size.to_le_bytes());
+            self.slot_sizes.add(system, &b).map_err(Error::Window)?;
+        }
+        let mut sk = Key::new();
+        sk.number(size as u128, false);
+        let mut ak = Key::new();
+        ak.number(align as u128, false);
+        if class.is_empty() {
+            self.line(system, out, &[head, slot.get(), sk.get(), ak.get()])
+        } else {
+            self.line(system, out, &[head, slot.get(), sk.get(), ak.get(), class])
+        }
+    }
+
+    pub(super) fn slot_size(
+        &mut self,
+        system: &mut System,
+        slot: &[u8],
+    ) -> Result<Option<u64>, Error> {
+        let mut i = self.slot_sizes.length();
+        let mut b = [0u8; SLOT_SIZE];
+        while i > 0 {
+            i -= 1;
+            self.slot_sizes
+                .get(system, i, &mut b)
+                .map_err(Error::Window)?;
+            let n = b[0] as usize;
+            if &b[1..1 + n] == slot {
+                let mut s = [0u8; 8];
+                s.copy_from_slice(&b[1 + SLOT_NAME..SLOT_SIZE]);
+                return Ok(Some(u64::from_le_bytes(s)));
             }
-            return Ok(v);
         }
-        Ok(Value::Addr(a))
+        Ok(None)
+    }
+
+    pub(crate) fn soft_pointers(&self) -> bool {
+        self.check.realisation.soft() && self.check.types.purecap
     }
 
     pub(crate) fn store_place(
@@ -1168,72 +1182,59 @@ impl Lower {
         Ok(())
     }
 
-    pub(super) fn shift_amount(
+    pub(crate) fn temporary(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        v: Value,
-        ty: Ty,
-        to_pair: bool,
-        trap: bool,
-    ) -> Result<Value, Error> {
-        let words: [u32; 4] = match v {
-            Value::Reg(r) => {
-                if !to_pair {
-                    return Ok(v);
-                }
-                let signed = ty != UNKNOWN && self.info(system, ty)?.shape == Shape::Signed;
-                let hi = if signed {
-                    self.immediate(system, out, b"srai", r, (self.xlen * 8 - 1) as i128)?
-                } else {
-                    self.li(system, out, 0)?
-                };
-                return Ok(Value::Pair(r, hi));
-            }
-            Value::Pair(l, h) => {
-                if to_pair {
-                    return Ok(v);
-                }
-                [l, h, 0, 0]
-            }
-            Value::Addr(a) => {
-                let mut w = [0u32; 4];
-                let count = 16 / self.xlen;
-                let mut i = 0;
-                while i < count {
-                    w[i as usize] = self.raw_load(system, out, self.xlen, a, i * self.xlen)?;
-                    i += 1;
-                }
-                w
-            }
-            _ => return Ok(v),
-        };
-        let keep = if to_pair { 2 } else { 1 };
-        if trap {
-            let mut high = 0u32;
-            let mut i = keep;
-            while i < 4 {
-                if words[i] != 0 {
-                    high = if high == 0 {
-                        words[i]
-                    } else {
-                        self.register_op(system, out, b"or", high, words[i])?
-                    };
-                }
-                i += 1;
-            }
-            if high != 0 {
-                let mut hk = Key::new();
-                rd(high, &mut hk);
-                let mut l = Key::new();
-                self.trap_label(Trap::T05, &mut l);
-                self.traps |= 1 << (Trap::T05.number() - 1);
-                self.line(system, out, &[b"bne", hk.get(), b"zero", l.get()])?;
-            }
+        size: u64,
+        align: u64,
+    ) -> Result<u32, Error> {
+        let (_, addr) = self.temporary_slot(system, out, size, align)?;
+        Ok(addr)
+    }
+
+    pub(crate) fn temporary_bounded(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        size: u64,
+        align: u64,
+    ) -> Result<u32, Error> {
+        let mut slot = Key::new();
+        if !self.scope.fresh(b"tmp", &mut slot) {
+            self.slots_full = true;
+            slot.put(b"tmp");
         }
-        if to_pair {
-            return Ok(Value::Pair(words[0], words[1]));
+        self.slot_line(system, out, b"slot", &slot, size, align, b"")?;
+        self.slot_address(system, out, slot.get())
+    }
+
+    pub(crate) fn temporary_slot(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        size: u64,
+        align: u64,
+    ) -> Result<(Option<u32>, u32), Error> {
+        let mut slot = Key::new();
+        let idx = self.scope.reserve(b"tmp", &mut slot);
+        if idx.is_none() {
+            self.slots_full = true;
+            slot.put(b"tmp");
         }
-        Ok(Value::Reg(words[0]))
+        self.slot_line(system, out, b"slot", &slot, size, align, b"")?;
+        let addr = self.slot_address_raw(system, out, slot.get())?;
+        Ok((idx, addr))
+    }
+
+    pub(super) fn unit(&self, align: u64) -> u64 {
+        let mut u = if align == 0 { 1 } else { align };
+        if u > self.xlen {
+            u = self.xlen;
+        }
+        while u & (u - 1) != 0 {
+            u &= u - 1;
+        }
+        u
     }
 }

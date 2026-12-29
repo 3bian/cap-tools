@@ -17,17 +17,11 @@ use crate::shape::shape::NAME_BYTES;
 use crate::shape::word::Word;
 use crate::types::key::Key;
 
-const STAGE_SHIFT: u32 = stage::SHIFT;
 pub const EXPANDED: u64 = 1 << 62;
+
 const PATH: usize = 1024;
 const SLOTS: usize = 512;
-
-fn facts_error(e: cap_common::facts::error::Error) -> Error {
-    match e {
-        cap_common::facts::error::Error::Lisp(l) => l,
-        _ => Error::BadToken,
-    }
-}
+const STAGE_SHIFT: u32 = stage::SHIFT;
 
 pub struct Facts {
     pub writer: Writer,
@@ -48,35 +42,6 @@ pub struct Facts {
 }
 
 impl Facts {
-    pub fn new(
-        system: &mut System,
-        directory: &[u8],
-        writer: Writer,
-        unit: u64,
-    ) -> Result<Facts, Error> {
-        let seen = Names::new(system, directory, 2).map_err(Error::Window)?;
-        let mut d = [0u8; PATH];
-        let dl = directory.len().min(PATH);
-        d[..dl].copy_from_slice(&directory[..dl]);
-        Ok(Facts {
-            writer,
-            unit,
-            stage: 0,
-            file: 1,
-            inputs: 0,
-            path: [0; PATH],
-            path_length: 0,
-            counter: 0,
-            seen,
-            directory: d,
-            directory_length: dl,
-            function: [0; NAME_BYTES],
-            function_length: 0,
-            slots: [(Word::empty(), 0); SLOTS],
-            slot_count: 0,
-        })
-    }
-
     pub fn begin(&mut self, stage: u64, path: &[u8]) {
         self.stage = stage;
         self.file = stage::file(self.unit, stage);
@@ -89,173 +54,21 @@ impl Facts {
         self.function_length = 0;
     }
 
-    pub fn end(&mut self, system: &mut System, length: u64, hash: u64) -> Result<(), Error> {
-        let p = self.path;
-        let pl = self.path_length;
-        let file = self.file;
-        self.writer
-            .file(system, file, &p[..pl], length, hash)
-            .map_err(facts_error)
-    }
-
-    pub fn input(
-        &mut self,
-        system: &mut System,
-        path: &[u8],
-        length: u64,
-        hash: u64,
-    ) -> Result<(), Error> {
-        self.inputs += 1;
-        let id = self.file + self.inputs;
-        self.writer
-            .file(system, id, path, length, hash)
-            .map_err(facts_error)
-    }
-
-    pub fn id(&self, node: &Node) -> u64 {
-        node.id + (self.stage << STAGE_SHIFT)
-    }
-
-    pub fn set_function(&mut self, name: &[u8]) {
-        let n = name.len().min(NAME_BYTES);
-        self.function[..n].copy_from_slice(&name[..n]);
-        self.function_length = n;
-    }
-
-    pub fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
-        if nodes.length() > 0 {
-            self.visit(system, nodes, 0, None, 0)?;
+    pub fn calls(&mut self, system: &mut System, node: &Node, callee: &[u8]) -> Result<(), Error> {
+        let id = self.id(node);
+        if !Facts::describes(node) || !self.first(system, b'c', id)? {
+            return Ok(());
         }
-        let mut t = 0;
-        while t < nodes.trivia_length() {
-            let (kind, offset, length) = nodes.trivia(system, t)?;
-            let unit = self.unit;
-            let w = &mut self.writer;
-            w.row(system, b"trivia").map_err(facts_error)?;
-            w.u64(unit).map_err(facts_error)?;
-            w.u64(self.file).map_err(facts_error)?;
-            w.sym(kind.name().as_bytes()).map_err(facts_error)?;
-            w.u64(offset).map_err(facts_error)?;
-            w.u64(offset + length).map_err(facts_error)?;
-            w.end(system).map_err(facts_error)?;
-            t += 1;
-        }
-        Ok(())
-    }
-
-    fn visit(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        parent: Option<u64>,
-        ordinal: u32,
-    ) -> Result<(), Error> {
-        let node = nodes.get(system, index)?;
-        let id = self.id(&node);
-        let pre = self.counter;
-        self.counter += 1;
-        let mut at = node.first;
-        let mut n = 0;
-        while at != NO_NODE {
-            self.visit(system, nodes, at, Some(id), n)?;
-            at = nodes.get(system, at)?.next;
-            n += 1;
-        }
-        let post = if node.kind == Kind::List {
-            self.counter += 1;
-            self.counter - 1
-        } else {
-            pre
-        };
-        self.node_row(system, nodes, &node, id, parent, ordinal, pre, post)?;
-        let start = node.start.offset;
-        let file = self.file;
+        let caller = self.function;
+        let cl = self.function_length;
         let unit = self.unit;
         let w = &mut self.writer;
-        w.row(system, b"span").map_err(facts_error)?;
+        w.row(system, b"calls").map_err(facts_error)?;
         w.u64(unit).map_err(facts_error)?;
+        w.str(&caller[..cl]).map_err(facts_error)?;
+        w.str(callee).map_err(facts_error)?;
         w.u64(id).map_err(facts_error)?;
-        w.u64(file).map_err(facts_error)?;
-        w.u64(start).map_err(facts_error)?;
-        w.u64(start + node.length).map_err(facts_error)?;
-        w.end(system).map_err(facts_error)?;
-        let (source, name): (Source, &[u8]) = if node.synthetic {
-            (Source::Synthetic, b"reader")
-        } else {
-            (Source::Span, b"")
-        };
-        let origin = Origin::new(0, source, 0, file, start, start + node.length);
-        let o = w.origin(system, unit, origin, name).map_err(facts_error)?;
-        w.node_origin(system, unit, id, o, Role::Primary)
-            .map_err(facts_error)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn node_row(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        node: &Node,
-        id: u64,
-        parent: Option<u64>,
-        ordinal: u32,
-        pre: u64,
-        post: u64,
-    ) -> Result<(), Error> {
-        let mut head = [0u8; 256];
-        let mut head_length = 0;
-        if node.kind == Kind::List && node.first != NO_NODE {
-            let first = nodes.get(system, node.first)?;
-            if first.kind == Kind::Symbol && first.text_length as usize <= head.len() {
-                head_length = nodes.text(system, &first, &mut head)?;
-            }
-        }
-        if head_length == 0 {
-            head[0] = b'_';
-            head_length = 1;
-        }
-        let mut text = [0u8; 1024];
-        let mut atom_length = 0;
-        if node.kind != Kind::List && node.kind != Kind::Bytes {
-            atom_length = nodes.text(system, node, &mut text)?.min(text.len());
-        }
-        let unit = self.unit;
-        let w = &mut self.writer;
-        w.row(system, b"node").map_err(facts_error)?;
-        w.u64(unit).map_err(facts_error)?;
-        w.u64(id).map_err(facts_error)?;
-        w.u64(parent.unwrap_or(id)).map_err(facts_error)?;
-        w.u32(ordinal).map_err(facts_error)?;
-        w.sym(node.kind.name().as_bytes()).map_err(facts_error)?;
-        w.sym(&head[..head_length]).map_err(facts_error)?;
-        w.str(&text[..atom_length]).map_err(facts_error)?;
-        w.u64(pre).map_err(facts_error)?;
-        w.u64(post).map_err(facts_error)?;
         w.end(system).map_err(facts_error)
-    }
-
-    fn first(&mut self, system: &mut System, letter: u8, id: u64) -> Result<bool, Error> {
-        let mut k = Key::new();
-        k.put(&[letter]).number(id as u128, false);
-        if self
-            .seen
-            .find(system, k.get())
-            .map_err(Error::Window)?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        let d = self.directory;
-        let dl = self.directory_length;
-        self.seen
-            .add(system, &d[..dl], k.get())
-            .map_err(Error::Window)?;
-        Ok(true)
-    }
-
-    pub fn describes(node: &Node) -> bool {
-        node.id < EXPANDED
     }
 
     pub fn def(
@@ -282,58 +95,80 @@ impl Facts {
         w.end(system).map_err(facts_error)
     }
 
-    pub fn reference(
+    pub fn describes(node: &Node) -> bool {
+        node.id < EXPANDED
+    }
+
+    pub fn end(&mut self, system: &mut System, length: u64, hash: u64) -> Result<(), Error> {
+        let p = self.path;
+        let pl = self.path_length;
+        let file = self.file;
+        self.writer
+            .file(system, file, &p[..pl], length, hash)
+            .map_err(facts_error)
+    }
+
+    pub fn finish(&mut self, system: &mut System) -> bool {
+        self.seen.finish(system);
+        self.writer.finish(system).is_ok()
+    }
+
+    fn first(&mut self, system: &mut System, letter: u8, id: u64) -> Result<bool, Error> {
+        let mut k = Key::new();
+        k.put(&[letter]).number(id as u128, false);
+        if self
+            .seen
+            .find(system, k.get())
+            .map_err(Error::Window)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let d = self.directory;
+        let dl = self.directory_length;
+        self.seen
+            .add(system, &d[..dl], k.get())
+            .map_err(Error::Window)?;
+        Ok(true)
+    }
+
+    pub fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
+        if nodes.length() > 0 {
+            self.visit(system, nodes, 0, None, 0)?;
+        }
+        let mut t = 0;
+        while t < nodes.trivia_length() {
+            let (kind, offset, length) = nodes.trivia(system, t)?;
+            let unit = self.unit;
+            let w = &mut self.writer;
+            w.row(system, b"trivia").map_err(facts_error)?;
+            w.u64(unit).map_err(facts_error)?;
+            w.u64(self.file).map_err(facts_error)?;
+            w.sym(kind.name().as_bytes()).map_err(facts_error)?;
+            w.u64(offset).map_err(facts_error)?;
+            w.u64(offset + length).map_err(facts_error)?;
+            w.end(system).map_err(facts_error)?;
+            t += 1;
+        }
+        Ok(())
+    }
+
+    pub fn id(&self, node: &Node) -> u64 {
+        node.id + (self.stage << STAGE_SHIFT)
+    }
+
+    pub fn input(
         &mut self,
         system: &mut System,
-        node: &Node,
-        name: &[u8],
-        kind: &[u8],
-        def: u64,
+        path: &[u8],
+        length: u64,
+        hash: u64,
     ) -> Result<(), Error> {
-        let id = self.id(node);
-        if !Facts::describes(node) || !self.first(system, b'r', id)? {
-            return Ok(());
-        }
-        let unit = self.unit;
-        let w = &mut self.writer;
-        w.row(system, b"ref").map_err(facts_error)?;
-        w.u64(unit).map_err(facts_error)?;
-        w.u64(id).map_err(facts_error)?;
-        w.str(name).map_err(facts_error)?;
-        w.sym(kind).map_err(facts_error)?;
-        w.u64(def).map_err(facts_error)?;
-        w.end(system).map_err(facts_error)
-    }
-
-    pub fn type_of(&mut self, system: &mut System, node: &Node, ty: &[u8]) -> Result<(), Error> {
-        let id = self.id(node);
-        if !Facts::describes(node) || !self.first(system, b't', id)? {
-            return Ok(());
-        }
-        let unit = self.unit;
-        let w = &mut self.writer;
-        w.row(system, b"type_of").map_err(facts_error)?;
-        w.u64(unit).map_err(facts_error)?;
-        w.u64(id).map_err(facts_error)?;
-        w.str(ty).map_err(facts_error)?;
-        w.end(system).map_err(facts_error)
-    }
-
-    pub fn calls(&mut self, system: &mut System, node: &Node, callee: &[u8]) -> Result<(), Error> {
-        let id = self.id(node);
-        if !Facts::describes(node) || !self.first(system, b'c', id)? {
-            return Ok(());
-        }
-        let caller = self.function;
-        let cl = self.function_length;
-        let unit = self.unit;
-        let w = &mut self.writer;
-        w.row(system, b"calls").map_err(facts_error)?;
-        w.u64(unit).map_err(facts_error)?;
-        w.str(&caller[..cl]).map_err(facts_error)?;
-        w.str(callee).map_err(facts_error)?;
-        w.u64(id).map_err(facts_error)?;
-        w.end(system).map_err(facts_error)
+        self.inputs += 1;
+        let id = self.file + self.inputs;
+        self.writer
+            .file(system, id, path, length, hash)
+            .map_err(facts_error)
     }
 
     pub fn lowered(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
@@ -396,6 +231,79 @@ impl Facts {
         self.operands(system, nodes, 0)
     }
 
+    pub fn new(
+        system: &mut System,
+        directory: &[u8],
+        writer: Writer,
+        unit: u64,
+    ) -> Result<Facts, Error> {
+        let seen = Names::new(system, directory, 2).map_err(Error::Window)?;
+        let mut d = [0u8; PATH];
+        let dl = directory.len().min(PATH);
+        d[..dl].copy_from_slice(&directory[..dl]);
+        Ok(Facts {
+            writer,
+            unit,
+            stage: 0,
+            file: 1,
+            inputs: 0,
+            path: [0; PATH],
+            path_length: 0,
+            counter: 0,
+            seen,
+            directory: d,
+            directory_length: dl,
+            function: [0; NAME_BYTES],
+            function_length: 0,
+            slots: [(Word::empty(), 0); SLOTS],
+            slot_count: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn node_row(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        node: &Node,
+        id: u64,
+        parent: Option<u64>,
+        ordinal: u32,
+        pre: u64,
+        post: u64,
+    ) -> Result<(), Error> {
+        let mut head = [0u8; 256];
+        let mut head_length = 0;
+        if node.kind == Kind::List && node.first != NO_NODE {
+            let first = nodes.get(system, node.first)?;
+            if first.kind == Kind::Symbol && first.text_length as usize <= head.len() {
+                head_length = nodes.text(system, &first, &mut head)?;
+            }
+        }
+        if head_length == 0 {
+            head[0] = b'_';
+            head_length = 1;
+        }
+        let mut text = [0u8; 1024];
+        let mut atom_length = 0;
+        if node.kind != Kind::List && node.kind != Kind::Bytes {
+            atom_length = nodes.text(system, node, &mut text)?.min(text.len());
+        }
+        let unit = self.unit;
+        let w = &mut self.writer;
+        w.row(system, b"node").map_err(facts_error)?;
+        w.u64(unit).map_err(facts_error)?;
+        w.u64(id).map_err(facts_error)?;
+        w.u64(parent.unwrap_or(id)).map_err(facts_error)?;
+        w.u32(ordinal).map_err(facts_error)?;
+        w.sym(node.kind.name().as_bytes()).map_err(facts_error)?;
+        w.sym(&head[..head_length]).map_err(facts_error)?;
+        w.str(&text[..atom_length]).map_err(facts_error)?;
+        w.u64(pre).map_err(facts_error)?;
+        w.u64(post).map_err(facts_error)?;
+        w.end(system).map_err(facts_error)
+    }
+
     fn operands(
         &mut self,
         system: &mut System,
@@ -446,6 +354,35 @@ impl Facts {
         Ok(())
     }
 
+    pub fn reference(
+        &mut self,
+        system: &mut System,
+        node: &Node,
+        name: &[u8],
+        kind: &[u8],
+        def: u64,
+    ) -> Result<(), Error> {
+        let id = self.id(node);
+        if !Facts::describes(node) || !self.first(system, b'r', id)? {
+            return Ok(());
+        }
+        let unit = self.unit;
+        let w = &mut self.writer;
+        w.row(system, b"ref").map_err(facts_error)?;
+        w.u64(unit).map_err(facts_error)?;
+        w.u64(id).map_err(facts_error)?;
+        w.str(name).map_err(facts_error)?;
+        w.sym(kind).map_err(facts_error)?;
+        w.u64(def).map_err(facts_error)?;
+        w.end(system).map_err(facts_error)
+    }
+
+    pub fn set_function(&mut self, name: &[u8]) {
+        let n = name.len().min(NAME_BYTES);
+        self.function[..n].copy_from_slice(&name[..n]);
+        self.function_length = n;
+    }
+
     fn slot_def(&self, name: &[u8]) -> u64 {
         let mut i = self.slot_count;
         while i > 0 {
@@ -457,8 +394,72 @@ impl Facts {
         0
     }
 
-    pub fn finish(&mut self, system: &mut System) -> bool {
-        self.seen.finish(system);
-        self.writer.finish(system).is_ok()
+    pub fn type_of(&mut self, system: &mut System, node: &Node, ty: &[u8]) -> Result<(), Error> {
+        let id = self.id(node);
+        if !Facts::describes(node) || !self.first(system, b't', id)? {
+            return Ok(());
+        }
+        let unit = self.unit;
+        let w = &mut self.writer;
+        w.row(system, b"type_of").map_err(facts_error)?;
+        w.u64(unit).map_err(facts_error)?;
+        w.u64(id).map_err(facts_error)?;
+        w.str(ty).map_err(facts_error)?;
+        w.end(system).map_err(facts_error)
+    }
+
+    fn visit(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        parent: Option<u64>,
+        ordinal: u32,
+    ) -> Result<(), Error> {
+        let node = nodes.get(system, index)?;
+        let id = self.id(&node);
+        let pre = self.counter;
+        self.counter += 1;
+        let mut at = node.first;
+        let mut n = 0;
+        while at != NO_NODE {
+            self.visit(system, nodes, at, Some(id), n)?;
+            at = nodes.get(system, at)?.next;
+            n += 1;
+        }
+        let post = if node.kind == Kind::List {
+            self.counter += 1;
+            self.counter - 1
+        } else {
+            pre
+        };
+        self.node_row(system, nodes, &node, id, parent, ordinal, pre, post)?;
+        let start = node.start.offset;
+        let file = self.file;
+        let unit = self.unit;
+        let w = &mut self.writer;
+        w.row(system, b"span").map_err(facts_error)?;
+        w.u64(unit).map_err(facts_error)?;
+        w.u64(id).map_err(facts_error)?;
+        w.u64(file).map_err(facts_error)?;
+        w.u64(start).map_err(facts_error)?;
+        w.u64(start + node.length).map_err(facts_error)?;
+        w.end(system).map_err(facts_error)?;
+        let (source, name): (Source, &[u8]) = if node.synthetic {
+            (Source::Synthetic, b"reader")
+        } else {
+            (Source::Span, b"")
+        };
+        let origin = Origin::new(0, source, 0, file, start, start + node.length);
+        let o = w.origin(system, unit, origin, name).map_err(facts_error)?;
+        w.node_origin(system, unit, id, o, Role::Primary)
+            .map_err(facts_error)
+    }
+}
+
+fn facts_error(e: cap_common::facts::error::Error) -> Error {
+    match e {
+        cap_common::facts::error::Error::Lisp(l) => l,
+        _ => Error::BadToken,
     }
 }

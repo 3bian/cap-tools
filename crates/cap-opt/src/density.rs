@@ -8,39 +8,37 @@
 //! never merges writable/MMIO/relocation-bearing constants, and never degrades
 //! non-integral capability provenance.
 
+pub mod compressed_form;
+
 use cap_common::target::capabilities::Format as CapFormat;
 use cap_common::target::target::Target;
 
-/// Compressed encoding rewrite candidate returned by `select_compressed`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct CompressedForm {
-    pub op: &'static [u8],
-    /// Which operand indices from the original instruction to keep (max 3).
-    pub keep_count: usize,
-    pub keep: [usize; 3],
-    /// Whether operand 1 is a `(mem base off)` whose `off` should be extracted as the final immediate.
-    pub mem_sp_imm: bool,
-    pub mem_reg_imm: bool,
+pub use crate::density::compressed_form::CompressedForm;
+
+/// Returns true if an assembly data directive holds a pure constant scalar/string payload
+/// (never a relocation or capability pointer that could alter provenance!).
+pub fn is_const_data_directive(op: &[u8]) -> bool {
+    op == b".word"
+        || op == b".quad"
+        || op == b".half"
+        || op == b".byte"
+        || op == b".asciz"
+        || op == b".ascii"
+        || op == b".string"
+}
+
+/// Returns true if a section name is strictly read-only constant data eligible for merging.
+/// Never merges `.data`, `.bss`, `.mmio`, or `.volatile` sections (`OPTC-TST-004`).
+pub fn is_mergeable_rodata_section(name: &[u8]) -> bool {
+    name == b".rodata"
+        || name.starts_with(b".rodata.")
+        || name == b"\"rodata\""
+        || name == b"\".rodata\""
+        || name.starts_with(b"\".rodata.")
 }
 
 fn is_prime_reg(r: u8) -> bool {
     (8..=15).contains(&r)
-}
-
-pub fn target_has_c(target: &Target) -> bool {
-    target.isa.extensions.has(b"c") || target.isa.extensions.has(b"zca")
-}
-
-pub fn target_has_zcy(target: &Target) -> bool {
-    target.isa.extensions.has(b"zcy")
-}
-
-pub fn target_is_cheriot(target: &Target) -> bool {
-    target.capabilities.format == CapFormat::Cheriot
-}
-
-pub fn target_is_purecap(target: &Target) -> bool {
-    target.capabilities.purecap()
 }
 
 /// Natural capability alignment in bytes (`OPTC-005`): 16B on RV64Y, 8B on RV32Y/CHERIoT.
@@ -394,24 +392,18 @@ pub fn select_compressed(
     None
 }
 
-/// Returns true if a section name is strictly read-only constant data eligible for merging.
-/// Never merges `.data`, `.bss`, `.mmio`, or `.volatile` sections (`OPTC-TST-004`).
-pub fn is_mergeable_rodata_section(name: &[u8]) -> bool {
-    name == b".rodata"
-        || name.starts_with(b".rodata.")
-        || name == b"\"rodata\""
-        || name == b"\".rodata\""
-        || name.starts_with(b"\".rodata.")
+pub fn target_has_c(target: &Target) -> bool {
+    target.isa.extensions.has(b"c") || target.isa.extensions.has(b"zca")
 }
 
-/// Returns true if an assembly data directive holds a pure constant scalar/string payload
-/// (never a relocation or capability pointer that could alter provenance!).
-pub fn is_const_data_directive(op: &[u8]) -> bool {
-    op == b".word"
-        || op == b".quad"
-        || op == b".half"
-        || op == b".byte"
-        || op == b".asciz"
-        || op == b".ascii"
-        || op == b".string"
+pub fn target_has_zcy(target: &Target) -> bool {
+    target.isa.extensions.has(b"zcy")
+}
+
+pub fn target_is_cheriot(target: &Target) -> bool {
+    target.capabilities.format == CapFormat::Cheriot
+}
+
+pub fn target_is_purecap(target: &Target) -> bool {
+    target.capabilities.purecap()
 }

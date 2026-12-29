@@ -1,17 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod class;
+
 use cap_common_riscv::mnemonic::{Role, role};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Class {
-    Write,
-    WriteLong,
-    Read,
-    Branch,
-    Jump,
-    Unknown,
-}
+pub use crate::registers::class::Class;
 
 pub fn class(op: &[u8]) -> Class {
     match role(op) {

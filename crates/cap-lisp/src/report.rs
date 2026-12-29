@@ -20,54 +20,6 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn new(codes: Codes, reporter: Reporter, file: &[u8]) -> Report {
-        let mut r = Report {
-            codes,
-            reporter,
-            file: [0; FILE],
-            file_length: 0,
-            errors: 0,
-        };
-        let n = if file.len() > FILE { FILE } else { file.len() };
-        r.file[..n].copy_from_slice(&file[..n]);
-        r.file_length = n;
-        r
-    }
-
-    pub fn file(&self, out: &mut [u8; FILE]) -> usize {
-        out[..self.file_length].copy_from_slice(&self.file[..self.file_length]);
-        self.file_length
-    }
-
-    pub fn set_file(&mut self, file: &[u8]) {
-        let n = if file.len() > FILE { FILE } else { file.len() };
-        self.file[..n].copy_from_slice(&file[..n]);
-        self.file_length = n;
-    }
-
-    pub fn error(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        code: &[u8],
-        index: u32,
-        detail: &[u8],
-    ) {
-        self.errors += 1;
-        self.at(system, nodes, Severity::Error, code, index, detail);
-    }
-
-    pub fn warning(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        code: &[u8],
-        index: u32,
-        detail: &[u8],
-    ) {
-        self.at(system, nodes, Severity::Warning, code, index, detail);
-    }
-
     fn at(
         &mut self,
         system: &mut System,
@@ -106,6 +58,23 @@ impl Report {
         }
     }
 
+    pub fn error(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        code: &[u8],
+        index: u32,
+        detail: &[u8],
+    ) {
+        self.errors += 1;
+        self.at(system, nodes, Severity::Error, code, index, detail);
+    }
+
+    pub fn file(&self, out: &mut [u8; FILE]) -> usize {
+        out[..self.file_length].copy_from_slice(&self.file[..self.file_length]);
+        self.file_length
+    }
+
     fn line(system: &mut System, nodes: &mut Nodes, offset: u64, out: &mut [u8; 256]) -> usize {
         let origin = nodes.origin;
         let end = origin + nodes.source.length();
@@ -132,5 +101,36 @@ impl Report {
             at += 1;
         }
         n
+    }
+
+    pub fn new(codes: Codes, reporter: Reporter, file: &[u8]) -> Report {
+        let mut r = Report {
+            codes,
+            reporter,
+            file: [0; FILE],
+            file_length: 0,
+            errors: 0,
+        };
+        let n = if file.len() > FILE { FILE } else { file.len() };
+        r.file[..n].copy_from_slice(&file[..n]);
+        r.file_length = n;
+        r
+    }
+
+    pub fn set_file(&mut self, file: &[u8]) {
+        let n = if file.len() > FILE { FILE } else { file.len() };
+        self.file[..n].copy_from_slice(&file[..n]);
+        self.file_length = n;
+    }
+
+    pub fn warning(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        code: &[u8],
+        index: u32,
+        detail: &[u8],
+    ) {
+        self.at(system, nodes, Severity::Warning, code, index, detail);
     }
 }

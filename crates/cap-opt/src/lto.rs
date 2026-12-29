@@ -10,6 +10,9 @@
 //! compartment-export reachability dead-stripping using `HashIndex` + `Worklist`,
 //! strictly refusing to cross sealed CHERIoT compartment boundaries.
 
+pub mod lto_settings;
+pub mod unit_path;
+
 use cap_common::facts::role::Role;
 use cap_common::lisp::error::Error;
 use cap_common::lisp::kind::Kind;
@@ -28,87 +31,26 @@ use cap_common::window::worklist::Worklist;
 
 use crate::barriers;
 use crate::kind::InputKind;
+pub use crate::lto::lto_settings::LtoSettings;
+pub use crate::lto::unit_path::UnitPath;
 use crate::rules::{self, Names};
 use crate::run::{Failure, Summary};
 use crate::source::SourceOpt;
 use crate::trace::{Provenance, Trace};
 use crate::tree::{self, Short};
 
-pub const MAX_LTO_UNITS: usize = 32;
+pub const MAX_LTO_CONSTS: usize = 64;
 pub const MAX_LTO_ENTRIES: usize = 32;
 pub const MAX_LTO_FUNCS: usize = 256;
-pub const MAX_LTO_CONSTS: usize = 64;
+pub const MAX_LTO_UNITS: usize = 32;
+
 const PATH_MAX: usize = 1024;
 
-fn window(e: cap_common::window::error::Error) -> Error {
-    Error::Window(e)
-}
-
-fn lisp(e: Error) -> Failure {
-    Failure::Lisp(e)
-}
-
-fn win_fail(e: cap_common::window::error::Error) -> Failure {
-    Failure::Lisp(Error::Window(e))
-}
-
-#[derive(Clone, Copy)]
-pub struct UnitPath {
-    pub bytes: [u8; PATH_MAX],
-    pub len: usize,
-    pub compartment: Short,
-    pub has_compartment: bool,
-}
-
-impl UnitPath {
-    pub fn empty() -> UnitPath {
-        UnitPath {
-            bytes: [0; PATH_MAX],
-            len: 0,
-            compartment: Short::empty(),
-            has_compartment: false,
-        }
-    }
-
-    pub fn from_slice(path: &[u8], comp: Option<Short>) -> Option<UnitPath> {
-        if path.is_empty() || path.len() > PATH_MAX {
-            return None;
-        }
-        let mut u = UnitPath::empty();
-        u.bytes[..path.len()].copy_from_slice(path);
-        u.len = path.len();
-        if let Some(c) = comp {
-            u.compartment = c;
-            u.has_compartment = true;
-        }
-        Some(u)
-    }
-
-    pub fn path(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    pub fn compartment_opt(&self) -> Option<Short> {
-        if self.has_compartment {
-            Some(self.compartment)
-        } else {
-            None
-        }
-    }
-}
-
-pub struct LtoSettings<'a> {
-    pub directory: &'a [u8],
-    pub manifest: &'a [u8],
-    pub primary_input: &'a [u8],
-    pub libraries: &'a [UnitPath],
-    pub entries: &'a [Short],
-    pub compartment: Option<Short>,
-    pub output: File,
-    pub facts: Option<File>,
-    pub unit: u64,
-    pub pages: u32,
-    pub bisect_limit: Option<u64>,
+struct CallEdges {
+    from: [u16; 1024],
+    to: [u16; 1024],
+    count: usize,
+    caller_idx: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -121,27 +63,6 @@ struct ConstDef {
     has_compartment: bool,
 }
 
-impl ConstDef {
-    fn empty() -> ConstDef {
-        ConstDef {
-            name: Short::empty(),
-            value: 0,
-            is_bool: false,
-            bool_val: false,
-            compartment: Short::empty(),
-            has_compartment: false,
-        }
-    }
-
-    fn comp(&self) -> Option<Short> {
-        if self.has_compartment {
-            Some(self.compartment)
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct FuncMeta {
     name: Short,
@@ -152,27 +73,6 @@ struct FuncMeta {
     sealed: bool,
 }
 
-impl FuncMeta {
-    fn empty() -> FuncMeta {
-        FuncMeta {
-            name: Short::empty(),
-            unit_idx: 0,
-            compartment: Short::empty(),
-            has_compartment: false,
-            exported: false,
-            sealed: false,
-        }
-    }
-
-    fn comp(&self) -> Option<Short> {
-        if self.has_compartment {
-            Some(self.compartment)
-        } else {
-            None
-        }
-    }
-}
-
 struct ManifestAcc {
     units: [UnitPath; MAX_LTO_UNITS],
     unit_count: usize,
@@ -180,22 +80,11 @@ struct ManifestAcc {
     entry_count: usize,
 }
 
-impl ManifestAcc {
-    fn empty() -> Self {
-        Self {
-            units: [UnitPath::empty(); MAX_LTO_UNITS],
-            unit_count: 0,
-            entries: [Short::empty(); MAX_LTO_ENTRIES],
-            entry_count: 0,
-        }
-    }
-}
-
-struct CallEdges {
-    from: [u16; 1024],
-    to: [u16; 1024],
-    count: usize,
-    caller_idx: usize,
+struct PropState<'a> {
+    consts: &'a [ConstDef],
+    current_comp: Option<Short>,
+    fired: u64,
+    bisect_limit: Option<u64>,
 }
 
 impl CallEdges {
@@ -209,11 +98,107 @@ impl CallEdges {
     }
 }
 
-struct PropState<'a> {
-    consts: &'a [ConstDef],
-    current_comp: Option<Short>,
-    fired: u64,
-    bisect_limit: Option<u64>,
+impl ConstDef {
+    fn comp(&self) -> Option<Short> {
+        if self.has_compartment {
+            Some(self.compartment)
+        } else {
+            None
+        }
+    }
+
+    fn empty() -> ConstDef {
+        ConstDef {
+            name: Short::empty(),
+            value: 0,
+            is_bool: false,
+            bool_val: false,
+            compartment: Short::empty(),
+            has_compartment: false,
+        }
+    }
+}
+
+impl FuncMeta {
+    fn comp(&self) -> Option<Short> {
+        if self.has_compartment {
+            Some(self.compartment)
+        } else {
+            None
+        }
+    }
+
+    fn empty() -> FuncMeta {
+        FuncMeta {
+            name: Short::empty(),
+            unit_idx: 0,
+            compartment: Short::empty(),
+            has_compartment: false,
+            exported: false,
+            sealed: false,
+        }
+    }
+}
+
+impl ManifestAcc {
+    fn empty() -> Self {
+        Self {
+            units: [UnitPath::empty(); MAX_LTO_UNITS],
+            unit_count: 0,
+            entries: [Short::empty(); MAX_LTO_ENTRIES],
+            entry_count: 0,
+        }
+    }
+}
+
+fn collect_calls(
+    system: &mut System,
+    nodes: &mut Nodes,
+    node: u32,
+    fn_index: &mut HashIndex,
+    funcs: &[FuncMeta],
+    edges: &mut CallEdges,
+    depth: u32,
+) -> Result<(), Error> {
+    if node == NO_NODE || depth > 128 {
+        return Ok(());
+    }
+    let n = nodes.get(system, node)?;
+    if n.kind == Kind::List && n.bracket == Bracket::Round && n.first != NO_NODE {
+        let h = tree::head(system, nodes, node)?;
+        if h.length > 0 {
+            let kh = hash_bytes(h.get());
+            let mut probe = fn_index.probe(kh);
+            while let Some((_, idx)) = fn_index.probe_next(system, kh, &mut probe).map_err(window)? {
+                let target = idx as usize;
+                if target < funcs.len() && funcs[target].name.get() == h.get() && edges.count < 1024
+                {
+                    edges.from[edges.count] = edges.caller_idx as u16;
+                    edges.to[edges.count] = target as u16;
+                    edges.count += 1;
+                    break;
+                }
+            }
+        }
+    }
+    let mut at = n.first;
+    while at != NO_NODE {
+        collect_calls(
+            system,
+            nodes,
+            at,
+            fn_index,
+            funcs,
+            edges,
+            depth + 1,
+        )?;
+        at = nodes.get(system, at)?.next;
+    }
+    Ok(())
+}
+
+fn lisp(e: Error) -> Failure {
+    Failure::Lisp(e)
 }
 
 fn parse_manifest(
@@ -341,52 +326,6 @@ fn parse_manifest(
     nodes.finish(system);
     reader.input.finish();
     system.close(file);
-    Ok(())
-}
-
-fn collect_calls(
-    system: &mut System,
-    nodes: &mut Nodes,
-    node: u32,
-    fn_index: &mut HashIndex,
-    funcs: &[FuncMeta],
-    edges: &mut CallEdges,
-    depth: u32,
-) -> Result<(), Error> {
-    if node == NO_NODE || depth > 128 {
-        return Ok(());
-    }
-    let n = nodes.get(system, node)?;
-    if n.kind == Kind::List && n.bracket == Bracket::Round && n.first != NO_NODE {
-        let h = tree::head(system, nodes, node)?;
-        if h.length > 0 {
-            let kh = hash_bytes(h.get());
-            let mut probe = fn_index.probe(kh);
-            while let Some((_, idx)) = fn_index.probe_next(system, kh, &mut probe).map_err(window)? {
-                let target = idx as usize;
-                if target < funcs.len() && funcs[target].name.get() == h.get() && edges.count < 1024
-                {
-                    edges.from[edges.count] = edges.caller_idx as u16;
-                    edges.to[edges.count] = target as u16;
-                    edges.count += 1;
-                    break;
-                }
-            }
-        }
-    }
-    let mut at = n.first;
-    while at != NO_NODE {
-        collect_calls(
-            system,
-            nodes,
-            at,
-            fn_index,
-            funcs,
-            edges,
-            depth + 1,
-        )?;
-        at = nodes.get(system, at)?.next;
-    }
     Ok(())
 }
 
@@ -928,4 +867,12 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
         kind: InputKind::Source,
         fired,
     })
+}
+
+fn win_fail(e: cap_common::window::error::Error) -> Failure {
+    Failure::Lisp(Error::Window(e))
+}
+
+fn window(e: cap_common::window::error::Error) -> Error {
+    Error::Window(e)
 }

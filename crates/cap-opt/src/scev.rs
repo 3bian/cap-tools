@@ -6,8 +6,13 @@
 //! hoisting respecting `.trap`/`.wrap`/`.sat` overflow semantics (`RETRO-024`,
 //! `OPTC-007`, `OPTC-TST-003`, `OPTC-TST-004`).
 
+pub mod add_rec;
+pub mod overflow_mode;
+pub mod scev_outcome;
+
 use cap_common::facts::role::Role;
 use cap_common::lisp::error::Error;
+use cap_common::lisp::form_stream::FormStream;
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::{Bracket, NO_NODE};
 use cap_common::lisp::nodes::Nodes;
@@ -15,88 +20,113 @@ use cap_common::system::system::System;
 
 use crate::barriers;
 use crate::rules;
+pub use crate::scev::add_rec::AddRec;
+pub use crate::scev::overflow_mode::OverflowMode;
+pub use crate::scev::scev_outcome::ScevOutcome;
 use crate::trace::Provenance;
 use crate::tree::{self, Short};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum OverflowMode {
-    Trap,
-    Wrap,
-    Sat,
-}
-
-/// Chain of recurrences `{start, +, step}_loop` for an integer loop induction variable.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AddRec {
-    pub var: Short,
-    pub start: i64,
-    pub step: i64,
-    pub overflow: OverflowMode,
-    pub limit_var: Short,
-    pub limit_const: Option<i64>,
-    pub strict_lt: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScevOutcome {
-    None,
-    Eliminated,
-    Hoisted,
-    RefusedWrapping,
-    RefusedBarrier,
-}
-
-fn literal_int(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<Option<i64>, Error> {
-    if node == NO_NODE {
-        return Ok(None);
-    }
-    let n = nodes.get(system, node)?;
-    if n.kind == Kind::Integer {
-        if n.value > i64::MAX as u128 {
-            return Ok(None);
-        }
-        let v = n.value as i64;
-        return Ok(Some(if n.negative { -v } else { v }));
-    }
-    if n.kind == Kind::List && n.bracket == Bracket::Round {
-        let h = tree::head(system, nodes, node)?;
-        if h.get() == b"the" {
-            let inner = tree::child(system, nodes, node, 2)?;
-            return literal_int(system, nodes, inner);
-        }
-    }
-    Ok(None)
-}
-
-fn is_mutated(
+/// Analyse a `(let [i START] (while (lt i LIMIT) ...))` pattern and return its `AddRec`.
+pub fn analyse_counted_loop(
     system: &mut System,
     nodes: &mut Nodes,
-    node: u32,
-    var: &[u8],
-    depth: u32,
-) -> Result<bool, Error> {
-    if node == NO_NODE || depth > 128 {
-        return Ok(true);
+    let_node: u32,
+) -> Result<Option<(u32, AddRec)>, Error> {
+    if tree::head(system, nodes, let_node)?.get() != b"let" {
+        return Ok(None);
     }
-    let n = nodes.get(system, node)?;
-    if n.kind == Kind::List && n.bracket == Bracket::Round && n.first != NO_NODE {
-        let h = tree::head(system, nodes, node)?;
-        if h.get() == b"set!" {
-            let target = tree::child(system, nodes, node, 1)?;
-            let t = tree::text(system, nodes, target)?;
-            if t.get() == var {
-                return Ok(true);
+    let vec = tree::child(system, nodes, let_node, 1)?;
+    if vec == NO_NODE || nodes.get(system, vec)?.bracket != Bracket::Square {
+        return Ok(None);
+    }
+    let while_node = tree::next(system, nodes, vec)?;
+    if while_node == NO_NODE || tree::head(system, nodes, while_node)?.get() != b"while" {
+        return Ok(None);
+    }
+    let cond = tree::child(system, nodes, while_node, 1)?;
+    let ch = tree::head(system, nodes, cond)?;
+    let strict_lt = if ch.get() == b"lt" {
+        true
+    } else if ch.get() == b"le" {
+        false
+    } else {
+        return Ok(None);
+    };
+    let iv_node = tree::child(system, nodes, cond, 1)?;
+    let lim_node = tree::child(system, nodes, cond, 2)?;
+    let var = tree::text(system, nodes, iv_node)?;
+    if var.length == 0 {
+        return Ok(None);
+    }
+
+    // Find initial value of `var` in the enclosing `let` vector.
+    let mut start_opt: Option<i64> = None;
+    if let Some(mut stream) = FormStream::enter_vector(system, nodes, vec)? {
+        while let Some((b, val)) = stream.next_pair(system, nodes)? {
+            let (name_node, _) = cap_common::lisp::shape::binding_name(system, nodes, b)?;
+            if tree::text(system, nodes, name_node)?.get() == var.get() {
+                start_opt = literal_int(system, nodes, val)?;
             }
         }
     }
-    let mut at = n.first;
-    while at != NO_NODE {
-        if is_mutated(system, nodes, at, var, depth + 1)? {
-            return Ok(true);
-        }
-        at = nodes.get(system, at)?.next;
+    let start = match start_opt {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+
+    let first_body = tree::child(system, nodes, while_node, 2)?;
+    let (step, overflow) = match find_step(system, nodes, first_body, var.get())? {
+        Some(pair) => pair,
+        None => return Ok(None),
+    };
+
+    let limit_const = literal_int(system, nodes, lim_node)?;
+    let limit_var = if limit_const.is_none() {
+        tree::text(system, nodes, lim_node)?
+    } else {
+        Short::empty()
+    };
+    if limit_const.is_none() && limit_var.length == 0 {
+        return Ok(None);
     }
-    Ok(false)
+    // Limit variable must be loop-invariant!
+    if limit_var.length > 0 && is_mutated(system, nodes, while_node, limit_var.get(), 0)? {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        while_node,
+        AddRec {
+            var,
+            start,
+            step,
+            overflow,
+            limit_var,
+            limit_const,
+            strict_lt,
+        },
+    )))
+}
+
+fn copy_within(
+    system: &mut System,
+    nodes: &mut Nodes,
+    src: u32,
+    parent: u32,
+) -> Result<u32, Error> {
+    let n = nodes.get(system, src)?;
+    if n.kind == Kind::List {
+        let list = tree::list(system, nodes, parent, n.bracket)?;
+        let mut at = n.first;
+        while at != NO_NODE {
+            let next_c = nodes.get(system, at)?.next;
+            let _ = copy_within(system, nodes, at, list)?;
+            at = next_c;
+        }
+        Ok(list)
+    } else {
+        tree::copy_atom(system, nodes, src, parent)
+    }
 }
 
 fn count_mutations(
@@ -127,6 +157,29 @@ fn count_mutations(
         at = nodes.get(system, at)?.next;
     }
     Ok(count)
+}
+
+/// Find the single induction step `(set! var (add.{trap,wrap,sat} var STEP))` in a loop body.
+fn find_step(
+    system: &mut System,
+    nodes: &mut Nodes,
+    first_stmt: u32,
+    var: &[u8],
+) -> Result<Option<(i64, OverflowMode)>, Error> {
+    let mut at = first_stmt;
+    let mut found: Option<(i64, OverflowMode)> = None;
+    let mut total_muts = 0u32;
+    while at != NO_NODE {
+        total_muts = total_muts.saturating_add(count_mutations(system, nodes, at, var, 0)?);
+        if found.is_none() {
+            found = find_step_in_node(system, nodes, at, var, 0)?;
+        }
+        at = tree::next(system, nodes, at)?;
+    }
+    if total_muts != 1 {
+        return Ok(None);
+    }
+    Ok(found)
 }
 
 fn find_step_in_node(
@@ -180,27 +233,35 @@ fn find_step_in_node(
     Ok(None)
 }
 
-/// Find the single induction step `(set! var (add.{trap,wrap,sat} var STEP))` in a loop body.
-fn find_step(
+fn is_mutated(
     system: &mut System,
     nodes: &mut Nodes,
-    first_stmt: u32,
+    node: u32,
     var: &[u8],
-) -> Result<Option<(i64, OverflowMode)>, Error> {
-    let mut at = first_stmt;
-    let mut found: Option<(i64, OverflowMode)> = None;
-    let mut total_muts = 0u32;
-    while at != NO_NODE {
-        total_muts = total_muts.saturating_add(count_mutations(system, nodes, at, var, 0)?);
-        if found.is_none() {
-            found = find_step_in_node(system, nodes, at, var, 0)?;
+    depth: u32,
+) -> Result<bool, Error> {
+    if node == NO_NODE || depth > 128 {
+        return Ok(true);
+    }
+    let n = nodes.get(system, node)?;
+    if n.kind == Kind::List && n.bracket == Bracket::Round && n.first != NO_NODE {
+        let h = tree::head(system, nodes, node)?;
+        if h.get() == b"set!" {
+            let target = tree::child(system, nodes, node, 1)?;
+            let t = tree::text(system, nodes, target)?;
+            if t.get() == var {
+                return Ok(true);
+            }
         }
-        at = tree::next(system, nodes, at)?;
     }
-    if total_muts != 1 {
-        return Ok(None);
+    let mut at = n.first;
+    while at != NO_NODE {
+        if is_mutated(system, nodes, at, var, depth + 1)? {
+            return Ok(true);
+        }
+        at = nodes.get(system, at)?.next;
     }
-    Ok(found)
+    Ok(false)
 }
 
 fn is_trap_expr(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<bool, Error> {
@@ -209,6 +270,28 @@ fn is_trap_expr(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<boo
     }
     let h = tree::head(system, nodes, node)?;
     Ok(h.get() == b"trap" || h.get() == b"unreachable")
+}
+
+fn literal_int(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<Option<i64>, Error> {
+    if node == NO_NODE {
+        return Ok(None);
+    }
+    let n = nodes.get(system, node)?;
+    if n.kind == Kind::Integer {
+        if n.value > i64::MAX as u128 {
+            return Ok(None);
+        }
+        let v = n.value as i64;
+        return Ok(Some(if n.negative { -v } else { v }));
+    }
+    if n.kind == Kind::List && n.bracket == Bracket::Round {
+        let h = tree::head(system, nodes, node)?;
+        if h.get() == b"the" {
+            let inner = tree::child(system, nodes, node, 2)?;
+            return literal_int(system, nodes, inner);
+        }
+    }
+    Ok(None)
 }
 
 /// Match a per-iteration bounds guard:
@@ -263,92 +346,6 @@ fn match_bounds_guard(
         }
     }
     Ok(None)
-}
-
-/// Analyse a `(let [i START] (while (lt i LIMIT) ...))` pattern and return its `AddRec`.
-pub fn analyse_counted_loop(
-    system: &mut System,
-    nodes: &mut Nodes,
-    let_node: u32,
-) -> Result<Option<(u32, AddRec)>, Error> {
-    if tree::head(system, nodes, let_node)?.get() != b"let" {
-        return Ok(None);
-    }
-    let vec = tree::child(system, nodes, let_node, 1)?;
-    if vec == NO_NODE || nodes.get(system, vec)?.bracket != Bracket::Square {
-        return Ok(None);
-    }
-    let while_node = tree::next(system, nodes, vec)?;
-    if while_node == NO_NODE || tree::head(system, nodes, while_node)?.get() != b"while" {
-        return Ok(None);
-    }
-    let cond = tree::child(system, nodes, while_node, 1)?;
-    let ch = tree::head(system, nodes, cond)?;
-    let strict_lt = if ch.get() == b"lt" {
-        true
-    } else if ch.get() == b"le" {
-        false
-    } else {
-        return Ok(None);
-    };
-    let iv_node = tree::child(system, nodes, cond, 1)?;
-    let lim_node = tree::child(system, nodes, cond, 2)?;
-    let var = tree::text(system, nodes, iv_node)?;
-    if var.length == 0 {
-        return Ok(None);
-    }
-
-    // Find initial value of `var` in the enclosing `let` vector.
-    let mut start_opt: Option<i64> = None;
-    let mut b = nodes.get(system, vec)?.first;
-    while b != NO_NODE {
-        let val = tree::next(system, nodes, b)?;
-        if val == NO_NODE {
-            break;
-        }
-        let (name_node, _) = cap_common::lisp::shape::binding_name(system, nodes, b)?;
-        if tree::text(system, nodes, name_node)?.get() == var.get() {
-            start_opt = literal_int(system, nodes, val)?;
-        }
-        b = tree::next(system, nodes, val)?;
-    }
-    let start = match start_opt {
-        Some(s) => s,
-        None => return Ok(None),
-    };
-
-    let first_body = tree::child(system, nodes, while_node, 2)?;
-    let (step, overflow) = match find_step(system, nodes, first_body, var.get())? {
-        Some(pair) => pair,
-        None => return Ok(None),
-    };
-
-    let limit_const = literal_int(system, nodes, lim_node)?;
-    let limit_var = if limit_const.is_none() {
-        tree::text(system, nodes, lim_node)?
-    } else {
-        Short::empty()
-    };
-    if limit_const.is_none() && limit_var.length == 0 {
-        return Ok(None);
-    }
-    // Limit variable must be loop-invariant!
-    if limit_var.length > 0 && is_mutated(system, nodes, while_node, limit_var.get(), 0)? {
-        return Ok(None);
-    }
-
-    Ok(Some((
-        while_node,
-        AddRec {
-            var,
-            start,
-            step,
-            overflow,
-            limit_var,
-            limit_const,
-            strict_lt,
-        },
-    )))
 }
 
 /// Run SCEV bounds-check elimination and loop-header hoisting over a source LISP subtree.
@@ -515,25 +512,4 @@ pub fn optimize_node(
         at = following;
     }
     Ok(outcome)
-}
-
-fn copy_within(
-    system: &mut System,
-    nodes: &mut Nodes,
-    src: u32,
-    parent: u32,
-) -> Result<u32, Error> {
-    let n = nodes.get(system, src)?;
-    if n.kind == Kind::List {
-        let list = tree::list(system, nodes, parent, n.bracket)?;
-        let mut at = n.first;
-        while at != NO_NODE {
-            let next_c = nodes.get(system, at)?.next;
-            let _ = copy_within(system, nodes, at, list)?;
-            at = next_c;
-        }
-        Ok(list)
-    } else {
-        tree::copy_atom(system, nodes, src, parent)
-    }
 }
