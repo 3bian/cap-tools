@@ -15,6 +15,7 @@ pub mod coverage;
 pub mod data;
 pub mod derive;
 pub mod diff_fuzz;
+pub mod doc_anchor;
 pub mod ebnf;
 pub mod generator;
 pub mod prop;

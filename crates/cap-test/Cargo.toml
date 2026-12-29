@@ -64,6 +64,7 @@ cap-query = { path = "../cap-query" }
 cap-common-elf = { path = "../cap-common-elf" }
 cap-common-riscv = { path = "../cap-common-riscv" }
 cap-infer = { path = "../cap-infer" }
+cap-lint = { path = "../cap-lint" }
 cap-policy = { path = "../cap-policy" }
 
 [lints]

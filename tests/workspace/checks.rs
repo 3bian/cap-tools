@@ -632,11 +632,12 @@ pub fn cap_thin_router_dependencies(root: &Path) -> Vec<String> {
 
 const CAP_PURE_FRONTEND_ALLOWED_SRC: &[&str] = &[
     "command.rs",
+    "command/entry.rs",
+    "command/route.rs",
     "error.rs",
     "help.rs",
     "lib.rs",
     "main.rs",
-    "tool.rs",
 ];
 
 pub fn cap_pure_frontend_modules(root: &Path) -> Vec<String> {
@@ -696,6 +697,370 @@ pub fn strict_ascii(root: &Path) -> Vec<String> {
                 ));
                 break;
             }
+        }
+    }
+    problems
+}
+
+const HEADING_MINOR_WORDS: &[&str] = &[
+    "a", "an", "and", "at", "but", "by", "for", "from", "in", "into", "nor", "of", "on", "or",
+    "outside", "over", "the", "to", "under", "vs", "with", "within",
+];
+
+const AMERICAN_HEADING_WORDS: &[&str] = &[
+    "behavior",
+    "behaviors",
+    "color",
+    "colored",
+    "coloring",
+    "colors",
+    "flavor",
+    "flavors",
+    "license",
+    "licenses",
+    "optimization",
+    "optimizations",
+];
+
+const VERBATIM_HEADING_PHRASES: &[&str] = &[
+    "Apache License, Version 2.0",
+    "MIT License",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT OR Apache-2.0",
+    "CC-BY-4.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "CHERI-Linux",
+    "CHERI-Zephyr",
+    "CHERIoT-LLVM",
+    "RISC-V",
+    "Out-of-TCB",
+    "Drop-in",
+    "Re-checking",
+];
+
+fn replace_backtick_spans(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`'
+            && let Some(end_rel) = raw[i + 1..].find('`')
+        {
+            out.push_str(" CODE ");
+            i = i + 1 + end_rel + 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_leading_number_prefix(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        text[i..].trim()
+    } else {
+        text.trim()
+    }
+}
+
+fn split_heading_clauses(cleaned: &str) -> Vec<&str> {
+    let bytes = cleaned.as_bytes();
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' || b == b')' {
+            clauses.push(&cleaned[start..i]);
+            i += 1;
+            start = i;
+            continue;
+        }
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+            clauses.push(&cleaned[start..i]);
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'-'
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_whitespace()
+            {
+                clauses.push(&cleaned[start..i]);
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                i = j;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    clauses.push(&cleaned[start..]);
+    clauses
+}
+
+fn heading_tokens(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'\''
+                    || bytes[i] == b'+'
+                    || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            out.push(&clause[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('|') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    rest.starts_with("---")
+}
+
+pub fn check_heading_title(raw_title: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let no_code = replace_backtick_spans(raw_title);
+    let mut cleaned = strip_leading_number_prefix(&no_code).to_string();
+    for phrase in VERBATIM_HEADING_PHRASES {
+        cleaned = cleaned.replace(phrase, " PROPER ");
+    }
+    for clause in split_heading_clauses(&cleaned) {
+        for (idx, tok) in heading_tokens(clause).into_iter().enumerate() {
+            if tok == "CODE" || tok == "PROPER" {
+                continue;
+            }
+            for (pidx, part) in tok.split('-').enumerate() {
+                let Some(&first) = part.as_bytes().first() else {
+                    continue;
+                };
+                if !first.is_ascii_alphabetic() {
+                    continue;
+                }
+                let low = part.to_ascii_lowercase();
+                if AMERICAN_HEADING_WORDS.contains(&low.as_str()) {
+                    errs.push(format!("American spelling `{part}` in `{raw_title}`"));
+                }
+                let is_initial = idx == 0 && pidx == 0;
+                if is_initial {
+                    if !first.is_ascii_uppercase() {
+                        errs.push(format!(
+                            "uncapitalised initial word `{tok}` in `{raw_title}`"
+                        ));
+                    }
+                } else if HEADING_MINOR_WORDS.contains(&low.as_str()) {
+                    if part != low {
+                        errs.push(format!("capitalised minor word `{tok}` in `{raw_title}`"));
+                    }
+                } else if !first.is_ascii_uppercase() {
+                    errs.push(format!("uncapitalised major word `{tok}` in `{raw_title}`"));
+                }
+            }
+        }
+    }
+    errs
+}
+
+pub fn doc_headings(root: &Path) -> Vec<String> {
+    let mut docs = Vec::new();
+    for top in ["README.md", "THREAT_MODEL.md", "THIRD_PARTY_NOTICES.md"] {
+        let p = root.join(top);
+        if p.is_file() {
+            docs.push(p);
+        }
+    }
+    docs.extend(files(&root.join("skills"), "SKILL.md"));
+    let mut problems = Vec::new();
+    for doc in docs {
+        let text = read(&doc);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut in_code = false;
+        for (idx, line) in lines.iter().enumerate() {
+            let lineno = idx + 1;
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            if in_code {
+                continue;
+            }
+            if line.starts_with('#') {
+                let heading = line.trim_start_matches('#').trim();
+                for err in check_heading_title(heading) {
+                    problems.push(format!("{}:{lineno}: {err}", relative(root, &doc)));
+                }
+            } else if line.starts_with('|')
+                && lineno < lines.len()
+                && is_table_separator(lines[lineno])
+            {
+                let trimmed = line.trim().trim_matches('|');
+                for cell in trimmed.split('|') {
+                    let cell = cell.trim();
+                    if !cell.is_empty() {
+                        for err in check_heading_title(cell) {
+                            problems.push(format!(
+                                "{}:{lineno} (table header): {err}",
+                                relative(root, &doc)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    problems
+}
+
+pub fn commit_script(root: &Path) -> Vec<String> {
+    let path = root.join("commit.sh");
+    if !path.is_file() {
+        return vec![String::from("commit.sh is missing")];
+    }
+    let text = read(&path);
+    let mut code = String::new();
+    for line in text.lines() {
+        if !line.trim_start().starts_with('#') {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    let mut problems = Vec::new();
+    let forbidden = [
+        String::from(".acceptance"),
+        [".", "misc"].concat(),
+        String::from(".thirdparty"),
+        String::from("AGENTS.md"),
+        String::from(".agents"),
+        String::from(".github"),
+    ];
+    for pat in &forbidden {
+        if code.contains(pat.as_str()) {
+            problems.push(format!(
+                "commit.sh must never include or reference `{pat}`"
+            ));
+        }
+    }
+
+    let bytes = code.as_bytes();
+    let needle = b"commit_if_staged";
+    let mut msgs = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let mut j = i + needle.len();
+            let mut ws = 0;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+                ws += 1;
+            }
+            if ws > 0 && j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() {
+                    msgs.push(code[start..j].to_string());
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if msgs.is_empty() {
+        problems.push(String::from(
+            "expected at least one commit_if_staged message in commit.sh",
+        ));
+    }
+    for msg in msgs {
+        if msg != msg.to_lowercase() {
+            problems.push(format!(
+                "commit.sh message must be all-lowercase: `{msg}`"
+            ));
+        }
+        if msg.contains('\n') || msg.contains('\r') {
+            problems.push(format!(
+                "commit.sh message must be single-line: `{msg}`"
+            ));
+        }
+        if msg.len() > 100 {
+            problems.push(format!(
+                "commit.sh message must be <= 100 chars ({} chars): `{msg}`",
+                msg.len()
+            ));
+        }
+        if msg.contains(". ") {
+            problems.push(format!(
+                "commit.sh message must be a single sentence: `{msg}`"
+            ));
+        }
+    }
+    problems
+}
+
+const REMOTE_CI_PATHS: &[&str] = &[
+    ".github/workflows",
+    ".gitlab-ci.yml",
+    ".circleci",
+    ".travis.yml",
+    "Jenkinsfile",
+    "azure-pipelines.yml",
+];
+
+pub fn local_only_ci(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    for rel in REMOTE_CI_PATHS {
+        if root.join(rel).exists() {
+            problems.push(format!(
+                "remote CI definition `{rel}` is forbidden (ALL-018 requires local-only CI)"
+            ));
         }
     }
     problems

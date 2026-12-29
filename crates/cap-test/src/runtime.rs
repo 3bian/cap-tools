@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod path;
+
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
-
 use cap_query::problem::Problem;
 
-const PATH: usize = 1024;
+pub use crate::runtime::path::Path;
 
 pub static PARTS: [(&[u8], &[u8], &[u8]); 11] = [
     (b"softcap-rv64.lisp", b"rv64im", b"soft/soft-y.lisp"),
@@ -30,76 +31,7 @@ pub static PARTS: [(&[u8], &[u8], &[u8]); 11] = [
     (b"int128-rv64.lisp", b"rv64im", b"support/int128-rv64.lisp"),
 ];
 
-pub struct Path {
-    bytes: [u8; PATH],
-    length: usize,
-}
-
-impl Path {
-    pub fn of(parts: &[&[u8]]) -> Result<Path, Problem> {
-        let mut p = Path {
-            bytes: [0; PATH],
-            length: 0,
-        };
-        let mut i = 0;
-        while i < parts.len() {
-            let s = parts[i];
-            if p.length + s.len() > PATH {
-                return Err(Problem::new(b"Q001", &[b"path too long"]));
-            }
-            p.bytes[p.length..p.length + s.len()].copy_from_slice(s);
-            p.length += s.len();
-            i += 1;
-        }
-        Ok(p)
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
-    }
-}
-
-fn bin_directory(system: &mut System) -> Result<Path, Problem> {
-    let mut b = [0u8; PATH];
-    let n = match system.program(&mut b) {
-        Some(n) => n,
-        None => return Err(Problem::new(b"Q001", &[b"cannot find this program's path"])),
-    };
-    let mut end = 0;
-    let mut i = 0;
-    while i < n {
-        if b[i] == b'/' {
-            end = i;
-        }
-        i += 1;
-    }
-    if end == 0 {
-        return Path::of(&[b"."]);
-    }
-    Path::of(&[&b[..end]])
-}
-
-fn failed(what: &[u8], path: &[u8]) -> Problem {
-    Problem::new(b"Q001", &[what, path])
-}
-
-fn step(system: &mut System, program: &[u8], target: &[u8], input: &[u8], output: &[u8]) -> bool {
-    let arguments: [&[u8]; 9] = [
-        b"--target",
-        target,
-        b"--code-model",
-        b"medany",
-        b"--environment",
-        b"freestanding",
-        input,
-        b"-o",
-        output,
-    ];
-    match system.spawn(program, &arguments) {
-        Ok(status) => status == 0,
-        Err(_) => false,
-    }
-}
+const PATH: usize = 1024;
 
 pub fn runtime(system: &mut System, tables: &[u8]) -> Result<u8, Problem> {
     let bin = bin_directory(system)?;
@@ -133,6 +65,26 @@ pub fn runtime(system: &mut System, tables: &[u8]) -> Result<u8, Problem> {
         i += 1;
     }
     Ok(0)
+}
+
+fn bin_directory(system: &mut System) -> Result<Path, Problem> {
+    let mut b = [0u8; PATH];
+    let n = match system.program(&mut b) {
+        Some(n) => n,
+        None => return Err(Problem::new(b"Q001", &[b"cannot find this program's path"])),
+    };
+    let mut end = 0;
+    let mut i = 0;
+    while i < n {
+        if b[i] == b'/' {
+            end = i;
+        }
+        i += 1;
+    }
+    if end == 0 {
+        return Path::of(&[b"."]);
+    }
+    Path::of(&[&b[..end]])
 }
 
 fn copy_with_header(
@@ -186,4 +138,26 @@ fn copy_with_header(
     system.close(input);
     system.close(output);
     result
+}
+
+fn failed(what: &[u8], path: &[u8]) -> Problem {
+    Problem::new(b"Q001", &[what, path])
+}
+
+fn step(system: &mut System, program: &[u8], target: &[u8], input: &[u8], output: &[u8]) -> bool {
+    let arguments: [&[u8]; 9] = [
+        b"--target",
+        target,
+        b"--code-model",
+        b"medany",
+        b"--environment",
+        b"freestanding",
+        input,
+        b"-o",
+        output,
+    ];
+    match system.spawn(program, &arguments) {
+        Ok(status) => status == 0,
+        Err(_) => false,
+    }
 }

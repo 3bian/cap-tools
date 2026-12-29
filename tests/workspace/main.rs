@@ -47,7 +47,7 @@ impl Copy {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         let from = root();
-        for dir in ["crates", "tests", "tables"] {
+        for dir in ["crates", "tests", "tables", "skills"] {
             for file in checks::files(&from.join(dir), "") {
                 if !copied(&file) {
                     continue;
@@ -61,7 +61,15 @@ impl Copy {
                 }
             }
         }
-        for file in ["Cargo.toml", "Cargo.lock"] {
+        for file in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "README.md",
+            "THREAT_MODEL.md",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE",
+            "commit.sh",
+        ] {
             if from.join(file).is_file() {
                 fs::copy(from.join(file), path.join(file)).unwrap();
             }
@@ -772,4 +780,260 @@ fn strict_ascii_fails_on_planted_non_ascii() {
             .any(|p| p.contains("crates/cap-common/src/planted_ascii.rs")),
         "expected planted non-ASCII byte to fail check: {problems:?}"
     );
+    let c2 = Copy::new("strict-ascii-doc");
+    fs::write(c2.path.join("README.md"), b"# Title \xe2\x80\x93 Bad\n").unwrap();
+    let problems = checks::strict_ascii(&c2.path);
+    assert!(
+        problems.iter().any(|p| p.contains("README.md")),
+        "expected non-ASCII in README.md to fail check: {problems:?}"
+    );
+}
+
+#[test]
+fn doc_headings_pass() {
+    assert_clean(
+        "British English title-case headings",
+        checks::doc_headings(&root()),
+    );
+}
+
+#[test]
+fn doc_headings_fail_on_planted_defects() {
+    for bad in [
+        "1. Live memory map (browser)",
+        "Build and install",
+        "Drop-in compilation (`cap-cc`)",
+        "Architecture At A Glance",
+        "Licenses",
+    ] {
+        assert!(
+            !checks::check_heading_title(bad).is_empty(),
+            "ALL-027 check failed to reject planted bad heading `{bad}`"
+        );
+    }
+
+    let c = Copy::new("doc-headings-h2");
+    c.append("README.md", "\n## Build and install\n");
+    let problems = checks::doc_headings(&c.path);
+    assert!(
+        problems.iter().any(|p| p.contains("README.md")),
+        "expected planted heading defect to fail: {problems:?}"
+    );
+
+    let c2 = Copy::new("doc-headings-table");
+    c2.append(
+        "README.md",
+        "\n| Column Name | Bad header |\n| :--- | :--- |\n| a | b |\n",
+    );
+    let problems = checks::doc_headings(&c2.path);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("README.md") && p.contains("table header")),
+        "expected planted table header defect to fail: {problems:?}"
+    );
+}
+
+#[test]
+fn commit_script_passes() {
+    assert_clean("commit.sh rules", checks::commit_script(&root()));
+}
+
+#[test]
+fn commit_script_fails_on_planted_violations() {
+    let c = Copy::new("commit-upper");
+    c.write("commit.sh", "stage README.md\ncommit_if_staged \"Update readme\"\n");
+    let problems = checks::commit_script(&c.path);
+    assert!(
+        problems.iter().any(|p| p.contains("all-lowercase")),
+        "{problems:?}"
+    );
+
+    let c = Copy::new("commit-two-sentences");
+    c.write(
+        "commit.sh",
+        "stage README.md\ncommit_if_staged \"update readme. also touch license\"\n",
+    );
+    let problems = checks::commit_script(&c.path);
+    assert!(
+        problems.iter().any(|p| p.contains("single sentence")),
+        "{problems:?}"
+    );
+
+    let c = Copy::new("commit-long");
+    let long_msg = "a".repeat(101);
+    c.write(
+        "commit.sh",
+        &format!("stage README.md\ncommit_if_staged \"{long_msg}\"\n"),
+    );
+    let problems = checks::commit_script(&c.path);
+    assert!(
+        problems.iter().any(|p| p.contains("<= 100 chars")),
+        "{problems:?}"
+    );
+
+    let c = Copy::new("commit-multiline");
+    c.write(
+        "commit.sh",
+        "stage README.md\ncommit_if_staged \"line one\nline two\"\n",
+    );
+    let problems = checks::commit_script(&c.path);
+    assert!(
+        problems.iter().any(|p| p.contains("single-line")),
+        "{problems:?}"
+    );
+
+    let forbidden = [
+        String::from(".acceptance"),
+        [".", "misc"].concat(),
+        String::from(".thirdparty"),
+        String::from("AGENTS.md"),
+        String::from(".agents"),
+        String::from(".github"),
+    ];
+    for (idx, pat) in forbidden.iter().enumerate() {
+        let c = Copy::new(&format!("commit-forbid-{idx}"));
+        c.write(
+            "commit.sh",
+            &format!("stage {pat}\ncommit_if_staged \"update files\"\n"),
+        );
+        let problems = checks::commit_script(&c.path);
+        assert!(
+            problems.iter().any(|p| p.contains(pat.as_str())),
+            "expected commit.sh rejection for {pat}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn local_only_ci_passes() {
+    assert_clean("local-only CI", checks::local_only_ci(&root()));
+}
+
+#[test]
+fn local_only_ci_fails_on_planted_remote_ci() {
+    for (idx, rel) in [
+        ".github/workflows/ci.yml",
+        ".gitlab-ci.yml",
+        ".circleci/config.yml",
+        ".travis.yml",
+        "Jenkinsfile",
+        "azure-pipelines.yml",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let c = Copy::new(&format!("remote-ci-{idx}"));
+        c.write(rel, "planted\n");
+        let problems = checks::local_only_ci(&c.path);
+        assert!(
+            !problems.is_empty(),
+            "expected remote CI path `{rel}` to fail local_only_ci"
+        );
+    }
+}
+
+#[test]
+fn rust_layout_and_ordering_pass() {
+    let r = root();
+    let table = fs::read(r.join("tables/lint/base-rust.lisp")).unwrap();
+    let checker = cap_lint::layout::Layout::from_table(&table);
+    let mut system = cap_common::system::system::System::new();
+    let mut problems = Vec::new();
+    for file in checks::files(&r.join("crates"), "rs") {
+        let rel = file.strip_prefix(&r).unwrap().to_str().unwrap();
+        let full = file.to_str().unwrap();
+        let fd = system
+            .open(full.as_bytes(), cap_common::system::access::Access::Read)
+            .unwrap();
+        let mut input = match cap_common::window::input::Input::new(&mut system, fd, None, 16) {
+            Ok(i) => i,
+            Err(_) => panic!("cannot open input window for {rel}"),
+        };
+        let mut findings: [cap_lint::rust::Finding; 64] =
+            std::array::from_fn(|_| cap_lint::rust::Finding::empty());
+        let count = checker.check(&mut system, &mut input, rel.as_bytes(), &mut findings);
+        system.close(fd);
+        for f in &findings[..count] {
+            let msg = std::str::from_utf8(f.message()).unwrap_or("<non-utf8>");
+            problems.push(format!("{rel}:{}: {msg}", f.line));
+        }
+    }
+    assert_clean("7-band alphabetical layout", problems);
+}
+
+#[test]
+fn ebnf_grammars_match_parsers() {
+    let r = root();
+    let specs: &[(&str, &[&str])] = &[
+        (
+            "crates/cap-as/src/syntax/gnu/grammar.ebnf",
+            &[
+                "crates/cap-as/src/syntax/gnu.rs",
+                "crates/cap-as/src/syntax/gnu/directives.rs",
+                "crates/cap-as/src/syntax/gnu/expressions.rs",
+                "crates/cap-as/src/syntax/gnu/instructions.rs",
+                "crates/cap-as/src/syntax/gnu/macros.rs",
+                "crates/cap-as/src/syntax/gnu/pseudo.rs",
+            ],
+        ),
+        (
+            "crates/cap-common-json/src/grammar.ebnf",
+            &["crates/cap-common-json/src/reader.rs"],
+        ),
+        (
+            "crates/cap-common/src/target/grammar.ebnf",
+            &[
+                "crates/cap-common/src/target/isa.rs",
+                "crates/cap-common/src/target/target/parse.rs",
+            ],
+        ),
+        (
+            "crates/cap-ld/src/script/grammar.ebnf",
+            &[
+                "crates/cap-ld/src/script.rs",
+                "crates/cap-ld/src/script/emit.rs",
+                "crates/cap-ld/src/script/expr.rs",
+                "crates/cap-ld/src/script/lexer.rs",
+                "crates/cap-ld/src/script/sections.rs",
+                "crates/cap-ld/src/script/statements.rs",
+            ],
+        ),
+        (
+            "crates/cap-make/src/cargo/grammar.ebnf",
+            &["crates/cap-make/src/cargo/manifest.rs"],
+        ),
+        (
+            "crates/cap-make/src/zephyr/grammar.ebnf",
+            &["crates/cap-make/src/zephyr/parser.rs"],
+        ),
+        (
+            "crates/cap-riscv/src/debug/gdb/grammar.ebnf",
+            &[
+                "crates/cap-riscv/src/debug/gdb/remote_packet.rs",
+                "crates/cap-riscv/src/debug/gdb/gdb_stage/commands.rs",
+            ],
+        ),
+        (
+            "crates/cap-riscv/src/transport/address/grammar.ebnf",
+            &["crates/cap-riscv/src/transport/address/transport_address.rs"],
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (grammar, parsers) in specs {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cap-test"));
+        cmd.current_dir(&r).arg("ebnf").arg(grammar);
+        for p in *parsers {
+            cmd.arg(p);
+        }
+        let out = cmd.output().unwrap();
+        if !out.status.success() {
+            problems.push(format!(
+                "{grammar}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert_clean("EBNF 1-to-1 parser coverage", problems);
 }

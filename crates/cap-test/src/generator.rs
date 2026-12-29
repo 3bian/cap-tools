@@ -7,40 +7,51 @@ use cap_common::lisp::shape::{Attribute, Attributes};
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
+use cap_common::text::field::Field;
 use cap_common::text::hash::Hash;
+use cap_common::text::number::signed;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 use cap_common::window::store::Store;
-
 use cap_query::problem::{Problem, window};
 
 use crate::data::Data;
 use crate::derive::{Deriver, Items, Samples, Text};
 use crate::ebnf::{Grammar, SOURCE};
-use cap_common::text::field::Field;
-use cap_common::text::number::signed;
 
 pub const ITEM: usize = 224;
 pub const KIND: usize = 32;
 pub const PATH: usize = 1024;
-const RECORD: usize = 4 + KIND + ITEM;
-const OVERRIDES: usize = 64;
-const OPERANDS: usize = 512;
-const NOTS: usize = 8;
-const VALUES: usize = 32;
+
 const CROSS: usize = 16;
-const LENGTHS: usize = 8;
 const EXCEPT: usize = 64;
-const LETTERS: usize = 32;
 const KINDS: usize = 5;
 const KIND_NAMES: [&[u8]; KINDS] = [b"grammar", b"opcode", b"rule", b"relocation", b"flag"];
+const LENGTHS: usize = 8;
+const LETTERS: usize = 32;
+const NOTS: usize = 8;
+const OPERANDS: usize = 512;
+const OVERRIDES: usize = 64;
+const RECORD: usize = 4 + KIND + ITEM;
+const VALUES: usize = 32;
 
-fn shape(parts: &[&[u8]]) -> Problem {
-    Problem::new(b"E002", parts)
-}
-
-fn unknown(parts: &[&[u8]]) -> Problem {
-    Problem::new(b"E003", parts)
+pub struct Generator {
+    pub items: Store,
+    package: [u8; 32],
+    package_length: usize,
+    root: [u8; PATH],
+    root_length: usize,
+    directory: [u8; PATH],
+    directory_length: usize,
+    out: [u8; PATH],
+    out_length: usize,
+    files: [Option<File>; KINDS],
+    outputs: [Option<Output>; KINDS],
+    covers: Option<Output>,
+    covers_file: Option<File>,
+    last: [u8; ITEM],
+    last_length: usize,
+    last_kind: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -69,62 +80,28 @@ struct Override {
     none: bool,
 }
 
-pub struct Generator {
-    pub items: Store,
-    package: [u8; 32],
-    package_length: usize,
-    root: [u8; PATH],
-    root_length: usize,
-    directory: [u8; PATH],
-    directory_length: usize,
-    out: [u8; PATH],
-    out_length: usize,
-    files: [Option<File>; KINDS],
-    outputs: [Option<Output>; KINDS],
-    covers: Option<Output>,
-    covers_file: Option<File>,
-    last: [u8; ITEM],
-    last_length: usize,
-    last_kind: usize,
-}
-
-pub fn quote(out: &mut Text, text: &[u8]) {
-    out.put(b"\"");
-    let mut i = 0;
-    while i < text.len() {
-        let b = text[i];
-        if b == b'"' || b == b'\\' {
-            out.put(&[b'\\', b]);
-        } else if b == b'\n' {
-            out.put(b"\\n");
-        } else if b == b'\t' {
-            out.put(b"\\t");
-        } else if b == b'\r' {
-            out.put(b"\\r");
-        } else if b < 0x20 || b == 0x7f {
-            let hex = b"0123456789abcdef";
-            out.put(&[
-                b'\\',
-                b'x',
-                hex[(b >> 4) as usize],
-                hex[(b & 15) as usize],
-                b';',
-            ]);
-        } else {
-            out.put(&[b]);
-        }
-        i += 1;
-    }
-    out.put(b"\"");
-}
-
-pub fn number(out: &mut Text, v: i64) {
-    let mut digits = [0u8; 21];
-    let n = signed(v, &mut digits);
-    out.put(&digits[..n]);
-}
-
 impl Generator {
+    pub fn finish(&mut self, system: &mut System) {
+        self.items.finish(system);
+    }
+
+    pub fn item(
+        &mut self,
+        system: &mut System,
+        index: u64,
+        kind: &mut [u8; KIND],
+        item: &mut [u8; ITEM],
+    ) -> Result<(usize, usize), Problem> {
+        let mut r = [0u8; RECORD];
+        if let Err(e) = self.items.get(system, index, &mut r) {
+            return Err(window(e));
+        }
+        let (k, i) = (Field::get(&r, 0, 2) as usize, Field::get(&r, 2, 2) as usize);
+        kind[..k].copy_from_slice(&r[4..4 + k]);
+        item[..i].copy_from_slice(&r[4 + KIND..4 + KIND + i]);
+        Ok((k, i))
+    }
+
     pub fn new(system: &mut System, root: &[u8], directory: &[u8]) -> Result<Generator, Problem> {
         if root.len() > PATH || directory.len() > PATH {
             return Err(shape(&[b"path too long"]));
@@ -156,95 +133,53 @@ impl Generator {
         Ok(g)
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.items.finish(system);
-    }
-
     pub fn package(&self) -> &[u8] {
         &self.package[..self.package_length]
     }
 
-    pub fn item(
+    pub fn run(
         &mut self,
         system: &mut System,
-        index: u64,
-        kind: &mut [u8; KIND],
-        item: &mut [u8; ITEM],
-    ) -> Result<(usize, usize), Problem> {
-        let mut r = [0u8; RECORD];
-        if let Err(e) = self.items.get(system, index, &mut r) {
-            return Err(window(e));
-        }
-        let (k, i) = (Field::get(&r, 0, 2) as usize, Field::get(&r, 2, 2) as usize);
-        kind[..k].copy_from_slice(&r[4..4 + k]);
-        item[..i].copy_from_slice(&r[4 + KIND..4 + KIND + i]);
-        Ok((k, i))
-    }
-
-    fn path(&self, relative: &[u8], out: &mut [u8; PATH]) -> Result<usize, Problem> {
-        if !relative.is_empty() && relative[0] == b'/' {
-            if relative.len() > PATH {
-                return Err(shape(&[b"path too long: ", relative]));
+        coverage: &[u8],
+        out: Option<&[u8]>,
+    ) -> Result<(), Problem> {
+        if let Some(o) = out {
+            if o.len() > PATH - 64 {
+                return Err(shape(&[b"path too long"]));
             }
-            out[..relative.len()].copy_from_slice(relative);
-            return Ok(relative.len());
+            self.out[..o.len()].copy_from_slice(o);
+            self.out_length = o.len();
         }
-        let n = self.root_length;
-        if n + 1 + relative.len() > PATH {
-            return Err(shape(&[b"path too long: ", relative]));
+        let mut data = self.open(system, coverage)?;
+        let result = self.coverage(system, &mut data);
+        data.close(system);
+        let mut finished = Ok(());
+        let mut k = 0;
+        while k < KINDS {
+            if let Some(mut o) = self.outputs[k].take()
+                && let Err(e) = o.finish(system)
+            {
+                finished = Err(window(e));
+            }
+            if let Some(f) = self.files[k].take() {
+                system.close(f);
+            }
+            k += 1;
         }
-        out[..n].copy_from_slice(&self.root[..n]);
-        out[n] = b'/';
-        out[n + 1..n + 1 + relative.len()].copy_from_slice(relative);
-        Ok(n + 1 + relative.len())
-    }
-
-    fn open(&self, system: &mut System, relative: &[u8]) -> Result<Data, Problem> {
-        let mut p = [0u8; PATH];
-        let n = self.path(relative, &mut p)?;
-        Data::open(system, &p[..n], &self.directory[..self.directory_length])
-    }
-
-    fn require(&mut self, system: &mut System, kind: &[u8], item: &[u8]) -> Result<(), Problem> {
-        if kind.len() > KIND || item.len() > ITEM {
-            return Err(shape(&[b"item name too long: ", item]));
-        }
-        let mut r = [0u8; RECORD];
-        Field::set(&mut r, 0, 2, kind.len() as u64);
-        Field::set(&mut r, 2, 2, item.len() as u64);
-        r[4..4 + kind.len()].copy_from_slice(kind);
-        r[4 + KIND..4 + KIND + item.len()].copy_from_slice(item);
-        match self.items.add(system, &r) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    fn write(system: &mut System, output: &mut Output, bytes: &[u8]) -> Result<(), Problem> {
-        match output.write(system, bytes) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    fn create(&self, system: &mut System, name: &[u8]) -> Result<(File, Output), Problem> {
-        let mut p = [0u8; PATH];
-        let n = self.out_length;
-        p[..n].copy_from_slice(&self.out[..n]);
-        p[n] = b'/';
-        p[n + 1..n + 1 + name.len()].copy_from_slice(name);
-        let path = &p[..n + 1 + name.len()];
-        let file = match system.open(path, Access::Write) {
-            Ok(f) => f,
-            Err(_) => return Err(Problem::new(b"C006", &[b"cannot write `", path, b"`"])),
-        };
-        match Output::new(system, file, 4) {
-            Ok(o) => Ok((file, o)),
-            Err(e) => {
-                system.close(file);
-                Err(window(e))
+        if let Some(mut o) = self.covers.take() {
+            let end = Generator::write(system, &mut o, b")\n");
+            if let Err(e) = o.finish(system) {
+                finished = Err(window(e));
+            }
+            if end.is_err() {
+                finished = end;
             }
         }
+        if let Some(f) = self.covers_file.take() {
+            system.close(f);
+        }
+        result?;
+        finished
     }
 
     fn case(
@@ -306,49 +241,91 @@ impl Generator {
         Ok(())
     }
 
-    pub fn run(
+    fn code_rows(
         &mut self,
         system: &mut System,
-        coverage: &[u8],
-        out: Option<&[u8]>,
+        data: &mut Data,
+        letters: &[u8],
+        except: &[[u8; 8]],
     ) -> Result<(), Problem> {
-        if let Some(o) = out {
-            if o.len() > PATH - 64 {
-                return Err(shape(&[b"path too long"]));
+        while data.next(system)? {
+            let mut w = [0u8; 32];
+            let h = data.head(system, 0, &mut w)?;
+            if &w[..h] != b"code" {
+                continue;
             }
-            self.out[..o.len()].copy_from_slice(o);
-            self.out_length = o.len();
+            let mut name = [0u8; 16];
+            let nl = Generator::word(system, data, 0, 1, &mut name)?;
+            let mut i = 0;
+            while i < letters.len() {
+                if nl > 0 && name[0] == letters[i] && !excepted(except, &name[..nl]) {
+                    self.require(system, b"code", &name[..nl])?;
+                }
+                i += 1;
+            }
         }
-        let mut data = self.open(system, coverage)?;
-        let result = self.coverage(system, &mut data);
-        data.close(system);
-        let mut finished = Ok(());
-        let mut k = 0;
-        while k < KINDS {
-            if let Some(mut o) = self.outputs[k].take()
-                && let Err(e) = o.finish(system)
-            {
-                finished = Err(window(e));
-            }
-            if let Some(f) = self.files[k].take() {
-                system.close(f);
+        Ok(())
+    }
+
+    fn codes(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
+        let mut path = [0u8; PATH];
+        let pl = Generator::word(system, data, index, 1, &mut path)?;
+        let mut letters = [0u8; LETTERS];
+        let mut letter_count = 0;
+        let mut except = [[0u8; 8]; EXCEPT];
+        let mut except_count = 0;
+        let mut k = 2;
+        while let Some(c) = data.child(system, index, k)? {
+            let mut l = [0u8; 8];
+            if c.kind == Kind::List {
+                let mut at = data.get(system, c.first)?.next;
+                while at != NO_NODE {
+                    let v = data.get(system, at)?;
+                    if except_count == EXCEPT {
+                        return Err(shape(&[b"too many codes in (except ...)"]));
+                    }
+                    match data.text(system, &v, &mut except[except_count])? {
+                        Some(4) => except_count += 1,
+                        _ => return Err(shape(&[b"(except ...) takes codes such as C005"])),
+                    }
+                    at = v.next;
+                }
+            } else {
+                match data.text(system, &c, &mut l)? {
+                    Some(1) if letter_count < LETTERS => {
+                        letters[letter_count] = l[0];
+                        letter_count += 1;
+                    }
+                    _ => return Err(shape(&[b"codes takes single code letters"])),
+                }
             }
             k += 1;
         }
-        if let Some(mut o) = self.covers.take() {
-            let end = Generator::write(system, &mut o, b")\n");
-            if let Err(e) = o.finish(system) {
-                finished = Err(window(e));
+        let mut file = self.open(system, &path[..pl])?;
+        let result = self.code_rows(
+            system,
+            &mut file,
+            &letters[..letter_count],
+            &except[..except_count],
+        );
+        file.close(system);
+        result
+    }
+
+    fn contains(system: &mut System, store: &mut Store, h: u64) -> Result<bool, Problem> {
+        let count = store.length();
+        let mut i = 0;
+        while i < count {
+            let mut b = [0u8; 8];
+            if let Err(e) = store.get(system, i, &mut b) {
+                return Err(window(e));
             }
-            if end.is_err() {
-                finished = end;
+            if u64::from_le_bytes(b) == h {
+                return Ok(true);
             }
+            i += 1;
         }
-        if let Some(f) = self.covers_file.take() {
-            system.close(f);
-        }
-        result?;
-        finished
+        Ok(false)
     }
 
     fn coverage(&mut self, system: &mut System, data: &mut Data) -> Result<(), Problem> {
@@ -416,49 +393,99 @@ impl Generator {
         Ok(())
     }
 
-    fn word(
-        system: &mut System,
-        data: &mut Data,
-        index: u32,
-        n: u32,
-        out: &mut [u8],
-    ) -> Result<usize, Problem> {
-        match data.child(system, index, n)? {
-            Some(c) => match data.text(system, &c, out)? {
-                Some(k) => Ok(k),
-                None => Err(shape(&[b"expected a name or string"])),
-            },
-            None => Err(shape(&[b"an entry is missing a part"])),
+    fn create(&self, system: &mut System, name: &[u8]) -> Result<(File, Output), Problem> {
+        let mut p = [0u8; PATH];
+        let n = self.out_length;
+        p[..n].copy_from_slice(&self.out[..n]);
+        p[n] = b'/';
+        p[n + 1..n + 1 + name.len()].copy_from_slice(name);
+        let path = &p[..n + 1 + name.len()];
+        let file = match system.open(path, Access::Write) {
+            Ok(f) => f,
+            Err(_) => return Err(Problem::new(b"C006", &[b"cannot write `", path, b"`"])),
+        };
+        match Output::new(system, file, 4) {
+            Ok(o) => Ok((file, o)),
+            Err(e) => {
+                system.close(file);
+                Err(window(e))
+            }
         }
     }
 
-    fn hand(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
-        let mut kind = [0u8; KIND];
-        let kl = Generator::word(system, data, index, 1, &mut kind)?;
-        let mut item = [0u8; ITEM];
-        let il = Generator::word(system, data, index, 2, &mut item)?;
-        let mut file = [0u8; 128];
-        let fl = Generator::word(system, data, index, 3, &mut file)?;
-        let mut function = [0u8; 96];
-        let nl = Generator::word(system, data, index, 4, &mut function)?;
-        let mut row = Text::new();
-        row.put(b"\n  [");
-        row.put(self.package());
-        row.put(b" ");
-        row.put(&kind[..kl]);
-        row.put(b" ");
-        quote(&mut row, &item[..il]);
-        row.put(b" 1 ");
-        let mut test = Text::new();
-        test.put(&file[..fl]);
-        test.put(b"::");
-        test.put(&function[..nl]);
-        quote(&mut row, test.get());
-        row.put(b"]");
-        if let Some(o) = self.covers.as_mut() {
-            Generator::write(system, o, row.get())?;
+    fn crossed(
+        &mut self,
+        system: &mut System,
+        kind: &[u8],
+        item: &[u8],
+        cross: &[[u8; 32]; CROSS],
+        lengths: &[usize; CROSS],
+        count: usize,
+    ) -> Result<(), Problem> {
+        if count == 0 {
+            return self.require(system, kind, item);
+        }
+        let mut i = 0;
+        while i < count {
+            let mut t = Text::new();
+            t.put(item);
+            t.put(b"/");
+            t.put(&cross[i][..lengths[i]]);
+            self.require(system, kind, t.get())?;
+            i += 1;
         }
         Ok(())
+    }
+
+    fn flag_rows(&mut self, system: &mut System, data: &mut Data) -> Result<(), Problem> {
+        let mut program = [0u8; 64];
+        let mut program_length = 0;
+        while data.next(system)? {
+            let mut w = [0u8; 32];
+            let h = data.head(system, 0, &mut w)?;
+            match &w[..h] {
+                b"program" => {
+                    program_length = Generator::word(system, data, 0, 1, &mut program)?;
+                    let mut item = Text::new();
+                    item.put(&program[..program_length]);
+                    item.put(b" unknown-flag");
+                    self.require(system, b"flag", item.get())?;
+                    self.case(system, 4, item.get(), b"reject \"--cap-no-such-flag\"")?;
+                }
+                b"flag" => {
+                    let mut flag = [0u8; 64];
+                    let fl = Generator::word(system, data, 0, 1, &mut flag)?;
+                    let mut takes = [0u8; 32];
+                    let tl = Generator::word(system, data, 0, 2, &mut takes)?;
+                    let mut item = Text::new();
+                    item.put(&program[..program_length]);
+                    item.put(b" ");
+                    item.put(&flag[..fl]);
+                    self.require(system, b"flag", item.get())?;
+                    let mut rest = Text::new();
+                    rest.put(b"accept ");
+                    quote(&mut rest, &flag[..fl]);
+                    if &takes[..tl] == b"value" {
+                        let mut v = [0u8; 64];
+                        let vl = Generator::word(system, data, 0, 3, &mut v)?;
+                        rest.put(b" value ");
+                        quote(&mut rest, &v[..vl]);
+                    }
+                    self.case(system, 4, item.get(), rest.get())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn flags(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
+        let mut path = [0u8; PATH];
+        let pl = Generator::word(system, data, index, 1, &mut path)?;
+        let mut file = self.open(system, &path[..pl])?;
+        let result = self.flag_rows(system, &mut file);
+        file.close(system);
+        result
     }
 
     fn grammar(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
@@ -709,541 +736,31 @@ impl Generator {
         Ok(())
     }
 
-    fn contains(system: &mut System, store: &mut Store, h: u64) -> Result<bool, Problem> {
-        let count = store.length();
-        let mut i = 0;
-        while i < count {
-            let mut b = [0u8; 8];
-            if let Err(e) = store.get(system, i, &mut b) {
-                return Err(window(e));
-            }
-            if u64::from_le_bytes(b) == h {
-                return Ok(true);
-            }
-            i += 1;
-        }
-        Ok(false)
-    }
-
-    fn named(&mut self, system: &mut System, item: &[u8]) -> Result<bool, Problem> {
-        let count = self.items.length();
-        let mut i = 0;
-        while i < count {
-            let mut k = [0u8; KIND];
-            let mut t = [0u8; ITEM];
-            let (_, n) = self.item(system, i, &mut k, &mut t)?;
-            if &t[..n] == item {
-                return Ok(true);
-            }
-            i += 1;
-        }
-        Ok(false)
-    }
-
-    fn read_all(
-        &self,
-        system: &mut System,
-        relative: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, Problem> {
-        let mut p = [0u8; PATH];
-        let n = self.path(relative, &mut p)?;
-        let file = match system.open(&p[..n], Access::Read) {
-            Ok(f) => f,
-            Err(_) => return Err(Problem::new(b"C006", &[b"cannot open `", relative, b"`"])),
-        };
-        let mut input = match Input::new(system, file, None, 4) {
-            Ok(i) => i,
-            Err(e) => {
-                system.close(file);
-                return Err(window(e));
-            }
-        };
-        let result = input.history(system, 0, out.len() as u64, out);
-        input.finish();
-        system.close(file);
-        match result {
-            Ok(k) if k < out.len() => Ok(k),
-            Ok(_) => Err(shape(&[b"`", relative, b"` is too large"])),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    fn opcodes(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
-        let mut operands = [Operand {
-            name: [0; 32],
-            name_length: 0,
-            width: 0,
-            signed: false,
-            scale: 1,
-            nots: [0; NOTS],
-            not_count: 0,
-            range: None,
-            values: [0; VALUES],
-            value_count: 0,
-            part_of: [0; 32],
-            part_of_length: 0,
-            low: 64,
-        }; OPERANDS];
-        let mut count = 0;
-        let mut path = [0u8; PATH];
-        let pl = Generator::word(system, data, index, 1, &mut path)?;
-        let mut file = self.open(system, &path[..pl])?;
-        let result = read_operands(system, &mut file, &mut operands, &mut count);
-        file.close(system);
-        result?;
-        let mut k = 2;
-        while let Some(c) = data.child(system, index, k)? {
-            let mut t = [0u8; PATH];
-            let tl = match data.text(system, &c, &mut t)? {
-                Some(n) => n,
-                None => return Err(shape(&[b"opcodes lists table files as strings"])),
-            };
-            let mut table = self.open(system, &t[..tl])?;
-            let result = self.table(system, &mut table, &operands[..count]);
-            table.close(system);
-            result?;
-            k += 1;
-        }
-        Ok(())
-    }
-
-    fn table(
-        &mut self,
-        system: &mut System,
-        data: &mut Data,
-        operands: &[Operand],
-    ) -> Result<(), Problem> {
-        let mut table = [0u8; 64];
-        let mut table_length = 0;
-        while data.next(system)? {
-            let mut w = [0u8; 32];
-            let h = data.head(system, 0, &mut w)?;
-            match &w[..h] {
-                b"table" => {
-                    table_length = Generator::word(system, data, 0, 1, &mut table)?;
-                }
-                b"insn" | b"alias" => {
-                    let mut name = [0u8; 96];
-                    let nl = Generator::word(system, data, 0, 1, &mut name)?;
-                    let mut item = Text::new();
-                    item.put(&table[..table_length]);
-                    item.put(b"::");
-                    item.put(&name[..nl]);
-                    self.require(system, b"opcode", item.get())?;
-                    self.case(system, 1, item.get(), b"encode")?;
-                    self.case(system, 1, item.get(), b"roundtrip")?;
-                    self.case(system, 1, item.get(), b"absent")?;
-                    let mut wholes = [[0u8; 32]; 4];
-                    let mut whole_widths = [0u32; 4];
-                    let mut whole_lows = [64u32; 4];
-                    let mut whole_count = 0;
-                    let list = match data.child(system, 0, 2)? {
-                        Some(l) => l,
-                        None => return Err(shape(&[b"row ", item.get(), b" has no operand list"])),
-                    };
-                    let mut at = list.first;
-                    while at != NO_NODE {
-                        let o = data.get(system, at)?;
-                        let mut on = [0u8; 32];
-                        let ol = match data.text(system, &o, &mut on)? {
-                            Some(n) => n,
-                            None => {
-                                return Err(shape(&[b"row ", item.get(), b" has a bad operand"]));
-                            }
-                        };
-                        let operand = match find_operand(operands, &on[..ol]) {
-                            Some(x) => x,
-                            None => {
-                                return Err(unknown(&[
-                                    b"row ",
-                                    item.get(),
-                                    b" uses unknown operand `",
-                                    &on[..ol],
-                                    b"`",
-                                ]));
-                            }
-                        };
-                        if operand.part_of_length > 0 {
-                            let whole = &operand.part_of[..operand.part_of_length];
-                            let mut w = 0;
-                            while w < whole_count && !seen(&wholes[w..w + 1], whole) {
-                                w += 1;
-                            }
-                            if w == whole_count {
-                                if whole_count == wholes.len() {
-                                    return Err(shape(&[
-                                        b"row ",
-                                        item.get(),
-                                        b" has too many split operands",
-                                    ]));
-                                }
-                                wholes[whole_count][..whole.len()].copy_from_slice(whole);
-                                whole_widths[whole_count] = 0;
-                                whole_lows[whole_count] = 64;
-                                whole_count += 1;
-                            }
-                            whole_widths[w] += operand.width;
-                            if operand.low < whole_lows[w] {
-                                whole_lows[w] = operand.low;
-                            }
-                        } else {
-                            self.operand_cases(system, item.get(), &operand)?;
-                        }
-                        at = o.next;
-                    }
-                    let mut w = 0;
-                    while w < whole_count {
-                        let mut length = 0;
-                        while length < 32 && wholes[w][length] != 0 {
-                            length += 1;
-                        }
-                        if let Some(mut whole) = find_operand(operands, &wholes[w][..length]) {
-                            whole.width = whole_widths[w];
-                            let low = whole_lows[w];
-                            if low < 63 && (1i64 << low) > whole.scale {
-                                whole.scale = 1i64 << low;
-                            }
-                            self.operand_cases(system, item.get(), &whole)?;
-                        }
-                        w += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn operand_cases(
-        &mut self,
-        system: &mut System,
-        item: &[u8],
-        o: &Operand,
-    ) -> Result<(), Problem> {
-        let name = &o.name[..o.name_length];
-        if o.value_count > 0 {
-            let mut i = 0;
-            while i < o.value_count {
-                let mut rest = Text::new();
-                rest.put(b"operand ");
-                rest.put(name);
-                rest.put(b" allowed ");
-                number(&mut rest, o.values[i]);
-                self.case(system, 1, item, rest.get())?;
-                i += 1;
-            }
-            let w = if o.width > 62 { 62 } else { o.width };
-            let mut v = 0i64;
-            while v < (1i64 << w) {
-                let mut listed = false;
-                let mut k = 0;
-                while k < o.value_count {
-                    if o.values[k] == v {
-                        listed = true;
-                    }
-                    k += 1;
-                }
-                if !listed {
-                    let mut rest = Text::new();
-                    rest.put(b"operand ");
-                    rest.put(name);
-                    rest.put(b" forbidden ");
-                    number(&mut rest, v);
-                    self.case(system, 1, item, rest.get())?;
-                    break;
-                }
-                v += 1;
-            }
-            return Ok(());
-        }
-        let w = if o.width > 62 { 62 } else { o.width };
-        let (mut min, mut max) = if o.signed {
-            (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1)
-        } else {
-            (0, (1i64 << w) - 1)
-        };
-        min *= o.scale;
-        max *= o.scale;
-        if let Some((lo, hi)) = o.range {
-            min = lo;
-            max = hi;
-        }
-        let values = [
-            (b"min" as &[u8], min),
-            (b"max", max),
-            (b"below", min - o.scale),
-            (b"above", max + o.scale),
-        ];
-        let mut i = 0;
-        while i < values.len() {
-            let mut rest = Text::new();
-            rest.put(b"operand ");
-            rest.put(name);
-            rest.put(b" ");
-            rest.put(values[i].0);
-            rest.put(b" ");
-            number(&mut rest, values[i].1);
-            self.case(system, 1, item, rest.get())?;
-            i += 1;
-        }
-        i = 0;
-        while i < o.not_count {
-            let mut rest = Text::new();
-            rest.put(b"operand ");
-            rest.put(name);
-            rest.put(b" forbidden ");
-            number(&mut rest, o.nots[i]);
-            self.case(system, 1, item, rest.get())?;
-            i += 1;
-        }
-        Ok(())
-    }
-
-    fn rules(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
-        let mut path = [0u8; PATH];
-        let pl = Generator::word(system, data, index, 1, &mut path)?;
-        let mut lengths = [0i64; LENGTHS];
-        let mut length_count = 0;
-        if let Some(v) = data.child(system, index, 2)? {
-            if v.kind != Kind::List || v.first == NO_NODE {
-                return Err(shape(&[b"rules takes (vlen N...)"]));
-            }
-            let head = data.get(system, v.first)?;
-            let a = Attribute {
-                key: [0; 32],
-                key_length: 0,
-                first: head.next,
-                count: v.children - 1,
-                node: v.first,
-            };
-            length_count = integers(system, data, &a, &mut lengths, b"vlen")?;
-        }
-        if length_count == 0 {
-            lengths[0] = 128;
-            lengths[1] = 512;
-            length_count = 2;
-        }
-        let mut file = self.open(system, &path[..pl])?;
-        let result = self.rule_rows(system, &mut file, &lengths[..length_count]);
-        file.close(system);
-        result
-    }
-
-    fn rule_rows(
-        &mut self,
-        system: &mut System,
-        data: &mut Data,
-        lengths: &[i64],
-    ) -> Result<(), Problem> {
-        while data.next(system)? {
-            let mut w = [0u8; 32];
-            let h = data.head(system, 0, &mut w)?;
-            let kind = match &w[..h] {
-                b"select-rule" => 0,
-                b"combine-rule" => 1,
-                b"vector-row" => 2,
-                _ => continue,
-            };
-            let mut name = [0u8; 96];
-            let nl = Generator::word(system, data, 0, 1, &mut name)?;
-            let item = &name[..nl];
-            self.require(system, b"rule", item)?;
-            let mut features = Text::new();
-            requires(system, data, &mut features)?;
-            if features.length > 0 {
-                let mut rest = Text::new();
-                rest.put(b"fires ");
-                rest.put(features.get());
-                self.case(system, 2, item, rest.get())?;
-                let mut rest = Text::new();
-                rest.put(b"fallback ");
-                rest.put(features.get());
-                self.case(system, 2, item, rest.get())?;
-            } else {
-                self.case(system, 2, item, b"fires")?;
-            }
-            if kind == 1 {
-                self.case(system, 2, item, b"equal")?;
-            }
-            if kind == 2 {
-                let mut i = 0;
-                while i < lengths.len() {
-                    let mut rest = Text::new();
-                    rest.put(b"vlen ");
-                    number(&mut rest, lengths[i]);
-                    self.case(system, 2, item, rest.get())?;
-                    i += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn relocations(
-        &mut self,
-        system: &mut System,
-        data: &mut Data,
-        index: u32,
-    ) -> Result<(), Problem> {
-        let mut path = [0u8; PATH];
-        let pl = Generator::word(system, data, index, 1, &mut path)?;
-        let mut file = self.open(system, &path[..pl])?;
-        let result = self.relocation_rows(system, &mut file);
-        file.close(system);
-        result
-    }
-
-    fn relocation_rows(&mut self, system: &mut System, data: &mut Data) -> Result<(), Problem> {
-        while data.next(system)? {
-            let mut w = [0u8; 32];
-            let h = data.head(system, 0, &mut w)?;
-            if &w[..h] != b"relocation" {
-                continue;
-            }
-            let mut name = [0u8; 96];
-            let nl = Generator::word(system, data, 0, 1, &mut name)?;
-            let mut kind = [0u8; 32];
-            let kl = Generator::word(system, data, 0, 3, &mut kind)?;
-            let item = &name[..nl];
-            self.require(system, b"relocation", item)?;
-            match &kind[..kl] {
-                b"static" => {
-                    self.case(system, 3, item, b"in-range")?;
-                    self.case(system, 3, item, b"out-of-range")?;
-                }
-                b"dynamic" => self.case(system, 3, item, b"written")?,
-                b"marker" => self.case(system, 3, item, b"accepted")?,
-                _ => {
-                    return Err(shape(&[
-                        b"relocation ",
-                        item,
-                        b" must be static, dynamic or marker",
-                    ]));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn flags(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
-        let mut path = [0u8; PATH];
-        let pl = Generator::word(system, data, index, 1, &mut path)?;
-        let mut file = self.open(system, &path[..pl])?;
-        let result = self.flag_rows(system, &mut file);
-        file.close(system);
-        result
-    }
-
-    fn flag_rows(&mut self, system: &mut System, data: &mut Data) -> Result<(), Problem> {
-        let mut program = [0u8; 64];
-        let mut program_length = 0;
-        while data.next(system)? {
-            let mut w = [0u8; 32];
-            let h = data.head(system, 0, &mut w)?;
-            match &w[..h] {
-                b"program" => {
-                    program_length = Generator::word(system, data, 0, 1, &mut program)?;
-                    let mut item = Text::new();
-                    item.put(&program[..program_length]);
-                    item.put(b" unknown-flag");
-                    self.require(system, b"flag", item.get())?;
-                    self.case(system, 4, item.get(), b"reject \"--cap-no-such-flag\"")?;
-                }
-                b"flag" => {
-                    let mut flag = [0u8; 64];
-                    let fl = Generator::word(system, data, 0, 1, &mut flag)?;
-                    let mut takes = [0u8; 32];
-                    let tl = Generator::word(system, data, 0, 2, &mut takes)?;
-                    let mut item = Text::new();
-                    item.put(&program[..program_length]);
-                    item.put(b" ");
-                    item.put(&flag[..fl]);
-                    self.require(system, b"flag", item.get())?;
-                    let mut rest = Text::new();
-                    rest.put(b"accept ");
-                    quote(&mut rest, &flag[..fl]);
-                    if &takes[..tl] == b"value" {
-                        let mut v = [0u8; 64];
-                        let vl = Generator::word(system, data, 0, 3, &mut v)?;
-                        rest.put(b" value ");
-                        quote(&mut rest, &v[..vl]);
-                    }
-                    self.case(system, 4, item.get(), rest.get())?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn codes(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
-        let mut path = [0u8; PATH];
-        let pl = Generator::word(system, data, index, 1, &mut path)?;
-        let mut letters = [0u8; LETTERS];
-        let mut letter_count = 0;
-        let mut except = [[0u8; 8]; EXCEPT];
-        let mut except_count = 0;
-        let mut k = 2;
-        while let Some(c) = data.child(system, index, k)? {
-            let mut l = [0u8; 8];
-            if c.kind == Kind::List {
-                let mut at = data.get(system, c.first)?.next;
-                while at != NO_NODE {
-                    let v = data.get(system, at)?;
-                    if except_count == EXCEPT {
-                        return Err(shape(&[b"too many codes in (except ...)"]));
-                    }
-                    match data.text(system, &v, &mut except[except_count])? {
-                        Some(4) => except_count += 1,
-                        _ => return Err(shape(&[b"(except ...) takes codes such as C005"])),
-                    }
-                    at = v.next;
-                }
-            } else {
-                match data.text(system, &c, &mut l)? {
-                    Some(1) if letter_count < LETTERS => {
-                        letters[letter_count] = l[0];
-                        letter_count += 1;
-                    }
-                    _ => return Err(shape(&[b"codes takes single code letters"])),
-                }
-            }
-            k += 1;
-        }
-        let mut file = self.open(system, &path[..pl])?;
-        let result = self.code_rows(
-            system,
-            &mut file,
-            &letters[..letter_count],
-            &except[..except_count],
-        );
-        file.close(system);
-        result
-    }
-
-    fn code_rows(
-        &mut self,
-        system: &mut System,
-        data: &mut Data,
-        letters: &[u8],
-        except: &[[u8; 8]],
-    ) -> Result<(), Problem> {
-        while data.next(system)? {
-            let mut w = [0u8; 32];
-            let h = data.head(system, 0, &mut w)?;
-            if &w[..h] != b"code" {
-                continue;
-            }
-            let mut name = [0u8; 16];
-            let nl = Generator::word(system, data, 0, 1, &mut name)?;
-            let mut i = 0;
-            while i < letters.len() {
-                if nl > 0 && name[0] == letters[i] && !excepted(except, &name[..nl]) {
-                    self.require(system, b"code", &name[..nl])?;
-                }
-                i += 1;
-            }
+    fn hand(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
+        let mut kind = [0u8; KIND];
+        let kl = Generator::word(system, data, index, 1, &mut kind)?;
+        let mut item = [0u8; ITEM];
+        let il = Generator::word(system, data, index, 2, &mut item)?;
+        let mut file = [0u8; 128];
+        let fl = Generator::word(system, data, index, 3, &mut file)?;
+        let mut function = [0u8; 96];
+        let nl = Generator::word(system, data, index, 4, &mut function)?;
+        let mut row = Text::new();
+        row.put(b"\n  [");
+        row.put(self.package());
+        row.put(b" ");
+        row.put(&kind[..kl]);
+        row.put(b" ");
+        quote(&mut row, &item[..il]);
+        row.put(b" 1 ");
+        let mut test = Text::new();
+        test.put(&file[..fl]);
+        test.put(b"::");
+        test.put(&function[..nl]);
+        quote(&mut row, test.get());
+        row.put(b"]");
+        if let Some(o) = self.covers.as_mut() {
+            Generator::write(system, o, row.get())?;
         }
         Ok(())
     }
@@ -1354,82 +871,504 @@ impl Generator {
         Ok(())
     }
 
-    fn crossed(
-        &mut self,
-        system: &mut System,
-        kind: &[u8],
-        item: &[u8],
-        cross: &[[u8; 32]; CROSS],
-        lengths: &[usize; CROSS],
-        count: usize,
-    ) -> Result<(), Problem> {
-        if count == 0 {
-            return self.require(system, kind, item);
-        }
+    fn named(&mut self, system: &mut System, item: &[u8]) -> Result<bool, Problem> {
+        let count = self.items.length();
         let mut i = 0;
         while i < count {
-            let mut t = Text::new();
-            t.put(item);
-            t.put(b"/");
-            t.put(&cross[i][..lengths[i]]);
-            self.require(system, kind, t.get())?;
+            let mut k = [0u8; KIND];
+            let mut t = [0u8; ITEM];
+            let (_, n) = self.item(system, i, &mut k, &mut t)?;
+            if &t[..n] == item {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn opcodes(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
+        let mut operands = [Operand {
+            name: [0; 32],
+            name_length: 0,
+            width: 0,
+            signed: false,
+            scale: 1,
+            nots: [0; NOTS],
+            not_count: 0,
+            range: None,
+            values: [0; VALUES],
+            value_count: 0,
+            part_of: [0; 32],
+            part_of_length: 0,
+            low: 64,
+        }; OPERANDS];
+        let mut count = 0;
+        let mut path = [0u8; PATH];
+        let pl = Generator::word(system, data, index, 1, &mut path)?;
+        let mut file = self.open(system, &path[..pl])?;
+        let result = read_operands(system, &mut file, &mut operands, &mut count);
+        file.close(system);
+        result?;
+        let mut k = 2;
+        while let Some(c) = data.child(system, index, k)? {
+            let mut t = [0u8; PATH];
+            let tl = match data.text(system, &c, &mut t)? {
+                Some(n) => n,
+                None => return Err(shape(&[b"opcodes lists table files as strings"])),
+            };
+            let mut table = self.open(system, &t[..tl])?;
+            let result = self.table(system, &mut table, &operands[..count]);
+            table.close(system);
+            result?;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn open(&self, system: &mut System, relative: &[u8]) -> Result<Data, Problem> {
+        let mut p = [0u8; PATH];
+        let n = self.path(relative, &mut p)?;
+        Data::open(system, &p[..n], &self.directory[..self.directory_length])
+    }
+
+    fn operand_cases(
+        &mut self,
+        system: &mut System,
+        item: &[u8],
+        o: &Operand,
+    ) -> Result<(), Problem> {
+        let name = &o.name[..o.name_length];
+        if o.value_count > 0 {
+            let mut i = 0;
+            while i < o.value_count {
+                let mut rest = Text::new();
+                rest.put(b"operand ");
+                rest.put(name);
+                rest.put(b" allowed ");
+                number(&mut rest, o.values[i]);
+                self.case(system, 1, item, rest.get())?;
+                i += 1;
+            }
+            let w = if o.width > 62 { 62 } else { o.width };
+            let mut v = 0i64;
+            while v < (1i64 << w) {
+                let mut listed = false;
+                let mut k = 0;
+                while k < o.value_count {
+                    if o.values[k] == v {
+                        listed = true;
+                    }
+                    k += 1;
+                }
+                if !listed {
+                    let mut rest = Text::new();
+                    rest.put(b"operand ");
+                    rest.put(name);
+                    rest.put(b" forbidden ");
+                    number(&mut rest, v);
+                    self.case(system, 1, item, rest.get())?;
+                    break;
+                }
+                v += 1;
+            }
+            return Ok(());
+        }
+        let w = if o.width > 62 { 62 } else { o.width };
+        let (mut min, mut max) = if o.signed {
+            (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1)
+        } else {
+            (0, (1i64 << w) - 1)
+        };
+        min *= o.scale;
+        max *= o.scale;
+        if let Some((lo, hi)) = o.range {
+            min = lo;
+            max = hi;
+        }
+        let values = [
+            (b"min" as &[u8], min),
+            (b"max", max),
+            (b"below", min - o.scale),
+            (b"above", max + o.scale),
+        ];
+        let mut i = 0;
+        while i < values.len() {
+            let mut rest = Text::new();
+            rest.put(b"operand ");
+            rest.put(name);
+            rest.put(b" ");
+            rest.put(values[i].0);
+            rest.put(b" ");
+            number(&mut rest, values[i].1);
+            self.case(system, 1, item, rest.get())?;
+            i += 1;
+        }
+        i = 0;
+        while i < o.not_count {
+            let mut rest = Text::new();
+            rest.put(b"operand ");
+            rest.put(name);
+            rest.put(b" forbidden ");
+            number(&mut rest, o.nots[i]);
+            self.case(system, 1, item, rest.get())?;
             i += 1;
         }
         Ok(())
     }
+
+    fn path(&self, relative: &[u8], out: &mut [u8; PATH]) -> Result<usize, Problem> {
+        if !relative.is_empty() && relative[0] == b'/' {
+            if relative.len() > PATH {
+                return Err(shape(&[b"path too long: ", relative]));
+            }
+            out[..relative.len()].copy_from_slice(relative);
+            return Ok(relative.len());
+        }
+        let n = self.root_length;
+        if n + 1 + relative.len() > PATH {
+            return Err(shape(&[b"path too long: ", relative]));
+        }
+        out[..n].copy_from_slice(&self.root[..n]);
+        out[n] = b'/';
+        out[n + 1..n + 1 + relative.len()].copy_from_slice(relative);
+        Ok(n + 1 + relative.len())
+    }
+
+    fn read_all(
+        &self,
+        system: &mut System,
+        relative: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Problem> {
+        let mut p = [0u8; PATH];
+        let n = self.path(relative, &mut p)?;
+        let file = match system.open(&p[..n], Access::Read) {
+            Ok(f) => f,
+            Err(_) => return Err(Problem::new(b"C006", &[b"cannot open `", relative, b"`"])),
+        };
+        let mut input = match Input::new(system, file, None, 4) {
+            Ok(i) => i,
+            Err(e) => {
+                system.close(file);
+                return Err(window(e));
+            }
+        };
+        let result = input.history(system, 0, out.len() as u64, out);
+        input.finish();
+        system.close(file);
+        match result {
+            Ok(k) if k < out.len() => Ok(k),
+            Ok(_) => Err(shape(&[b"`", relative, b"` is too large"])),
+            Err(e) => Err(window(e)),
+        }
+    }
+
+    fn relocation_rows(&mut self, system: &mut System, data: &mut Data) -> Result<(), Problem> {
+        while data.next(system)? {
+            let mut w = [0u8; 32];
+            let h = data.head(system, 0, &mut w)?;
+            if &w[..h] != b"relocation" {
+                continue;
+            }
+            let mut name = [0u8; 96];
+            let nl = Generator::word(system, data, 0, 1, &mut name)?;
+            let mut kind = [0u8; 32];
+            let kl = Generator::word(system, data, 0, 3, &mut kind)?;
+            let item = &name[..nl];
+            self.require(system, b"relocation", item)?;
+            match &kind[..kl] {
+                b"static" => {
+                    self.case(system, 3, item, b"in-range")?;
+                    self.case(system, 3, item, b"out-of-range")?;
+                }
+                b"dynamic" => self.case(system, 3, item, b"written")?,
+                b"marker" => self.case(system, 3, item, b"accepted")?,
+                _ => {
+                    return Err(shape(&[
+                        b"relocation ",
+                        item,
+                        b" must be static, dynamic or marker",
+                    ]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn relocations(
+        &mut self,
+        system: &mut System,
+        data: &mut Data,
+        index: u32,
+    ) -> Result<(), Problem> {
+        let mut path = [0u8; PATH];
+        let pl = Generator::word(system, data, index, 1, &mut path)?;
+        let mut file = self.open(system, &path[..pl])?;
+        let result = self.relocation_rows(system, &mut file);
+        file.close(system);
+        result
+    }
+
+    fn require(&mut self, system: &mut System, kind: &[u8], item: &[u8]) -> Result<(), Problem> {
+        if kind.len() > KIND || item.len() > ITEM {
+            return Err(shape(&[b"item name too long: ", item]));
+        }
+        let mut r = [0u8; RECORD];
+        Field::set(&mut r, 0, 2, kind.len() as u64);
+        Field::set(&mut r, 2, 2, item.len() as u64);
+        r[4..4 + kind.len()].copy_from_slice(kind);
+        r[4 + KIND..4 + KIND + item.len()].copy_from_slice(item);
+        match self.items.add(system, &r) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(window(e)),
+        }
+    }
+
+    fn rule_rows(
+        &mut self,
+        system: &mut System,
+        data: &mut Data,
+        lengths: &[i64],
+    ) -> Result<(), Problem> {
+        while data.next(system)? {
+            let mut w = [0u8; 32];
+            let h = data.head(system, 0, &mut w)?;
+            let kind = match &w[..h] {
+                b"select-rule" => 0,
+                b"combine-rule" => 1,
+                b"vector-row" => 2,
+                _ => continue,
+            };
+            let mut name = [0u8; 96];
+            let nl = Generator::word(system, data, 0, 1, &mut name)?;
+            let item = &name[..nl];
+            self.require(system, b"rule", item)?;
+            let mut features = Text::new();
+            requires(system, data, &mut features)?;
+            if features.length > 0 {
+                let mut rest = Text::new();
+                rest.put(b"fires ");
+                rest.put(features.get());
+                self.case(system, 2, item, rest.get())?;
+                let mut rest = Text::new();
+                rest.put(b"fallback ");
+                rest.put(features.get());
+                self.case(system, 2, item, rest.get())?;
+            } else {
+                self.case(system, 2, item, b"fires")?;
+            }
+            if kind == 1 {
+                self.case(system, 2, item, b"equal")?;
+            }
+            if kind == 2 {
+                let mut i = 0;
+                while i < lengths.len() {
+                    let mut rest = Text::new();
+                    rest.put(b"vlen ");
+                    number(&mut rest, lengths[i]);
+                    self.case(system, 2, item, rest.get())?;
+                    i += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rules(&mut self, system: &mut System, data: &mut Data, index: u32) -> Result<(), Problem> {
+        let mut path = [0u8; PATH];
+        let pl = Generator::word(system, data, index, 1, &mut path)?;
+        let mut lengths = [0i64; LENGTHS];
+        let mut length_count = 0;
+        if let Some(v) = data.child(system, index, 2)? {
+            if v.kind != Kind::List || v.first == NO_NODE {
+                return Err(shape(&[b"rules takes (vlen N...)"]));
+            }
+            let head = data.get(system, v.first)?;
+            let a = Attribute {
+                key: [0; 32],
+                key_length: 0,
+                first: head.next,
+                count: v.children - 1,
+                node: v.first,
+            };
+            length_count = integers(system, data, &a, &mut lengths, b"vlen")?;
+        }
+        if length_count == 0 {
+            lengths[0] = 128;
+            lengths[1] = 512;
+            length_count = 2;
+        }
+        let mut file = self.open(system, &path[..pl])?;
+        let result = self.rule_rows(system, &mut file, &lengths[..length_count]);
+        file.close(system);
+        result
+    }
+
+    fn table(
+        &mut self,
+        system: &mut System,
+        data: &mut Data,
+        operands: &[Operand],
+    ) -> Result<(), Problem> {
+        let mut table = [0u8; 64];
+        let mut table_length = 0;
+        while data.next(system)? {
+            let mut w = [0u8; 32];
+            let h = data.head(system, 0, &mut w)?;
+            match &w[..h] {
+                b"table" => {
+                    table_length = Generator::word(system, data, 0, 1, &mut table)?;
+                }
+                b"insn" | b"alias" => {
+                    let mut name = [0u8; 96];
+                    let nl = Generator::word(system, data, 0, 1, &mut name)?;
+                    let mut item = Text::new();
+                    item.put(&table[..table_length]);
+                    item.put(b"::");
+                    item.put(&name[..nl]);
+                    self.require(system, b"opcode", item.get())?;
+                    self.case(system, 1, item.get(), b"encode")?;
+                    self.case(system, 1, item.get(), b"roundtrip")?;
+                    self.case(system, 1, item.get(), b"absent")?;
+                    let mut wholes = [[0u8; 32]; 4];
+                    let mut whole_widths = [0u32; 4];
+                    let mut whole_lows = [64u32; 4];
+                    let mut whole_count = 0;
+                    let list = match data.child(system, 0, 2)? {
+                        Some(l) => l,
+                        None => return Err(shape(&[b"row ", item.get(), b" has no operand list"])),
+                    };
+                    let mut at = list.first;
+                    while at != NO_NODE {
+                        let o = data.get(system, at)?;
+                        let mut on = [0u8; 32];
+                        let ol = match data.text(system, &o, &mut on)? {
+                            Some(n) => n,
+                            None => {
+                                return Err(shape(&[b"row ", item.get(), b" has a bad operand"]));
+                            }
+                        };
+                        let operand = match find_operand(operands, &on[..ol]) {
+                            Some(x) => x,
+                            None => {
+                                return Err(unknown(&[
+                                    b"row ",
+                                    item.get(),
+                                    b" uses unknown operand `",
+                                    &on[..ol],
+                                    b"`",
+                                ]));
+                            }
+                        };
+                        if operand.part_of_length > 0 {
+                            let whole = &operand.part_of[..operand.part_of_length];
+                            let mut w = 0;
+                            while w < whole_count && !seen(&wholes[w..w + 1], whole) {
+                                w += 1;
+                            }
+                            if w == whole_count {
+                                if whole_count == wholes.len() {
+                                    return Err(shape(&[
+                                        b"row ",
+                                        item.get(),
+                                        b" has too many split operands",
+                                    ]));
+                                }
+                                wholes[whole_count][..whole.len()].copy_from_slice(whole);
+                                whole_widths[whole_count] = 0;
+                                whole_lows[whole_count] = 64;
+                                whole_count += 1;
+                            }
+                            whole_widths[w] += operand.width;
+                            if operand.low < whole_lows[w] {
+                                whole_lows[w] = operand.low;
+                            }
+                        } else {
+                            self.operand_cases(system, item.get(), &operand)?;
+                        }
+                        at = o.next;
+                    }
+                    let mut w = 0;
+                    while w < whole_count {
+                        let mut length = 0;
+                        while length < 32 && wholes[w][length] != 0 {
+                            length += 1;
+                        }
+                        if let Some(mut whole) = find_operand(operands, &wholes[w][..length]) {
+                            whole.width = whole_widths[w];
+                            let low = whole_lows[w];
+                            if low < 63 && (1i64 << low) > whole.scale {
+                                whole.scale = 1i64 << low;
+                            }
+                            self.operand_cases(system, item.get(), &whole)?;
+                        }
+                        w += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn word(
+        system: &mut System,
+        data: &mut Data,
+        index: u32,
+        n: u32,
+        out: &mut [u8],
+    ) -> Result<usize, Problem> {
+        match data.child(system, index, n)? {
+            Some(c) => match data.text(system, &c, out)? {
+                Some(k) => Ok(k),
+                None => Err(shape(&[b"expected a name or string"])),
+            },
+            None => Err(shape(&[b"an entry is missing a part"])),
+        }
+    }
+
+    fn write(system: &mut System, output: &mut Output, bytes: &[u8]) -> Result<(), Problem> {
+        match output.write(system, bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(window(e)),
+        }
+    }
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    let mut h = Hash::new();
-    h.add(bytes);
-    h.finish()
+pub fn number(out: &mut Text, v: i64) {
+    let mut digits = [0u8; 21];
+    let n = signed(v, &mut digits);
+    out.put(&digits[..n]);
 }
 
-fn excepted(except: &[[u8; 8]], code: &[u8]) -> bool {
+pub fn quote(out: &mut Text, text: &[u8]) {
+    out.put(b"\"");
     let mut i = 0;
-    while i < except.len() {
-        if code.len() == 4 && &except[i][..4] == code {
-            return true;
+    while i < text.len() {
+        let b = text[i];
+        if b == b'"' || b == b'\\' {
+            out.put(&[b'\\', b]);
+        } else if b == b'\n' {
+            out.put(b"\\n");
+        } else if b == b'\t' {
+            out.put(b"\\t");
+        } else if b == b'\r' {
+            out.put(b"\\r");
+        } else if b < 0x20 || b == 0x7f {
+            let hex = b"0123456789abcdef";
+            out.put(&[
+                b'\\',
+                b'x',
+                hex[(b >> 4) as usize],
+                hex[(b & 15) as usize],
+                b';',
+            ]);
+        } else {
+            out.put(&[b]);
         }
         i += 1;
     }
-    false
-}
-
-fn find<'a>(overrides: &'a [Override], item: &[u8]) -> Option<&'a Override> {
-    let mut i = 0;
-    while i < overrides.len() {
-        if &overrides[i].item[..overrides[i].item_length] == item {
-            return Some(&overrides[i]);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn seen(list: &[[u8; 32]], name: &[u8]) -> bool {
-    let mut i = 0;
-    while i < list.len() {
-        if list[i].len() >= name.len()
-            && &list[i][..name.len()] == name
-            && (name.len() == 32 || list[i][name.len()] == 0)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn find_operand(operands: &[Operand], name: &[u8]) -> Option<Operand> {
-    let mut i = 0;
-    while i < operands.len() {
-        if &operands[i].name[..operands[i].name_length] == name {
-            return Some(operands[i]);
-        }
-        i += 1;
-    }
-    None
+    out.put(b"\"");
 }
 
 fn attribute(
@@ -1457,25 +1396,43 @@ fn attribute(
     }
 }
 
-fn requires(system: &mut System, data: &mut Data, out: &mut Text) -> Result<(), Problem> {
-    let root = data.get(system, 0)?;
-    let mut attributes = Attributes::new(root.first);
-    while let Some(a) = attribute(system, data, &mut attributes)? {
-        if a.key() == b":requires" {
-            let mut f = a.first;
-            let mut left = a.count;
-            while left > 0 {
-                let v = data.get(system, f)?;
-                let mut t = [0u8; 64];
-                if let Some(l) = data.text(system, &v, &mut t)? {
-                    out.join(&t[..l], b" ");
-                }
-                f = v.next;
-                left -= 1;
-            }
+fn excepted(except: &[[u8; 8]], code: &[u8]) -> bool {
+    let mut i = 0;
+    while i < except.len() {
+        if code.len() == 4 && &except[i][..4] == code {
+            return true;
         }
+        i += 1;
     }
-    Ok(())
+    false
+}
+
+fn find<'a>(overrides: &'a [Override], item: &[u8]) -> Option<&'a Override> {
+    let mut i = 0;
+    while i < overrides.len() {
+        if &overrides[i].item[..overrides[i].item_length] == item {
+            return Some(&overrides[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_operand(operands: &[Operand], name: &[u8]) -> Option<Operand> {
+    let mut i = 0;
+    while i < operands.len() {
+        if &operands[i].name[..operands[i].name_length] == name {
+            return Some(operands[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut h = Hash::new();
+    h.add(bytes);
+    h.finish()
 }
 
 fn integer(node: &Node) -> Result<i64, Problem> {
@@ -1677,4 +1634,47 @@ fn read_operands(
         i += 1;
     }
     Ok(())
+}
+
+fn requires(system: &mut System, data: &mut Data, out: &mut Text) -> Result<(), Problem> {
+    let root = data.get(system, 0)?;
+    let mut attributes = Attributes::new(root.first);
+    while let Some(a) = attribute(system, data, &mut attributes)? {
+        if a.key() == b":requires" {
+            let mut f = a.first;
+            let mut left = a.count;
+            while left > 0 {
+                let v = data.get(system, f)?;
+                let mut t = [0u8; 64];
+                if let Some(l) = data.text(system, &v, &mut t)? {
+                    out.join(&t[..l], b" ");
+                }
+                f = v.next;
+                left -= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn seen(list: &[[u8; 32]], name: &[u8]) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].len() >= name.len()
+            && &list[i][..name.len()] == name
+            && (name.len() == 32 || list[i][name.len()] == 0)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn shape(parts: &[&[u8]]) -> Problem {
+    Problem::new(b"E002", parts)
+}
+
+fn unknown(parts: &[&[u8]]) -> Problem {
+    Problem::new(b"E003", parts)
 }

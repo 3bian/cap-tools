@@ -8,15 +8,40 @@ use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::number::decimal;
-
 use cap_query::problem::Problem;
 
 use crate::data::Data;
 use crate::runtime::Path;
 
-const WORD: usize = 64;
-
 const C_FAMILY: &[u8] = b"tables/lisp/c-family.lisp";
+const KEYWORDS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::export::spelling::Keyword;
+
+pub static KEYWORDS: [Keyword; ";
+const LOWERINGS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::export::lower::Lowering;
+use crate::language::Language;
+
+pub static LOWERINGS: [Lowering; ";
+const SPELLINGS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::export::spelling::Spelling;
+
+pub static SPELLINGS: [Spelling; ";
+const TABLES: [Table; 3] = [Table::Spellings, Table::Lowerings, Table::Keywords];
+const WORD: usize = 64;
+const WORDS: usize = 4;
+
+struct Row {
+    words: [[u8; WORD]; WORDS],
+    lengths: [usize; WORDS],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Table {
     Spellings,
@@ -25,22 +50,6 @@ enum Table {
 }
 
 impl Table {
-    fn path(self) -> &'static [u8] {
-        match self {
-            Table::Spellings => b"crates/cap-common/src/export/spellings.rs",
-            Table::Lowerings => b"crates/cap-common/src/export/lowerings.rs",
-            Table::Keywords => b"crates/cap-common/src/export/keywords.rs",
-        }
-    }
-
-    fn header(self) -> &'static [u8] {
-        match self {
-            Table::Spellings => SPELLINGS_HEADER,
-            Table::Lowerings => LOWERINGS_HEADER,
-            Table::Keywords => KEYWORDS_HEADER,
-        }
-    }
-
     fn fields(
         self,
     ) -> (
@@ -79,9 +88,23 @@ impl Table {
             ),
         }
     }
-}
 
-const TABLES: [Table; 3] = [Table::Spellings, Table::Lowerings, Table::Keywords];
+    fn header(self) -> &'static [u8] {
+        match self {
+            Table::Spellings => SPELLINGS_HEADER,
+            Table::Lowerings => LOWERINGS_HEADER,
+            Table::Keywords => KEYWORDS_HEADER,
+        }
+    }
+
+    fn path(self) -> &'static [u8] {
+        match self {
+            Table::Spellings => b"crates/cap-common/src/export/spellings.rs",
+            Table::Lowerings => b"crates/cap-common/src/export/lowerings.rs",
+            Table::Keywords => b"crates/cap-common/src/export/keywords.rs",
+        }
+    }
+}
 
 pub fn tables(
     system: &mut System,
@@ -95,96 +118,6 @@ pub fn tables(
         t += 1;
     }
     Ok(0)
-}
-
-fn generate(
-    system: &mut System,
-    root: &[u8],
-    directory: &[u8],
-    out: &[u8],
-    which: Table,
-) -> Result<(), Problem> {
-    let table = Path::of(&[root, b"/", C_FAMILY])?;
-    let dest = Path::of(&[out, b"/", which.path()])?;
-    let dest = dest.get();
-    let mut folder = dest.len();
-    while folder > 0 && dest[folder - 1] != b'/' {
-        folder -= 1;
-    }
-    if folder > 1 && system.make_directory(&dest[..folder - 1]).is_err() {
-        return Err(Problem::new(
-            b"C006",
-            &[b"cannot make `", &dest[..folder - 1], b"`"],
-        ));
-    }
-    let file = match system.open(dest, Access::Write) {
-        Ok(f) => f,
-        Err(_) => {
-            return Err(Problem::new(b"C006", &[b"cannot write `", dest, b"`"]));
-        }
-    };
-    let r = write_table(system, table.get(), directory, file, which);
-    system.close(file);
-    r
-}
-
-const SPELLINGS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
-// SPDX-License-Identifier: MIT
-
-use crate::export::spelling::Spelling;
-
-pub static SPELLINGS: [Spelling; ";
-
-const LOWERINGS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
-// SPDX-License-Identifier: MIT
-
-use crate::export::lower::Lowering;
-use crate::language::Language;
-
-pub static LOWERINGS: [Lowering; ";
-
-const KEYWORDS_HEADER: &[u8] = b"// Copyright 3bian Limited and Contributors.
-// SPDX-License-Identifier: MIT
-
-use crate::export::spelling::Keyword;
-
-pub static KEYWORDS: [Keyword; ";
-
-const WORDS: usize = 4;
-
-struct Row {
-    words: [[u8; WORD]; WORDS],
-    lengths: [usize; WORDS],
-}
-
-fn write_table(
-    system: &mut System,
-    table: &[u8],
-    directory: &[u8],
-    file: File,
-    which: Table,
-) -> Result<(), Problem> {
-    let count = rows(system, table, directory, None, which)?;
-    put(system, file, which.header())?;
-    let mut digits = [0u8; 20];
-    let dn = decimal(count as u64, &mut digits);
-    put(system, file, &digits[..dn])?;
-    put(system, file, b"] = [\n")?;
-    rows(system, table, directory, Some(file), which)?;
-    put(system, file, b"];\n")
-}
-
-fn rows(
-    system: &mut System,
-    table: &[u8],
-    directory: &[u8],
-    file: Option<File>,
-    which: Table,
-) -> Result<usize, Problem> {
-    let mut data = Data::open(system, table, directory)?;
-    let r = each_row(system, &mut data, file, which);
-    data.close(system);
-    r
 }
 
 fn each_row(
@@ -216,6 +149,60 @@ fn each_row(
         }
     }
     Ok(count)
+}
+
+fn escaped(system: &mut System, file: File, text: &[u8]) -> Result<(), Problem> {
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let mut b = [b'\\', c, 0, 0];
+        let n = if c == b'"' || c == b'\\' {
+            2
+        } else if c >= b' ' && c <= b'~' {
+            b[0] = c;
+            1
+        } else {
+            let hex = b"0123456789abcdef";
+            b[1] = b'x';
+            b[2] = hex[(c >> 4) as usize];
+            b[3] = hex[(c & 15) as usize];
+            4
+        };
+        put(system, file, &b[..n])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn generate(
+    system: &mut System,
+    root: &[u8],
+    directory: &[u8],
+    out: &[u8],
+    which: Table,
+) -> Result<(), Problem> {
+    let table = Path::of(&[root, b"/", C_FAMILY])?;
+    let dest = Path::of(&[out, b"/", which.path()])?;
+    let dest = dest.get();
+    let mut folder = dest.len();
+    while folder > 0 && dest[folder - 1] != b'/' {
+        folder -= 1;
+    }
+    if folder > 1 && system.make_directory(&dest[..folder - 1]).is_err() {
+        return Err(Problem::new(
+            b"C006",
+            &[b"cannot make `", &dest[..folder - 1], b"`"],
+        ));
+    }
+    let file = match system.open(dest, Access::Write) {
+        Ok(f) => f,
+        Err(_) => {
+            return Err(Problem::new(b"C006", &[b"cannot write `", dest, b"`"]));
+        }
+    };
+    let r = write_table(system, table.get(), directory, file, which);
+    system.close(file);
+    r
 }
 
 fn keywords(
@@ -261,30 +248,6 @@ fn keywords(
     Ok(count)
 }
 
-fn spelled(system: &mut System, data: &mut Data, row: &mut Row) -> Result<bool, Problem> {
-    let map = match spelling_map(system, data, row)? {
-        Some(m) => m,
-        None => return Ok(false),
-    };
-    languages(system, data, map, row, 1)?;
-    Ok(row.lengths[1] > 0 || row.lengths[2] > 0)
-}
-
-fn spelling_map(
-    system: &mut System,
-    data: &mut Data,
-    row: &mut Row,
-) -> Result<Option<u32>, Problem> {
-    let head = match row_head(system, data, row)? {
-        Some(h) => h,
-        None => return Ok(None),
-    };
-    match shape::get(system, &mut data.nodes, head.next, b":spelling") {
-        Ok(m) => Ok(m),
-        Err(e) => Err(Problem::lisp(e)),
-    }
-}
-
 fn languages(
     system: &mut System,
     data: &mut Data,
@@ -316,27 +279,6 @@ fn languages(
         k += 1;
     }
     Ok(())
-}
-
-fn row_head(system: &mut System, data: &mut Data, row: &mut Row) -> Result<Option<Node>, Problem> {
-    let head = match data.child(system, 0, 1)? {
-        Some(h) => h,
-        None => return Ok(None),
-    };
-    row.lengths[0] = match data.text(system, &head, &mut row.words[0])? {
-        Some(n) => n,
-        None => {
-            return Err(Problem::new(
-                b"E002",
-                &[b"a c-family.lisp row's head is not a word"],
-            ));
-        }
-    };
-    Ok(if head.next == NO_NODE {
-        None
-    } else {
-        Some(head)
-    })
 }
 
 fn lowered(system: &mut System, data: &mut Data, row: &mut Row) -> Result<bool, Problem> {
@@ -386,6 +328,71 @@ fn lowered(system: &mut System, data: &mut Data, row: &mut Row) -> Result<bool, 
     Ok(true)
 }
 
+fn put(system: &mut System, file: File, bytes: &[u8]) -> Result<(), Problem> {
+    match system.write(file, bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Problem::new(b"C006", &[b"cannot write a generated table"])),
+    }
+}
+
+fn row_head(system: &mut System, data: &mut Data, row: &mut Row) -> Result<Option<Node>, Problem> {
+    let head = match data.child(system, 0, 1)? {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+    row.lengths[0] = match data.text(system, &head, &mut row.words[0])? {
+        Some(n) => n,
+        None => {
+            return Err(Problem::new(
+                b"E002",
+                &[b"a c-family.lisp row's head is not a word"],
+            ));
+        }
+    };
+    Ok(if head.next == NO_NODE {
+        None
+    } else {
+        Some(head)
+    })
+}
+
+fn rows(
+    system: &mut System,
+    table: &[u8],
+    directory: &[u8],
+    file: Option<File>,
+    which: Table,
+) -> Result<usize, Problem> {
+    let mut data = Data::open(system, table, directory)?;
+    let r = each_row(system, &mut data, file, which);
+    data.close(system);
+    r
+}
+
+fn spelled(system: &mut System, data: &mut Data, row: &mut Row) -> Result<bool, Problem> {
+    let map = match spelling_map(system, data, row)? {
+        Some(m) => m,
+        None => return Ok(false),
+    };
+    languages(system, data, map, row, 1)?;
+    Ok(row.lengths[1] > 0 || row.lengths[2] > 0)
+}
+
+fn spelling_map(
+    system: &mut System,
+    data: &mut Data,
+    row: &mut Row,
+) -> Result<Option<u32>, Problem> {
+    let head = match row_head(system, data, row)? {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+    match shape::get(system, &mut data.nodes, head.next, b":spelling") {
+        Ok(m) => Ok(m),
+        Err(e) => Err(Problem::lisp(e)),
+    }
+}
+
 fn write_row(system: &mut System, file: File, row: &Row, which: Table) -> Result<(), Problem> {
     let (open, fields, ends) = which.fields();
     put(system, file, open)?;
@@ -399,32 +406,19 @@ fn write_row(system: &mut System, file: File, row: &Row, which: Table) -> Result
     put(system, file, b"    },\n")
 }
 
-fn escaped(system: &mut System, file: File, text: &[u8]) -> Result<(), Problem> {
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i];
-        let mut b = [b'\\', c, 0, 0];
-        let n = if c == b'"' || c == b'\\' {
-            2
-        } else if c >= b' ' && c <= b'~' {
-            b[0] = c;
-            1
-        } else {
-            let hex = b"0123456789abcdef";
-            b[1] = b'x';
-            b[2] = hex[(c >> 4) as usize];
-            b[3] = hex[(c & 15) as usize];
-            4
-        };
-        put(system, file, &b[..n])?;
-        i += 1;
-    }
-    Ok(())
-}
-
-fn put(system: &mut System, file: File, bytes: &[u8]) -> Result<(), Problem> {
-    match system.write(file, bytes) {
-        Ok(()) => Ok(()),
-        Err(_) => Err(Problem::new(b"C006", &[b"cannot write a generated table"])),
-    }
+fn write_table(
+    system: &mut System,
+    table: &[u8],
+    directory: &[u8],
+    file: File,
+    which: Table,
+) -> Result<(), Problem> {
+    let count = rows(system, table, directory, None, which)?;
+    put(system, file, which.header())?;
+    let mut digits = [0u8; 20];
+    let dn = decimal(count as u64, &mut digits);
+    put(system, file, &digits[..dn])?;
+    put(system, file, b"] = [\n")?;
+    rows(system, table, directory, Some(file), which)?;
+    put(system, file, b"];\n")
 }

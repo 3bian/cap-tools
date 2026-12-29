@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod ebnf_and_docs;
 mod wave5;
 
 use std::path::{Path, PathBuf};
