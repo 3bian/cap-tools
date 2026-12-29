@@ -17,6 +17,10 @@ impl Word {
         }
     }
 
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
     pub fn new(text: &[u8]) -> Option<Word> {
         if text.len() > WORD {
             return None;
@@ -25,9 +29,5 @@ impl Word {
         w.bytes[..text.len()].copy_from_slice(text);
         w.length = text.len();
         Some(w)
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
     }
 }

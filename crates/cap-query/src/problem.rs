@@ -19,6 +19,20 @@ pub struct Problem {
 }
 
 impl Problem {
+    pub fn at(mut self, start: u64, length: u64) -> Problem {
+        if self.at.is_none() {
+            self.at = Some((start, length));
+        }
+        self
+    }
+
+    pub fn lisp(e: cap_common::lisp::error::Error) -> Problem {
+        match e {
+            cap_common::lisp::error::Error::Window(_) => Problem::system(),
+            _ => Problem::new(code_of(e.code()), &[e.message().as_bytes()]),
+        }
+    }
+
     pub fn new(code: &'static [u8], parts: &[&[u8]]) -> Problem {
         let mut p = Problem {
             code,
@@ -40,11 +54,15 @@ impl Problem {
         p
     }
 
-    pub fn at(mut self, start: u64, length: u64) -> Problem {
-        if self.at.is_none() {
-            self.at = Some((start, length));
-        }
-        self
+    pub fn system() -> Problem {
+        Problem::new(
+            b"C006",
+            &[b"a file or temporary store could not be read or written"],
+        )
+    }
+
+    pub fn text(&self) -> &[u8] {
+        &self.text[..self.length]
     }
 
     pub fn with(mut self, other: Problem) -> Problem {
@@ -53,28 +71,6 @@ impl Problem {
         }
         self
     }
-
-    pub fn text(&self) -> &[u8] {
-        &self.text[..self.length]
-    }
-
-    pub fn system() -> Problem {
-        Problem::new(
-            b"C006",
-            &[b"a file or temporary store could not be read or written"],
-        )
-    }
-
-    pub fn lisp(e: cap_common::lisp::error::Error) -> Problem {
-        match e {
-            cap_common::lisp::error::Error::Window(_) => Problem::system(),
-            _ => Problem::new(code_of(e.code()), &[e.message().as_bytes()]),
-        }
-    }
-}
-
-pub fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Problem> {
-    access::get(system, nodes, index).map_err(Problem::lisp)
 }
 
 fn code_of(code: &str) -> &'static [u8] {
@@ -95,10 +91,6 @@ fn code_of(code: &str) -> &'static [u8] {
     }
 }
 
-pub fn window(_e: cap_common::window::error::Error) -> Problem {
-    Problem::system()
-}
-
 pub fn facts(e: cap_common::facts::error::Error) -> Problem {
     match e {
         cap_common::facts::error::Error::Shape => {
@@ -110,4 +102,12 @@ pub fn facts(e: cap_common::facts::error::Error) -> Problem {
         ),
         cap_common::facts::error::Error::Lisp(l) => Problem::lisp(l),
     }
+}
+
+pub fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Problem> {
+    access::get(system, nodes, index).map_err(Problem::lisp)
+}
+
+pub fn window(_e: cap_common::window::error::Error) -> Problem {
+    Problem::system()
 }

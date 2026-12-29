@@ -17,47 +17,11 @@ use crate::problem::{Problem, facts, window};
 use crate::query::Query;
 use crate::sources::PATH;
 
-const REGIONS: usize = 256;
 const NAME: usize = 1024;
 const PAGES: u32 = 4;
+const REGIONS: usize = 256;
 
 impl Query {
-    pub fn write_facts(&mut self, system: &mut System, path: &[u8]) -> Result<(), Problem> {
-        let file = match system.open(path, Access::Write) {
-            Ok(f) => f,
-            Err(_) => return Err(Problem::new(b"C006", &[b"cannot write `", path, b"`"])),
-        };
-        let output = match Output::new(system, file, PAGES) {
-            Ok(o) => o,
-            Err(e) => {
-                system.close(file);
-                return Err(window(e));
-            }
-        };
-        let mut writer = match Writer::new(system, self.facts.directory(), output) {
-            Ok(w) => w,
-            Err(e) => {
-                system.close(file);
-                return Err(facts(e));
-            }
-        };
-        let mut result = Ok(());
-        let mut unit = 0;
-        while unit < self.sources.count && result.is_ok() {
-            if self.sources.parsed(unit) {
-                result = self.unit_facts(system, &mut writer, unit);
-            }
-            unit += 1;
-        }
-        if result.is_ok()
-            && let Err(e) = writer.finish(system)
-        {
-            result = Err(facts(e));
-        }
-        system.close(file);
-        result
-    }
-
     fn unit_facts(
         &mut self,
         system: &mut System,
@@ -142,6 +106,42 @@ impl Query {
             Ok(()) => Ok(()),
             Err(e) => Err(facts(e)),
         }
+    }
+
+    pub fn write_facts(&mut self, system: &mut System, path: &[u8]) -> Result<(), Problem> {
+        let file = match system.open(path, Access::Write) {
+            Ok(f) => f,
+            Err(_) => return Err(Problem::new(b"C006", &[b"cannot write `", path, b"`"])),
+        };
+        let output = match Output::new(system, file, PAGES) {
+            Ok(o) => o,
+            Err(e) => {
+                system.close(file);
+                return Err(window(e));
+            }
+        };
+        let mut writer = match Writer::new(system, self.facts.directory(), output) {
+            Ok(w) => w,
+            Err(e) => {
+                system.close(file);
+                return Err(facts(e));
+            }
+        };
+        let mut result = Ok(());
+        let mut unit = 0;
+        while unit < self.sources.count && result.is_ok() {
+            if self.sources.parsed(unit) {
+                result = self.unit_facts(system, &mut writer, unit);
+            }
+            unit += 1;
+        }
+        if result.is_ok()
+            && let Err(e) = writer.finish(system)
+        {
+            result = Err(facts(e));
+        }
+        system.close(file);
+        result
     }
 }
 

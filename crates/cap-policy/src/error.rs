@@ -8,6 +8,22 @@ use cap_common::report::reporter::Reporter;
 use cap_common::report::severity::Severity;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
+use cap_common::text::text_buf::TextBuf;
+
+pub fn problem(system: &mut System, common: &Common, code: &[u8], parts: &[&[u8]]) {
+    let mut detail = [0u8; 1024];
+    let mut buf = TextBuf::new(&mut detail);
+    let mut k = 0;
+    while k < parts.len() {
+        let p = parts[k];
+        let mut i = 0;
+        while i < p.len() && buf.push(p[i]) {
+            i += 1;
+        }
+        k += 1;
+    }
+    report(system, common, code, buf.as_slice());
+}
 
 pub fn report(system: &mut System, common: &Common, code: &[u8], detail: &[u8]) {
     let directory = common.temp_dir(b".");
@@ -27,21 +43,4 @@ pub fn report(system: &mut System, common: &Common, code: &[u8], detail: &[u8]) 
         d.detail(detail);
         reporter.report(system, &d, b"");
     }
-}
-
-pub fn problem(system: &mut System, common: &Common, code: &[u8], parts: &[&[u8]]) {
-    let mut detail = [0u8; 1024];
-    let mut n = 0;
-    let mut k = 0;
-    while k < parts.len() {
-        let p = parts[k];
-        let mut i = 0;
-        while i < p.len() && n < detail.len() {
-            detail[n] = p[i];
-            n += 1;
-            i += 1;
-        }
-        k += 1;
-    }
-    report(system, common, code, &detail[..n]);
 }

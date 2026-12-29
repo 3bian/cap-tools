@@ -27,6 +27,24 @@ use crate::query::{Query, STATEMENT};
 
 static FLAGS: [Flag; 7] = [
     Flag::new(
+        b"--dry-run",
+        Takes::Nothing,
+        b"",
+        b"print the rows an edit would change, and change nothing",
+    ),
+    Flag::new(
+        b"--facts",
+        Takes::Value,
+        b"FILE",
+        b"after edits, write the sources' new facts to FILE",
+    ),
+    Flag::new(
+        b"--fix",
+        Takes::Value,
+        b"FILE",
+        b"apply the fixes in a file of LISP diagnostics",
+    ),
+    Flag::new(
         b"--manifest",
         Takes::Value,
         b"FILE",
@@ -38,24 +56,6 @@ static FLAGS: [Flag; 7] = [
         b"FILE",
         b"a LISP source to query and edit (repeatable)",
     ),
-    Flag::new(
-        b"--fix",
-        Takes::Value,
-        b"FILE",
-        b"apply the fixes in a file of LISP diagnostics",
-    ),
-    Flag::new(
-        b"--facts",
-        Takes::Value,
-        b"FILE",
-        b"after edits, write the sources' new facts to FILE",
-    ),
-    Flag::new(
-        b"--dry-run",
-        Takes::Nothing,
-        b"",
-        b"print the rows an edit would change, and change nothing",
-    ),
     Flag::new(b"FACTS", Takes::Position, b"", b"fact stream files"),
     Flag::new(
         b"STATEMENT",
@@ -64,7 +64,6 @@ static FLAGS: [Flag; 7] = [
         b"statements, each starting with `(`",
     ),
 ];
-
 const LIST: usize = 16;
 const PATH: usize = 1024;
 
@@ -75,14 +74,6 @@ struct Paths {
 }
 
 impl Paths {
-    fn new() -> Paths {
-        Paths {
-            paths: [[0; PATH]; LIST],
-            lengths: [0; LIST],
-            count: 0,
-        }
-    }
-
     fn add(&mut self, path: &[u8]) -> bool {
         if self.count == LIST || path.len() > PATH {
             return false;
@@ -96,14 +87,83 @@ impl Paths {
     fn get(&self, i: usize) -> &[u8] {
         &self.paths[i][..self.lengths[i]]
     }
+
+    fn new() -> Paths {
+        Paths {
+            paths: [[0; PATH]; LIST],
+            lengths: [0; LIST],
+            count: 0,
+        }
+    }
 }
 
-fn starts_statement(text: &[u8]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    system: &mut System,
+    query: &mut Query,
+    manifests: &Paths,
+    facts: &Paths,
+    sources: &Paths,
+    fixes: &Paths,
+    statements: &[u8],
+    out_facts: &[u8],
+    output: &mut Output,
+) -> Result<(), Problem> {
     let mut i = 0;
-    while i < text.len() && (text[i] == b' ' || text[i] == b'\n' || text[i] == b'\t') {
+    while i < manifests.count {
+        let mut fpath = [0u8; PATH];
+        let fn_len = manifest_facts_path(manifests.get(i), &mut fpath);
+        if fn_len == 0 {
+            return Err(Problem::new(b"C006", &[b"manifest facts path too long"]));
+        }
+        query.facts.read(system, &fpath[..fn_len])?;
         i += 1;
     }
-    i < text.len() && text[i] == b'('
+    i = 0;
+    while i < facts.count {
+        query.facts.read(system, facts.get(i))?;
+        i += 1;
+    }
+    i = 0;
+    while i < sources.count {
+        query
+            .sources
+            .load(system, &mut query.facts, sources.get(i))?;
+        i += 1;
+    }
+    i = 0;
+    while i < fixes.count {
+        query.fixes(system, fixes.get(i))?;
+        i += 1;
+    }
+    if !statements.is_empty() {
+        query.run(system, statements, output)?;
+    }
+    if !query.dry_run {
+        query.apply_all(system)?;
+        if !out_facts.is_empty() {
+            query.write_facts(system, out_facts)?;
+        }
+    }
+    Ok(())
+}
+
+fn manifest_facts_path(manifest: &[u8], out: &mut [u8; PATH]) -> usize {
+    let suffix = b".build.lisp";
+    let stem = if manifest.len() >= suffix.len()
+        && &manifest[manifest.len() - suffix.len()..] == suffix
+    {
+        &manifest[..manifest.len() - suffix.len()]
+    } else {
+        manifest
+    };
+    let ext = b".facts";
+    if stem.len() + ext.len() > PATH {
+        return 0;
+    }
+    out[..stem.len()].copy_from_slice(stem);
+    out[stem.len()..stem.len() + ext.len()].copy_from_slice(ext);
+    stem.len() + ext.len()
 }
 
 fn position(text: &[u8], offset: u64) -> Position {
@@ -114,6 +174,38 @@ fn position(text: &[u8], offset: u64) -> Position {
         i += 1;
     }
     p
+}
+
+fn report(
+    system: &mut System,
+    reporter: &mut Reporter,
+    codes: &Codes,
+    p: &Problem,
+    file: Option<&[u8]>,
+    statements: &[u8],
+) {
+    let d = match (file, p.source, p.at) {
+        (Some(f), Some((_, at, length)), _) => {
+            Diagnostic::new(codes, Severity::Error, p.code, f, Span::new(0, at, length))
+        }
+        (_, _, Some((offset, length))) => Diagnostic::new(
+            codes,
+            Severity::Error,
+            p.code,
+            b"<statement>",
+            Span::new(0, position(statements, offset), length),
+        ),
+        _ => Diagnostic::bare(codes, Severity::Error, p.code),
+    };
+    if let Some(mut d) = d {
+        d.detail(p.text());
+        let mut line = [0u8; 256];
+        let n = match p.at {
+            Some((offset, _)) if file.is_none() => source_line(statements, offset, &mut line),
+            _ => 0,
+        };
+        reporter.report(system, &d, &line[..n]);
+    }
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -274,107 +366,6 @@ pub fn run(system: &mut System) -> i32 {
     status
 }
 
-fn manifest_facts_path(manifest: &[u8], out: &mut [u8; PATH]) -> usize {
-    let suffix = b".build.lisp";
-    let stem = if manifest.len() >= suffix.len()
-        && &manifest[manifest.len() - suffix.len()..] == suffix
-    {
-        &manifest[..manifest.len() - suffix.len()]
-    } else {
-        manifest
-    };
-    let ext = b".facts";
-    if stem.len() + ext.len() > PATH {
-        return 0;
-    }
-    out[..stem.len()].copy_from_slice(stem);
-    out[stem.len()..stem.len() + ext.len()].copy_from_slice(ext);
-    stem.len() + ext.len()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute(
-    system: &mut System,
-    query: &mut Query,
-    manifests: &Paths,
-    facts: &Paths,
-    sources: &Paths,
-    fixes: &Paths,
-    statements: &[u8],
-    out_facts: &[u8],
-    output: &mut Output,
-) -> Result<(), Problem> {
-    let mut i = 0;
-    while i < manifests.count {
-        let mut fpath = [0u8; PATH];
-        let fn_len = manifest_facts_path(manifests.get(i), &mut fpath);
-        if fn_len == 0 {
-            return Err(Problem::new(b"C006", &[b"manifest facts path too long"]));
-        }
-        query.facts.read(system, &fpath[..fn_len])?;
-        i += 1;
-    }
-    i = 0;
-    while i < facts.count {
-        query.facts.read(system, facts.get(i))?;
-        i += 1;
-    }
-    i = 0;
-    while i < sources.count {
-        query
-            .sources
-            .load(system, &mut query.facts, sources.get(i))?;
-        i += 1;
-    }
-    i = 0;
-    while i < fixes.count {
-        query.fixes(system, fixes.get(i))?;
-        i += 1;
-    }
-    if !statements.is_empty() {
-        query.run(system, statements, output)?;
-    }
-    if !query.dry_run {
-        query.apply_all(system)?;
-        if !out_facts.is_empty() {
-            query.write_facts(system, out_facts)?;
-        }
-    }
-    Ok(())
-}
-
-fn report(
-    system: &mut System,
-    reporter: &mut Reporter,
-    codes: &Codes,
-    p: &Problem,
-    file: Option<&[u8]>,
-    statements: &[u8],
-) {
-    let d = match (file, p.source, p.at) {
-        (Some(f), Some((_, at, length)), _) => {
-            Diagnostic::new(codes, Severity::Error, p.code, f, Span::new(0, at, length))
-        }
-        (_, _, Some((offset, length))) => Diagnostic::new(
-            codes,
-            Severity::Error,
-            p.code,
-            b"<statement>",
-            Span::new(0, position(statements, offset), length),
-        ),
-        _ => Diagnostic::bare(codes, Severity::Error, p.code),
-    };
-    if let Some(mut d) = d {
-        d.detail(p.text());
-        let mut line = [0u8; 256];
-        let n = match p.at {
-            Some((offset, _)) if file.is_none() => source_line(statements, offset, &mut line),
-            _ => 0,
-        };
-        reporter.report(system, &d, &line[..n]);
-    }
-}
-
 fn source_line(text: &[u8], offset: u64, out: &mut [u8; 256]) -> usize {
     let mut start = offset as usize;
     if start > text.len() {
@@ -389,4 +380,12 @@ fn source_line(text: &[u8], offset: u64, out: &mut [u8; 256]) -> usize {
         n += 1;
     }
     n
+}
+
+fn starts_statement(text: &[u8]) -> bool {
+    let mut i = 0;
+    while i < text.len() && (text[i] == b' ' || text[i] == b'\n' || text[i] == b'\t') {
+        i += 1;
+    }
+    i < text.len() && text[i] == b'('
 }

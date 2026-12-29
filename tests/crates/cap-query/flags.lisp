@@ -1,12 +1,9 @@
-;; Copyright 3bian Limited and Contributors.
-;; SPDX-License-Identifier: MIT
-
 (program cap-query "Query and edit code as facts (specification section 12).")
+(flag "--dry-run" nothing "print the rows an edit would change, and change nothing")
+(flag "--facts" value "FILE" "after edits, write the sources' new facts to FILE")
+(flag "--fix" value "FILE" "apply the fixes in a file of LISP diagnostics")
 (flag "--manifest" value "FILE" "load whole-tree <stem>.facts beside a .build.lisp manifest")
 (flag "--source" value "FILE" "a LISP source to query and edit (repeatable)")
-(flag "--fix" value "FILE" "apply the fixes in a file of LISP diagnostics")
-(flag "--facts" value "FILE" "after edits, write the sources' new facts to FILE")
-(flag "--dry-run" nothing "print the rows an edit would change, and change nothing")
 (position "FACTS" "fact stream files")
 (position "STATEMENT" "statements, each starting with `(`")
 (flag "-h" nothing "show this help")

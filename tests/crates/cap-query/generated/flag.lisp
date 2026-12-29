@@ -2,11 +2,11 @@
 ;; SPDX-License-Identifier: MIT
 
 (case flag "cap-query unknown-flag" reject "--cap-no-such-flag")
+(case flag "cap-query --dry-run" accept "--dry-run")
+(case flag "cap-query --facts" accept "--facts" value "FILE")
+(case flag "cap-query --fix" accept "--fix" value "FILE")
 (case flag "cap-query --manifest" accept "--manifest" value "FILE")
 (case flag "cap-query --source" accept "--source" value "FILE")
-(case flag "cap-query --fix" accept "--fix" value "FILE")
-(case flag "cap-query --facts" accept "--facts" value "FILE")
-(case flag "cap-query --dry-run" accept "--dry-run")
 (case flag "cap-query -h" accept "-h")
 (case flag "cap-query --help" accept "--help")
 (case flag "cap-query -V" accept "-V")

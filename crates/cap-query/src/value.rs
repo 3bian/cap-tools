@@ -1,15 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod class;
+
 use cap_common::facts::kind::Kind;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Class {
-    Bool,
-    Integer,
-    Symbol,
-    Text,
-}
+pub use crate::value::class::Class;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Value {
@@ -18,6 +14,25 @@ pub struct Value {
 }
 
 impl Value {
+    pub fn bits(self) -> u64 {
+        self.number as u64
+    }
+
+    pub fn kind(self) -> Kind {
+        match self.class {
+            Class::Bool => Kind::Bool,
+            Class::Integer => {
+                if self.number < 0 {
+                    Kind::I64
+                } else {
+                    Kind::U64
+                }
+            }
+            Class::Symbol => Kind::Sym,
+            Class::Text => Kind::Str,
+        }
+    }
+
     pub fn of(kind: Kind, bits: u64) -> Value {
         match kind {
             Kind::Bool => Value {
@@ -43,26 +58,7 @@ impl Value {
         }
     }
 
-    pub fn bits(self) -> u64 {
-        self.number as u64
-    }
-
     pub fn textual(self) -> bool {
         self.class == Class::Text || self.class == Class::Symbol
-    }
-
-    pub fn kind(self) -> Kind {
-        match self.class {
-            Class::Bool => Kind::Bool,
-            Class::Integer => {
-                if self.number < 0 {
-                    Kind::I64
-                } else {
-                    Kind::U64
-                }
-            }
-            Class::Symbol => Kind::Sym,
-            Class::Text => Kind::Str,
-        }
     }
 }

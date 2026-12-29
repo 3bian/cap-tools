@@ -8,51 +8,8 @@ use cap_common::options::takes::Takes;
 use cap_common::report::color::Color;
 use cap_common::system::system::System;
 
-pub const PATH: usize = 4096;
-const MAX_WORDS: usize = 128;
-const WORD_BYTES: usize = 16384;
-
-pub struct Words {
-    data: [u8; WORD_BYTES],
-    starts: [usize; MAX_WORDS],
-    lengths: [usize; MAX_WORDS],
-    used: usize,
-    count: usize,
-}
-
-impl Words {
-    pub fn new() -> Words {
-        Words {
-            data: [0; WORD_BYTES],
-            starts: [0; MAX_WORDS],
-            lengths: [0; MAX_WORDS],
-            used: 0,
-            count: 0,
-        }
-    }
-
-    pub fn add(&mut self, word: &[u8]) -> bool {
-        if self.count >= MAX_WORDS || self.used + word.len() > WORD_BYTES {
-            return false;
-        }
-        self.starts[self.count] = self.used;
-        self.lengths[self.count] = word.len();
-        self.data[self.used..self.used + word.len()].copy_from_slice(word);
-        self.used += word.len();
-        self.count += 1;
-        true
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    pub fn get(&self, index: usize) -> &[u8] {
-        let s = self.starts[index];
-        let n = self.lengths[index];
-        &self.data[s..s + n]
-    }
-}
+pub use crate::usage::Usage;
+pub use crate::words::Words;
 
 pub static FLAGS: [Flag; 12] = [
     Flag::new(
@@ -60,30 +17,6 @@ pub static FLAGS: [Flag; 12] = [
         Takes::Position,
         b"",
         b"Cap LISP, .proof.lisp, .facts, or project.lisp files",
-    ),
-    Flag::new(
-        b"--manifest",
-        Takes::Value,
-        b"FILE",
-        b"audit Stage 5 whole-tree facts beside a .build.lisp manifest",
-    ),
-    Flag::new(
-        b"--rules",
-        Takes::Value,
-        b"FILE",
-        b"load custom (policy ...) rules from FILE; repeatable",
-    ),
-    Flag::new(
-        b"--no-semantic",
-        Takes::Nothing,
-        b"",
-        b"disable semantic :pre unsatisfiability checking",
-    ),
-    Flag::new(
-        b"--strict",
-        Takes::Nothing,
-        b"",
-        b"promote all policy warnings to errors",
     ),
     Flag::new(
         b"--allow",
@@ -104,16 +37,28 @@ pub static FLAGS: [Flag; 12] = [
         b"write policy_finding facts to FILE",
     ),
     Flag::new(
+        b"--linked",
+        Takes::Value,
+        b"FILE",
+        b"mark FILE as part of the verified linked build; repeatable",
+    ),
+    Flag::new(
+        b"--manifest",
+        Takes::Value,
+        b"FILE",
+        b"audit Stage 5 whole-tree facts beside a .build.lisp manifest",
+    ),
+    Flag::new(
         b"--no-color",
         Takes::Nothing,
         b"",
         b"disable colour in human diagnostics",
     ),
     Flag::new(
-        b"--specs-dir",
-        Takes::Value,
-        b"DIR",
-        b"directory containing specification modules (forbid imports from proofs)",
+        b"--no-semantic",
+        Takes::Nothing,
+        b"",
+        b"disable semantic :pre unsatisfiability checking",
     ),
     Flag::new(
         b"--proofs-dir",
@@ -122,45 +67,25 @@ pub static FLAGS: [Flag; 12] = [
         b"directory containing proof-internal modules",
     ),
     Flag::new(
-        b"--linked",
+        b"--rules",
         Takes::Value,
         b"FILE",
-        b"mark FILE as part of the verified linked build; repeatable",
+        b"load custom (policy ...) rules from FILE; repeatable",
+    ),
+    Flag::new(
+        b"--specs-dir",
+        Takes::Value,
+        b"DIR",
+        b"directory containing specification modules (forbid imports from proofs)",
+    ),
+    Flag::new(
+        b"--strict",
+        Takes::Nothing,
+        b"",
+        b"promote all policy warnings to errors",
     ),
 ];
-
-pub struct Usage {
-    pub code: &'static [u8],
-    pub detail: [u8; 256],
-    pub length: usize,
-}
-
-impl Usage {
-    pub fn new(code: &'static [u8], parts: &[&[u8]]) -> Usage {
-        let mut detail = [0u8; 256];
-        let mut n = 0;
-        let mut k = 0;
-        while k < parts.len() {
-            let p = parts[k];
-            let mut i = 0;
-            while i < p.len() && n < detail.len() {
-                detail[n] = p[i];
-                n += 1;
-                i += 1;
-            }
-            k += 1;
-        }
-        Usage {
-            code,
-            detail,
-            length: n,
-        }
-    }
-
-    pub fn text(&self) -> &[u8] {
-        &self.detail[..self.length]
-    }
-}
+pub const PATH: usize = 4096;
 
 pub struct Options {
     pub common: Common,
@@ -181,15 +106,15 @@ pub struct Options {
     pub strict: bool,
 }
 
-fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
-    if from.is_empty() || from.len() > PATH {
-        return None;
-    }
-    to[..from.len()].copy_from_slice(from);
-    Some(from.len())
-}
-
 impl Options {
+    pub fn facts(&self) -> &[u8] {
+        &self.facts[..self.facts_length]
+    }
+
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest[..self.manifest_length]
+    }
+
     pub fn new() -> Options {
         Options {
             common: Common::new(),
@@ -209,22 +134,6 @@ impl Options {
             no_semantic: false,
             strict: false,
         }
-    }
-
-    pub fn manifest(&self) -> &[u8] {
-        &self.manifest[..self.manifest_length]
-    }
-
-    pub fn facts(&self) -> &[u8] {
-        &self.facts[..self.facts_length]
-    }
-
-    pub fn specs_dir(&self) -> &[u8] {
-        &self.specs_dir[..self.specs_dir_length]
-    }
-
-    pub fn proofs_dir(&self) -> &[u8] {
-        &self.proofs_dir[..self.proofs_dir_length]
     }
 
     #[allow(clippy::result_large_err)]
@@ -307,4 +216,20 @@ impl Options {
             }
         }
     }
+
+    pub fn proofs_dir(&self) -> &[u8] {
+        &self.proofs_dir[..self.proofs_dir_length]
+    }
+
+    pub fn specs_dir(&self) -> &[u8] {
+        &self.specs_dir[..self.specs_dir_length]
+    }
+}
+
+fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
+    if from.is_empty() || from.len() > PATH {
+        return None;
+    }
+    to[..from.len()].copy_from_slice(from);
+    Some(from.len())
 }

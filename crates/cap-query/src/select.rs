@@ -1,27 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::aggregate::Aggregate;
-use crate::word::Word;
+pub mod order;
+pub mod output;
+
 use cap_common::lisp::node::NO_NODE;
 
-pub const OUTPUTS: usize = 16;
-pub const JOINS: usize = 8;
+pub use crate::select::order::Order;
+pub use crate::select::output::Output;
+use crate::word::Word;
+
 pub const GROUPS: usize = 8;
-
-#[derive(Clone, Copy)]
-pub struct Output {
-    pub name: Word,
-    pub aggregate: Option<Aggregate>,
-    pub at: u32,
-}
-
-#[derive(Clone, Copy)]
-pub struct Order {
-    pub name: Word,
-    pub descending: bool,
-    pub at: u32,
-}
+pub const JOINS: usize = 8;
+pub const OUTPUTS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub struct Select {
@@ -42,6 +33,17 @@ pub struct Select {
 }
 
 impl Select {
+    pub fn aggregates(&self) -> bool {
+        let mut i = 0;
+        while i < self.output_count {
+            if self.outputs[i].aggregate.is_some() {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub fn new(at: u32) -> Select {
         Select {
             outputs: [Output {
@@ -63,16 +65,5 @@ impl Select {
             limit: None,
             at,
         }
-    }
-
-    pub fn aggregates(&self) -> bool {
-        let mut i = 0;
-        while i < self.output_count {
-            if self.outputs[i].aggregate.is_some() {
-                return true;
-            }
-            i += 1;
-        }
-        false
     }
 }

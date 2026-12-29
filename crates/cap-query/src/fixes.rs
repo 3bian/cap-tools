@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::lisp::form_stream::FormStream;
 use cap_common::lisp::kind::Kind as Datum;
 use cap_common::lisp::limits::Limits;
 use cap_common::lisp::node::{NO_NODE, Node};
@@ -18,72 +19,105 @@ use crate::sources::PATH;
 
 const PAGES: u32 = 4;
 
-fn shape(what: &[u8]) -> Problem {
-    Problem::new(b"Q004", &[b"a fix cannot be applied: ", what])
-}
-
-fn head(
-    system: &mut System,
-    nodes: &mut Nodes,
-    n: &Node,
-    out: &mut [u8; 32],
-) -> Result<usize, Problem> {
-    if n.kind != Datum::List || n.first == NO_NODE {
-        return Ok(0);
-    }
-    let h = get(system, nodes, n.first)?;
-    if h.kind != Datum::Symbol || h.text_length > 32 {
-        return Ok(0);
-    }
-    match nodes.text(system, &h, out) {
-        Ok(k) => Ok(k),
-        Err(e) => Err(Problem::lisp(e)),
-    }
-}
-
-fn string(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    out: &mut [u8],
-) -> Result<usize, Problem> {
-    if index == NO_NODE {
-        return Err(shape(b"missing text"));
-    }
-    let n = get(system, nodes, index)?;
-    if n.kind != Datum::Text || n.text_length as usize > out.len() {
-        return Err(shape(b"expected a string"));
-    }
-    match nodes.text(system, &n, out) {
-        Ok(k) => Ok(k),
-        Err(e) => Err(Problem::lisp(e)),
-    }
-}
-
-fn lookup(
-    system: &mut System,
-    nodes: &mut Nodes,
-    map: u32,
-    key: &[u8],
-) -> Result<Option<u32>, Problem> {
-    match shape::get(system, nodes, map, key) {
-        Ok(v) => Ok(v),
-        Err(_) => Err(shape(b"the diagnostic could not be read")),
-    }
-}
-
-fn integer(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u64, Problem> {
-    if index == NO_NODE {
-        return Err(shape(b"missing a number"));
-    }
-    let n = get(system, nodes, index)?;
-    if n.kind != Datum::Integer || n.negative || n.value > u64::MAX as u128 {
-        return Err(shape(b"expected a number"));
-    }
-    Ok(n.value as u64)
-}
-
 impl Query {
+    pub fn apply_all(&mut self, system: &mut System) -> Result<(), Problem> {
+        self.matcher.forget(system);
+        let mut prepared: [Option<cap_common::system::file::File>; crate::sources::SOURCES] =
+            [None; crate::sources::SOURCES];
+        let mut result = Ok(());
+        let mut unit = 0;
+        while unit < self.sources.count && result.is_ok() {
+            let lisp = self.sources.parsed(unit) || self.sources.path(unit).ends_with(b".lisp");
+            match self
+                .editor
+                .prepare(system, &mut self.facts, &self.sources, unit, lisp)
+            {
+                Ok(t) => prepared[unit] = t,
+                Err(p) => result = Err(p),
+            }
+            unit += 1;
+        }
+        unit = 0;
+        while unit < self.sources.count {
+            if let Some(t) = prepared[unit] {
+                if result.is_ok() {
+                    result = crate::editor::Editor::commit(system, &self.sources, unit, t);
+                } else {
+                    system.close(t);
+                }
+            }
+            unit += 1;
+        }
+        result
+    }
+
+    fn diagnostic(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Problem> {
+        let root = get(system, nodes, 0)?;
+        let mut word = [0u8; 32];
+        let n = head(system, nodes, &root, &mut word)?;
+        if &word[..n] != b"diagnostic" {
+            return Err(shape(b"the file holds something other than diagnostics"));
+        }
+        let h = get(system, nodes, root.first)?;
+        let map = h.next;
+        if map == NO_NODE || !shape::is_map(&get(system, nodes, map)?) {
+            return Err(shape(
+                b"a diagnostic is (diagnostic {:level ... :code ...})",
+            ));
+        }
+        let mut file = [0u8; PATH];
+        let mut file_length = 0;
+        if let Some(f) = lookup(system, nodes, map, b":file")? {
+            file_length = string(system, nodes, f, &mut file)?;
+        }
+        if let Some(fix) = lookup(system, nodes, map, b":fix")? {
+            let mut stream = match FormStream::enter_vector(system, nodes, fix) {
+                Ok(Some(s)) => s,
+                Ok(None) => return Err(shape(b":fix is a vector of edits")),
+                Err(e) => return Err(Problem::lisp(e)),
+            };
+            while let Some(e) = stream.next_node(system, nodes).map_err(Problem::lisp)? {
+                self.fix_edit(system, nodes, e, &file[..file_length])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fix_edit(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        file: &[u8],
+    ) -> Result<(), Problem> {
+        let edit = get(system, nodes, index)?;
+        if !shape::is_vector(&edit) {
+            return Err(shape(b"an edit is [:delete PLACE], [:insert PLACE \"text\"] or [:replace PLACE \"text\"]"));
+        }
+        let mut word = [0u8; 32];
+        let n = head(system, nodes, &edit, &mut word)?;
+        let kind = match &word[..n] {
+            b":delete" => 0,
+            b":insert" => 1,
+            b":replace" => 2,
+            _ => return Err(shape(b"an edit is :delete, :insert or :replace")),
+        };
+        let h = get(system, nodes, edit.first)?;
+        if h.next == NO_NODE {
+            return Err(shape(b"an edit needs a place"));
+        }
+        let (unit, start, end) = self.place(system, nodes, h.next, file)?;
+        let place = get(system, nodes, h.next)?;
+        let first = self.editor.mark();
+        let mut text = [0u8; TEXT];
+        if kind != 0 {
+            let t = string(system, nodes, place.next, &mut text)?;
+            self.editor.literal(system, &text[..t])?;
+        }
+        let end = if kind == 1 { start } else { end };
+        self.editor.add(system, unit, start, end, first)
+    }
+
     pub fn fixes(&mut self, system: &mut System, path: &[u8]) -> Result<u64, Problem> {
         let file = match system.open(path, Access::Read) {
             Ok(f) => f,
@@ -128,72 +162,46 @@ impl Query {
         Ok(self.editor.length() - before)
     }
 
-    fn diagnostic(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Problem> {
-        let root = get(system, nodes, 0)?;
-        let mut word = [0u8; 32];
-        let n = head(system, nodes, &root, &mut word)?;
-        if &word[..n] != b"diagnostic" {
-            return Err(shape(b"the file holds something other than diagnostics"));
-        }
-        let h = get(system, nodes, root.first)?;
-        let map = h.next;
-        if map == NO_NODE || !shape::is_map(&get(system, nodes, map)?) {
-            return Err(shape(
-                b"a diagnostic is (diagnostic {:level ... :code ...})",
-            ));
-        }
-        let mut file = [0u8; PATH];
-        let mut file_length = 0;
-        if let Some(f) = lookup(system, nodes, map, b":file")? {
-            file_length = string(system, nodes, f, &mut file)?;
-        }
-        if let Some(fix) = lookup(system, nodes, map, b":fix")? {
-            let v = get(system, nodes, fix)?;
-            if !shape::is_vector(&v) {
-                return Err(shape(b":fix is a vector of edits"));
-            }
-            let mut e = v.first;
-            while e != NO_NODE {
-                self.fix_edit(system, nodes, e, &file[..file_length])?;
-                e = get(system, nodes, e)?.next;
-            }
-        }
-        Ok(())
-    }
-
-    fn fix_edit(
+    fn offset(
         &mut self,
         system: &mut System,
-        nodes: &mut Nodes,
-        index: u32,
-        file: &[u8],
-    ) -> Result<(), Problem> {
-        let edit = get(system, nodes, index)?;
-        if !shape::is_vector(&edit) {
-            return Err(shape(b"an edit is [:delete PLACE], [:insert PLACE \"text\"] or [:replace PLACE \"text\"]"));
+        unit: usize,
+        line: u64,
+        column: u64,
+    ) -> Result<u64, Problem> {
+        if line == 0 || column == 0 {
+            return Err(shape(b"lines and columns count from 1"));
         }
-        let mut word = [0u8; 32];
-        let n = head(system, nodes, &edit, &mut word)?;
-        let kind = match &word[..n] {
-            b":delete" => 0,
-            b":insert" => 1,
-            b":replace" => 2,
-            _ => return Err(shape(b"an edit is :delete, :insert or :replace")),
-        };
-        let h = get(system, nodes, edit.first)?;
-        if h.next == NO_NODE {
-            return Err(shape(b"an edit needs a place"));
+        let mut at = 0u64;
+        let mut l = 1u64;
+        let mut b = [0u8; 1];
+        while l < line {
+            if self
+                .matcher
+                .bytes(system, &self.sources, unit, at, &mut b)?
+                == 0
+            {
+                return Err(shape(b"a span's line is past the end of its file"));
+            }
+            if b[0] == b'\n' {
+                l += 1;
+            }
+            at += 1;
         }
-        let (unit, start, end) = self.place(system, nodes, h.next, file)?;
-        let place = get(system, nodes, h.next)?;
-        let first = self.editor.mark();
-        let mut text = [0u8; TEXT];
-        if kind != 0 {
-            let t = string(system, nodes, place.next, &mut text)?;
-            self.editor.literal(system, &text[..t])?;
+        let mut c = 1u64;
+        while c < column {
+            if self
+                .matcher
+                .bytes(system, &self.sources, unit, at, &mut b)?
+                == 0
+                || b[0] == b'\n'
+            {
+                return Err(shape(b"a span's column is past the end of its line"));
+            }
+            at += 1;
+            c += 1;
         }
-        let end = if kind == 1 { start } else { end };
-        self.editor.add(system, unit, start, end, first)
+        Ok(at)
     }
 
     fn place(
@@ -252,77 +260,69 @@ impl Query {
         }
         Ok((unit, start, start + length))
     }
+}
 
-    fn offset(
-        &mut self,
-        system: &mut System,
-        unit: usize,
-        line: u64,
-        column: u64,
-    ) -> Result<u64, Problem> {
-        if line == 0 || column == 0 {
-            return Err(shape(b"lines and columns count from 1"));
-        }
-        let mut at = 0u64;
-        let mut l = 1u64;
-        let mut b = [0u8; 1];
-        while l < line {
-            if self
-                .matcher
-                .bytes(system, &self.sources, unit, at, &mut b)?
-                == 0
-            {
-                return Err(shape(b"a span's line is past the end of its file"));
-            }
-            if b[0] == b'\n' {
-                l += 1;
-            }
-            at += 1;
-        }
-        let mut c = 1u64;
-        while c < column {
-            if self
-                .matcher
-                .bytes(system, &self.sources, unit, at, &mut b)?
-                == 0
-                || b[0] == b'\n'
-            {
-                return Err(shape(b"a span's column is past the end of its line"));
-            }
-            at += 1;
-            c += 1;
-        }
-        Ok(at)
+fn head(
+    system: &mut System,
+    nodes: &mut Nodes,
+    n: &Node,
+    out: &mut [u8; 32],
+) -> Result<usize, Problem> {
+    if n.kind != Datum::List || n.first == NO_NODE {
+        return Ok(0);
     }
+    let h = get(system, nodes, n.first)?;
+    if h.kind != Datum::Symbol || h.text_length > 32 {
+        return Ok(0);
+    }
+    match nodes.text(system, &h, out) {
+        Ok(k) => Ok(k),
+        Err(e) => Err(Problem::lisp(e)),
+    }
+}
 
-    pub fn apply_all(&mut self, system: &mut System) -> Result<(), Problem> {
-        self.matcher.forget(system);
-        let mut prepared: [Option<cap_common::system::file::File>; crate::sources::SOURCES] =
-            [None; crate::sources::SOURCES];
-        let mut result = Ok(());
-        let mut unit = 0;
-        while unit < self.sources.count && result.is_ok() {
-            let lisp = self.sources.parsed(unit) || self.sources.path(unit).ends_with(b".lisp");
-            match self
-                .editor
-                .prepare(system, &mut self.facts, &self.sources, unit, lisp)
-            {
-                Ok(t) => prepared[unit] = t,
-                Err(p) => result = Err(p),
-            }
-            unit += 1;
-        }
-        unit = 0;
-        while unit < self.sources.count {
-            if let Some(t) = prepared[unit] {
-                if result.is_ok() {
-                    result = crate::editor::Editor::commit(system, &self.sources, unit, t);
-                } else {
-                    system.close(t);
-                }
-            }
-            unit += 1;
-        }
-        result
+fn integer(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u64, Problem> {
+    if index == NO_NODE {
+        return Err(shape(b"missing a number"));
+    }
+    let n = get(system, nodes, index)?;
+    if n.kind != Datum::Integer || n.negative || n.value > u64::MAX as u128 {
+        return Err(shape(b"expected a number"));
+    }
+    Ok(n.value as u64)
+}
+
+fn lookup(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+    key: &[u8],
+) -> Result<Option<u32>, Problem> {
+    match shape::get(system, nodes, map, key) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(shape(b"the diagnostic could not be read")),
+    }
+}
+
+fn shape(what: &[u8]) -> Problem {
+    Problem::new(b"Q004", &[b"a fix cannot be applied: ", what])
+}
+
+fn string(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    out: &mut [u8],
+) -> Result<usize, Problem> {
+    if index == NO_NODE {
+        return Err(shape(b"missing text"));
+    }
+    let n = get(system, nodes, index)?;
+    if n.kind != Datum::Text || n.text_length as usize > out.len() {
+        return Err(shape(b"expected a string"));
+    }
+    match nodes.text(system, &n, out) {
+        Ok(k) => Ok(k),
+        Err(e) => Err(Problem::lisp(e)),
     }
 }

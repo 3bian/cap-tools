@@ -12,6 +12,17 @@ pub enum Compare {
 }
 
 impl Compare {
+    pub fn holds(self, order: i32) -> bool {
+        match self {
+            Compare::Eq => order == 0,
+            Compare::Ne => order != 0,
+            Compare::Lt => order < 0,
+            Compare::Le => order <= 0,
+            Compare::Gt => order > 0,
+            Compare::Ge => order >= 0,
+        }
+    }
+
     pub fn parse(word: &[u8]) -> Option<Compare> {
         match word {
             b"eq" => Some(Compare::Eq),
@@ -21,17 +32,6 @@ impl Compare {
             b"gt" => Some(Compare::Gt),
             b"ge" => Some(Compare::Ge),
             _ => None,
-        }
-    }
-
-    pub fn holds(self, order: i32) -> bool {
-        match self {
-            Compare::Eq => order == 0,
-            Compare::Ne => order != 0,
-            Compare::Lt => order < 0,
-            Compare::Le => order <= 0,
-            Compare::Gt => order > 0,
-            Compare::Ge => order >= 0,
         }
     }
 }

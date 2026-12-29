@@ -1,24 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::facts::kind::Kind;
+pub mod by;
+
 use cap_common::system::system::System;
+use cap_common::text::field::Field;
 use cap_common::window::store::Store;
 
 use crate::facts::Facts;
 use crate::problem::{Problem, window};
+pub use crate::sort::by::By;
 use crate::value::Value;
-use cap_common::text::field::Field;
-
-#[derive(Clone, Copy)]
-pub enum By {
-    Keys(usize),
-    Row {
-        column: usize,
-        kind: Kind,
-        descending: bool,
-    },
-}
 
 fn less(
     system: &mut System,
@@ -58,20 +50,6 @@ fn less(
             };
             Ok(if descending { order > 0 } else { order < 0 })
         }
-    }
-}
-
-fn read(system: &mut System, store: &mut Store, index: u64, out: &mut [u8]) -> Result<(), Problem> {
-    match store.get(system, index, out) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(window(e)),
-    }
-}
-
-fn write(system: &mut System, store: &mut Store, index: u64, record: &[u8]) -> Result<(), Problem> {
-    match store.set(system, index, record) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(window(e)),
     }
 }
 
@@ -118,6 +96,13 @@ fn pass(
         start = end;
     }
     Ok(())
+}
+
+fn read(system: &mut System, store: &mut Store, index: u64, out: &mut [u8]) -> Result<(), Problem> {
+    match store.get(system, index, out) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(window(e)),
+    }
 }
 
 pub fn sort(
@@ -170,4 +155,11 @@ pub fn sort(
     }
     temp.finish(system);
     result
+}
+
+fn write(system: &mut System, store: &mut Store, index: u64, record: &[u8]) -> Result<(), Problem> {
+    match store.set(system, index, record) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(window(e)),
+    }
 }

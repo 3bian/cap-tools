@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod span;
+
 use cap_common::facts::writer::Writer;
 use cap_common::lisp::kind::Kind as Datum;
 use cap_common::lisp::limits::Limits;
@@ -9,26 +11,19 @@ use cap_common::lisp::reader::Reader as Lisp;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
+use cap_common::text::field::Field;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 use cap_common::window::store::Store;
 
 use crate::facts::Facts;
 use crate::problem::{Problem, facts, window};
-use cap_common::text::field::Field;
+pub use crate::sources::span::Span;
 
-pub const SOURCES: usize = 16;
 pub const PATH: usize = 1024;
-const SPAN: usize = 24;
+pub const SOURCES: usize = 16;
 const PAGES: u32 = 4;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    pub start: u64,
-    pub length: u64,
-    pub kind: Datum,
-    pub synthetic: bool,
-}
+const SPAN: usize = 24;
 
 pub struct Sources {
     paths: [[u8; PATH]; SOURCES],
@@ -41,83 +36,6 @@ pub struct Sources {
 }
 
 impl Sources {
-    pub fn new(system: &mut System, directory: &[u8]) -> Result<Sources, Problem> {
-        let spans = match Store::new(system, directory, SPAN, PAGES) {
-            Ok(s) => s,
-            Err(e) => return Err(window(e)),
-        };
-        Ok(Sources {
-            paths: [[0; PATH]; SOURCES],
-            path_lengths: [0; SOURCES],
-            count: 0,
-            parsed: [false; SOURCES],
-            bases: [0; SOURCES],
-            lengths: [0; SOURCES],
-            spans,
-        })
-    }
-
-    pub fn finish(&mut self, system: &mut System) {
-        self.spans.finish(system);
-    }
-
-    pub fn parsed(&self, unit: usize) -> bool {
-        self.parsed[unit]
-    }
-
-    pub fn register(&mut self, system: &mut System, path: &[u8]) -> Result<usize, Problem> {
-        if self.count == SOURCES || path.len() > PATH {
-            return Err(Problem::new(
-                b"C006",
-                &[b"too many files (16), or a path too long"],
-            ));
-        }
-        let unit = self.count;
-        self.paths[unit][..path.len()].copy_from_slice(path);
-        self.path_lengths[unit] = path.len();
-        self.bases[unit] = self.spans.length();
-        self.count += 1;
-        let file = match self.open(system, unit) {
-            Ok(f) => f,
-            Err(p) => {
-                self.count -= 1;
-                return Err(Problem::new(
-                    b"Q004",
-                    &[b"the fix names `", path, b"`, which cannot be opened"],
-                )
-                .with(p));
-            }
-        };
-        let mut input = match Input::new(system, file, None, PAGES) {
-            Ok(i) => i,
-            Err(e) => {
-                system.close(file);
-                return Err(window(e));
-            }
-        };
-        let mut buffer = [0u8; 4096];
-        let mut length = 0u64;
-        loop {
-            match input.history(system, length, length + 4096, &mut buffer) {
-                Ok(0) => break,
-                Ok(n) => length += n as u64,
-                Err(e) => {
-                    input.finish();
-                    system.close(file);
-                    return Err(window(e));
-                }
-            }
-        }
-        input.finish();
-        system.close(file);
-        self.lengths[unit] = length;
-        Ok(unit)
-    }
-
-    pub fn path(&self, unit: usize) -> &[u8] {
-        &self.paths[unit][..self.path_lengths[unit]]
-    }
-
     pub fn find(&self, path: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < self.count {
@@ -129,46 +47,50 @@ impl Sources {
         None
     }
 
-    pub fn span(
-        &mut self,
-        system: &mut System,
-        unit: usize,
-        id: u64,
-    ) -> Result<Option<Span>, Problem> {
-        if unit >= self.count {
-            return Ok(None);
-        }
-        let end = if unit + 1 < self.count {
-            self.bases[unit + 1]
-        } else {
-            self.spans.length()
-        };
-        let index = self.bases[unit] + id;
-        if index >= end {
-            return Ok(None);
-        }
-        let mut b = [0u8; SPAN];
-        if let Err(e) = self.spans.get(system, index, &mut b) {
-            return Err(window(e));
-        }
-        if b[17] == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Span {
-            start: Field::get64(&b, 0),
-            length: Field::get64(&b, 8),
-            kind: Datum::from_number(b[16]),
-            synthetic: b[18] != 0,
-        }))
+    pub fn finish(&mut self, system: &mut System) {
+        self.spans.finish(system);
     }
 
-    pub fn open(&self, system: &mut System, unit: usize) -> Result<File, Problem> {
-        match system.open(self.path(unit), Access::Read) {
-            Ok(f) => Ok(f),
-            Err(_) => Err(Problem::new(
-                b"C006",
-                &[b"cannot open `", self.path(unit), b"`"],
-            )),
+    fn forms(
+        &mut self,
+        system: &mut System,
+        reader: &mut Lisp,
+        nodes: &mut Nodes,
+        writer: &mut Writer,
+        unit: usize,
+    ) -> Result<(), Problem> {
+        loop {
+            let more = match reader.run(system, nodes) {
+                Ok(m) => m,
+                Err(e) => {
+                    let mut p = Problem::lisp(e);
+                    p.source = Some((unit, reader.at, 0));
+                    return Err(p);
+                }
+            };
+            if let Err(e) = writer.form(system, nodes, unit as u64, unit as u64) {
+                return Err(facts_problem(e));
+            }
+            let mut i = 0;
+            while i < nodes.length() {
+                let node = match nodes.get(system, i) {
+                    Ok(n) => n,
+                    Err(e) => return Err(Problem::lisp(e)),
+                };
+                self.set(
+                    system,
+                    unit,
+                    node.id,
+                    node.start.offset,
+                    node.length,
+                    node.kind,
+                    node.synthetic,
+                )?;
+                i += 1;
+            }
+            if !more {
+                return Ok(());
+            }
         }
     }
 
@@ -207,6 +129,40 @@ impl Sources {
         result?;
         self.parsed[unit] = true;
         Ok(unit)
+    }
+
+    pub fn new(system: &mut System, directory: &[u8]) -> Result<Sources, Problem> {
+        let spans = match Store::new(system, directory, SPAN, PAGES) {
+            Ok(s) => s,
+            Err(e) => return Err(window(e)),
+        };
+        Ok(Sources {
+            paths: [[0; PATH]; SOURCES],
+            path_lengths: [0; SOURCES],
+            count: 0,
+            parsed: [false; SOURCES],
+            bases: [0; SOURCES],
+            lengths: [0; SOURCES],
+            spans,
+        })
+    }
+
+    pub fn open(&self, system: &mut System, unit: usize) -> Result<File, Problem> {
+        match system.open(self.path(unit), Access::Read) {
+            Ok(f) => Ok(f),
+            Err(_) => Err(Problem::new(
+                b"C006",
+                &[b"cannot open `", self.path(unit), b"`"],
+            )),
+        }
+    }
+
+    pub fn parsed(&self, unit: usize) -> bool {
+        self.parsed[unit]
+    }
+
+    pub fn path(&self, unit: usize) -> &[u8] {
+        &self.paths[unit][..self.path_lengths[unit]]
     }
 
     fn read(
@@ -258,47 +214,53 @@ impl Sources {
         }
     }
 
-    fn forms(
-        &mut self,
-        system: &mut System,
-        reader: &mut Lisp,
-        nodes: &mut Nodes,
-        writer: &mut Writer,
-        unit: usize,
-    ) -> Result<(), Problem> {
+    pub fn register(&mut self, system: &mut System, path: &[u8]) -> Result<usize, Problem> {
+        if self.count == SOURCES || path.len() > PATH {
+            return Err(Problem::new(
+                b"C006",
+                &[b"too many files (16), or a path too long"],
+            ));
+        }
+        let unit = self.count;
+        self.paths[unit][..path.len()].copy_from_slice(path);
+        self.path_lengths[unit] = path.len();
+        self.bases[unit] = self.spans.length();
+        self.count += 1;
+        let file = match self.open(system, unit) {
+            Ok(f) => f,
+            Err(p) => {
+                self.count -= 1;
+                return Err(Problem::new(
+                    b"Q004",
+                    &[b"the fix names `", path, b"`, which cannot be opened"],
+                )
+                .with(p));
+            }
+        };
+        let mut input = match Input::new(system, file, None, PAGES) {
+            Ok(i) => i,
+            Err(e) => {
+                system.close(file);
+                return Err(window(e));
+            }
+        };
+        let mut buffer = [0u8; 4096];
+        let mut length = 0u64;
         loop {
-            let more = match reader.run(system, nodes) {
-                Ok(m) => m,
+            match input.history(system, length, length + 4096, &mut buffer) {
+                Ok(0) => break,
+                Ok(n) => length += n as u64,
                 Err(e) => {
-                    let mut p = Problem::lisp(e);
-                    p.source = Some((unit, reader.at, 0));
-                    return Err(p);
+                    input.finish();
+                    system.close(file);
+                    return Err(window(e));
                 }
-            };
-            if let Err(e) = writer.form(system, nodes, unit as u64, unit as u64) {
-                return Err(facts_problem(e));
-            }
-            let mut i = 0;
-            while i < nodes.length() {
-                let node = match nodes.get(system, i) {
-                    Ok(n) => n,
-                    Err(e) => return Err(Problem::lisp(e)),
-                };
-                self.set(
-                    system,
-                    unit,
-                    node.id,
-                    node.start.offset,
-                    node.length,
-                    node.kind,
-                    node.synthetic,
-                )?;
-                i += 1;
-            }
-            if !more {
-                return Ok(());
             }
         }
+        input.finish();
+        system.close(file);
+        self.lengths[unit] = length;
+        Ok(unit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,6 +291,39 @@ impl Sources {
             Ok(()) => Ok(()),
             Err(e) => Err(window(e)),
         }
+    }
+
+    pub fn span(
+        &mut self,
+        system: &mut System,
+        unit: usize,
+        id: u64,
+    ) -> Result<Option<Span>, Problem> {
+        if unit >= self.count {
+            return Ok(None);
+        }
+        let end = if unit + 1 < self.count {
+            self.bases[unit + 1]
+        } else {
+            self.spans.length()
+        };
+        let index = self.bases[unit] + id;
+        if index >= end {
+            return Ok(None);
+        }
+        let mut b = [0u8; SPAN];
+        if let Err(e) = self.spans.get(system, index, &mut b) {
+            return Err(window(e));
+        }
+        if b[17] == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Span {
+            start: Field::get64(&b, 0),
+            length: Field::get64(&b, 8),
+            kind: Datum::from_number(b[16]),
+            synthetic: b[18] != 0,
+        }))
     }
 }
 
