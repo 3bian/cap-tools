@@ -1,0 +1,37 @@
+(* RFC 8259 JSON grammar for cap-common-json.
+   Every non-lexical rule `<rule>` maps 1-to-1 to `Reader::parse_<rule>`
+   in `crates/cap-common-json/src/reader.rs`. *)
+
+document = WS , value , WS ;
+
+value = object | array | string | number | boolean | null ;
+
+object = "{" , WS , [ member , { WS , "," , WS , member } ] , WS , "}" ;
+
+member = string , WS , ":" , WS , value ;
+
+array = "[" , WS , [ value , { WS , "," , WS , value } ] , WS , "]" ;
+
+string = '"' , { CHAR } , '"' ;
+
+number = [ "-" ] , integer , [ fraction ] , [ exponent ] ;
+
+integer = "0" | ( NONZERO , { DIGIT } ) ;
+
+fraction = "." , DIGIT , { DIGIT } ;
+
+exponent = ( "e" | "E" ) , [ "+" | "-" ] , DIGIT , { DIGIT } ;
+
+boolean = "true" | "false" ;
+
+null = "null" ;
+
+(* Lexical rules *)
+ANY = " " ;
+CHAR = UNESCAPED | ESCAPE ;
+DIGIT = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+ESCAPE = "\\" , ( '"' | "\\" | "/" | "b" | "f" | "n" | "r" | "t" | ( "u" , HEX , HEX , HEX , HEX ) ) ;
+HEX = DIGIT | "a" | "b" | "c" | "d" | "e" | "f" | "A" | "B" | "C" | "D" | "E" | "F" ;
+NONZERO = "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+UNESCAPED = ANY - ( '"' | "\\" ) ;
+WS = { " " | "\t" | "\r" | "\n" } ;

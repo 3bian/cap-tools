@@ -1,0 +1,20 @@
+[package]
+name = "cap-obj"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-common = { path = "../cap-common" }
+cap-common-elf = { path = "../cap-common-elf" }
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "cap-obj"
+path = "../../tests/crates/cap-obj/main.rs"
+
+[lints]
+workspace = true
