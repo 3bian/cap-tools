@@ -25,7 +25,6 @@ use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 use cap_common::window::page::SIZE;
 use cap_common_riscv::flavour::{Flavour, RvyProfile};
-
 use crate::assembler::{Assembler, PATH, Source};
 use crate::facts::Facts;
 use crate::fault::Fault;
@@ -39,14 +38,37 @@ static FLAGS: [Flag; 16] = [
         b"",
         b"assembly LISP to read (an object with --disassemble); standard input when omitted",
     ),
-    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
     Flag::new(
         b"--disassemble",
         Takes::Nothing,
         b"",
         b"turn the object INPUT into assembly LISP",
     ),
+    Flag::new(
+        b"--embed-lisp",
+        Takes::Value,
+        b"FILE",
+        b"embed canonical CAP LISP and FormIndex summary into .cap.lisp section",
+    ),
+    Flag::new(
+        b"--facts",
+        Takes::Value,
+        b"FILE",
+        b"write the input's nodes and an insn fact per instruction to FILE",
+    ),
     Flag::new(b"--gnu", Takes::Nothing, b"", b"read GNU assembler syntax"),
+    Flag::new(
+        b"--relax",
+        Takes::Nothing,
+        b"",
+        b"allow linker relaxation (R_RISCV_RELAX)",
+    ),
+    Flag::new(
+        b"--rvy-profile",
+        Takes::Value,
+        b"PROFILE",
+        b"RVY ISA/ABI profile version: rvy-0.9.10 (default) or rvy-1.0",
+    ),
     Flag::new(
         b"--to-lisp",
         Takes::Nothing,
@@ -59,30 +81,7 @@ static FLAGS: [Flag; 16] = [
         b"DIR",
         b"search DIR for `.include` files, after the input's own folder (with --gnu)",
     ),
-    Flag::new(
-        b"--relax",
-        Takes::Nothing,
-        b"",
-        b"allow linker relaxation (R_RISCV_RELAX)",
-    ),
-    Flag::new(
-        b"--facts",
-        Takes::Value,
-        b"FILE",
-        b"write the input's nodes and an insn fact per instruction to FILE",
-    ),
-    Flag::new(
-        b"--rvy-profile",
-        Takes::Value,
-        b"PROFILE",
-        b"RVY ISA/ABI profile version: rvy-0.9.10 (default) or rvy-1.0",
-    ),
-    Flag::new(
-        b"--embed-lisp",
-        Takes::Value,
-        b"FILE",
-        b"embed canonical CAP LISP and FormIndex summary into .cap.lisp section",
-    ),
+    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
     UNIT_FLAG,
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
@@ -90,6 +89,8 @@ static FLAGS: [Flag; 16] = [
     TARGET_FLAGS[3],
     TARGET_FLAGS[4],
 ];
+
+const SEARCH: usize = 2048;
 
 struct Options {
     input: [u8; PATH],
@@ -109,8 +110,6 @@ struct Options {
     search: [u8; SEARCH],
     search_length: usize,
 }
-
-const SEARCH: usize = 2048;
 
 fn assemble(
     asm: &mut Assembler,
@@ -215,67 +214,6 @@ fn assemble(
     status
 }
 
-fn to_lisp(
-    asm: &mut Assembler,
-    src: &mut Source,
-    reporter: &mut Reporter,
-    codes: &Codes,
-    o: &Options,
-    name: &[u8],
-) -> i32 {
-    let sink = if o.output_length > 0 && &o.output[..o.output_length] != b"-" {
-        match asm.system.open(&o.output[..o.output_length], Access::Write) {
-            Ok(f) => f,
-            Err(_) => {
-                reporter.bare(
-                    &mut asm.system,
-                    codes,
-                    b"C006",
-                    &o.output[..o.output_length],
-                );
-                return 1;
-            }
-        }
-    } else {
-        File::OUTPUT
-    };
-    match Output::new(&mut asm.system, sink, asm.pages) {
-        Ok(out) => asm.lisp_out = Some(out),
-        Err(_) => {
-            reporter.bare(&mut asm.system, codes, b"C006", b"<output>");
-            return 1;
-        }
-    }
-    let mut status = 0;
-    if let Err(f) = asm.assemble(src) {
-        asm.stage = crate::assembler::Pass::Encode;
-        asm.fault(f);
-    }
-    let mut i = 0;
-    while i < asm.fault_count {
-        let f = asm.faults[i];
-        located(asm, src, reporter, codes, name, &f);
-        status = 1;
-        i += 1;
-    }
-    if let Some(mut out) = asm.lisp_out.take()
-        && out.finish(&mut asm.system).is_err()
-        && status == 0
-    {
-        reporter.bare(
-            &mut asm.system,
-            codes,
-            b"C006",
-            b"the output could not be written",
-        );
-        status = 1;
-    }
-    if sink != File::OUTPUT {
-        asm.system.close(sink);
-    }
-    status
-}
-
 fn disassemble(
     asm: &mut Assembler,
     reporter: &mut Reporter,
@@ -326,6 +264,10 @@ fn disassemble(
     status
 }
 
+fn line_start(at: Position) -> u64 {
+    (at.offset + 1).saturating_sub(at.column as u64)
+}
+
 fn located(
     asm: &mut Assembler,
     src: &mut Source,
@@ -362,10 +304,6 @@ fn located(
         end += 1;
     }
     reporter.report(&mut asm.system, &d, &line[..end]);
-}
-
-fn line_start(at: Position) -> u64 {
-    (at.offset + 1).saturating_sub(at.column as u64)
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -679,5 +617,66 @@ pub fn run(system: &mut System) -> i32 {
     asm.finish();
     reporter.summary(&mut asm.system);
     *system = asm.system;
+    status
+}
+
+fn to_lisp(
+    asm: &mut Assembler,
+    src: &mut Source,
+    reporter: &mut Reporter,
+    codes: &Codes,
+    o: &Options,
+    name: &[u8],
+) -> i32 {
+    let sink = if o.output_length > 0 && &o.output[..o.output_length] != b"-" {
+        match asm.system.open(&o.output[..o.output_length], Access::Write) {
+            Ok(f) => f,
+            Err(_) => {
+                reporter.bare(
+                    &mut asm.system,
+                    codes,
+                    b"C006",
+                    &o.output[..o.output_length],
+                );
+                return 1;
+            }
+        }
+    } else {
+        File::OUTPUT
+    };
+    match Output::new(&mut asm.system, sink, asm.pages) {
+        Ok(out) => asm.lisp_out = Some(out),
+        Err(_) => {
+            reporter.bare(&mut asm.system, codes, b"C006", b"<output>");
+            return 1;
+        }
+    }
+    let mut status = 0;
+    if let Err(f) = asm.assemble(src) {
+        asm.stage = crate::assembler::Pass::Encode;
+        asm.fault(f);
+    }
+    let mut i = 0;
+    while i < asm.fault_count {
+        let f = asm.faults[i];
+        located(asm, src, reporter, codes, name, &f);
+        status = 1;
+        i += 1;
+    }
+    if let Some(mut out) = asm.lisp_out.take()
+        && out.finish(&mut asm.system).is_err()
+        && status == 0
+    {
+        reporter.bare(
+            &mut asm.system,
+            codes,
+            b"C006",
+            b"the output could not be written",
+        );
+        status = 1;
+    }
+    if sink != File::OUTPUT {
+        asm.system.close(sink);
+    }
     status
 }

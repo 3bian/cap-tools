@@ -10,33 +10,6 @@ use cap_common::system::system::System;
 
 pub const PAIRS: usize = 16;
 
-fn keyword(system: &mut System, nodes: &mut Nodes, node: &Node) -> Result<bool, Error> {
-    if node.kind != Kind::Symbol || node.text_length == 0 {
-        return Ok(false);
-    }
-    Ok(nodes.value(system, node, 0)? == b':')
-}
-
-fn old_pair(system: &mut System, nodes: &mut Nodes, node: &Node) -> Result<bool, Error> {
-    if node.kind != Kind::List || node.first == NO_NODE || node.children > 2 || is_map(node) {
-        return Ok(false);
-    }
-    let head = nodes.get(system, node.first)?;
-    keyword(system, nodes, &head)
-}
-
-pub fn old_shape(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<bool, Error> {
-    let n = nodes.get(system, node)?;
-    if n.kind != Kind::List || is_map(&n) || n.bracket != Bracket::Round {
-        return Ok(false);
-    }
-    if n.first == NO_NODE || old_pair(system, nodes, &n)? {
-        return Ok(true);
-    }
-    let first = nodes.get(system, n.first)?;
-    old_pair(system, nodes, &first)
-}
-
 pub fn attributes(
     system: &mut System,
     nodes: &mut Nodes,
@@ -74,4 +47,31 @@ pub fn first_operand(
         return Ok(None);
     }
     Ok(Some(n.first))
+}
+
+fn keyword(system: &mut System, nodes: &mut Nodes, node: &Node) -> Result<bool, Error> {
+    if node.kind != Kind::Symbol || node.text_length == 0 {
+        return Ok(false);
+    }
+    Ok(nodes.value(system, node, 0)? == b':')
+}
+
+fn old_pair(system: &mut System, nodes: &mut Nodes, node: &Node) -> Result<bool, Error> {
+    if node.kind != Kind::List || node.first == NO_NODE || node.children > 2 || is_map(node) {
+        return Ok(false);
+    }
+    let head = nodes.get(system, node.first)?;
+    keyword(system, nodes, &head)
+}
+
+pub fn old_shape(system: &mut System, nodes: &mut Nodes, node: u32) -> Result<bool, Error> {
+    let n = nodes.get(system, node)?;
+    if n.kind != Kind::List || is_map(&n) || n.bracket != Bracket::Round {
+        return Ok(false);
+    }
+    if n.first == NO_NODE || old_pair(system, nodes, &n)? {
+        return Ok(true);
+    }
+    let first = nodes.get(system, n.first)?;
+    old_pair(system, nodes, &first)
 }

@@ -1,6 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod pass;
+pub mod place;
+pub mod source;
+
 use cap_common::lisp::position::Position;
 use cap_common::system::system::System;
 use cap_common::target::extensions::Extensions;
@@ -15,7 +19,9 @@ use cap_common_elf::symbol::Symbol as ElfSymbol;
 use cap_common_riscv::flavour::{Flavour, RvyProfile};
 use cap_common_riscv::tables::Tables;
 use cap_common_riscv::tables::set::Set;
-
+pub use pass::Pass;
+pub use place::Place;
+pub use source::Source;
 use crate::fault::Fault;
 use crate::object::cfi::Cfi;
 use crate::object::lines::Lines;
@@ -24,46 +30,15 @@ use crate::object::symbols::{
     ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, Symbol, Symbols, USED, WEAK,
 };
 use crate::syntax::gnu::Gnu;
-use crate::syntax::reader::{Reader, intern};
+use crate::syntax::reader::intern;
 use crate::syntax::statement::{
     Expr, Form, HERE, Kind, NO_NODE_ID, NO_SYMBOL, Operator, Statement,
 };
 
-pub const PATH: usize = 1024;
 pub const FAULTS: usize = 1000;
 const PASSES: u32 = 24;
+pub const PATH: usize = 1024;
 pub const PCREL: usize = 256;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pass {
-    Size,
-    Encode,
-}
-
-pub struct Source {
-    pub lisp: Option<Reader>,
-    pub gnu: Gnu,
-    pub gnu_input: bool,
-    pub replayable: bool,
-    pub window: u64,
-}
-
-impl Source {
-    pub fn finish(&mut self, system: &mut System) {
-        if let Some(r) = &mut self.lisp {
-            r.finish(system);
-        }
-        self.gnu.finish(system);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    Defined(usize, u64),
-    Absolute(i64),
-    Unknown,
-    Elsewhere,
-}
 
 pub struct Assembler {
     pub system: System,
@@ -106,11 +81,330 @@ pub struct Assembler {
     pub lisp_out: Option<cap_common::window::output::Output>,
 }
 
-fn system_fault(e: cap_common::window::error::Error) -> Fault {
-    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
-}
-
 impl Assembler {
+    pub fn align(&mut self, align: u64, fill: Option<u8>) -> Result<(), Fault> {
+        let section = self.current()?;
+        let mut sec = self.sections.get(&mut self.system, section)?;
+        if align > sec.align {
+            sec.align = align;
+            self.sections.set(&mut self.system, section, &sec)?;
+        }
+        if align <= 1 {
+            return Ok(());
+        }
+        let (_, offset) = self.sections.here(&mut self.system, section)?;
+        let mut pad = (align - offset % align) % align;
+        let code = sec.flags.has(Flags::EXECUTE) && fill.is_none();
+        if !code {
+            let b = match fill {
+                Some(x) => x,
+                None => 0,
+            };
+            while pad > 0 {
+                self.emit(&[b], 1)?;
+                pad -= 1;
+            }
+            return Ok(());
+        }
+        if pad % 2 == 1 {
+            self.emit(&[0], 1)?;
+            pad -= 1;
+        }
+        if pad % 4 == 2 {
+            if self.rvc {
+                self.emit(&[0x01, 0x00], 2)?;
+            } else {
+                self.emit(&[0, 0], 2)?;
+            }
+            pad -= 2;
+        }
+        while pad >= 4 {
+            self.emit(&[0x13, 0, 0, 0], 4)?;
+            pad -= 4;
+        }
+        Ok(())
+    }
+
+    fn asm_text(&mut self, gnu: &mut Gnu, s: &Statement) {
+        let mut i = 0;
+        while i < s.count {
+            if s.operands[i].kind == Kind::Text && s.operands[i].key == NO_SYMBOL {
+                let o = s.operands[i];
+                if let Err(f) =
+                    gnu.text(&mut self.system, &s.text[o.start..o.start + o.length], s.at)
+                {
+                    self.fault(f);
+                    return;
+                }
+                let mut inner = Statement::new();
+                loop {
+                    match gnu.next(self, &mut inner) {
+                        Ok(true) => self.process(&inner),
+                        Ok(false) => break,
+                        Err(f) => self.fault(f),
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn assemble(&mut self, source: &mut Source) -> Result<(), Fault> {
+        loop {
+            self.pass += 1;
+            self.stage = Pass::Size;
+            self.changed = false;
+            self.run(source)?;
+            if !self.changed {
+                break;
+            }
+            if self.pass >= PASSES {
+                return Err(Fault::bare(b"A002", &[b"label offsets do not settle"]));
+            }
+        }
+        self.pass += 1;
+        self.stage = Pass::Encode;
+        let d = self.directory;
+        let dn = self.directory_length;
+        self.sections.open(&mut self.system, &d[..dn], self.pages)?;
+        self.run(source)?;
+        self.debug_lines()?;
+        self.emit_eh_frame()
+    }
+
+    pub fn at(code: &'static [u8], parts: &[&[u8]], s: &Statement) -> Fault {
+        Fault::new(code, parts, s.at, s.length)
+    }
+
+    pub fn bind(&mut self, s: &Statement, flag: u8) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < s.count {
+            let o = s.operands[i];
+            if o.key == NO_SYMBOL {
+                if !o.expr.is_name() {
+                    return Err(Assembler::at(b"E002", &[b"expected symbol names"], s));
+                }
+                let mut sym = self.symbol(o.expr.plus)?;
+                if flag == GLOBAL || flag == WEAK || flag == LOCAL {
+                    sym.flags &= !(GLOBAL | WEAK | LOCAL);
+                }
+                sym.flags |= flag;
+                self.set_symbol(o.expr.plus, &sym)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn bits(&self) -> u32 {
+        self.target.base.bits()
+    }
+
+    pub fn capabilities(&self) -> bool {
+        self.y() || self.target.capabilities.cheriot_hardware() || self.flavour == Flavour::Cheriot
+    }
+
+    pub fn cheriot(&self) -> bool {
+        self.target.capabilities.cheriot_hardware() || self.flavour == Flavour::Cheriot
+    }
+
+    pub fn constant(&mut self, e: &Expr) -> Result<Option<i64>, Fault> {
+        if e.operator != crate::syntax::statement::Operator::None {
+            return Ok(None);
+        }
+        let mut v = e.addend;
+        let mut plus_section = None;
+        if e.plus != NO_SYMBOL {
+            match self.place(e.plus)? {
+                Place::Absolute(x) => v = v.wrapping_add(x),
+                Place::Defined(s, x) => {
+                    v = v.wrapping_add(x as i64);
+                    plus_section = Some(s);
+                }
+                Place::Unknown => {
+                    if e.minus == NO_SYMBOL {
+                        return Ok(None);
+                    }
+                    plus_section = Some(usize::MAX);
+                }
+                Place::Elsewhere => return Ok(None),
+            }
+        }
+        if e.minus != NO_SYMBOL {
+            let minus_place = match self.place(e.minus)? {
+                Place::Elsewhere if e.plus == HERE => {
+                    let sym = self.symbol(e.minus)?;
+                    if sym.has(DEFINED) && sym.section > 0 && sym.has(WEAK) {
+                        Place::Defined(sym.section as usize - 1, sym.value)
+                    } else {
+                        Place::Elsewhere
+                    }
+                }
+                other => other,
+            };
+            match minus_place {
+                Place::Absolute(x) => v = v.wrapping_sub(x),
+                Place::Defined(s, x) => {
+                    if self.relax && e.plus != HERE && e.minus != HERE {
+                        return Ok(None);
+                    }
+                    match plus_section {
+                        Some(p) if p == s => v = v.wrapping_sub(x as i64),
+                        Some(p) if p == usize::MAX => return Ok(Some(0)),
+                        _ => return Ok(None),
+                    }
+                    return Ok(Some(v));
+                }
+                Place::Unknown => return Ok(Some(0)),
+                Place::Elsewhere => return Ok(None),
+            }
+        }
+        if plus_section.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(v))
+    }
+
+    pub fn current(&mut self) -> Result<usize, Fault> {
+        if let Some(c) = self.sections.current {
+            return Ok(c);
+        }
+        let (flags, kind) = defaults(b".text");
+        let i = self.sections.add(&mut self.system, b".text", flags, kind)?;
+        self.sections.switch(i);
+        Ok(i)
+    }
+
+    pub fn define(
+        &mut self,
+        name: u32,
+        section: usize,
+        value: u64,
+        s: &Statement,
+    ) -> Result<(), Fault> {
+        let mut sym = self.symbol(name)?;
+        if sym.has(DEFINED) && sym.pass == self.pass {
+            let mut t = [0u8; 256];
+            let n = self.text(name, &mut t);
+            return Err(Fault::new(
+                b"K002",
+                &[b"`", &t[..n], b"` is defined twice"],
+                s.at,
+                s.length,
+            ));
+        }
+        if sym.has(ABSOLUTE) {
+            let mut t = [0u8; 256];
+            let n = self.text(name, &mut t);
+            return Err(Fault::new(
+                b"K002",
+                &[b"`", &t[..n], b"` is already set"],
+                s.at,
+                s.length,
+            ));
+        }
+        if sym.value != value || sym.section != section as u16 + 1 {
+            self.changed = true;
+        }
+        sym.previous = sym.value;
+        sym.value = value;
+        sym.section = section as u16 + 1;
+        sym.flags |= DEFINED;
+        sym.pass = self.pass;
+        self.set_symbol(name, &sym)
+    }
+
+    pub fn directory(&self) -> &[u8] {
+        &self.directory[..self.directory_length]
+    }
+
+    pub fn emit(&mut self, data: &[u8], n: u64) -> Result<(), Fault> {
+        let section = self.current()?;
+        let mut sec = self.sections.get(&mut self.system, section)?;
+        if self.stage == Pass::Encode && sec.kind != SectionType::Nobits {
+            if data.is_empty() {
+                let zeros = [0u8; 256];
+                let mut left = n;
+                while left > 0 {
+                    let k = if left > 256 { 256 } else { left as usize };
+                    self.sections
+                        .write(&mut self.system, section, &zeros[..k])?;
+                    left -= k as u64;
+                }
+            } else {
+                self.sections.write(&mut self.system, section, data)?;
+            }
+            sec = self.sections.get(&mut self.system, section)?;
+        }
+        sec.offset += n;
+        self.sections.set(&mut self.system, section, &sec)?;
+        Ok(())
+    }
+
+    pub fn fault(&mut self, f: Fault) {
+        if self.stage != Pass::Encode {
+            return;
+        }
+        if self.fault_count < FAULTS {
+            self.faults[self.fault_count] = f;
+            self.fault_count += 1;
+        }
+        self.fault_total += 1;
+    }
+
+    pub fn finish(&mut self) {
+        self.sections.finish(&mut self.system);
+        self.symbols.finish(&mut self.system);
+        self.names.finish(&mut self.system);
+        self.sizes.finish(&mut self.system);
+        if let Some(r) = &mut self.lines.rows {
+            r.finish(&mut self.system);
+        }
+        self.lines.rows = None;
+        self.cfi.finish();
+    }
+
+    pub fn grow(&mut self, index: u64) -> Result<(), Fault> {
+        while self.sizes.length() <= index {
+            if let Err(e) = self.sizes.add(&mut self.system, &[0]) {
+                return Err(system_fault(e));
+            }
+        }
+        if let Err(e) = self.sizes.set(&mut self.system, index, &[1]) {
+            return Err(system_fault(e));
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    pub fn here(&mut self) -> Result<(usize, u64), Fault> {
+        let section = self.current()?;
+        self.sections.here(&mut self.system, section)
+    }
+
+    pub fn intern(&mut self, text: &[u8]) -> Result<u32, Fault> {
+        let d = self.directory;
+        let dn = self.directory_length;
+        intern(&mut self.system, &mut self.names, &d[..dn], text)
+    }
+
+    pub fn label(&mut self, name: u32, s: &Statement) -> Result<(), Fault> {
+        let section = self.current()?;
+        let (parent, value) = self.sections.here(&mut self.system, section)?;
+        self.define(name, parent, value, s)
+    }
+
+    pub fn long(&mut self, index: u64) -> Result<bool, Fault> {
+        if index >= self.sizes.length() {
+            return Ok(false);
+        }
+        let mut b = [0u8; 1];
+        if let Err(e) = self.sizes.get(&mut self.system, index, &mut b) {
+            return Err(system_fault(e));
+        }
+        Ok(b[0] != 0)
+    }
+
     pub fn new(
         mut system: System,
         target: Target,
@@ -195,6 +489,204 @@ impl Assembler {
         Ok(a)
     }
 
+    pub fn operand_name(&mut self, s: &Statement, i: usize, out: &mut [u8]) -> usize {
+        let o = s.operands[i];
+        if o.kind == Kind::Text {
+            let t = s.text_of(i);
+            let n = if t.len() > out.len() {
+                out.len()
+            } else {
+                t.len()
+            };
+            out[..n].copy_from_slice(&t[..n]);
+            return n;
+        }
+        if o.expr.is_name() {
+            return self.text(o.expr.plus, out);
+        }
+        0
+    }
+
+    fn pad_code(&mut self) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < self.sections.count {
+            let si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
+                i += 1;
+                continue;
+            }
+            let mut last = i;
+            let mut max_sub = si.sub;
+            let mut align = si.align;
+            let mut k = si.next_child;
+            while k != crate::object::sections::NONE {
+                let sk = self.sections.get(&mut self.system, k as usize)?;
+                if sk.sub > max_sub {
+                    max_sub = sk.sub;
+                    last = k as usize;
+                }
+                if sk.align > align {
+                    align = sk.align;
+                }
+                k = sk.next_child;
+            }
+            if si.flags.has(Flags::EXECUTE) && align > 1 {
+                self.sections.current = Some(last);
+                self.align(align, None)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn place(&mut self, name: u32) -> Result<Place, Fault> {
+        if name == HERE {
+            let section = self.current()?;
+            let (parent, offset) = self.sections.here(&mut self.system, section)?;
+            return Ok(Place::Defined(parent, offset));
+        }
+        let mut sym = self.symbol(name)?;
+        if sym.flags & USED == 0 {
+            sym.flags |= USED;
+            self.set_symbol(name, &sym)?;
+        }
+        if sym.has(ABSOLUTE) {
+            return Ok(Place::Absolute(sym.value as i64));
+        }
+        if sym.has(DEFINED) && sym.section > 0 {
+            if sym.has(WEAK) {
+                return Ok(Place::Elsewhere);
+            }
+            return Ok(Place::Defined(sym.section as usize - 1, sym.value));
+        }
+        if self.pass == 1 {
+            return Ok(Place::Unknown);
+        }
+        Ok(Place::Elsewhere)
+    }
+
+    fn placed(&mut self, s: &Statement, section: usize, offset: u64) -> Result<(), Fault> {
+        if self.lines.pending {
+            self.line_record(section, offset)?;
+        }
+        if s.node != NO_NODE_ID {
+            let sec = self.sections.get(&mut self.system, section)?;
+            let mut name = [0u8; crate::object::sections::SECTION_NAME];
+            let length = self.sections.name(&mut self.system, &sec, &mut name)?;
+            if let Some(f) = &mut self.facts
+                && f.insn(&mut self.system, s.node, &name[..length], offset)
+                    .is_err()
+            {
+                return Err(Fault::bare(
+                    b"C006",
+                    &[b"the facts file could not be written"],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn position(&self) -> Position {
+        Position::new()
+    }
+
+    pub fn positional(s: &Statement, index: usize) -> Option<usize> {
+        let mut n = 0;
+        let mut i = 0;
+        while i < s.count {
+            if s.operands[i].key == NO_SYMBOL {
+                if n == index {
+                    return Some(i);
+                }
+                n += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn process(&mut self, s: &Statement) {
+        let code = s.form == Form::Instruction || s.name() == b".insn";
+        let before = match self.sections.current {
+            Some(c) if code && self.stage == Pass::Encode => {
+                self.sections.here(&mut self.system, c).ok()
+            }
+            _ => None,
+        };
+        let mut r = match s.form {
+            Form::Label => self.label(s.operands[0].expr.plus, s),
+            Form::Directive => self.directive(s),
+            Form::Instruction if tprel_add(s) => self.tprel_add(s),
+            Form::Instruction => self.instruction(s),
+            Form::AsmText => Ok(()),
+        };
+        if r.is_ok()
+            && let Some((section, offset)) = before
+        {
+            r = self.placed(s, section, offset);
+        }
+        if let Err(mut f) = r {
+            if f.length == 0 {
+                f.at = s.at;
+                f.length = s.length;
+            }
+            self.fault(f);
+        }
+    }
+
+    pub fn relocate(
+        &mut self,
+        offset: u64,
+        kind: RelocationType,
+        symbol: u32,
+        addend: i64,
+    ) -> Result<(), Fault> {
+        if self.stage != Pass::Encode {
+            return Ok(());
+        }
+        let section = self.current()?;
+        let mut r = Recorded {
+            offset,
+            target: symbol,
+            section: false,
+            kind,
+            addend,
+        };
+        if symbol == NO_SYMBOL {
+            r.target = 0;
+        } else {
+            let mut sym = self.symbol(symbol)?;
+            let label = kind == RelocationType::PcrelLo12I
+                || kind == RelocationType::PcrelLo12S
+                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_LO_I)
+                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_LO_S)
+                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_SIZE);
+            let mut t = [0u8; 2];
+            let n = self.text(symbol, &mut t);
+            let dot_l = n == 2 && t[0] == b'.' && t[1] == b'L';
+            if sym.has(DEFINED) && sym.section > 0 && !sym.has(GLOBAL | WEAK) && dot_l && !label {
+                r.target = sym.section as u32 - 1;
+                r.section = true;
+                r.addend = addend.wrapping_add(sym.value as i64);
+            } else {
+                sym.flags |= NAMED | USED;
+                self.set_symbol(symbol, &sym)?;
+            }
+        }
+        self.sections.relocate(&mut self.system, section, &r)?;
+        if self.relax && relaxable(kind) {
+            let x = Recorded {
+                offset,
+                target: 0,
+                section: false,
+                kind: RelocationType::Relax,
+                addend: 0,
+            };
+            self.sections.relocate(&mut self.system, section, &x)?;
+        }
+        Ok(())
+    }
+
     pub fn retarget(&mut self, extensions: Extensions) -> Result<(), Fault> {
         if extensions == self.target.isa.extensions {
             return Ok(());
@@ -208,123 +700,6 @@ impl Assembler {
             return Err(Fault::bare(p.code, &[p.text()]));
         }
         Ok(())
-    }
-
-    pub fn directory(&self) -> &[u8] {
-        &self.directory[..self.directory_length]
-    }
-
-    pub fn bits(&self) -> u32 {
-        self.target.base.bits()
-    }
-
-    pub fn finish(&mut self) {
-        self.sections.finish(&mut self.system);
-        self.symbols.finish(&mut self.system);
-        self.names.finish(&mut self.system);
-        self.sizes.finish(&mut self.system);
-        if let Some(r) = &mut self.lines.rows {
-            r.finish(&mut self.system);
-        }
-        self.lines.rows = None;
-        self.cfi.finish();
-    }
-
-    pub fn fault(&mut self, f: Fault) {
-        if self.stage != Pass::Encode {
-            return;
-        }
-        if self.fault_count < FAULTS {
-            self.faults[self.fault_count] = f;
-            self.fault_count += 1;
-        }
-        self.fault_total += 1;
-    }
-
-    pub fn text(&mut self, id: u32, out: &mut [u8]) -> usize {
-        if id == NO_SYMBOL || id == HERE {
-            return 0;
-        }
-        match self.names.get(
-            &mut self.system,
-            cap_common::text::name::Name { index: id },
-            out,
-        ) {
-            Ok(n) => {
-                if n > out.len() {
-                    out.len()
-                } else {
-                    n
-                }
-            }
-            Err(_) => 0,
-        }
-    }
-
-    pub fn intern(&mut self, text: &[u8]) -> Result<u32, Fault> {
-        let d = self.directory;
-        let dn = self.directory_length;
-        intern(&mut self.system, &mut self.names, &d[..dn], text)
-    }
-
-    pub fn symbol(&mut self, id: u32) -> Result<Symbol, Fault> {
-        self.symbols.get(&mut self.system, id)
-    }
-
-    pub fn set_symbol(&mut self, id: u32, s: &Symbol) -> Result<(), Fault> {
-        self.symbols.set(&mut self.system, id, s)
-    }
-
-    pub fn assemble(&mut self, source: &mut Source) -> Result<(), Fault> {
-        loop {
-            self.pass += 1;
-            self.stage = Pass::Size;
-            self.changed = false;
-            self.run(source)?;
-            if !self.changed {
-                break;
-            }
-            if self.pass >= PASSES {
-                return Err(Fault::bare(b"A002", &[b"label offsets do not settle"]));
-            }
-        }
-        self.pass += 1;
-        self.stage = Pass::Encode;
-        let d = self.directory;
-        let dn = self.directory_length;
-        self.sections.open(&mut self.system, &d[..dn], self.pages)?;
-        self.run(source)?;
-        self.debug_lines()?;
-        self.emit_eh_frame()
-    }
-
-    fn write_lisp(&mut self, s: &Statement) -> Result<(), Fault> {
-        let mut line = [0u8; crate::syntax::printer::LINE];
-        let n = match crate::syntax::printer::statement(self, s, &mut line) {
-            Some(n) => n,
-            None => {
-                return Err(Fault::new(
-                    b"A004",
-                    &[b"the statement is too long to write as assembly LISP"],
-                    s.at,
-                    s.length,
-                ));
-            }
-        };
-        if n == 0 {
-            return Ok(());
-        }
-        let system = &mut self.system;
-        match &mut self.lisp_out {
-            Some(out) => match out.write(system, &line[..n]) {
-                Ok(()) => Ok(()),
-                Err(_) => Err(Fault::bare(
-                    b"C006",
-                    &[b"the assembly LISP output could not be written"],
-                )),
-            },
-            None => Ok(()),
-        }
     }
 
     fn run(&mut self, source: &mut Source) -> Result<(), Fault> {
@@ -431,88 +806,46 @@ impl Assembler {
         Ok(())
     }
 
-    fn pad_code(&mut self) -> Result<(), Fault> {
-        let mut i = 0;
-        while i < self.sections.count {
-            let si = self.sections.get(&mut self.system, i)?;
-            if si.parent != i {
-                i += 1;
-                continue;
-            }
-            let mut last = i;
-            let mut max_sub = si.sub;
-            let mut align = si.align;
-            let mut k = si.next_child;
-            while k != crate::object::sections::NONE {
-                let sk = self.sections.get(&mut self.system, k as usize)?;
-                if sk.sub > max_sub {
-                    max_sub = sk.sub;
-                    last = k as usize;
-                }
-                if sk.align > align {
-                    align = sk.align;
-                }
-                k = sk.next_child;
-            }
-            if si.flags.has(Flags::EXECUTE) && align > 1 {
-                self.sections.current = Some(last);
-                self.align(align, None)?;
-            }
-            i += 1;
-        }
-        Ok(())
+    pub fn set_symbol(&mut self, id: u32, s: &Symbol) -> Result<(), Fault> {
+        self.symbols.set(&mut self.system, id, s)
     }
 
-    fn asm_text(&mut self, gnu: &mut Gnu, s: &Statement) {
-        let mut i = 0;
-        while i < s.count {
-            if s.operands[i].kind == Kind::Text && s.operands[i].key == NO_SYMBOL {
-                let o = s.operands[i];
-                if let Err(f) =
-                    gnu.text(&mut self.system, &s.text[o.start..o.start + o.length], s.at)
-                {
-                    self.fault(f);
-                    return;
-                }
-                let mut inner = Statement::new();
-                loop {
-                    match gnu.next(self, &mut inner) {
-                        Ok(true) => self.process(&inner),
-                        Ok(false) => break,
-                        Err(f) => self.fault(f),
-                    }
-                }
-            }
-            i += 1;
-        }
+    pub fn symbol(&mut self, id: u32) -> Result<Symbol, Fault> {
+        self.symbols.get(&mut self.system, id)
     }
 
-    pub fn process(&mut self, s: &Statement) {
-        let code = s.form == Form::Instruction || s.name() == b".insn";
-        let before = match self.sections.current {
-            Some(c) if code && self.stage == Pass::Encode => {
-                self.sections.here(&mut self.system, c).ok()
-            }
+    pub fn symbol_kind(word: &[u8]) -> Option<u8> {
+        let w = if !word.is_empty() && (word[0] == b'@' || word[0] == b'%') {
+            &word[1..]
+        } else {
+            word
+        };
+        match w {
+            b"function" | b"STT_FUNC" => Some(ElfSymbol::FUNCTION),
+            b"object" | b"STT_OBJECT" => Some(ElfSymbol::OBJECT),
+            b"tls_object" | b"tls" | b"STT_TLS" => Some(ElfSymbol::TLS),
+            b"notype" | b"STT_NOTYPE" => Some(ElfSymbol::NOTYPE),
             _ => None,
-        };
-        let mut r = match s.form {
-            Form::Label => self.label(s.operands[0].expr.plus, s),
-            Form::Directive => self.directive(s),
-            Form::Instruction if tprel_add(s) => self.tprel_add(s),
-            Form::Instruction => self.instruction(s),
-            Form::AsmText => Ok(()),
-        };
-        if r.is_ok()
-            && let Some((section, offset)) = before
-        {
-            r = self.placed(s, section, offset);
         }
-        if let Err(mut f) = r {
-            if f.length == 0 {
-                f.at = s.at;
-                f.length = s.length;
+    }
+
+    pub fn text(&mut self, id: u32, out: &mut [u8]) -> usize {
+        if id == NO_SYMBOL || id == HERE {
+            return 0;
+        }
+        match self.names.get(
+            &mut self.system,
+            cap_common::text::name::Name { index: id },
+            out,
+        ) {
+            Ok(n) => {
+                if n > out.len() {
+                    out.len()
+                } else {
+                    n
+                }
             }
-            self.fault(f);
+            Err(_) => 0,
         }
     }
 
@@ -538,399 +871,37 @@ impl Assembler {
         self.relocate(here, RelocationType::TprelAdd, e.plus, e.addend)
     }
 
-    fn placed(&mut self, s: &Statement, section: usize, offset: u64) -> Result<(), Fault> {
-        if self.lines.pending {
-            self.line_record(section, offset)?;
-        }
-        if s.node != NO_NODE_ID {
-            let sec = self.sections.get(&mut self.system, section)?;
-            let mut name = [0u8; crate::object::sections::SECTION_NAME];
-            let length = self.sections.name(&mut self.system, &sec, &mut name)?;
-            if let Some(f) = &mut self.facts
-                && f.insn(&mut self.system, s.node, &name[..length], offset)
-                    .is_err()
-            {
-                return Err(Fault::bare(
-                    b"C006",
-                    &[b"the facts file could not be written"],
+    fn write_lisp(&mut self, s: &Statement) -> Result<(), Fault> {
+        let mut line = [0u8; crate::syntax::printer::LINE];
+        let n = match crate::syntax::printer::statement(self, s, &mut line) {
+            Some(n) => n,
+            None => {
+                return Err(Fault::new(
+                    b"A004",
+                    &[b"the statement is too long to write as assembly LISP"],
+                    s.at,
+                    s.length,
                 ));
             }
-        }
-        Ok(())
-    }
-
-    pub fn here(&mut self) -> Result<(usize, u64), Fault> {
-        let section = self.current()?;
-        self.sections.here(&mut self.system, section)
-    }
-
-    pub fn current(&mut self) -> Result<usize, Fault> {
-        if let Some(c) = self.sections.current {
-            return Ok(c);
-        }
-        let (flags, kind) = defaults(b".text");
-        let i = self.sections.add(&mut self.system, b".text", flags, kind)?;
-        self.sections.switch(i);
-        Ok(i)
-    }
-
-    pub fn label(&mut self, name: u32, s: &Statement) -> Result<(), Fault> {
-        let section = self.current()?;
-        let (parent, value) = self.sections.here(&mut self.system, section)?;
-        self.define(name, parent, value, s)
-    }
-
-    pub fn define(
-        &mut self,
-        name: u32,
-        section: usize,
-        value: u64,
-        s: &Statement,
-    ) -> Result<(), Fault> {
-        let mut sym = self.symbol(name)?;
-        if sym.has(DEFINED) && sym.pass == self.pass {
-            let mut t = [0u8; 256];
-            let n = self.text(name, &mut t);
-            return Err(Fault::new(
-                b"K002",
-                &[b"`", &t[..n], b"` is defined twice"],
-                s.at,
-                s.length,
-            ));
-        }
-        if sym.has(ABSOLUTE) {
-            let mut t = [0u8; 256];
-            let n = self.text(name, &mut t);
-            return Err(Fault::new(
-                b"K002",
-                &[b"`", &t[..n], b"` is already set"],
-                s.at,
-                s.length,
-            ));
-        }
-        if sym.value != value || sym.section != section as u16 + 1 {
-            self.changed = true;
-        }
-        sym.previous = sym.value;
-        sym.value = value;
-        sym.section = section as u16 + 1;
-        sym.flags |= DEFINED;
-        sym.pass = self.pass;
-        self.set_symbol(name, &sym)
-    }
-
-    pub fn place(&mut self, name: u32) -> Result<Place, Fault> {
-        if name == HERE {
-            let section = self.current()?;
-            let (parent, offset) = self.sections.here(&mut self.system, section)?;
-            return Ok(Place::Defined(parent, offset));
-        }
-        let mut sym = self.symbol(name)?;
-        if sym.flags & USED == 0 {
-            sym.flags |= USED;
-            self.set_symbol(name, &sym)?;
-        }
-        if sym.has(ABSOLUTE) {
-            return Ok(Place::Absolute(sym.value as i64));
-        }
-        if sym.has(DEFINED) && sym.section > 0 {
-            if sym.has(WEAK) {
-                return Ok(Place::Elsewhere);
-            }
-            return Ok(Place::Defined(sym.section as usize - 1, sym.value));
-        }
-        if self.pass == 1 {
-            return Ok(Place::Unknown);
-        }
-        Ok(Place::Elsewhere)
-    }
-
-    pub fn constant(&mut self, e: &Expr) -> Result<Option<i64>, Fault> {
-        if e.operator != crate::syntax::statement::Operator::None {
-            return Ok(None);
-        }
-        let mut v = e.addend;
-        let mut plus_section = None;
-        if e.plus != NO_SYMBOL {
-            match self.place(e.plus)? {
-                Place::Absolute(x) => v = v.wrapping_add(x),
-                Place::Defined(s, x) => {
-                    v = v.wrapping_add(x as i64);
-                    plus_section = Some(s);
-                }
-                Place::Unknown => {
-                    if e.minus == NO_SYMBOL {
-                        return Ok(None);
-                    }
-                    plus_section = Some(usize::MAX);
-                }
-                Place::Elsewhere => return Ok(None),
-            }
-        }
-        if e.minus != NO_SYMBOL {
-            let minus_place = match self.place(e.minus)? {
-                Place::Elsewhere if e.plus == HERE => {
-                    let sym = self.symbol(e.minus)?;
-                    if sym.has(DEFINED) && sym.section > 0 && sym.has(WEAK) {
-                        Place::Defined(sym.section as usize - 1, sym.value)
-                    } else {
-                        Place::Elsewhere
-                    }
-                }
-                other => other,
-            };
-            match minus_place {
-                Place::Absolute(x) => v = v.wrapping_sub(x),
-                Place::Defined(s, x) => {
-                    if self.relax && e.plus != HERE && e.minus != HERE {
-                        return Ok(None);
-                    }
-                    match plus_section {
-                        Some(p) if p == s => v = v.wrapping_sub(x as i64),
-                        Some(p) if p == usize::MAX => return Ok(Some(0)),
-                        _ => return Ok(None),
-                    }
-                    return Ok(Some(v));
-                }
-                Place::Unknown => return Ok(Some(0)),
-                Place::Elsewhere => return Ok(None),
-            }
-        }
-        if plus_section.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(v))
-    }
-
-    pub fn emit(&mut self, data: &[u8], n: u64) -> Result<(), Fault> {
-        let section = self.current()?;
-        let mut sec = self.sections.get(&mut self.system, section)?;
-        if self.stage == Pass::Encode && sec.kind != SectionType::Nobits {
-            if data.is_empty() {
-                let zeros = [0u8; 256];
-                let mut left = n;
-                while left > 0 {
-                    let k = if left > 256 { 256 } else { left as usize };
-                    self.sections
-                        .write(&mut self.system, section, &zeros[..k])?;
-                    left -= k as u64;
-                }
-            } else {
-                self.sections.write(&mut self.system, section, data)?;
-            }
-            sec = self.sections.get(&mut self.system, section)?;
-        }
-        sec.offset += n;
-        self.sections.set(&mut self.system, section, &sec)?;
-        Ok(())
-    }
-
-    pub fn relocate(
-        &mut self,
-        offset: u64,
-        kind: RelocationType,
-        symbol: u32,
-        addend: i64,
-    ) -> Result<(), Fault> {
-        if self.stage != Pass::Encode {
+        };
+        if n == 0 {
             return Ok(());
         }
-        let section = self.current()?;
-        let mut r = Recorded {
-            offset,
-            target: symbol,
-            section: false,
-            kind,
-            addend,
-        };
-        if symbol == NO_SYMBOL {
-            r.target = 0;
-        } else {
-            let mut sym = self.symbol(symbol)?;
-            let label = kind == RelocationType::PcrelLo12I
-                || kind == RelocationType::PcrelLo12S
-                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_LO_I)
-                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_LO_S)
-                || kind == RelocationType::Other(Number::CHERIOT_COMPARTMENT_SIZE);
-            let mut t = [0u8; 2];
-            let n = self.text(symbol, &mut t);
-            let dot_l = n == 2 && t[0] == b'.' && t[1] == b'L';
-            if sym.has(DEFINED) && sym.section > 0 && !sym.has(GLOBAL | WEAK) && dot_l && !label {
-                r.target = sym.section as u32 - 1;
-                r.section = true;
-                r.addend = addend.wrapping_add(sym.value as i64);
-            } else {
-                sym.flags |= NAMED | USED;
-                self.set_symbol(symbol, &sym)?;
-            }
+        let system = &mut self.system;
+        match &mut self.lisp_out {
+            Some(out) => match out.write(system, &line[..n]) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(Fault::bare(
+                    b"C006",
+                    &[b"the assembly LISP output could not be written"],
+                )),
+            },
+            None => Ok(()),
         }
-        self.sections.relocate(&mut self.system, section, &r)?;
-        if self.relax && relaxable(kind) {
-            let x = Recorded {
-                offset,
-                target: 0,
-                section: false,
-                kind: RelocationType::Relax,
-                addend: 0,
-            };
-            self.sections.relocate(&mut self.system, section, &x)?;
-        }
-        Ok(())
-    }
-
-    pub fn long(&mut self, index: u64) -> Result<bool, Fault> {
-        if index >= self.sizes.length() {
-            return Ok(false);
-        }
-        let mut b = [0u8; 1];
-        if let Err(e) = self.sizes.get(&mut self.system, index, &mut b) {
-            return Err(system_fault(e));
-        }
-        Ok(b[0] != 0)
-    }
-
-    pub fn grow(&mut self, index: u64) -> Result<(), Fault> {
-        while self.sizes.length() <= index {
-            if let Err(e) = self.sizes.add(&mut self.system, &[0]) {
-                return Err(system_fault(e));
-            }
-        }
-        if let Err(e) = self.sizes.set(&mut self.system, index, &[1]) {
-            return Err(system_fault(e));
-        }
-        self.changed = true;
-        Ok(())
-    }
-
-    pub fn operand_name(&mut self, s: &Statement, i: usize, out: &mut [u8]) -> usize {
-        let o = s.operands[i];
-        if o.kind == Kind::Text {
-            let t = s.text_of(i);
-            let n = if t.len() > out.len() {
-                out.len()
-            } else {
-                t.len()
-            };
-            out[..n].copy_from_slice(&t[..n]);
-            return n;
-        }
-        if o.expr.is_name() {
-            return self.text(o.expr.plus, out);
-        }
-        0
-    }
-
-    pub fn positional(s: &Statement, index: usize) -> Option<usize> {
-        let mut n = 0;
-        let mut i = 0;
-        while i < s.count {
-            if s.operands[i].key == NO_SYMBOL {
-                if n == index {
-                    return Some(i);
-                }
-                n += 1;
-            }
-            i += 1;
-        }
-        None
     }
 
     pub fn y(&self) -> bool {
         self.target.capabilities.y_hardware() || self.flavour == Flavour::Y
-    }
-
-    pub fn cheriot(&self) -> bool {
-        self.target.capabilities.cheriot_hardware() || self.flavour == Flavour::Cheriot
-    }
-
-    pub fn capabilities(&self) -> bool {
-        self.y() || self.target.capabilities.cheriot_hardware() || self.flavour == Flavour::Cheriot
-    }
-
-    pub fn at(code: &'static [u8], parts: &[&[u8]], s: &Statement) -> Fault {
-        Fault::new(code, parts, s.at, s.length)
-    }
-
-    pub fn symbol_kind(word: &[u8]) -> Option<u8> {
-        let w = if !word.is_empty() && (word[0] == b'@' || word[0] == b'%') {
-            &word[1..]
-        } else {
-            word
-        };
-        match w {
-            b"function" | b"STT_FUNC" => Some(ElfSymbol::FUNCTION),
-            b"object" | b"STT_OBJECT" => Some(ElfSymbol::OBJECT),
-            b"tls_object" | b"tls" | b"STT_TLS" => Some(ElfSymbol::TLS),
-            b"notype" | b"STT_NOTYPE" => Some(ElfSymbol::NOTYPE),
-            _ => None,
-        }
-    }
-
-    pub fn bind(&mut self, s: &Statement, flag: u8) -> Result<(), Fault> {
-        let mut i = 0;
-        while i < s.count {
-            let o = s.operands[i];
-            if o.key == NO_SYMBOL {
-                if !o.expr.is_name() {
-                    return Err(Assembler::at(b"E002", &[b"expected symbol names"], s));
-                }
-                let mut sym = self.symbol(o.expr.plus)?;
-                if flag == GLOBAL || flag == WEAK || flag == LOCAL {
-                    sym.flags &= !(GLOBAL | WEAK | LOCAL);
-                }
-                sym.flags |= flag;
-                self.set_symbol(o.expr.plus, &sym)?;
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub fn position(&self) -> Position {
-        Position::new()
-    }
-
-    pub fn align(&mut self, align: u64, fill: Option<u8>) -> Result<(), Fault> {
-        let section = self.current()?;
-        let mut sec = self.sections.get(&mut self.system, section)?;
-        if align > sec.align {
-            sec.align = align;
-            self.sections.set(&mut self.system, section, &sec)?;
-        }
-        if align <= 1 {
-            return Ok(());
-        }
-        let (_, offset) = self.sections.here(&mut self.system, section)?;
-        let mut pad = (align - offset % align) % align;
-        let code = sec.flags.has(Flags::EXECUTE) && fill.is_none();
-        if !code {
-            let b = match fill {
-                Some(x) => x,
-                None => 0,
-            };
-            while pad > 0 {
-                self.emit(&[b], 1)?;
-                pad -= 1;
-            }
-            return Ok(());
-        }
-        if pad % 2 == 1 {
-            self.emit(&[0], 1)?;
-            pad -= 1;
-        }
-        if pad % 4 == 2 {
-            if self.rvc {
-                self.emit(&[0x01, 0x00], 2)?;
-            } else {
-                self.emit(&[0, 0], 2)?;
-            }
-            pad -= 2;
-        }
-        while pad >= 4 {
-            self.emit(&[0x13, 0, 0, 0], 4)?;
-            pad -= 4;
-        }
-        Ok(())
     }
 }
 
@@ -950,6 +921,10 @@ fn relaxable(kind: RelocationType) -> bool {
         || kind == RelocationType::TprelAdd
         || kind == RelocationType::TlsGotHi20
         || kind == RelocationType::TlsGdHi20
+}
+
+fn system_fault(e: cap_common::window::error::Error) -> Fault {
+    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
 }
 
 fn tprel_add(s: &Statement) -> bool {

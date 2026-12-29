@@ -12,8 +12,8 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-pub const STAGE: u64 = stage::SOURCE << stage::SHIFT;
 const PATH: usize = 1024;
+pub const STAGE: u64 = stage::SOURCE << stage::SHIFT;
 
 pub struct Facts {
     pub writer: Writer,
@@ -24,6 +24,52 @@ pub struct Facts {
 }
 
 impl Facts {
+    pub fn end(
+        &mut self,
+        system: &mut System,
+        path: &[u8],
+        length: u64,
+        hash: u64,
+    ) -> Result<(), Error> {
+        let file = self.file();
+        self.writer.file(system, file, path, length, hash)?;
+        match self.writer.finish(system) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn file(&self) -> u64 {
+        stage::file(self.unit, stage::SOURCE)
+    }
+
+    pub fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
+        if nodes.length() > 0 {
+            self.visit(system, nodes, 0, None, 0)?;
+        }
+        Ok(())
+    }
+
+    pub fn insn(
+        &mut self,
+        system: &mut System,
+        node: u64,
+        section: &[u8],
+        offset: u64,
+    ) -> Result<(), Error> {
+        let unit = self.unit;
+        let object = self.object;
+        let n = self.object_length;
+        let w = &mut self.writer;
+        w.row(system, b"insn")?;
+        w.u64(unit)?;
+        w.u64(node + STAGE)?;
+        w.str(&object[..n])?;
+        w.str(section)?;
+        w.u64(offset)?;
+        w.end(system)
+    }
+
     pub fn new(mut writer: Writer, unit: u64, object: &[u8]) -> Facts {
         writer.next_origin = STAGE;
         let mut o = [0u8; PATH];
@@ -40,17 +86,6 @@ impl Facts {
             object_length: n,
             counter: STAGE,
         }
-    }
-
-    pub fn file(&self) -> u64 {
-        stage::file(self.unit, stage::SOURCE)
-    }
-
-    pub fn form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
-        if nodes.length() > 0 {
-            self.visit(system, nodes, 0, None, 0)?;
-        }
-        Ok(())
     }
 
     fn visit(
@@ -142,40 +177,5 @@ impl Facts {
         let origin = Origin::new(0, Source::Span, 0, file, start, start + node.length);
         let o = w.origin(system, unit, origin, b"")?;
         w.node_origin(system, unit, id, o, Role::Primary)
-    }
-
-    pub fn insn(
-        &mut self,
-        system: &mut System,
-        node: u64,
-        section: &[u8],
-        offset: u64,
-    ) -> Result<(), Error> {
-        let unit = self.unit;
-        let object = self.object;
-        let n = self.object_length;
-        let w = &mut self.writer;
-        w.row(system, b"insn")?;
-        w.u64(unit)?;
-        w.u64(node + STAGE)?;
-        w.str(&object[..n])?;
-        w.str(section)?;
-        w.u64(offset)?;
-        w.end(system)
-    }
-
-    pub fn end(
-        &mut self,
-        system: &mut System,
-        path: &[u8],
-        length: u64,
-        hash: u64,
-    ) -> Result<(), Error> {
-        let file = self.file();
-        self.writer.file(system, file, path, length, hash)?;
-        match self.writer.finish(system) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
     }
 }

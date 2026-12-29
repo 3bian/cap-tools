@@ -4,6 +4,20 @@
 use cap_common_riscv::flavour::Flavour;
 use cap_common_riscv::tables::{CHERIOT, RVY};
 
+pub fn module(flavour: Flavour, name: &[u8]) -> Option<&'static [u8]> {
+    if flavour != Flavour::Cheriot
+        && let Some(m) = module_in(CHERIOT, name)
+    {
+        return Some(m);
+    }
+    if flavour != Flavour::Y
+        && let Some(m) = module_in(RVY, name)
+    {
+        return Some(m);
+    }
+    None
+}
+
 fn module_in(file: &'static [u8], name: &[u8]) -> Option<&'static [u8]> {
     let mut module: &'static [u8] = b"";
     let mut at = 0;
@@ -43,20 +57,6 @@ fn module_in(file: &'static [u8], name: &[u8]) -> Option<&'static [u8]> {
             return Some(module);
         }
         at = end + 1;
-    }
-    None
-}
-
-pub fn module(flavour: Flavour, name: &[u8]) -> Option<&'static [u8]> {
-    if flavour != Flavour::Cheriot
-        && let Some(m) = module_in(CHERIOT, name)
-    {
-        return Some(m);
-    }
-    if flavour != Flavour::Y
-        && let Some(m) = module_in(RVY, name)
-    {
-        return Some(m);
     }
     None
 }

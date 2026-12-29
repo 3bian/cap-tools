@@ -12,7 +12,6 @@ use cap_common_elf::leb;
 use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
 use cap_common_riscv::encoding::registers::{float, integer};
-
 use crate::assembler::{Assembler, Pass};
 use crate::fault::Fault;
 use crate::object::sections::Recorded;
@@ -32,93 +31,7 @@ pub struct Cfi {
     personality_sym: u32,
 }
 
-impl Cfi {
-    pub fn new() -> Cfi {
-        Cfi {
-            fdes: None,
-            ops: None,
-            active: false,
-            section: 0,
-            start: 0,
-            last_pc: 0,
-            ops_start: 0,
-            lsda_sym: NO_SYMBOL,
-            personality_sym: NO_SYMBOL,
-        }
-    }
-
-    pub fn restart(&mut self) {
-        if let Some(a) = &mut self.fdes {
-            a.clear();
-        }
-        if let Some(p) = &mut self.ops {
-            p.clear();
-        }
-        self.active = false;
-        self.lsda_sym = NO_SYMBOL;
-        self.personality_sym = NO_SYMBOL;
-    }
-
-    pub fn finish(&mut self) {
-        if let Some(mut a) = self.fdes {
-            a.free();
-            self.fdes = None;
-        }
-        if let Some(mut p) = self.ops {
-            p.free();
-            self.ops = None;
-        }
-    }
-
-    fn ensure(&mut self) -> bool {
-        if self.fdes.is_none() {
-            self.fdes = Arena::new(FDE_REC, 16);
-        }
-        if self.ops.is_none() {
-            self.ops = BytePool::new(4096);
-        }
-        self.fdes.is_some() && self.ops.is_some()
-    }
-
-    fn push_ops(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(p) = &mut self.ops {
-            let _ = p.append(bytes);
-        }
-    }
-
-    pub fn count(&self) -> usize {
-        match self.fdes {
-            Some(a) => a.length(),
-            None => 0,
-        }
-    }
-}
-
 impl Assembler {
-    fn cfi_register(&mut self, s: &Statement, i: usize) -> Option<u64> {
-        if i >= s.count || s.operands[i].kind != Kind::Expr {
-            return None;
-        }
-        let e = s.operands[i].expr;
-        if e.is_number() {
-            return Some(e.addend as u64);
-        }
-        if e.is_name() {
-            let mut w = [0u8; 32];
-            let n = self.text(e.plus, &mut w);
-            if let Some(r) = integer(&w[..n]) {
-                return Some(r as u64);
-            }
-            if let Some(f) = float(&w[..n]) {
-                return Some(32 + f as u64);
-            }
-        }
-        None
-    }
-
     pub fn cfi_directive(&mut self, s: &Statement) -> Result<(), Fault> {
         if self.stage != Pass::Encode {
             return Ok(());
@@ -222,6 +135,27 @@ impl Assembler {
             self.cfi.push_ops(&buf[..n]);
         }
         Ok(())
+    }
+
+    fn cfi_register(&mut self, s: &Statement, i: usize) -> Option<u64> {
+        if i >= s.count || s.operands[i].kind != Kind::Expr {
+            return None;
+        }
+        let e = s.operands[i].expr;
+        if e.is_number() {
+            return Some(e.addend as u64);
+        }
+        if e.is_name() {
+            let mut w = [0u8; 32];
+            let n = self.text(e.plus, &mut w);
+            if let Some(r) = integer(&w[..n]) {
+                return Some(r as u64);
+            }
+            if let Some(f) = float(&w[..n]) {
+                return Some(32 + f as u64);
+            }
+        }
+        None
     }
 
     pub fn emit_eh_frame(&mut self) -> Result<(), Fault> {
@@ -341,5 +275,70 @@ impl Assembler {
         }
         self.sections.end(&mut self.system)?;
         Ok(())
+    }
+}
+
+impl Cfi {
+    pub fn count(&self) -> usize {
+        match self.fdes {
+            Some(a) => a.length(),
+            None => 0,
+        }
+    }
+
+    fn ensure(&mut self) -> bool {
+        if self.fdes.is_none() {
+            self.fdes = Arena::new(FDE_REC, 16);
+        }
+        if self.ops.is_none() {
+            self.ops = BytePool::new(4096);
+        }
+        self.fdes.is_some() && self.ops.is_some()
+    }
+
+    pub fn finish(&mut self) {
+        if let Some(mut a) = self.fdes {
+            a.free();
+            self.fdes = None;
+        }
+        if let Some(mut p) = self.ops {
+            p.free();
+            self.ops = None;
+        }
+    }
+
+    pub fn new() -> Cfi {
+        Cfi {
+            fdes: None,
+            ops: None,
+            active: false,
+            section: 0,
+            start: 0,
+            last_pc: 0,
+            ops_start: 0,
+            lsda_sym: NO_SYMBOL,
+            personality_sym: NO_SYMBOL,
+        }
+    }
+
+    fn push_ops(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(p) = &mut self.ops {
+            let _ = p.append(bytes);
+        }
+    }
+
+    pub fn restart(&mut self) {
+        if let Some(a) = &mut self.fdes {
+            a.clear();
+        }
+        if let Some(p) = &mut self.ops {
+            p.clear();
+        }
+        self.active = false;
+        self.lsda_sym = NO_SYMBOL;
+        self.personality_sym = NO_SYMBOL;
     }
 }

@@ -1,7 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::object::sections::NO_GROUP;
 use cap_common::lisp::form_index::FormIndex;
 use cap_common::system::access::Access;
 use cap_common::text::number::decimal;
@@ -20,292 +19,15 @@ use cap_common_elf::strings::Strings;
 use cap_common_elf::symbol::Symbol as ElfSymbol;
 use cap_common_elf::writer::Writer;
 use cap_common_riscv::flavour::{Flavour, RvyProfile};
-
 use crate::assembler::Assembler;
 use crate::fault::Fault;
+use crate::object::sections::NO_GROUP;
 use crate::object::sections::{MAX_SUBSECTIONS, NONE, SECTION_NAME};
 use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, Symbol, VARIANT, WEAK};
 
 const ATTRIBUTES: usize = 1024;
 
-fn elf(e: Error) -> Fault {
-    Fault::bare(e.code().as_bytes(), &[b"the object could not be written"])
-}
-
-fn list_of(s: &Symbol, dot_l: bool) -> u8 {
-    let defined = s.has(DEFINED) && (s.section > 0 || s.has(ABSOLUTE));
-    if s.has(GLOBAL | WEAK) {
-        return 2;
-    }
-    if defined {
-        if dot_l && !s.has(NAMED) {
-            return 0;
-        }
-        return 1;
-    }
-    if s.has(NAMED) {
-        if s.has(LOCAL) {
-            return 1;
-        }
-        return 2;
-    }
-    0
-}
-
 impl Assembler {
-    fn symbol_list(&mut self, id: u32) -> Result<(Symbol, u8), Fault> {
-        let s = self.symbol(id)?;
-        if s.flags == 0 {
-            return Ok((s, 0));
-        }
-        let mut t = [0u8; 2];
-        let n = self.text(id, &mut t);
-        let dot_l = n == 2 && t[0] == b'.' && t[1] == b'L';
-        Ok((s, list_of(&s, dot_l)))
-    }
-
-    fn elf_symbol(&mut self, s: &Symbol) -> Result<ElfSymbol, Fault> {
-        let binding = if s.has(WEAK) {
-            Binding::Weak
-        } else if s.has(GLOBAL) || (!s.has(DEFINED) && !s.has(LOCAL)) {
-            Binding::Global
-        } else {
-            Binding::Local
-        };
-        let section = if s.has(ABSOLUTE) {
-            ElfSymbol::ABSOLUTE
-        } else if s.has(DEFINED) && s.section > 0 {
-            self.sections
-                .get(&mut self.system, s.section as usize - 1)?
-                .index
-        } else {
-            ElfSymbol::UNDEFINED
-        };
-        let mut e = ElfSymbol::new(s.string, binding, s.kind, section, s.value);
-        if s.sized {
-            e.size = s.size;
-        }
-        if s.has(VARIANT) {
-            e.visibility = ElfSymbol::VARIANT_CC;
-        }
-        Ok(e)
-    }
-
-    pub fn write_object(&mut self, output: &mut Output) -> Result<(), Fault> {
-        let bits = self.bits();
-        let d = self.directory;
-        let dn = self.directory_length;
-        let directory = &d[..dn];
-        let mut strtab = match Strings::new(&mut self.system, directory, self.pages) {
-            Ok(s) => s,
-            Err(e) => return Err(elf(e)),
-        };
-        let mut shstrtab = match Strings::new(&mut self.system, directory, self.pages) {
-            Ok(s) => s,
-            Err(e) => {
-                strtab.finish(&mut self.system);
-                return Err(elf(e));
-            }
-        };
-        let r = self.write_with(output, &mut strtab, &mut shstrtab, bits);
-        strtab.finish(&mut self.system);
-        shstrtab.finish(&mut self.system);
-        r
-    }
-
-    fn write_with(
-        &mut self,
-        output: &mut Output,
-        strtab: &mut Strings,
-        shstrtab: &mut Strings,
-        bits: u32,
-    ) -> Result<(), Fault> {
-        let mut index = 1u32;
-        let mut mains = 0u32;
-        let mut i = 0;
-        while i < self.sections.count {
-            let mut si = self.sections.get(&mut self.system, i)?;
-            if si.parent == i {
-                if si.group != NO_GROUP && self.first_in_group(i)? {
-                    si.group_index = index;
-                    index += 1;
-                }
-                si.index = index;
-                index += 1;
-                mains += 1;
-                si.symbol = mains;
-                if self.relocations_of(i)? > 0 {
-                    si.rela = index;
-                    index += 1;
-                } else {
-                    si.rela = 0;
-                }
-                self.sections.set(&mut self.system, i, &si)?;
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < self.sections.count {
-            let mut si = self.sections.get(&mut self.system, i)?;
-            let p = si.parent;
-            if p != i {
-                let sp = self.sections.get(&mut self.system, p)?;
-                si.index = sp.index;
-                si.symbol = sp.symbol;
-                si.rela = sp.rela;
-                self.sections.set(&mut self.system, i, &si)?;
-            }
-            i += 1;
-        }
-        let has_embed = self.embed_lisp_length > 0;
-        let embed_index = if has_embed {
-            let idx = index;
-            index += 1;
-            idx
-        } else {
-            0
-        };
-        let note_index = index;
-        let attributes_index = index + 1;
-        let symtab_index = index + 2;
-        let strtab_index = index + 3;
-        let shstrtab_index = index + 4;
-        let mut next = 1 + mains;
-        let mut pass = 1u8;
-        while pass <= 2 {
-            let mut id = 0u32;
-            while (id as u64) < self.symbols.length() {
-                let (mut s, list) = self.symbol_list(id)?;
-                if list == pass {
-                    s.index = next;
-                    next += 1;
-                    let mut t = [0u8; 4096];
-                    let n = self.text(id, &mut t);
-                    s.string = match strtab.add(&mut self.system, &t[..n]) {
-                        Ok(o) => o,
-                        Err(e) => return Err(elf(e)),
-                    };
-                    self.set_symbol(id, &s)?;
-                }
-                id += 1;
-            }
-            pass += 1;
-        }
-        let mut locals = 1 + mains;
-        let mut id = 0u32;
-        while (id as u64) < self.symbols.length() {
-            let (_, list) = self.symbol_list(id)?;
-            if list == 1 {
-                locals += 1;
-            }
-            id += 1;
-        }
-        let symbol_count = next;
-        i = 0;
-        while i < self.sections.count {
-            let mut si = self.sections.get(&mut self.system, i)?;
-            if si.parent != i {
-                i += 1;
-                continue;
-            }
-            let mut n = [0u8; SECTION_NAME];
-            let len = self.sections.name(&mut self.system, &si, &mut n)?;
-            si.name_str = add(self, shstrtab, &n[..len])?;
-            if si.rela != 0 {
-                let mut r = [0u8; SECTION_NAME + 5];
-                r[..5].copy_from_slice(b".rela");
-                r[5..5 + len].copy_from_slice(&n[..len]);
-                si.rela_name_str = add(self, shstrtab, &r[..5 + len])?;
-            }
-            self.sections.set(&mut self.system, i, &si)?;
-            i += 1;
-        }
-        let group_name = add(self, shstrtab, b".group")?;
-        let embed_name = if has_embed {
-            add(self, shstrtab, b".cap.lisp")?
-        } else {
-            0
-        };
-        let note_name = add(self, shstrtab, Note::SECTION)?;
-        let attributes_name = add(self, shstrtab, b".riscv.attributes")?;
-        let symtab_name = add(self, shstrtab, b".symtab")?;
-        let strtab_name = add(self, shstrtab, b".strtab")?;
-        let shstrtab_name = add(self, shstrtab, b".shstrtab")?;
-        let note = self.build_target_note()?;
-        let mut header = Header::new(bits, Header::RELOCATABLE);
-        header.flags = Header::target_flags(&self.target);
-        if self.flavour == Flavour::Y && self.rvy_profile == RvyProfile::V1_0 {
-            header.flags |= self.rvy_profile.elf_flag();
-        }
-        header.names = shstrtab_index;
-        header.section_count = shstrtab_index + 1;
-        let d = self.directory;
-        let dn = self.directory_length;
-        let mut writer = match Writer::new(&mut self.system, &d[..dn], self.pages, header) {
-            Ok(w) => w,
-            Err(e) => return Err(elf(e)),
-        };
-        let r = self.write_sections(
-            output,
-            &mut writer,
-            strtab,
-            shstrtab,
-            [
-                note_name as u64,
-                symtab_name as u64,
-                strtab_name as u64,
-                shstrtab_name as u64,
-                symtab_index as u64,
-                strtab_index as u64,
-                locals as u64,
-                symbol_count as u64,
-                note_index as u64,
-                attributes_name as u64,
-                attributes_index as u64,
-                group_name as u64,
-                embed_name as u64,
-                embed_index as u64,
-            ],
-            &note,
-        );
-        writer.discard(&mut self.system);
-        r
-    }
-
-    fn build_target_note(&self) -> Result<Note, Fault> {
-        let base = match Note::target(&self.target) {
-            Ok(n) => n,
-            Err(e) => return Err(elf(e)),
-        };
-        if self.flavour != Flavour::Y || self.rvy_profile != RvyProfile::V1_0 {
-            return Ok(base);
-        }
-        let desc = base.description();
-        let mut out = [0u8; cap_common_elf::note::DESCRIPTION];
-        let suffix = b" :rvy-profile :rvy-1.0";
-        if desc.len() + suffix.len() > out.len() {
-            return Err(elf(Error::Limit));
-        }
-        let mut cut = desc.len();
-        while cut > 0 && desc[cut - 1] != b'}' {
-            cut -= 1;
-        }
-        if cut == 0 {
-            return Ok(base);
-        }
-        let insert_at = cut - 1;
-        out[..insert_at].copy_from_slice(&desc[..insert_at]);
-        out[insert_at..insert_at + suffix.len()].copy_from_slice(suffix);
-        let tail = desc.len() - insert_at;
-        out[insert_at + suffix.len()..insert_at + suffix.len() + tail]
-            .copy_from_slice(&desc[insert_at..]);
-        let total = desc.len() + suffix.len();
-        match Note::new(Note::CAP, Note::TARGET, &out[..total]) {
-            Ok(n) => Ok(n),
-            Err(e) => Err(elf(e)),
-        }
-    }
-
     fn build_embed_summary(&mut self, summary: &mut [u8; 4096]) -> Result<(usize, u64), Fault> {
         if self.embed_lisp_length == 0 {
             return Ok((0, 0));
@@ -386,6 +108,100 @@ impl Assembler {
         input.finish();
         self.system.close(f);
         Ok((pos, file_size))
+    }
+
+    fn build_target_note(&self) -> Result<Note, Fault> {
+        let base = match Note::target(&self.target) {
+            Ok(n) => n,
+            Err(e) => return Err(elf(e)),
+        };
+        if self.flavour != Flavour::Y || self.rvy_profile != RvyProfile::V1_0 {
+            return Ok(base);
+        }
+        let desc = base.description();
+        let mut out = [0u8; cap_common_elf::note::DESCRIPTION];
+        let suffix = b" :rvy-profile :rvy-1.0";
+        if desc.len() + suffix.len() > out.len() {
+            return Err(elf(Error::Limit));
+        }
+        let mut cut = desc.len();
+        while cut > 0 && desc[cut - 1] != b'}' {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return Ok(base);
+        }
+        let insert_at = cut - 1;
+        out[..insert_at].copy_from_slice(&desc[..insert_at]);
+        out[insert_at..insert_at + suffix.len()].copy_from_slice(suffix);
+        let tail = desc.len() - insert_at;
+        out[insert_at + suffix.len()..insert_at + suffix.len() + tail]
+            .copy_from_slice(&desc[insert_at..]);
+        let total = desc.len() + suffix.len();
+        match Note::new(Note::CAP, Note::TARGET, &out[..total]) {
+            Ok(n) => Ok(n),
+            Err(e) => Err(elf(e)),
+        }
+    }
+
+    fn elf_symbol(&mut self, s: &Symbol) -> Result<ElfSymbol, Fault> {
+        let binding = if s.has(WEAK) {
+            Binding::Weak
+        } else if s.has(GLOBAL) || (!s.has(DEFINED) && !s.has(LOCAL)) {
+            Binding::Global
+        } else {
+            Binding::Local
+        };
+        let section = if s.has(ABSOLUTE) {
+            ElfSymbol::ABSOLUTE
+        } else if s.has(DEFINED) && s.section > 0 {
+            self.sections
+                .get(&mut self.system, s.section as usize - 1)?
+                .index
+        } else {
+            ElfSymbol::UNDEFINED
+        };
+        let mut e = ElfSymbol::new(s.string, binding, s.kind, section, s.value);
+        if s.sized {
+            e.size = s.size;
+        }
+        if s.has(VARIANT) {
+            e.visibility = ElfSymbol::VARIANT_CC;
+        }
+        Ok(e)
+    }
+
+    fn symbol_list(&mut self, id: u32) -> Result<(Symbol, u8), Fault> {
+        let s = self.symbol(id)?;
+        if s.flags == 0 {
+            return Ok((s, 0));
+        }
+        let mut t = [0u8; 2];
+        let n = self.text(id, &mut t);
+        let dot_l = n == 2 && t[0] == b'.' && t[1] == b'L';
+        Ok((s, list_of(&s, dot_l)))
+    }
+
+    pub fn write_object(&mut self, output: &mut Output) -> Result<(), Fault> {
+        let bits = self.bits();
+        let d = self.directory;
+        let dn = self.directory_length;
+        let directory = &d[..dn];
+        let mut strtab = match Strings::new(&mut self.system, directory, self.pages) {
+            Ok(s) => s,
+            Err(e) => return Err(elf(e)),
+        };
+        let mut shstrtab = match Strings::new(&mut self.system, directory, self.pages) {
+            Ok(s) => s,
+            Err(e) => {
+                strtab.finish(&mut self.system);
+                return Err(elf(e));
+            }
+        };
+        let r = self.write_with(output, &mut strtab, &mut shstrtab, bits);
+        strtab.finish(&mut self.system);
+        shstrtab.finish(&mut self.system);
+        r
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -763,9 +579,206 @@ impl Assembler {
         }
         Ok(())
     }
+
+    fn write_with(
+        &mut self,
+        output: &mut Output,
+        strtab: &mut Strings,
+        shstrtab: &mut Strings,
+        bits: u32,
+    ) -> Result<(), Fault> {
+        let mut index = 1u32;
+        let mut mains = 0u32;
+        let mut i = 0;
+        while i < self.sections.count {
+            let mut si = self.sections.get(&mut self.system, i)?;
+            if si.parent == i {
+                if si.group != NO_GROUP && self.first_in_group(i)? {
+                    si.group_index = index;
+                    index += 1;
+                }
+                si.index = index;
+                index += 1;
+                mains += 1;
+                si.symbol = mains;
+                if self.relocations_of(i)? > 0 {
+                    si.rela = index;
+                    index += 1;
+                } else {
+                    si.rela = 0;
+                }
+                self.sections.set(&mut self.system, i, &si)?;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.sections.count {
+            let mut si = self.sections.get(&mut self.system, i)?;
+            let p = si.parent;
+            if p != i {
+                let sp = self.sections.get(&mut self.system, p)?;
+                si.index = sp.index;
+                si.symbol = sp.symbol;
+                si.rela = sp.rela;
+                self.sections.set(&mut self.system, i, &si)?;
+            }
+            i += 1;
+        }
+        let has_embed = self.embed_lisp_length > 0;
+        let embed_index = if has_embed {
+            let idx = index;
+            index += 1;
+            idx
+        } else {
+            0
+        };
+        let note_index = index;
+        let attributes_index = index + 1;
+        let symtab_index = index + 2;
+        let strtab_index = index + 3;
+        let shstrtab_index = index + 4;
+        let mut next = 1 + mains;
+        let mut pass = 1u8;
+        while pass <= 2 {
+            let mut id = 0u32;
+            while (id as u64) < self.symbols.length() {
+                let (mut s, list) = self.symbol_list(id)?;
+                if list == pass {
+                    s.index = next;
+                    next += 1;
+                    let mut t = [0u8; 4096];
+                    let n = self.text(id, &mut t);
+                    s.string = match strtab.add(&mut self.system, &t[..n]) {
+                        Ok(o) => o,
+                        Err(e) => return Err(elf(e)),
+                    };
+                    self.set_symbol(id, &s)?;
+                }
+                id += 1;
+            }
+            pass += 1;
+        }
+        let mut locals = 1 + mains;
+        let mut id = 0u32;
+        while (id as u64) < self.symbols.length() {
+            let (_, list) = self.symbol_list(id)?;
+            if list == 1 {
+                locals += 1;
+            }
+            id += 1;
+        }
+        let symbol_count = next;
+        i = 0;
+        while i < self.sections.count {
+            let mut si = self.sections.get(&mut self.system, i)?;
+            if si.parent != i {
+                i += 1;
+                continue;
+            }
+            let mut n = [0u8; SECTION_NAME];
+            let len = self.sections.name(&mut self.system, &si, &mut n)?;
+            si.name_str = add(self, shstrtab, &n[..len])?;
+            if si.rela != 0 {
+                let mut r = [0u8; SECTION_NAME + 5];
+                r[..5].copy_from_slice(b".rela");
+                r[5..5 + len].copy_from_slice(&n[..len]);
+                si.rela_name_str = add(self, shstrtab, &r[..5 + len])?;
+            }
+            self.sections.set(&mut self.system, i, &si)?;
+            i += 1;
+        }
+        let group_name = add(self, shstrtab, b".group")?;
+        let embed_name = if has_embed {
+            add(self, shstrtab, b".cap.lisp")?
+        } else {
+            0
+        };
+        let note_name = add(self, shstrtab, Note::SECTION)?;
+        let attributes_name = add(self, shstrtab, b".riscv.attributes")?;
+        let symtab_name = add(self, shstrtab, b".symtab")?;
+        let strtab_name = add(self, shstrtab, b".strtab")?;
+        let shstrtab_name = add(self, shstrtab, b".shstrtab")?;
+        let note = self.build_target_note()?;
+        let mut header = Header::new(bits, Header::RELOCATABLE);
+        header.flags = Header::target_flags(&self.target);
+        if self.flavour == Flavour::Y && self.rvy_profile == RvyProfile::V1_0 {
+            header.flags |= self.rvy_profile.elf_flag();
+        }
+        header.names = shstrtab_index;
+        header.section_count = shstrtab_index + 1;
+        let d = self.directory;
+        let dn = self.directory_length;
+        let mut writer = match Writer::new(&mut self.system, &d[..dn], self.pages, header) {
+            Ok(w) => w,
+            Err(e) => return Err(elf(e)),
+        };
+        let r = self.write_sections(
+            output,
+            &mut writer,
+            strtab,
+            shstrtab,
+            [
+                note_name as u64,
+                symtab_name as u64,
+                strtab_name as u64,
+                shstrtab_name as u64,
+                symtab_index as u64,
+                strtab_index as u64,
+                locals as u64,
+                symbol_count as u64,
+                note_index as u64,
+                attributes_name as u64,
+                attributes_index as u64,
+                group_name as u64,
+                embed_name as u64,
+                embed_index as u64,
+            ],
+            &note,
+        );
+        writer.discard(&mut self.system);
+        r
+    }
 }
 
 impl Assembler {
+    fn children(&mut self, i: usize, out: &mut [usize; MAX_SUBSECTIONS]) -> Result<usize, Fault> {
+        let mut n = 0;
+        let mut last: Option<(u64, i64)> = None;
+        loop {
+            let mut best: Option<(usize, u64, i64)> = None;
+            let mut k = i as u32;
+            while k != NONE {
+                let e = self.sections.get(&mut self.system, k as usize)?;
+                let key = (e.base, e.sub);
+                let after = match last {
+                    Some(l) => key > l,
+                    None => true,
+                };
+                if after {
+                    let better = match best {
+                        Some((_, bb, bs)) => key < (bb, bs),
+                        None => true,
+                    };
+                    if better {
+                        best = Some((k as usize, e.base, e.sub));
+                    }
+                }
+                k = e.next_child;
+            }
+            match best {
+                Some((b, bb, bs)) => {
+                    if n >= MAX_SUBSECTIONS {
+                        return Err(Fault::bare(b"R010", &[b"too many subsections"]));
+                    }
+                    out[n] = b;
+                    n += 1;
+                    last = Some((bb, bs));
+                }
+                None => return Ok(n),
+            }
+        }
+    }
+
     fn first_in_group(&mut self, i: usize) -> Result<bool, Fault> {
         let group = self.sections.get(&mut self.system, i)?.group;
         let mut j = 0;
@@ -777,6 +790,17 @@ impl Assembler {
             j += 1;
         }
         Ok(true)
+    }
+
+    fn relocations_of(&mut self, i: usize) -> Result<u64, Fault> {
+        let mut n = 0;
+        let mut k = i as u32;
+        while k != NONE {
+            let sk = self.sections.get(&mut self.system, k as usize)?;
+            n += sk.relocation_count();
+            k = sk.next_child;
+        }
+        Ok(n)
     }
 
     fn write_group(
@@ -817,55 +841,6 @@ impl Assembler {
         }
         Ok(())
     }
-
-    fn relocations_of(&mut self, i: usize) -> Result<u64, Fault> {
-        let mut n = 0;
-        let mut k = i as u32;
-        while k != NONE {
-            let sk = self.sections.get(&mut self.system, k as usize)?;
-            n += sk.relocation_count();
-            k = sk.next_child;
-        }
-        Ok(n)
-    }
-
-    fn children(&mut self, i: usize, out: &mut [usize; MAX_SUBSECTIONS]) -> Result<usize, Fault> {
-        let mut n = 0;
-        let mut last: Option<(u64, i64)> = None;
-        loop {
-            let mut best: Option<(usize, u64, i64)> = None;
-            let mut k = i as u32;
-            while k != NONE {
-                let e = self.sections.get(&mut self.system, k as usize)?;
-                let key = (e.base, e.sub);
-                let after = match last {
-                    Some(l) => key > l,
-                    None => true,
-                };
-                if after {
-                    let better = match best {
-                        Some((_, bb, bs)) => key < (bb, bs),
-                        None => true,
-                    };
-                    if better {
-                        best = Some((k as usize, e.base, e.sub));
-                    }
-                }
-                k = e.next_child;
-            }
-            match best {
-                Some((b, bb, bs)) => {
-                    if n >= MAX_SUBSECTIONS {
-                        return Err(Fault::bare(b"R010", &[b"too many subsections"]));
-                    }
-                    out[n] = b;
-                    n += 1;
-                    last = Some((bb, bs));
-                }
-                None => return Ok(n),
-            }
-        }
-    }
 }
 
 fn add(a: &mut Assembler, strings: &mut Strings, name: &[u8]) -> Result<u32, Fault> {
@@ -875,20 +850,34 @@ fn add(a: &mut Assembler, strings: &mut Strings, name: &[u8]) -> Result<u32, Fau
     }
 }
 
+fn elf(e: Error) -> Fault {
+    Fault::bare(e.code().as_bytes(), &[b"the object could not be written"])
+}
+
+fn list_of(s: &Symbol, dot_l: bool) -> u8 {
+    let defined = s.has(DEFINED) && (s.section > 0 || s.has(ABSOLUTE));
+    if s.has(GLOBAL | WEAK) {
+        return 2;
+    }
+    if defined {
+        if dot_l && !s.has(NAMED) {
+            return 0;
+        }
+        return 1;
+    }
+    if s.has(NAMED) {
+        if s.has(LOCAL) {
+            return 1;
+        }
+        return 2;
+    }
+    0
+}
+
 fn put(bytes: &[u8], arch: &mut [u8; 768], a: &mut usize) {
     let k = bytes.len().min(arch.len() - *a);
     arch[*a..*a + k].copy_from_slice(&bytes[..k]);
     *a += k;
-}
-
-fn version_of(name: &[u8]) -> &'static [u8] {
-    match name {
-        b"i" | b"a" => b"2p1",
-        b"f" | b"d" | b"q" => b"2p2",
-        b"e" | b"m" | b"c" | b"zicsr" | b"zifencei" => b"2p0",
-        b"y" => b"0p9",
-        _ => b"1p0",
-    }
 }
 
 pub fn riscv_attributes(
@@ -951,4 +940,14 @@ pub fn riscv_attributes(
     o += 4;
     out[o..o + b].copy_from_slice(&body[..b]);
     o + b
+}
+
+fn version_of(name: &[u8]) -> &'static [u8] {
+    match name {
+        b"i" | b"a" => b"2p1",
+        b"f" | b"d" | b"q" => b"2p2",
+        b"e" | b"m" | b"c" | b"zicsr" | b"zifencei" => b"2p0",
+        b"y" => b"0p9",
+        _ => b"1p0",
+    }
 }

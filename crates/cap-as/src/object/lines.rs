@@ -1,41 +1,26 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod loc;
+
 use cap_common::window::store::Store;
 use cap_common_elf::field::Field;
 use cap_common_elf::flags::Flags;
 use cap_common_elf::leb;
 use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
-
+pub use loc::Loc;
 use crate::assembler::{Assembler, Pass};
 use crate::fault::Fault;
 use crate::object::sections::Recorded;
 use crate::syntax::statement::{Kind, Statement};
 
-pub const FILES: usize = 4096;
 pub const DIRECTORIES: usize = 64;
-const ROW: usize = 32;
-
-const STMT: u8 = 1;
-const PROLOGUE: u8 = 2;
 const EPILOGUE: u8 = 4;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Loc {
-    pub file: u32,
-    pub line: u32,
-    pub column: u32,
-    pub flags: u8,
-    pub discriminator: u32,
-}
-
-#[derive(Clone, Copy)]
-struct Row {
-    section: usize,
-    offset: u64,
-    loc: Loc,
-}
+pub const FILES: usize = 4096;
+const PROLOGUE: u8 = 2;
+const ROW: usize = 32;
+const STMT: u8 = 1;
 
 pub struct Lines {
     pub rows: Option<Store>,
@@ -48,40 +33,11 @@ pub struct Lines {
     pub directory_count: usize,
 }
 
-impl Lines {
-    pub fn restart(&mut self) {
-        self.pending = false;
-        self.current = Loc {
-            file: 1,
-            line: 1,
-            column: 0,
-            flags: STMT,
-            discriminator: 0,
-        };
-    }
-
-    pub fn new() -> Lines {
-        Lines {
-            rows: None,
-            count: 0,
-            current: Loc {
-                file: 1,
-                line: 1,
-                column: 0,
-                flags: STMT,
-                discriminator: 0,
-            },
-            pending: false,
-            files: [(0, u32::MAX); FILES],
-            file_count: 0,
-            directories: [0; DIRECTORIES],
-            directory_count: 0,
-        }
-    }
-}
-
-fn window(e: cap_common::window::error::Error) -> Fault {
-    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
+#[derive(Clone, Copy)]
+struct Row {
+    section: usize,
+    offset: u64,
+    loc: Loc,
 }
 
 struct Sink {
@@ -90,6 +46,102 @@ struct Sink {
 }
 
 impl Assembler {
+    pub fn debug_lines(&mut self) -> Result<(), Fault> {
+        if self.lines.pending {
+            self.line_row()?;
+        }
+        if self.lines.count == 0 {
+            return Ok(());
+        }
+        let mut only: Option<usize> = None;
+        let mut several = false;
+        let mut k = 0;
+        while k < self.lines.count {
+            let r = self.line_get(k)?;
+            match only {
+                None => only = Some(r.section),
+                Some(o) if o != r.section => several = true,
+                _ => {}
+            }
+            k += 1;
+        }
+        let unit = self
+            .sections
+            .find(&mut self.system, b".debug_info")?
+            .is_none();
+        let line = self.debug_section(b".debug_line")?;
+        let mut count = Sink {
+            write: false,
+            size: 0,
+        };
+        self.line_header(&mut count)?;
+        let header = count.size;
+        self.line_program(&mut count)?;
+        let total = count.size;
+        let mut sink = Sink {
+            write: true,
+            size: 0,
+        };
+        self.line_word(&mut sink, 4, None, (2 + 4 + total) as i64)?;
+        self.line_put(&mut sink, &[4, 0])?;
+        self.line_word(&mut sink, 4, None, header as i64)?;
+        self.line_header(&mut sink)?;
+        self.line_program(&mut sink)?;
+        if unit {
+            let range = match only {
+                Some(o) if !several => Some(o),
+                _ => None,
+            };
+            let abbrev = self.debug_section(b".debug_abbrev")?;
+            let mut a = Sink {
+                write: true,
+                size: 0,
+            };
+            self.line_put(&mut a, &[1, 0x11, 0, 0x10, 0x17])?;
+            if range.is_some() {
+                self.line_put(&mut a, &[0x11, 0x01, 0x12, 0x06])?;
+            }
+            self.line_put(&mut a, &[0x03, 0x08, 0x25, 0x08, 0x13, 0x05, 0, 0, 0])?;
+            self.debug_section(b".debug_info")?;
+            let width = (self.bits() / 8) as usize;
+            let mut die = Sink {
+                write: false,
+                size: 0,
+            };
+            self.unit_die(&mut die, width, line, range)?;
+            let mut info = Sink {
+                write: true,
+                size: 0,
+            };
+            self.line_word(&mut info, 4, None, (2 + 4 + 1 + die.size) as i64)?;
+            self.line_put(&mut info, &[4, 0])?;
+            self.line_word(&mut info, 4, Some(abbrev), 0)?;
+            self.line_put(&mut info, &[width as u8])?;
+            self.unit_die(&mut info, width, line, range)?;
+        }
+        if self.sections.end(&mut self.system)? {
+            return Err(Fault::bare(b"A002", &[b"the debug sections moved code"]));
+        }
+        Ok(())
+    }
+
+    fn debug_section(&mut self, name: &[u8]) -> Result<usize, Fault> {
+        let i = self
+            .sections
+            .add(&mut self.system, name, Flags::new(0), SectionType::Progbits)?;
+        let d = self.directory;
+        let dn = self.directory_length;
+        self.sections.open(&mut self.system, &d[..dn], self.pages)?;
+        self.sections.current = Some(i);
+        Ok(i)
+    }
+
+    fn line_end(&mut self, sink: &mut Sink, width: usize, p: usize, end: u64) -> Result<(), Fault> {
+        self.line_put(sink, &[0, width as u8 + 1, 2])?;
+        self.line_word(sink, width, Some(p), end as i64)?;
+        self.line_put(sink, &[0, 1, 1])
+    }
+
     pub fn line_file(&mut self, s: &Statement) -> Result<(), Fault> {
         if s.count < 2 || s.operands[0].kind != Kind::Expr || s.operands[1].kind != Kind::Text {
             return Ok(());
@@ -162,6 +214,60 @@ impl Assembler {
         self.lines.files[n] = (0, id);
         self.lines.file_count = n + 1;
         Ok(n as i64)
+    }
+
+    fn line_get(&mut self, k: u64) -> Result<Row, Fault> {
+        let mut b = [0u8; ROW];
+        if let Some(store) = &mut self.lines.rows
+            && let Err(e) = store.get(&mut self.system, k, &mut b)
+        {
+            return Err(window(e));
+        }
+        let section = Field::get32(&b, 0) as usize;
+        let offset = Field::get64(&b, 4);
+        let file = Field::get32(&b, 12);
+        let line = Field::get32(&b, 16);
+        let column = Field::get32(&b, 20);
+        let discriminator = Field::get32(&b, 25);
+        Ok(Row {
+            section,
+            offset,
+            loc: Loc {
+                file,
+                line,
+                column,
+                flags: b[24],
+                discriminator,
+            },
+        })
+    }
+
+    fn line_header(&mut self, sink: &mut Sink) -> Result<(), Fault> {
+        self.line_put(
+            sink,
+            &[1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1],
+        )?;
+        let mut k = 0;
+        while k < self.lines.directory_count {
+            let d = self.lines.directories[k];
+            self.line_name(sink, d)?;
+            k += 1;
+        }
+        self.line_put(sink, &[0])?;
+        let mut f = 1;
+        while f < self.lines.file_count {
+            let (directory, name) = self.lines.files[f];
+            if name == u32::MAX {
+                self.line_put(sink, b"<none>\0")?;
+                self.line_put(sink, &[0, 0, 0])?;
+            } else {
+                self.line_name(sink, name)?;
+                self.line_uleb(sink, directory as u64)?;
+                self.line_put(sink, &[0, 0])?;
+            }
+            f += 1;
+        }
+        self.line_put(sink, &[0])
     }
 
     pub fn line_loc(&mut self, s: &Statement) -> Result<(), Fault> {
@@ -265,162 +371,10 @@ impl Assembler {
         Ok(())
     }
 
-    pub fn line_row(&mut self) -> Result<(), Fault> {
-        self.lines.pending = false;
-        if self.stage != Pass::Encode {
-            return Ok(());
-        }
-        let current = match self.sections.current {
-            Some(c) => c,
-            None => return Ok(()),
-        };
-        let (section, offset) = self.sections.here(&mut self.system, current)?;
-        self.line_record(section, offset)
-    }
-
-    pub fn line_record(&mut self, section: usize, offset: u64) -> Result<(), Fault> {
-        self.lines.pending = false;
-        if self.lines.current.line == 0 {
-            self.lines.current.flags &= STMT;
-            self.lines.current.discriminator = 0;
-            return Ok(());
-        }
-        if self.lines.rows.is_none() {
-            let d = self.directory;
-            let dn = self.directory_length;
-            match Store::new(&mut self.system, &d[..dn], ROW, self.pages) {
-                Ok(s) => self.lines.rows = Some(s),
-                Err(e) => return Err(window(e)),
-            }
-        }
-        let l = self.lines.current;
-        let mut b = [0u8; ROW];
-        Field::put32(&mut b, 0, section as u32);
-        Field::put64(&mut b, 4, offset);
-        Field::put32(&mut b, 12, l.file);
-        Field::put32(&mut b, 16, l.line);
-        Field::put32(&mut b, 20, l.column);
-        b[24] = l.flags;
-        Field::put32(&mut b, 25, l.discriminator);
-        if let Some(store) = &mut self.lines.rows
-            && let Err(e) = store.add(&mut self.system, &b)
-        {
-            return Err(window(e));
-        }
-        self.lines.count += 1;
-        self.lines.current.flags &= STMT;
-        self.lines.current.discriminator = 0;
-        Ok(())
-    }
-
-    fn line_get(&mut self, k: u64) -> Result<Row, Fault> {
-        let mut b = [0u8; ROW];
-        if let Some(store) = &mut self.lines.rows
-            && let Err(e) = store.get(&mut self.system, k, &mut b)
-        {
-            return Err(window(e));
-        }
-        let section = Field::get32(&b, 0) as usize;
-        let offset = Field::get64(&b, 4);
-        let file = Field::get32(&b, 12);
-        let line = Field::get32(&b, 16);
-        let column = Field::get32(&b, 20);
-        let discriminator = Field::get32(&b, 25);
-        Ok(Row {
-            section,
-            offset,
-            loc: Loc {
-                file,
-                line,
-                column,
-                flags: b[24],
-                discriminator,
-            },
-        })
-    }
-
-    fn line_put(&mut self, sink: &mut Sink, data: &[u8]) -> Result<(), Fault> {
-        if sink.write {
-            self.emit(data, data.len() as u64)?;
-        }
-        sink.size += data.len() as u64;
-        Ok(())
-    }
-
-    fn line_uleb(&mut self, sink: &mut Sink, v: u64) -> Result<(), Fault> {
-        let mut b = [0u8; leb::MOST];
-        let n = leb::write_unsigned(v, &mut b);
-        self.line_put(sink, &b[..n])
-    }
-
-    fn line_sleb(&mut self, sink: &mut Sink, v: i64) -> Result<(), Fault> {
-        let mut b = [0u8; leb::MOST];
-        let n = leb::write_signed(v, &mut b);
-        self.line_put(sink, &b[..n])
-    }
-
-    fn line_word(
-        &mut self,
-        sink: &mut Sink,
-        width: usize,
-        target: Option<usize>,
-        addend: i64,
-    ) -> Result<(), Fault> {
-        let mut b = [0u8; 8];
-        if let Some(t) = target {
-            if sink.write {
-                let current = self.current()?;
-                let r = Recorded {
-                    offset: self.sections.get(&mut self.system, current)?.offset,
-                    target: t as u32,
-                    section: true,
-                    kind: if width == 8 {
-                        RelocationType::Word64
-                    } else {
-                        RelocationType::Word32
-                    },
-                    addend,
-                };
-                self.sections.relocate(&mut self.system, current, &r)?;
-            }
-        } else {
-            b.copy_from_slice(&(addend as u64).to_le_bytes());
-        }
-        self.line_put(sink, &b[..width])
-    }
-
     fn line_name(&mut self, sink: &mut Sink, id: u32) -> Result<(), Fault> {
         let mut t = [0u8; 1024];
         let n = self.text(id, &mut t);
         self.line_put(sink, &t[..n])?;
-        self.line_put(sink, &[0])
-    }
-
-    fn line_header(&mut self, sink: &mut Sink) -> Result<(), Fault> {
-        self.line_put(
-            sink,
-            &[1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1],
-        )?;
-        let mut k = 0;
-        while k < self.lines.directory_count {
-            let d = self.lines.directories[k];
-            self.line_name(sink, d)?;
-            k += 1;
-        }
-        self.line_put(sink, &[0])?;
-        let mut f = 1;
-        while f < self.lines.file_count {
-            let (directory, name) = self.lines.files[f];
-            if name == u32::MAX {
-                self.line_put(sink, b"<none>\0")?;
-                self.line_put(sink, &[0, 0, 0])?;
-            } else {
-                self.line_name(sink, name)?;
-                self.line_uleb(sink, directory as u64)?;
-                self.line_put(sink, &[0, 0])?;
-            }
-            f += 1;
-        }
         self.line_put(sink, &[0])
     }
 
@@ -505,100 +459,102 @@ impl Assembler {
         Ok(())
     }
 
-    fn line_end(&mut self, sink: &mut Sink, width: usize, p: usize, end: u64) -> Result<(), Fault> {
-        self.line_put(sink, &[0, width as u8 + 1, 2])?;
-        self.line_word(sink, width, Some(p), end as i64)?;
-        self.line_put(sink, &[0, 1, 1])
-    }
-
-    fn debug_section(&mut self, name: &[u8]) -> Result<usize, Fault> {
-        let i = self
-            .sections
-            .add(&mut self.system, name, Flags::new(0), SectionType::Progbits)?;
-        let d = self.directory;
-        let dn = self.directory_length;
-        self.sections.open(&mut self.system, &d[..dn], self.pages)?;
-        self.sections.current = Some(i);
-        Ok(i)
-    }
-
-    pub fn debug_lines(&mut self) -> Result<(), Fault> {
-        if self.lines.pending {
-            self.line_row()?;
+    fn line_put(&mut self, sink: &mut Sink, data: &[u8]) -> Result<(), Fault> {
+        if sink.write {
+            self.emit(data, data.len() as u64)?;
         }
-        if self.lines.count == 0 {
+        sink.size += data.len() as u64;
+        Ok(())
+    }
+
+    pub fn line_record(&mut self, section: usize, offset: u64) -> Result<(), Fault> {
+        self.lines.pending = false;
+        if self.lines.current.line == 0 {
+            self.lines.current.flags &= STMT;
+            self.lines.current.discriminator = 0;
             return Ok(());
         }
-        let mut only: Option<usize> = None;
-        let mut several = false;
-        let mut k = 0;
-        while k < self.lines.count {
-            let r = self.line_get(k)?;
-            match only {
-                None => only = Some(r.section),
-                Some(o) if o != r.section => several = true,
-                _ => {}
+        if self.lines.rows.is_none() {
+            let d = self.directory;
+            let dn = self.directory_length;
+            match Store::new(&mut self.system, &d[..dn], ROW, self.pages) {
+                Ok(s) => self.lines.rows = Some(s),
+                Err(e) => return Err(window(e)),
             }
-            k += 1;
         }
-        let unit = self
-            .sections
-            .find(&mut self.system, b".debug_info")?
-            .is_none();
-        let line = self.debug_section(b".debug_line")?;
-        let mut count = Sink {
-            write: false,
-            size: 0,
-        };
-        self.line_header(&mut count)?;
-        let header = count.size;
-        self.line_program(&mut count)?;
-        let total = count.size;
-        let mut sink = Sink {
-            write: true,
-            size: 0,
-        };
-        self.line_word(&mut sink, 4, None, (2 + 4 + total) as i64)?;
-        self.line_put(&mut sink, &[4, 0])?;
-        self.line_word(&mut sink, 4, None, header as i64)?;
-        self.line_header(&mut sink)?;
-        self.line_program(&mut sink)?;
-        if unit {
-            let range = match only {
-                Some(o) if !several => Some(o),
-                _ => None,
-            };
-            let abbrev = self.debug_section(b".debug_abbrev")?;
-            let mut a = Sink {
-                write: true,
-                size: 0,
-            };
-            self.line_put(&mut a, &[1, 0x11, 0, 0x10, 0x17])?;
-            if range.is_some() {
-                self.line_put(&mut a, &[0x11, 0x01, 0x12, 0x06])?;
-            }
-            self.line_put(&mut a, &[0x03, 0x08, 0x25, 0x08, 0x13, 0x05, 0, 0, 0])?;
-            self.debug_section(b".debug_info")?;
-            let width = (self.bits() / 8) as usize;
-            let mut die = Sink {
-                write: false,
-                size: 0,
-            };
-            self.unit_die(&mut die, width, line, range)?;
-            let mut info = Sink {
-                write: true,
-                size: 0,
-            };
-            self.line_word(&mut info, 4, None, (2 + 4 + 1 + die.size) as i64)?;
-            self.line_put(&mut info, &[4, 0])?;
-            self.line_word(&mut info, 4, Some(abbrev), 0)?;
-            self.line_put(&mut info, &[width as u8])?;
-            self.unit_die(&mut info, width, line, range)?;
+        let l = self.lines.current;
+        let mut b = [0u8; ROW];
+        Field::put32(&mut b, 0, section as u32);
+        Field::put64(&mut b, 4, offset);
+        Field::put32(&mut b, 12, l.file);
+        Field::put32(&mut b, 16, l.line);
+        Field::put32(&mut b, 20, l.column);
+        b[24] = l.flags;
+        Field::put32(&mut b, 25, l.discriminator);
+        if let Some(store) = &mut self.lines.rows
+            && let Err(e) = store.add(&mut self.system, &b)
+        {
+            return Err(window(e));
         }
-        if self.sections.end(&mut self.system)? {
-            return Err(Fault::bare(b"A002", &[b"the debug sections moved code"]));
-        }
+        self.lines.count += 1;
+        self.lines.current.flags &= STMT;
+        self.lines.current.discriminator = 0;
         Ok(())
+    }
+
+    pub fn line_row(&mut self) -> Result<(), Fault> {
+        self.lines.pending = false;
+        if self.stage != Pass::Encode {
+            return Ok(());
+        }
+        let current = match self.sections.current {
+            Some(c) => c,
+            None => return Ok(()),
+        };
+        let (section, offset) = self.sections.here(&mut self.system, current)?;
+        self.line_record(section, offset)
+    }
+
+    fn line_sleb(&mut self, sink: &mut Sink, v: i64) -> Result<(), Fault> {
+        let mut b = [0u8; leb::MOST];
+        let n = leb::write_signed(v, &mut b);
+        self.line_put(sink, &b[..n])
+    }
+
+    fn line_uleb(&mut self, sink: &mut Sink, v: u64) -> Result<(), Fault> {
+        let mut b = [0u8; leb::MOST];
+        let n = leb::write_unsigned(v, &mut b);
+        self.line_put(sink, &b[..n])
+    }
+
+    fn line_word(
+        &mut self,
+        sink: &mut Sink,
+        width: usize,
+        target: Option<usize>,
+        addend: i64,
+    ) -> Result<(), Fault> {
+        let mut b = [0u8; 8];
+        if let Some(t) = target {
+            if sink.write {
+                let current = self.current()?;
+                let r = Recorded {
+                    offset: self.sections.get(&mut self.system, current)?.offset,
+                    target: t as u32,
+                    section: true,
+                    kind: if width == 8 {
+                        RelocationType::Word64
+                    } else {
+                        RelocationType::Word32
+                    },
+                    addend,
+                };
+                self.sections.relocate(&mut self.system, current, &r)?;
+            }
+        } else {
+            b.copy_from_slice(&(addend as u64).to_le_bytes());
+        }
+        self.line_put(sink, &b[..width])
     }
 
     fn unit_die(
@@ -628,4 +584,40 @@ impl Assembler {
         self.line_put(sink, b"cap-as\0")?;
         self.line_put(sink, &[0x01, 0x80])
     }
+}
+
+impl Lines {
+    pub fn new() -> Lines {
+        Lines {
+            rows: None,
+            count: 0,
+            current: Loc {
+                file: 1,
+                line: 1,
+                column: 0,
+                flags: STMT,
+                discriminator: 0,
+            },
+            pending: false,
+            files: [(0, u32::MAX); FILES],
+            file_count: 0,
+            directories: [0; DIRECTORIES],
+            directory_count: 0,
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.pending = false;
+        self.current = Loc {
+            file: 1,
+            line: 1,
+            column: 0,
+            flags: STMT,
+            discriminator: 0,
+        };
+    }
+}
+
+fn window(e: cap_common::window::error::Error) -> Fault {
+    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
 }

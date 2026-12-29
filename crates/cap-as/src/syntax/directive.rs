@@ -7,61 +7,12 @@ use cap_common_elf::leb;
 use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_elf::section_names::defaults;
 use cap_common_elf::section_type::SectionType;
-
 use crate::assembler::{Assembler, Pass, Place};
 use crate::fault::Fault;
 use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, USED, VARIANT, WEAK};
 use crate::syntax::statement::{Expr, HERE, Kind, NO_SYMBOL, Operator, Statement};
 
 pub const CHERIOT_VENDOR: &[u8] = b"CHERIOT1";
-
-pub const VENDOR_SYMBOL: &[u8] = b"CAP";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Directive {
-    Align,
-    Ascii,
-    Asciz,
-    Attribute,
-    Balign,
-    Bss,
-    Byte,
-    Capability,
-    CapabilityReadOnly,
-    Comm,
-    Lcomm,
-    Cfi,
-    Data,
-    Dword,
-    File,
-    Fill,
-    Globl,
-    Half,
-    Ident,
-    Incbin,
-    Insn,
-    Local,
-    Loc,
-    Option,
-    P2align,
-    PointerMode,
-    PopSection,
-    Previous,
-    PushSection,
-    Section,
-    Set,
-    Size,
-    Sleb128,
-    Subsection,
-    Text,
-    Type,
-    Uleb128,
-    VariantCc,
-    Visibility,
-    Weak,
-    Word,
-    Zero,
-}
 
 const NAMES: [(&[u8], Directive); 54] = [
     (b".2byte", Directive::Half),
@@ -120,67 +71,368 @@ const NAMES: [(&[u8], Directive); 54] = [
     (b".weak", Directive::Weak),
 ];
 
-impl Directive {
-    pub fn parse(name: &[u8]) -> Option<Directive> {
-        if name.len() >= 4 && &name[..4] == b".cfi" {
-            return Some(Directive::Cfi);
-        }
-        if name == b".variant_cc" {
-            return Some(Directive::VariantCc);
-        }
-        if name == b".word" {
-            return Some(Directive::Word);
-        }
-        if name == b".zero" {
-            return Some(Directive::Zero);
-        }
-        let mut i = 0;
-        while i < NAMES.len() {
-            if NAMES[i].0 == name {
-                return Some(NAMES[i].1);
-            }
-            i += 1;
-        }
-        None
-    }
-}
+pub const VENDOR_SYMBOL: &[u8] = b"CAP";
 
-fn section_type(word: &[u8]) -> Option<SectionType> {
-    let w = if !word.is_empty() && (word[0] == b'@' || word[0] == b'%') {
-        &word[1..]
-    } else {
-        word
-    };
-    match w {
-        b"progbits" => Some(SectionType::Progbits),
-        b"nobits" => Some(SectionType::Nobits),
-        b"note" => Some(SectionType::Note),
-        b"init_array" => Some(SectionType::InitArray),
-        b"fini_array" => Some(SectionType::FiniArray),
-        b"preinit_array" => Some(SectionType::PreinitArray),
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Directive {
+    Align,
+    Ascii,
+    Asciz,
+    Attribute,
+    Balign,
+    Bss,
+    Byte,
+    Capability,
+    CapabilityReadOnly,
+    Comm,
+    Lcomm,
+    Cfi,
+    Data,
+    Dword,
+    File,
+    Fill,
+    Globl,
+    Half,
+    Ident,
+    Incbin,
+    Insn,
+    Local,
+    Loc,
+    Option,
+    P2align,
+    PointerMode,
+    PopSection,
+    Previous,
+    PushSection,
+    Section,
+    Set,
+    Size,
+    Sleb128,
+    Subsection,
+    Text,
+    Type,
+    Uleb128,
+    VariantCc,
+    Visibility,
+    Weak,
+    Word,
+    Zero,
 }
 
 impl Assembler {
-    fn integer(&mut self, s: &Statement, i: usize) -> Result<i64, Fault> {
-        let o = s.operands[i];
-        if o.kind != Kind::Expr {
-            return Err(Assembler::at(b"E002", &[b"expected a number"], s));
+    fn alignment(&mut self, s: &Statement, d: Directive) -> Result<(), Fault> {
+        if s.count == 0 {
+            return Err(Assembler::at(b"E002", &[b"expected an alignment"], s));
         }
-        match self.constant(&o.expr)? {
-            Some(v) => Ok(v),
-            None => {
-                if self.stage == Pass::Size {
-                    return Ok(0);
-                }
-                Err(Assembler::at(
+        let n = self.integer(s, 0)?;
+        let align = if d == Directive::Balign {
+            if n <= 0 || n & (n - 1) != 0 {
+                return Err(Assembler::at(
                     b"A002",
-                    &[b"expected a constant expression"],
+                    &[b"alignment must be a power of two"],
                     s,
-                ))
+                ));
+            }
+            n as u64
+        } else {
+            if n < 0 || n > 16 {
+                return Err(Assembler::at(b"A002", &[b"alignment out of range"], s));
+            }
+            1u64 << n
+        };
+        let fill = if s.count > 1 && !s.operands[1].expr.is_number() {
+            None
+        } else if s.count > 1 {
+            Some(self.integer(s, 1)? as u8)
+        } else {
+            None
+        };
+        self.align(align, fill)
+    }
+
+    fn ascii(&mut self, s: &Statement, zero: bool) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < s.count {
+            if s.operands[i].kind != Kind::Text {
+                return Err(Assembler::at(b"E002", &[b"expected strings"], s));
+            }
+            let o = s.operands[i];
+            let mut t = [0u8; 4096];
+            t[..o.length].copy_from_slice(&s.text[o.start..o.start + o.length]);
+            self.emit(&t[..o.length], o.length as u64)?;
+            if zero {
+                self.emit(&[0], 1)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, s: &Statement) -> Result<(), Fault> {
+        if s.count != 2 || !s.operands[0].expr.is_name() || s.operands[1].kind != Kind::Expr {
+            return Err(Assembler::at(b"E002", &[b"expected (.set SYMBOL EXPR)"], s));
+        }
+        let id = s.operands[0].expr.plus;
+        let e = s.operands[1].expr;
+        if let Some(v) = self.constant(&e)? {
+            let mut sym = self.symbol(id)?;
+            let number = e.plus == NO_SYMBOL && e.minus == NO_SYMBOL;
+            if sym.value != v as u64 && !number {
+                self.changed = true;
+            }
+            sym.flags |= ABSOLUTE | DEFINED;
+            sym.value = v as u64;
+            sym.section = 0;
+            sym.pass = self.pass;
+            return self.set_symbol(id, &sym);
+        }
+        if e.is_name()
+            || (e.minus == NO_SYMBOL && e.operator == Operator::None && e.plus != NO_SYMBOL)
+        {
+            match self.place(e.plus)? {
+                Place::Defined(section, v) => {
+                    let mut sym = self.symbol(id)?;
+                    let value = (v as i64).wrapping_add(e.addend) as u64;
+                    if sym.value != value || sym.section != section as u16 + 1 {
+                        self.changed = true;
+                    }
+                    sym.flags |= DEFINED;
+                    sym.value = value;
+                    sym.section = section as u16 + 1;
+                    sym.pass = self.pass;
+                    if e.plus != HERE && e.addend == 0 {
+                        let target = self.symbol(e.plus)?;
+                        if target.kind != 0 {
+                            sym.kind = target.kind;
+                        }
+                        if target.sized {
+                            sym.size = target.size;
+                            sym.sized = true;
+                        }
+                    }
+                    return self.set_symbol(id, &sym);
+                }
+                Place::Unknown => return Ok(()),
+                _ => {}
             }
         }
+        if self.stage == Pass::Size {
+            return Ok(());
+        }
+        Err(Assembler::at(
+            b"A002",
+            &[b".set needs a constant or a defined symbol"],
+            s,
+        ))
+    }
+
+    fn capability(&mut self, s: &Statement, number: u32) -> Result<(), Fault> {
+        if !self.capabilities() {
+            return Err(Assembler::at(
+                b"E002",
+                &[b".capability needs capability hardware (a target with y or xcheriot)"],
+                s,
+            ));
+        }
+        if s.count != 1 || s.operands[0].kind == Kind::Text {
+            return Err(Assembler::at(
+                b"E002",
+                &[b"expected (.capability SYM[+OFF])"],
+                s,
+            ));
+        }
+        let cap = 2 * (self.bits() as u64 / 8);
+        let (_, here) = self.here()?;
+        if !here.is_multiple_of(cap) {
+            return Err(Assembler::at(
+                b"A002",
+                &[b".chericap is not capability-aligned; align the section first"],
+                s,
+            ));
+        }
+        let e = s.operands[0].expr;
+        if e.operator == Operator::None && e.minus == NO_SYMBOL && e.plus == NO_SYMBOL {
+            let mut bytes = [0u8; 16];
+            let half = (cap / 2) as usize;
+            let v = (e.addend as u64).to_le_bytes();
+            bytes[..half].copy_from_slice(&v[..half]);
+            return self.emit(&bytes[..cap as usize], cap);
+        }
+        if e.operator != Operator::None
+            || e.minus != NO_SYMBOL
+            || e.plus == NO_SYMBOL
+            || e.plus == HERE
+        {
+            return Err(Assembler::at(
+                b"A002",
+                &[b".chericap takes a symbol and an offset"],
+                s,
+            ));
+        }
+        if self.stage == Pass::Encode {
+            if number == Number::CAP_CAPABILITY_READ_ONLY {
+                let vendor = self.vendor_symbol(VENDOR_SYMBOL)?;
+                self.relocate(here, RelocationType::Vendor, vendor, 0)?;
+            }
+            self.relocate(here, RelocationType::Other(number), e.plus, e.addend)?;
+        }
+        let zero = [0u8; 16];
+        self.emit(&zero[..cap as usize], cap)
+    }
+
+    fn common(&mut self, s: &Statement, lcomm: bool) -> Result<(), Fault> {
+        if s.count < 2 || !s.operands[0].expr.is_name() {
+            return Err(Assembler::at(
+                b"E002",
+                &[b"expected (.comm SYMBOL SIZE [ALIGN])"],
+                s,
+            ));
+        }
+        let id = s.operands[0].expr.plus;
+        let sym = self.symbol(id)?;
+        if !lcomm && (!sym.has(LOCAL) || sym.has(GLOBAL | WEAK)) {
+            return Err(Assembler::at(
+                b"A004",
+                &[b"unknown directive .comm for a global symbol: common symbols are not supported; define it in .bss"],
+                s,
+            ));
+        }
+        let size = self.integer(s, 1)?;
+        let align = if s.count > 2 { self.integer(s, 2)? } else { 1 };
+        if size < 0 || align <= 0 || align & (align - 1) != 0 {
+            return Err(Assembler::at(
+                b"A002",
+                &[b"a common size must not be negative and its alignment a power of two"],
+                s,
+            ));
+        }
+        let back = self.sections.current;
+        let previous = self.sections.previous;
+        let (flags, kind) = defaults(b".bss");
+        let index = self.sections.add(&mut self.system, b".bss", flags, kind)?;
+        self.sections.current = Some(index);
+        self.align(align as u64, None)?;
+        self.label(id, s)?;
+        self.emit(&[], size as u64)?;
+        let mut sym = self.symbol(id)?;
+        sym.size = size as u64;
+        sym.sized = true;
+        if let Some(k) = Assembler::symbol_kind(b"object") {
+            sym.kind = k;
+        }
+        self.set_symbol(id, &sym)?;
+        self.sections.current = back;
+        self.sections.previous = previous;
+        Ok(())
+    }
+
+    fn data(&mut self, s: &Statement, width: u64) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < s.count {
+            let o = s.operands[i];
+            if o.kind == Kind::Text {
+                return Err(Assembler::at(b"E002", &[b"expected numbers"], s));
+            }
+            let (_, here) = self.here()?;
+            let e = o.expr;
+            let value = match self.constant(&e)? {
+                Some(v) => v,
+                None => {
+                    if self.stage == Pass::Encode {
+                        self.data_relocation(s, &e, width, here)?;
+                    }
+                    0
+                }
+            };
+            let mut b = [0u8; 8];
+            let mut k = 0;
+            while k < width as usize {
+                b[k] = (value >> (8 * k)) as u8;
+                k += 1;
+            }
+            if width < 8 && self.stage == Pass::Encode {
+                let top = value >> (8 * width - 1);
+                if e.is_number() && top != 0 && top != -1 && (value as u64) >> (8 * width) != 0 {
+                    return Err(Assembler::at(b"A002", &[b"value does not fit"], s));
+                }
+            }
+            self.emit(&b[..width as usize], width)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn data_relocation(
+        &mut self,
+        s: &Statement,
+        e: &Expr,
+        width: u64,
+        here: u64,
+    ) -> Result<(), Fault> {
+        if e.operator != Operator::None {
+            return Err(Assembler::at(
+                b"A002",
+                &[b"a relocation operator in data"],
+                s,
+            ));
+        }
+        let (word, add, sub) = match width {
+            8 => (
+                RelocationType::Word64,
+                RelocationType::Add64,
+                RelocationType::Sub64,
+            ),
+            4 => (
+                RelocationType::Word32,
+                RelocationType::Add32,
+                RelocationType::Sub32,
+            ),
+            2 => (
+                RelocationType::None,
+                RelocationType::Add16,
+                RelocationType::Sub16,
+            ),
+            _ => (
+                RelocationType::None,
+                RelocationType::Add8,
+                RelocationType::Sub8,
+            ),
+        };
+        if e.minus == NO_SYMBOL {
+            if word == RelocationType::None || e.plus == HERE {
+                return Err(Assembler::at(
+                    b"A002",
+                    &[b"a symbol does not fit this width"],
+                    s,
+                ));
+            }
+            return self.relocate(here, word, e.plus, e.addend);
+        }
+        if e.minus == HERE && e.plus != NO_SYMBOL && e.plus != HERE {
+            self.relocate(here, add, e.plus, e.addend)?;
+            let (section, _) = self.here()?;
+            if self.stage == Pass::Encode {
+                let current = self.current()?;
+                let r = crate::object::sections::Recorded {
+                    offset: here,
+                    target: section as u32,
+                    section: true,
+                    kind: sub,
+                    addend: here as i64,
+                };
+                self.sections.relocate(&mut self.system, current, &r)?;
+            }
+            return Ok(());
+        }
+        if e.plus == NO_SYMBOL || e.plus == HERE || e.minus == HERE {
+            return Err(Assembler::at(
+                b"A002",
+                &[b"cannot subtract this symbol here"],
+                s,
+            ));
+        }
+        self.relocate(here, add, e.plus, e.addend)?;
+        self.relocate(here, sub, e.minus, 0)
     }
 
     pub fn directive(&mut self, s: &Statement) -> Result<(), Fault> {
@@ -310,407 +562,6 @@ impl Assembler {
         }
     }
 
-    fn common(&mut self, s: &Statement, lcomm: bool) -> Result<(), Fault> {
-        if s.count < 2 || !s.operands[0].expr.is_name() {
-            return Err(Assembler::at(
-                b"E002",
-                &[b"expected (.comm SYMBOL SIZE [ALIGN])"],
-                s,
-            ));
-        }
-        let id = s.operands[0].expr.plus;
-        let sym = self.symbol(id)?;
-        if !lcomm && (!sym.has(LOCAL) || sym.has(GLOBAL | WEAK)) {
-            return Err(Assembler::at(
-                b"A004",
-                &[b"unknown directive .comm for a global symbol: common symbols are not supported; define it in .bss"],
-                s,
-            ));
-        }
-        let size = self.integer(s, 1)?;
-        let align = if s.count > 2 { self.integer(s, 2)? } else { 1 };
-        if size < 0 || align <= 0 || align & (align - 1) != 0 {
-            return Err(Assembler::at(
-                b"A002",
-                &[b"a common size must not be negative and its alignment a power of two"],
-                s,
-            ));
-        }
-        let back = self.sections.current;
-        let previous = self.sections.previous;
-        let (flags, kind) = defaults(b".bss");
-        let index = self.sections.add(&mut self.system, b".bss", flags, kind)?;
-        self.sections.current = Some(index);
-        self.align(align as u64, None)?;
-        self.label(id, s)?;
-        self.emit(&[], size as u64)?;
-        let mut sym = self.symbol(id)?;
-        sym.size = size as u64;
-        sym.sized = true;
-        if let Some(k) = Assembler::symbol_kind(b"object") {
-            sym.kind = k;
-        }
-        self.set_symbol(id, &sym)?;
-        self.sections.current = back;
-        self.sections.previous = previous;
-        Ok(())
-    }
-
-    fn named_section(&mut self, name: &[u8]) -> Result<(), Fault> {
-        let (flags, kind) = defaults(name);
-        let i = self.sections.add(&mut self.system, name, flags, kind)?;
-        self.sections.switch(i);
-        Ok(())
-    }
-
-    fn section(&mut self, s: &Statement, push: bool) -> Result<(), Fault> {
-        let mut name = [0u8; crate::object::sections::SECTION_NAME];
-        let first = match Assembler::positional(s, 0) {
-            Some(i) => i,
-            None => return Err(Assembler::at(b"E002", &[b"expected a section name"], s)),
-        };
-        let n = self.operand_name(s, first, &mut name);
-        if n == 0 {
-            return Err(Assembler::at(b"E002", &[b"expected a section name"], s));
-        }
-        let (mut flags, mut kind) = defaults(&name[..n]);
-        let mut group = crate::object::sections::NO_GROUP;
-        let mut comdat = false;
-        let mut i = 0;
-        while i < s.count {
-            let o = s.operands[i];
-            if o.key != NO_SYMBOL {
-                let mut key = [0u8; 16];
-                let kn = self.text(o.key, &mut key);
-                let mut v = [0u8; 32];
-                let vn = self.operand_name(s, i, &mut v);
-                match &key[..kn] {
-                    b":flags" => match Flags::parse(&v[..vn]) {
-                        Some(f) => flags = f,
-                        None => {
-                            return Err(Assembler::at(
-                                b"E002",
-                                &[b"bad section flags ", &v[..vn]],
-                                s,
-                            ));
-                        }
-                    },
-                    b":group" => {
-                        let mut g = [0u8; 256];
-                        let gn = self.operand_name(s, i, &mut g);
-                        let id = self.intern(&g[..gn])?;
-                        let mut sym = self.symbol(id)?;
-                        if sym.flags == 0 {
-                            sym.flags = NAMED | LOCAL;
-                            self.set_symbol(id, &sym)?;
-                        }
-                        group = id;
-                    }
-                    b":comdat" => comdat = true,
-                    b":type" => match section_type(&v[..vn]) {
-                        Some(k) => kind = k,
-                        None => {
-                            return Err(Assembler::at(
-                                b"E002",
-                                &[b"bad section type ", &v[..vn]],
-                                s,
-                            ));
-                        }
-                    },
-                    _ => {}
-                }
-            }
-            i += 1;
-        }
-        let index = self
-            .sections
-            .add(&mut self.system, &name[..n], flags, kind)?;
-        if group != crate::object::sections::NO_GROUP {
-            let mut sec = self.sections.get(&mut self.system, index)?;
-            sec.group = group;
-            sec.comdat = comdat;
-            self.sections.set(&mut self.system, index, &sec)?;
-        }
-        if push {
-            if self.sections.depth == 16 {
-                return Err(Assembler::at(b"R010", &[b"sections pushed too deep"], s));
-            }
-            let current = self.current()?;
-            self.sections.stack[self.sections.depth] = current;
-            self.sections.depth += 1;
-        }
-        self.sections.switch(index);
-        Ok(())
-    }
-
-    fn kind(&mut self, s: &Statement) -> Result<(), Fault> {
-        if s.count != 2 || !s.operands[0].expr.is_name() {
-            return Err(Assembler::at(
-                b"E002",
-                &[b"expected (.type SYMBOL KIND)"],
-                s,
-            ));
-        }
-        let mut w = [0u8; 32];
-        let n = self.operand_name(s, 1, &mut w);
-        let k = match Assembler::symbol_kind(&w[..n]) {
-            Some(k) => k,
-            None => {
-                return Err(Assembler::at(
-                    b"E002",
-                    &[b"unknown symbol type ", &w[..n]],
-                    s,
-                ));
-            }
-        };
-        let id = s.operands[0].expr.plus;
-        let mut sym = self.symbol(id)?;
-        sym.kind = k;
-        self.set_symbol(id, &sym)
-    }
-
-    fn size(&mut self, s: &Statement) -> Result<(), Fault> {
-        if s.count != 2 || !s.operands[0].expr.is_name() {
-            return Err(Assembler::at(
-                b"E002",
-                &[b"expected (.size SYMBOL EXPR)"],
-                s,
-            ));
-        }
-        let id = s.operands[0].expr.plus;
-        let named = self.symbol(id)?;
-        if !named.has(DEFINED) && self.stage == Pass::Encode {
-            return Ok(());
-        }
-        if !named.has(DEFINED) && self.constant(&s.operands[1].expr)?.is_none() {
-            return Ok(());
-        }
-        let v = self.integer(s, 1)?;
-        let mut sym = self.symbol(id)?;
-        sym.size = v as u64;
-        sym.sized = true;
-        self.set_symbol(id, &sym)
-    }
-
-    fn alignment(&mut self, s: &Statement, d: Directive) -> Result<(), Fault> {
-        if s.count == 0 {
-            return Err(Assembler::at(b"E002", &[b"expected an alignment"], s));
-        }
-        let n = self.integer(s, 0)?;
-        let align = if d == Directive::Balign {
-            if n <= 0 || n & (n - 1) != 0 {
-                return Err(Assembler::at(
-                    b"A002",
-                    &[b"alignment must be a power of two"],
-                    s,
-                ));
-            }
-            n as u64
-        } else {
-            if n < 0 || n > 16 {
-                return Err(Assembler::at(b"A002", &[b"alignment out of range"], s));
-            }
-            1u64 << n
-        };
-        let fill = if s.count > 1 && !s.operands[1].expr.is_number() {
-            None
-        } else if s.count > 1 {
-            Some(self.integer(s, 1)? as u8)
-        } else {
-            None
-        };
-        self.align(align, fill)
-    }
-
-    fn data(&mut self, s: &Statement, width: u64) -> Result<(), Fault> {
-        let mut i = 0;
-        while i < s.count {
-            let o = s.operands[i];
-            if o.kind == Kind::Text {
-                return Err(Assembler::at(b"E002", &[b"expected numbers"], s));
-            }
-            let (_, here) = self.here()?;
-            let e = o.expr;
-            let value = match self.constant(&e)? {
-                Some(v) => v,
-                None => {
-                    if self.stage == Pass::Encode {
-                        self.data_relocation(s, &e, width, here)?;
-                    }
-                    0
-                }
-            };
-            let mut b = [0u8; 8];
-            let mut k = 0;
-            while k < width as usize {
-                b[k] = (value >> (8 * k)) as u8;
-                k += 1;
-            }
-            if width < 8 && self.stage == Pass::Encode {
-                let top = value >> (8 * width - 1);
-                if e.is_number() && top != 0 && top != -1 && (value as u64) >> (8 * width) != 0 {
-                    return Err(Assembler::at(b"A002", &[b"value does not fit"], s));
-                }
-            }
-            self.emit(&b[..width as usize], width)?;
-            i += 1;
-        }
-        Ok(())
-    }
-
-    fn capability(&mut self, s: &Statement, number: u32) -> Result<(), Fault> {
-        if !self.capabilities() {
-            return Err(Assembler::at(
-                b"E002",
-                &[b".capability needs capability hardware (a target with y or xcheriot)"],
-                s,
-            ));
-        }
-        if s.count != 1 || s.operands[0].kind == Kind::Text {
-            return Err(Assembler::at(
-                b"E002",
-                &[b"expected (.capability SYM[+OFF])"],
-                s,
-            ));
-        }
-        let cap = 2 * (self.bits() as u64 / 8);
-        let (_, here) = self.here()?;
-        if !here.is_multiple_of(cap) {
-            return Err(Assembler::at(
-                b"A002",
-                &[b".chericap is not capability-aligned; align the section first"],
-                s,
-            ));
-        }
-        let e = s.operands[0].expr;
-        if e.operator == Operator::None && e.minus == NO_SYMBOL && e.plus == NO_SYMBOL {
-            let mut bytes = [0u8; 16];
-            let half = (cap / 2) as usize;
-            let v = (e.addend as u64).to_le_bytes();
-            bytes[..half].copy_from_slice(&v[..half]);
-            return self.emit(&bytes[..cap as usize], cap);
-        }
-        if e.operator != Operator::None
-            || e.minus != NO_SYMBOL
-            || e.plus == NO_SYMBOL
-            || e.plus == HERE
-        {
-            return Err(Assembler::at(
-                b"A002",
-                &[b".chericap takes a symbol and an offset"],
-                s,
-            ));
-        }
-        if self.stage == Pass::Encode {
-            if number == Number::CAP_CAPABILITY_READ_ONLY {
-                let vendor = self.vendor_symbol(VENDOR_SYMBOL)?;
-                self.relocate(here, RelocationType::Vendor, vendor, 0)?;
-            }
-            self.relocate(here, RelocationType::Other(number), e.plus, e.addend)?;
-        }
-        let zero = [0u8; 16];
-        self.emit(&zero[..cap as usize], cap)
-    }
-
-    pub fn vendor_symbol(&mut self, name: &[u8]) -> Result<u32, Fault> {
-        let id = self.intern(name)?;
-        let mut sym = self.symbol(id)?;
-        sym.flags |= LOCAL | NAMED | USED;
-        self.set_symbol(id, &sym)?;
-        Ok(id)
-    }
-
-    fn data_relocation(
-        &mut self,
-        s: &Statement,
-        e: &Expr,
-        width: u64,
-        here: u64,
-    ) -> Result<(), Fault> {
-        if e.operator != Operator::None {
-            return Err(Assembler::at(
-                b"A002",
-                &[b"a relocation operator in data"],
-                s,
-            ));
-        }
-        let (word, add, sub) = match width {
-            8 => (
-                RelocationType::Word64,
-                RelocationType::Add64,
-                RelocationType::Sub64,
-            ),
-            4 => (
-                RelocationType::Word32,
-                RelocationType::Add32,
-                RelocationType::Sub32,
-            ),
-            2 => (
-                RelocationType::None,
-                RelocationType::Add16,
-                RelocationType::Sub16,
-            ),
-            _ => (
-                RelocationType::None,
-                RelocationType::Add8,
-                RelocationType::Sub8,
-            ),
-        };
-        if e.minus == NO_SYMBOL {
-            if word == RelocationType::None || e.plus == HERE {
-                return Err(Assembler::at(
-                    b"A002",
-                    &[b"a symbol does not fit this width"],
-                    s,
-                ));
-            }
-            return self.relocate(here, word, e.plus, e.addend);
-        }
-        if e.minus == HERE && e.plus != NO_SYMBOL && e.plus != HERE {
-            self.relocate(here, add, e.plus, e.addend)?;
-            let (section, _) = self.here()?;
-            if self.stage == Pass::Encode {
-                let current = self.current()?;
-                let r = crate::object::sections::Recorded {
-                    offset: here,
-                    target: section as u32,
-                    section: true,
-                    kind: sub,
-                    addend: here as i64,
-                };
-                self.sections.relocate(&mut self.system, current, &r)?;
-            }
-            return Ok(());
-        }
-        if e.plus == NO_SYMBOL || e.plus == HERE || e.minus == HERE {
-            return Err(Assembler::at(
-                b"A002",
-                &[b"cannot subtract this symbol here"],
-                s,
-            ));
-        }
-        self.relocate(here, add, e.plus, e.addend)?;
-        self.relocate(here, sub, e.minus, 0)
-    }
-
-    fn ascii(&mut self, s: &Statement, zero: bool) -> Result<(), Fault> {
-        let mut i = 0;
-        while i < s.count {
-            if s.operands[i].kind != Kind::Text {
-                return Err(Assembler::at(b"E002", &[b"expected strings"], s));
-            }
-            let o = s.operands[i];
-            let mut t = [0u8; 4096];
-            t[..o.length].copy_from_slice(&s.text[o.start..o.start + o.length]);
-            self.emit(&t[..o.length], o.length as u64)?;
-            if zero {
-                self.emit(&[0], 1)?;
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
     fn fill(&mut self, s: &Statement) -> Result<(), Fault> {
         if s.count == 0 {
             return Err(Assembler::at(
@@ -799,6 +650,75 @@ impl Assembler {
         result
     }
 
+    fn integer(&mut self, s: &Statement, i: usize) -> Result<i64, Fault> {
+        let o = s.operands[i];
+        if o.kind != Kind::Expr {
+            return Err(Assembler::at(b"E002", &[b"expected a number"], s));
+        }
+        match self.constant(&o.expr)? {
+            Some(v) => Ok(v),
+            None => {
+                if self.stage == Pass::Size {
+                    return Ok(0);
+                }
+                Err(Assembler::at(
+                    b"A002",
+                    &[b"expected a constant expression"],
+                    s,
+                ))
+            }
+        }
+    }
+
+    fn kind(&mut self, s: &Statement) -> Result<(), Fault> {
+        if s.count != 2 || !s.operands[0].expr.is_name() {
+            return Err(Assembler::at(
+                b"E002",
+                &[b"expected (.type SYMBOL KIND)"],
+                s,
+            ));
+        }
+        let mut w = [0u8; 32];
+        let n = self.operand_name(s, 1, &mut w);
+        let k = match Assembler::symbol_kind(&w[..n]) {
+            Some(k) => k,
+            None => {
+                return Err(Assembler::at(
+                    b"E002",
+                    &[b"unknown symbol type ", &w[..n]],
+                    s,
+                ));
+            }
+        };
+        let id = s.operands[0].expr.plus;
+        let mut sym = self.symbol(id)?;
+        sym.kind = k;
+        self.set_symbol(id, &sym)
+    }
+
+    fn leb128(&mut self, s: &Statement, signed: bool) -> Result<(), Fault> {
+        let mut i = 0;
+        while i < s.count {
+            let v = self.integer(s, i)?;
+            let mut b = [0u8; leb::MOST];
+            let n = if signed {
+                leb::write_signed(v, &mut b)
+            } else {
+                leb::write_unsigned(v as u64, &mut b)
+            };
+            self.emit(&b[..n], n as u64)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn named_section(&mut self, name: &[u8]) -> Result<(), Fault> {
+        let (flags, kind) = defaults(name);
+        let i = self.sections.add(&mut self.system, name, flags, kind)?;
+        self.sections.switch(i);
+        Ok(())
+    }
+
     fn option(&mut self, s: &Statement) -> Result<(), Fault> {
         let mut w = [0u8; 32];
         let n = if s.count > 0 {
@@ -868,77 +788,156 @@ impl Assembler {
         Ok(())
     }
 
-    fn assign(&mut self, s: &Statement) -> Result<(), Fault> {
-        if s.count != 2 || !s.operands[0].expr.is_name() || s.operands[1].kind != Kind::Expr {
-            return Err(Assembler::at(b"E002", &[b"expected (.set SYMBOL EXPR)"], s));
+    fn section(&mut self, s: &Statement, push: bool) -> Result<(), Fault> {
+        let mut name = [0u8; crate::object::sections::SECTION_NAME];
+        let first = match Assembler::positional(s, 0) {
+            Some(i) => i,
+            None => return Err(Assembler::at(b"E002", &[b"expected a section name"], s)),
+        };
+        let n = self.operand_name(s, first, &mut name);
+        if n == 0 {
+            return Err(Assembler::at(b"E002", &[b"expected a section name"], s));
         }
-        let id = s.operands[0].expr.plus;
-        let e = s.operands[1].expr;
-        if let Some(v) = self.constant(&e)? {
-            let mut sym = self.symbol(id)?;
-            let number = e.plus == NO_SYMBOL && e.minus == NO_SYMBOL;
-            if sym.value != v as u64 && !number {
-                self.changed = true;
-            }
-            sym.flags |= ABSOLUTE | DEFINED;
-            sym.value = v as u64;
-            sym.section = 0;
-            sym.pass = self.pass;
-            return self.set_symbol(id, &sym);
-        }
-        if e.is_name()
-            || (e.minus == NO_SYMBOL && e.operator == Operator::None && e.plus != NO_SYMBOL)
-        {
-            match self.place(e.plus)? {
-                Place::Defined(section, v) => {
-                    let mut sym = self.symbol(id)?;
-                    let value = (v as i64).wrapping_add(e.addend) as u64;
-                    if sym.value != value || sym.section != section as u16 + 1 {
-                        self.changed = true;
-                    }
-                    sym.flags |= DEFINED;
-                    sym.value = value;
-                    sym.section = section as u16 + 1;
-                    sym.pass = self.pass;
-                    if e.plus != HERE && e.addend == 0 {
-                        let target = self.symbol(e.plus)?;
-                        if target.kind != 0 {
-                            sym.kind = target.kind;
-                        }
-                        if target.sized {
-                            sym.size = target.size;
-                            sym.sized = true;
-                        }
-                    }
-                    return self.set_symbol(id, &sym);
-                }
-                Place::Unknown => return Ok(()),
-                _ => {}
-            }
-        }
-        if self.stage == Pass::Size {
-            return Ok(());
-        }
-        Err(Assembler::at(
-            b"A002",
-            &[b".set needs a constant or a defined symbol"],
-            s,
-        ))
-    }
-
-    fn leb128(&mut self, s: &Statement, signed: bool) -> Result<(), Fault> {
+        let (mut flags, mut kind) = defaults(&name[..n]);
+        let mut group = crate::object::sections::NO_GROUP;
+        let mut comdat = false;
         let mut i = 0;
         while i < s.count {
-            let v = self.integer(s, i)?;
-            let mut b = [0u8; leb::MOST];
-            let n = if signed {
-                leb::write_signed(v, &mut b)
-            } else {
-                leb::write_unsigned(v as u64, &mut b)
-            };
-            self.emit(&b[..n], n as u64)?;
+            let o = s.operands[i];
+            if o.key != NO_SYMBOL {
+                let mut key = [0u8; 16];
+                let kn = self.text(o.key, &mut key);
+                let mut v = [0u8; 32];
+                let vn = self.operand_name(s, i, &mut v);
+                match &key[..kn] {
+                    b":flags" => match Flags::parse(&v[..vn]) {
+                        Some(f) => flags = f,
+                        None => {
+                            return Err(Assembler::at(
+                                b"E002",
+                                &[b"bad section flags ", &v[..vn]],
+                                s,
+                            ));
+                        }
+                    },
+                    b":group" => {
+                        let mut g = [0u8; 256];
+                        let gn = self.operand_name(s, i, &mut g);
+                        let id = self.intern(&g[..gn])?;
+                        let mut sym = self.symbol(id)?;
+                        if sym.flags == 0 {
+                            sym.flags = NAMED | LOCAL;
+                            self.set_symbol(id, &sym)?;
+                        }
+                        group = id;
+                    }
+                    b":comdat" => comdat = true,
+                    b":type" => match section_type(&v[..vn]) {
+                        Some(k) => kind = k,
+                        None => {
+                            return Err(Assembler::at(
+                                b"E002",
+                                &[b"bad section type ", &v[..vn]],
+                                s,
+                            ));
+                        }
+                    },
+                    _ => {}
+                }
+            }
             i += 1;
         }
+        let index = self
+            .sections
+            .add(&mut self.system, &name[..n], flags, kind)?;
+        if group != crate::object::sections::NO_GROUP {
+            let mut sec = self.sections.get(&mut self.system, index)?;
+            sec.group = group;
+            sec.comdat = comdat;
+            self.sections.set(&mut self.system, index, &sec)?;
+        }
+        if push {
+            if self.sections.depth == 16 {
+                return Err(Assembler::at(b"R010", &[b"sections pushed too deep"], s));
+            }
+            let current = self.current()?;
+            self.sections.stack[self.sections.depth] = current;
+            self.sections.depth += 1;
+        }
+        self.sections.switch(index);
         Ok(())
+    }
+
+    fn size(&mut self, s: &Statement) -> Result<(), Fault> {
+        if s.count != 2 || !s.operands[0].expr.is_name() {
+            return Err(Assembler::at(
+                b"E002",
+                &[b"expected (.size SYMBOL EXPR)"],
+                s,
+            ));
+        }
+        let id = s.operands[0].expr.plus;
+        let named = self.symbol(id)?;
+        if !named.has(DEFINED) && self.stage == Pass::Encode {
+            return Ok(());
+        }
+        if !named.has(DEFINED) && self.constant(&s.operands[1].expr)?.is_none() {
+            return Ok(());
+        }
+        let v = self.integer(s, 1)?;
+        let mut sym = self.symbol(id)?;
+        sym.size = v as u64;
+        sym.sized = true;
+        self.set_symbol(id, &sym)
+    }
+
+    pub fn vendor_symbol(&mut self, name: &[u8]) -> Result<u32, Fault> {
+        let id = self.intern(name)?;
+        let mut sym = self.symbol(id)?;
+        sym.flags |= LOCAL | NAMED | USED;
+        self.set_symbol(id, &sym)?;
+        Ok(id)
+    }
+}
+
+impl Directive {
+    pub fn parse(name: &[u8]) -> Option<Directive> {
+        if name.len() >= 4 && &name[..4] == b".cfi" {
+            return Some(Directive::Cfi);
+        }
+        if name == b".variant_cc" {
+            return Some(Directive::VariantCc);
+        }
+        if name == b".word" {
+            return Some(Directive::Word);
+        }
+        if name == b".zero" {
+            return Some(Directive::Zero);
+        }
+        let mut i = 0;
+        while i < NAMES.len() {
+            if NAMES[i].0 == name {
+                return Some(NAMES[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+fn section_type(word: &[u8]) -> Option<SectionType> {
+    let w = if !word.is_empty() && (word[0] == b'@' || word[0] == b'%') {
+        &word[1..]
+    } else {
+        word
+    };
+    match w {
+        b"progbits" => Some(SectionType::Progbits),
+        b"nobits" => Some(SectionType::Nobits),
+        b"note" => Some(SectionType::Note),
+        b"init_array" => Some(SectionType::InitArray),
+        b"fini_array" => Some(SectionType::FiniArray),
+        b"preinit_array" => Some(SectionType::PreinitArray),
+        _ => None,
     }
 }

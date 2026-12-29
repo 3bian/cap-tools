@@ -1,0 +1,45 @@
+(* GNU RISC-V assembly syntax grammar for cap-as. *)
+
+statement         = conditional
+                  | { label } , [ assignment | directive | macro_invocation | instruction ] ;
+label             = ( NUMBER | SYMBOL ) , ":" ;
+assignment        = SYMBOL , "=" , expr ;
+conditional       = ( ".if" | ".ifeq" | ".ifne" | ".ifgt" | ".ifge" | ".iflt" | ".ifle"
+                    | ".ifdef" | ".ifndef" | ".ifb" | ".ifnb" | ".ifc" | ".ifnc"
+                    | ".ifeqs" | ".ifnes" | ".elseif" | ".else" | ".endif" ) , [ REST ] ;
+directive         = section_directive
+                  | insn_directive
+                  | org_directive
+                  | DIRECTIVE_NAME , [ operand_list ] ;
+section_directive = ( ".section" | ".pushsection" ) , operand_list ;
+insn_directive    = ".insn" , operand_list ;
+org_directive     = ".org" , expr , [ "," , expr ] ;
+macro_invocation  = SYMBOL , [ operand_list ] ;
+instruction       = SYMBOL , [ operand_list ] ;
+operand_list      = operand , { "," , operand } ;
+operand           = STRING | [ expr ] , "(" , REGISTER , ")" | expr ;
+expr              = unary , { INFIX_OP , unary } ;
+unary             = ( "+" | "-" | "~" | "!" ) , unary | primary ;
+primary           = "(" , expr , ")"
+                  | "%" , SYMBOL , "(" , expr , ")"
+                  | CHAR_LIT
+                  | NUMBER
+                  | "."
+                  | SYMBOL , [ "@" , SYMBOL ] ;
+
+BIN_DIGIT      = "0" | "1" ;
+CHAR_LIT       = "'" , ( "\\" , ANY | ANY - "'" ) , "'" ;
+DIGIT          = digit ;
+DIRECTIVE_NAME = "." , { SYMBOL_CHAR } ;
+HEX_DIGIT      = hex ;
+INFIX_OP       = "||" | "&&" | "==" | "!=" | "<>" | "<=" | ">=" | "<" | ">"
+               | "+" | "-" | "|" | "&" | "^" | "!" | "*" | "/" | "%" | "<<" | ">>" ;
+NUMBER         = "0x" , { HEX_DIGIT }
+               | "0b" , { BIN_DIGIT }
+               | DIGIT , { DIGIT } , [ "b" | "f" | "u" | "l" ] ;
+REGISTER       = SYMBOL ;
+REST           = { ANY - "\n" } ;
+STRING         = '"' , { ANY - '"' } , '"' ;
+SYMBOL         = SYMBOL_START , { SYMBOL_CHAR } ;
+SYMBOL_CHAR    = letter | digit | "_" | "." | "$" ;
+SYMBOL_START   = letter | "_" | "." | "$" ;
