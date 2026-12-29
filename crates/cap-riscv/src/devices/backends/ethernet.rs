@@ -8,50 +8,12 @@ use crate::devices::stage::Attachment;
 use crate::error::Error;
 
 pub const ABOUT: &[u8] = b"A network device, joined to a transport";
-
 pub const OPTIONS: &[OptionDefinition] = &[
     OptionDefinition::value(b"mac", b"ADDRESS", b"The MAC address")
         .with_default(b"52:54:00:12:34:56"),
     OptionDefinition::value(b"speed", b"BITS", b"Bits a second on the wire")
         .with_default(b"1000000000"),
 ];
-
-fn hex_digit(byte: u8) -> Option<u64> {
-    if byte >= b'0' && byte <= b'9' {
-        Some(u64::from(byte - b'0'))
-    } else if byte >= b'a' && byte <= b'f' {
-        Some(u64::from(byte - b'a' + 10))
-    } else if byte >= b'A' && byte <= b'F' {
-        Some(u64::from(byte - b'A' + 10))
-    } else {
-        None
-    }
-}
-
-fn mac(text: &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    let mut parts = 0;
-    let mut digits = 0;
-    let mut part = 0u64;
-    let mut index = 0;
-    while index <= text.len() {
-        if index == text.len() || text[index] == b':' {
-            if digits == 0 || digits > 2 {
-                return None;
-            }
-            value = (value << 8) | part;
-            parts += 1;
-            part = 0;
-            digits = 0;
-        } else {
-            let digit = hex_digit(text[index])?;
-            part = part * 16 + digit;
-            digits += 1;
-        }
-        index += 1;
-    }
-    if parts == 6 { Some(value) } else { None }
-}
 
 pub fn attachment(command_line: &CommandLine) -> Result<Option<Attachment>, Error> {
     let address = match command_line.integer(b"address")? {
@@ -92,4 +54,41 @@ pub fn attachment(command_line: &CommandLine) -> Result<Option<Attachment>, Erro
         attachment.add(b"speed", value);
     }
     Ok(Some(attachment))
+}
+
+fn hex_digit(byte: u8) -> Option<u64> {
+    if byte >= b'0' && byte <= b'9' {
+        Some(u64::from(byte - b'0'))
+    } else if byte >= b'a' && byte <= b'f' {
+        Some(u64::from(byte - b'a' + 10))
+    } else if byte >= b'A' && byte <= b'F' {
+        Some(u64::from(byte - b'A' + 10))
+    } else {
+        None
+    }
+}
+
+fn mac(text: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    let mut parts = 0;
+    let mut digits = 0;
+    let mut part = 0u64;
+    let mut index = 0;
+    while index <= text.len() {
+        if index == text.len() || text[index] == b':' {
+            if digits == 0 || digits > 2 {
+                return None;
+            }
+            value = (value << 8) | part;
+            parts += 1;
+            part = 0;
+            digits = 0;
+        } else {
+            let digit = hex_digit(text[index])?;
+            part = part * 16 + digit;
+            digits += 1;
+        }
+        index += 1;
+    }
+    if parts == 6 { Some(value) } else { None }
 }

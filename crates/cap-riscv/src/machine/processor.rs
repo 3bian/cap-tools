@@ -1,20 +1,26 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod access_kind;
+pub mod amo;
+pub mod data_access;
 pub mod y;
+
+use cap_common_riscv::capability::cheriot::Capability;
 
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::addresses as address;
 use crate::machine::arithmetic;
 use crate::machine::bus::Bus;
-use cap_common_riscv::capability::cheriot::Capability;
-
 use crate::machine::bus::Granule;
 use crate::machine::float::FloatFormat;
 use crate::machine::float::RoundingMode;
 use crate::machine::hart::Hart;
 use crate::machine::hart::RetireRecord;
+pub use crate::machine::processor::access_kind::AccessKind;
+pub use crate::machine::processor::amo::Amo;
+pub use crate::machine::processor::data_access::DataAccess;
 use crate::machine::status;
 use crate::machine::translation;
 use crate::machine::trap::CapabilityException;
@@ -25,6 +31,8 @@ use crate::machine::trap::TrapCause;
 use crate::machine::triggers::TriggerPayload;
 use crate::protocol::sizes;
 
+pub const RESERVATION_SHIFT: u32 = 3;
+
 const ATOMIC_GRANULE: u64 = 16;
 const CAPABILITY_SIZE: u64 = 8;
 const CHERIOT_CONTROL: u16 = 0xbc0;
@@ -32,9 +40,25 @@ const CHERIOT_CONTROL_VALUE: u64 = 3;
 const EMBEDDED_REGISTERS: usize = 16;
 const IBEX_CPUCTRLSTS: u16 = 0x7c0;
 const IBEX_SECURESEED: u16 = 0x7c1;
-pub const RESERVATION_SHIFT: u32 = 3;
 const STACK_HIGH_WATER: u16 = 0xbc1;
 const STACK_HIGH_WATER_BASE: u16 = 0xbc2;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Access {
+    Load,
+    Reserve,
+    Store,
+    Conditional,
+    Swap,
+}
+
+#[derive(Clone, Copy)]
+struct CapabilityAt {
+    authority: Capability,
+    address: u64,
+    physical: u64,
+    read_fault: ExceptionCause,
+}
 
 pub struct Processor<'machine> {
     pub bus: &'machine mut Bus,
@@ -140,10 +164,6 @@ impl<'machine> Processor<'machine> {
             return Err(self.illegal());
         }
         Ok(())
-    }
-
-    pub fn mark_vector_dirty(&mut self) {
-        self.hart.csrs.mstatus |= status::VS;
     }
 
     pub fn compressed(&self) -> bool {
@@ -340,122 +360,6 @@ impl<'machine> Processor<'machine> {
         self.capability_read(at)
     }
 
-    pub fn load_reserved_capability(&mut self, base: u32) -> Result<Capability, Trap> {
-        let at = self.capability_access(base, 0, false, Access::Reserve)?;
-        let loaded = self.capability_read(at)?;
-        self.hart.reservation = Some(at.physical >> RESERVATION_SHIFT);
-        Ok(loaded)
-    }
-
-    pub fn swap_capability(&mut self, base: u32, value: Capability) -> Result<Capability, Trap> {
-        let at = self.capability_access(base, 0, value.tag, Access::Swap)?;
-        let loaded = self.capability_read(at)?;
-        self.capability_write(at, value)?;
-        Ok(loaded)
-    }
-
-    fn capability_access(
-        &mut self,
-        base: u32,
-        offset: u64,
-        tag: bool,
-        access: Access,
-    ) -> Result<CapabilityAt, Trap> {
-        let authority = self.read_capability(base);
-        self.registers_valid()?;
-        let address = authority.address.wrapping_add(offset as u32);
-        let load = access != Access::Store && access != Access::Conditional;
-        let store = access != Access::Load && access != Access::Reserve;
-        let failure = if !authority.tag {
-            Some(CapabilityException::Tag)
-        } else if authority.is_sealed() {
-            Some(CapabilityException::Seal)
-        } else if load && !authority.load {
-            Some(CapabilityException::Load)
-        } else if store && !authority.store {
-            Some(CapabilityException::Store)
-        } else if store && !authority.load_store_capability && tag {
-            Some(CapabilityException::StoreCapability)
-        } else if !authority.in_bounds(address, CAPABILITY_SIZE) {
-            Some(CapabilityException::Bounds)
-        } else {
-            None
-        };
-        if let Some(exception) = failure {
-            return Err(self.capability_exception(exception, base));
-        }
-        let address = u64::from(address);
-        if !address.is_multiple_of(CAPABILITY_SIZE) {
-            let cause = match access {
-                Access::Load => ExceptionCause::LoadAddressMisaligned,
-                Access::Reserve => ExceptionCause::LoadAccessFault,
-                Access::Store => ExceptionCause::StoreAddressMisaligned,
-                Access::Conditional | Access::Swap => ExceptionCause::StoreAccessFault,
-            };
-            return Err(Trap::exception(cause, address));
-        }
-        let kind = if store {
-            AccessKind::Store
-        } else {
-            AccessKind::Load
-        };
-        let physical = self.translate(address, kind)?;
-        if load && store {
-            let privilege = self.data_privilege();
-            let protection = &self.hart.csrs.physical_memory_protection;
-            if !self
-                .bus
-                .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Load)
-                || !self
-                    .bus
-                    .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Store)
-                || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Load, privilege)
-                || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Store, privilege)
-            {
-                return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
-            }
-        } else {
-            self.check_protection(physical, CAPABILITY_SIZE, kind, address)?;
-        }
-        let read_fault = if store {
-            ExceptionCause::StoreAccessFault
-        } else {
-            ExceptionCause::LoadAccessFault
-        };
-        Ok(CapabilityAt {
-            authority,
-            address,
-            physical,
-            read_fault,
-        })
-    }
-
-    fn capability_read(&mut self, at: CapabilityAt) -> Result<Capability, Trap> {
-        let authority = at.authority;
-        let mut loaded: Capability = self
-            .bus
-            .read_cheriot(at.physical)
-            .ok_or(Trap::exception(at.read_fault, at.address))?;
-        if !authority.load_store_capability {
-            loaded.tag = false;
-        }
-        if loaded.tag && !authority.load_global {
-            loaded.global = false;
-            if !loaded.is_sealed() {
-                loaded.load_global = false;
-            }
-        }
-        if loaded.tag && !authority.load_mutable && !loaded.is_sealed() {
-            loaded.store = false;
-            loaded.load_mutable = false;
-        }
-        let sealing = loaded.seal || loaded.unseal || loaded.user0;
-        if loaded.tag && !sealing && self.revoked(loaded.base() & !(CAPABILITY_SIZE - 1)) {
-            loaded.tag = false;
-        }
-        Ok(loaded)
-    }
-
     pub fn load_reserved(&mut self, address: u64, length: u64) -> Result<u64, Trap> {
         self.registers_valid()?;
         let address = self.hart.xlen.unsigned(address);
@@ -481,6 +385,17 @@ impl<'machine> Processor<'machine> {
             width: length,
         });
         Ok(value)
+    }
+
+    pub fn load_reserved_capability(&mut self, base: u32) -> Result<Capability, Trap> {
+        let at = self.capability_access(base, 0, false, Access::Reserve)?;
+        let loaded = self.capability_read(at)?;
+        self.hart.reservation = Some(at.physical >> RESERVATION_SHIFT);
+        Ok(loaded)
+    }
+
+    pub fn mark_vector_dirty(&mut self) {
+        self.hart.csrs.mstatus |= status::VS;
     }
 
     pub fn new(
@@ -521,6 +436,23 @@ impl<'machine> Processor<'machine> {
         Capability::from_parts(granule.tag, granule.metadata, granule.address)
     }
 
+    pub fn read_float(&mut self, register: u32, format: FloatFormat) -> u64 {
+        if self.hart.integer_floats {
+            return self.read_float_integer(register, format);
+        }
+        let value = self.read_float_bits(register);
+        let width = self.hart.float_format.unwrap_or(format);
+        let boxed = format.bits() < width.bits();
+        if boxed && (value | format.mask()) & width.mask() != width.mask() {
+            return format.canonical_nan();
+        }
+        value & format.mask()
+    }
+
+    pub fn read_float_bits(&self, register: u32) -> u64 {
+        self.hart.float_registers[register as usize & 31]
+    }
+
     pub fn read_register_granule(&mut self, register: u32) -> Granule {
         let register = register as usize & 31;
         let zero = Granule {
@@ -540,23 +472,6 @@ impl<'machine> Processor<'machine> {
             metadata: self.hart.metadata[register],
             tag: self.hart.tags & (1 << register) != 0,
         }
-    }
-
-    pub fn read_float(&mut self, register: u32, format: FloatFormat) -> u64 {
-        if self.hart.integer_floats {
-            return self.read_float_integer(register, format);
-        }
-        let value = self.read_float_bits(register);
-        let width = self.hart.float_format.unwrap_or(format);
-        let boxed = format.bits() < width.bits();
-        if boxed && (value | format.mask()) & width.mask() != width.mask() {
-            return format.canonical_nan();
-        }
-        value & format.mask()
-    }
-
-    pub fn read_float_bits(&self, register: u32) -> u64 {
-        self.hart.float_registers[register as usize & 31]
     }
 
     pub fn registers_valid(&self) -> Result<(), Trap> {
@@ -690,31 +605,6 @@ impl<'machine> Processor<'machine> {
         self.capability_write(at, value)
     }
 
-    pub fn store_conditional_capability(
-        &mut self,
-        base: u32,
-        value: Capability,
-    ) -> Result<bool, Trap> {
-        let at = self.capability_access(base, 0, value.tag, Access::Conditional)?;
-        if self.hart.reservation.take() != Some(at.physical >> RESERVATION_SHIFT) {
-            return Ok(false);
-        }
-        self.capability_write(at, value)?;
-        Ok(true)
-    }
-
-    fn capability_write(&mut self, at: CapabilityAt, value: Capability) -> Result<(), Trap> {
-        let stored = value.cleared_if(!at.authority.store_local && !value.global);
-        self.stack_high_water(at.physical);
-        if !self.bus.write_cheriot(at.physical, stored) {
-            return Err(Trap::exception(
-                ExceptionCause::StoreAccessFault,
-                at.address,
-            ));
-        }
-        Ok(())
-    }
-
     pub fn store_conditional(
         &mut self,
         address: u64,
@@ -742,6 +632,26 @@ impl<'machine> Processor<'machine> {
             return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
         }
         Ok(true)
+    }
+
+    pub fn store_conditional_capability(
+        &mut self,
+        base: u32,
+        value: Capability,
+    ) -> Result<bool, Trap> {
+        let at = self.capability_access(base, 0, value.tag, Access::Conditional)?;
+        if self.hart.reservation.take() != Some(at.physical >> RESERVATION_SHIFT) {
+            return Ok(false);
+        }
+        self.capability_write(at, value)?;
+        Ok(true)
+    }
+
+    pub fn swap_capability(&mut self, base: u32, value: Capability) -> Result<Capability, Trap> {
+        let at = self.capability_access(base, 0, value.tag, Access::Swap)?;
+        let loaded = self.capability_read(at)?;
+        self.capability_write(at, value)?;
+        Ok(loaded)
     }
 
     pub fn wait_for_interrupt(&mut self) -> Result<(), Trap> {
@@ -800,6 +710,25 @@ impl<'machine> Processor<'machine> {
         );
     }
 
+    pub fn write_float(&mut self, register: u32, value: u64, format: FloatFormat) {
+        if self.invalid_register {
+            return;
+        }
+        if self.hart.integer_floats {
+            self.write_float_integer(register, value, format);
+            return;
+        }
+        let width = self.hart.float_format.unwrap_or(format);
+        let boxed = if format.bits() < width.bits() {
+            value | (width.mask() & !format.mask())
+        } else {
+            value
+        };
+        self.hart.float_registers[register as usize & 31] = boxed;
+        self.hart.csrs.mstatus |= status::FS;
+        self.record.float_register_write = Some((register & 31, boxed));
+    }
+
     pub fn write_register_granule(&mut self, register: u32, granule: Granule) {
         let register = register as usize & 31;
         if self.hart.embedded && register >= EMBEDDED_REGISTERS {
@@ -823,27 +752,122 @@ impl<'machine> Processor<'machine> {
         self.record.register_write = Some((register as u32, address));
     }
 
-    pub fn write_float(&mut self, register: u32, value: u64, format: FloatFormat) {
-        if self.invalid_register {
-            return;
-        }
-        if self.hart.integer_floats {
-            self.write_float_integer(register, value, format);
-            return;
-        }
-        let width = self.hart.float_format.unwrap_or(format);
-        let boxed = if format.bits() < width.bits() {
-            value | (width.mask() & !format.mask())
-        } else {
-            value
-        };
-        self.hart.float_registers[register as usize & 31] = boxed;
-        self.hart.csrs.mstatus |= status::FS;
-        self.record.float_register_write = Some((register & 31, boxed));
-    }
-
     pub fn xlen(&self) -> Xlen {
         self.hart.xlen
+    }
+
+    fn capability_access(
+        &mut self,
+        base: u32,
+        offset: u64,
+        tag: bool,
+        access: Access,
+    ) -> Result<CapabilityAt, Trap> {
+        let authority = self.read_capability(base);
+        self.registers_valid()?;
+        let address = authority.address.wrapping_add(offset as u32);
+        let load = access != Access::Store && access != Access::Conditional;
+        let store = access != Access::Load && access != Access::Reserve;
+        let failure = if !authority.tag {
+            Some(CapabilityException::Tag)
+        } else if authority.is_sealed() {
+            Some(CapabilityException::Seal)
+        } else if load && !authority.load {
+            Some(CapabilityException::Load)
+        } else if store && !authority.store {
+            Some(CapabilityException::Store)
+        } else if store && !authority.load_store_capability && tag {
+            Some(CapabilityException::StoreCapability)
+        } else if !authority.in_bounds(address, CAPABILITY_SIZE) {
+            Some(CapabilityException::Bounds)
+        } else {
+            None
+        };
+        if let Some(exception) = failure {
+            return Err(self.capability_exception(exception, base));
+        }
+        let address = u64::from(address);
+        if !address.is_multiple_of(CAPABILITY_SIZE) {
+            let cause = match access {
+                Access::Load => ExceptionCause::LoadAddressMisaligned,
+                Access::Reserve => ExceptionCause::LoadAccessFault,
+                Access::Store => ExceptionCause::StoreAddressMisaligned,
+                Access::Conditional | Access::Swap => ExceptionCause::StoreAccessFault,
+            };
+            return Err(Trap::exception(cause, address));
+        }
+        let kind = if store {
+            AccessKind::Store
+        } else {
+            AccessKind::Load
+        };
+        let physical = self.translate(address, kind)?;
+        if load && store {
+            let privilege = self.data_privilege();
+            let protection = &self.hart.csrs.physical_memory_protection;
+            if !self
+                .bus
+                .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Load)
+                || !self
+                    .bus
+                    .allows_guard(physical, CAPABILITY_SIZE, AccessKind::Store)
+                || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Load, privilege)
+                || !protection.allows(physical, CAPABILITY_SIZE, AccessKind::Store, privilege)
+            {
+                return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
+            }
+        } else {
+            self.check_protection(physical, CAPABILITY_SIZE, kind, address)?;
+        }
+        let read_fault = if store {
+            ExceptionCause::StoreAccessFault
+        } else {
+            ExceptionCause::LoadAccessFault
+        };
+        Ok(CapabilityAt {
+            authority,
+            address,
+            physical,
+            read_fault,
+        })
+    }
+
+    fn capability_read(&mut self, at: CapabilityAt) -> Result<Capability, Trap> {
+        let authority = at.authority;
+        let mut loaded: Capability = self
+            .bus
+            .read_cheriot(at.physical)
+            .ok_or(Trap::exception(at.read_fault, at.address))?;
+        if !authority.load_store_capability {
+            loaded.tag = false;
+        }
+        if loaded.tag && !authority.load_global {
+            loaded.global = false;
+            if !loaded.is_sealed() {
+                loaded.load_global = false;
+            }
+        }
+        if loaded.tag && !authority.load_mutable && !loaded.is_sealed() {
+            loaded.store = false;
+            loaded.load_mutable = false;
+        }
+        let sealing = loaded.seal || loaded.unseal || loaded.user0;
+        if loaded.tag && !sealing && self.revoked(loaded.base() & !(CAPABILITY_SIZE - 1)) {
+            loaded.tag = false;
+        }
+        Ok(loaded)
+    }
+
+    fn capability_write(&mut self, at: CapabilityAt, value: Capability) -> Result<(), Trap> {
+        let stored = value.cleared_if(!at.authority.store_local && !value.global);
+        self.stack_high_water(at.physical);
+        if !self.bus.write_cheriot(at.physical, stored) {
+            return Err(Trap::exception(
+                ExceptionCause::StoreAccessFault,
+                at.address,
+            ));
+        }
+        Ok(())
     }
 
     fn check_protection(
@@ -1054,142 +1078,5 @@ impl<'machine> Processor<'machine> {
             return;
         }
         self.write(register, arithmetic::sign_extend(value, format.bits()));
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum DataAccess {
-    Load,
-    LoadStore,
-    Store,
-}
-
-impl DataAccess {
-    pub fn loads(&self) -> bool {
-        match self {
-            DataAccess::Load | DataAccess::LoadStore => true,
-            DataAccess::Store => false,
-        }
-    }
-
-    pub fn stores(&self) -> bool {
-        match self {
-            DataAccess::LoadStore | DataAccess::Store => true,
-            DataAccess::Load => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Access {
-    Load,
-    Reserve,
-    Store,
-    Conditional,
-    Swap,
-}
-
-#[derive(Clone, Copy)]
-struct CapabilityAt {
-    authority: Capability,
-    address: u64,
-    physical: u64,
-    read_fault: ExceptionCause,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum AccessKind {
-    Execute,
-    Load,
-    Store,
-}
-
-impl AccessKind {
-    pub fn access_fault(&self) -> ExceptionCause {
-        match self {
-            AccessKind::Execute => ExceptionCause::InstructionAccessFault,
-            AccessKind::Load => ExceptionCause::LoadAccessFault,
-            AccessKind::Store => ExceptionCause::StoreAccessFault,
-        }
-    }
-
-    pub fn misaligned(&self) -> ExceptionCause {
-        match self {
-            AccessKind::Execute => ExceptionCause::InstructionAddressMisaligned,
-            AccessKind::Load => ExceptionCause::LoadAddressMisaligned,
-            AccessKind::Store => ExceptionCause::StoreAddressMisaligned,
-        }
-    }
-
-    pub fn page_fault(&self) -> ExceptionCause {
-        match self {
-            AccessKind::Execute => ExceptionCause::InstructionPageFault,
-            AccessKind::Load => ExceptionCause::LoadPageFault,
-            AccessKind::Store => ExceptionCause::StorePageFault,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Amo {
-    Add,
-    And,
-    Max,
-    Maxu,
-    Min,
-    Minu,
-    Or,
-    Swap,
-    Xor,
-}
-
-impl Amo {
-    pub fn apply(self, length: u64, old: u64, b: u64) -> u64 {
-        let word = length == 4;
-        let signed_less_or_equal = if word {
-            old as i32 <= b as i32
-        } else {
-            old.cast_signed() <= b.cast_signed()
-        };
-        let unsigned_less_or_equal = if word {
-            old as u32 <= b as u32
-        } else {
-            old <= b
-        };
-        match self {
-            Amo::Add => old.wrapping_add(b),
-            Amo::And => old & b,
-            Amo::Or => old | b,
-            Amo::Xor => old ^ b,
-            Amo::Swap => b,
-            Amo::Max => {
-                if signed_less_or_equal {
-                    b
-                } else {
-                    old
-                }
-            }
-            Amo::Min => {
-                if signed_less_or_equal {
-                    old
-                } else {
-                    b
-                }
-            }
-            Amo::Maxu => {
-                if unsigned_less_or_equal {
-                    b
-                } else {
-                    old
-                }
-            }
-            Amo::Minu => {
-                if unsigned_less_or_equal {
-                    old
-                } else {
-                    b
-                }
-            }
-        }
     }
 }

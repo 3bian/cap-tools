@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod capability_load_policy;
+
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::bus::Bus;
@@ -9,37 +11,31 @@ use crate::machine::csr::ENVIRONMENT_ADUE;
 use crate::machine::csr::ENVIRONMENT_PBMTE;
 use crate::machine::processor::AccessKind;
 use crate::machine::status;
+pub use crate::machine::translation::capability_load_policy::CapabilityLoadPolicy;
 use crate::machine::trap::ExceptionCause;
 use crate::machine::trap::Trap;
 use crate::protocol::sizes;
 
+pub const PTE_CRG: u64 = 1 << 59;
+pub const PTE_CW: u64 = 1 << 60;
+pub const PTE_Y: u64 = PTE_YD;
+pub const PTE_YD: u64 = 1 << 58;
+pub const PTE_YR: u64 = 1 << 55;
+pub const PTE_YRG: u64 = 1 << 56;
+pub const PTE_YW: u64 = 1 << 57;
+
 const ACCESSED: u64 = 1 << 6;
+const ALWAYS_RESERVED_HIGH: u64 = (1 << 54) | (1 << 63);
 const DIRTY: u64 = 1 << 7;
 const EXECUTE: u64 = 1 << 3;
+const PBMT_MASK: u64 = 3 << 61;
+const PTE_ALL_CHERI: u64 = PTE_RVY_LOW | PTE_YD | PTE_CHERI_EXT;
+const PTE_CHERI_EXT: u64 = PTE_CRG | PTE_CW;
+const PTE_RVY_LOW: u64 = PTE_YR | PTE_YRG | PTE_YW;
 const READ: u64 = 1 << 1;
 const USER: u64 = 1 << 4;
 const VALID: u64 = 1;
 const WRITE: u64 = 1 << 2;
-
-const PBMT_MASK: u64 = 3 << 61;
-const ALWAYS_RESERVED_HIGH: u64 = (1 << 54) | (1 << 63);
-pub const PTE_YR: u64 = 1 << 55;
-pub const PTE_YRG: u64 = 1 << 56;
-pub const PTE_YW: u64 = 1 << 57;
-pub const PTE_YD: u64 = 1 << 58;
-pub const PTE_Y: u64 = PTE_YD;
-const PTE_RVY_LOW: u64 = PTE_YR | PTE_YRG | PTE_YW;
-pub const PTE_CRG: u64 = 1 << 59;
-pub const PTE_CW: u64 = 1 << 60;
-const PTE_CHERI_EXT: u64 = PTE_CRG | PTE_CW;
-const PTE_ALL_CHERI: u64 = PTE_RVY_LOW | PTE_YD | PTE_CHERI_EXT;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum CapabilityLoadPolicy {
-    Normal,
-    ClearTag,
-    TrapIfTagged,
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Translation {

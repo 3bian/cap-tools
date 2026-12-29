@@ -9,7 +9,6 @@ use crate::error::Error;
 use crate::error::Number;
 
 pub const ABOUT: &[u8] = b"One target on an I2C bus, joined to a transport";
-
 pub const OPTIONS: &[OptionDefinition] = &[
     OptionDefinition::value(
         b"target",
@@ -18,6 +17,7 @@ pub const OPTIONS: &[OptionDefinition] = &[
     ),
     OptionDefinition::flag(b"ten-bit", b"The target has a 10-bit address"),
 ];
+
 const TEN_BIT: u64 = 1 << 15;
 
 pub fn attachment(command_line: &CommandLine) -> Result<Option<Attachment>, Error> {

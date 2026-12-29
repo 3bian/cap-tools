@@ -9,13 +9,13 @@ use crate::protocol::message::Stamp;
 use crate::transport::Outbox;
 
 const BASE: u64 = 0x00;
-const TOP: u64 = 0x04;
 const CONTROL: u64 = 0x08;
-const EPOCH: u64 = 0x0c;
-const INTERRUPT_STATUS: u64 = 0x10;
-const INTERRUPT_REQUESTED: u64 = 0x14;
 const CONTROL_SIGNATURE: u32 = 0x5500_0000;
+const EPOCH: u64 = 0x0c;
+const INTERRUPT_REQUESTED: u64 = 0x14;
+const INTERRUPT_STATUS: u64 = 0x10;
 const SWEEP_CYCLES: u64 = 256;
+const TOP: u64 = 0x04;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Revoker {
@@ -36,22 +36,6 @@ impl Revoker {
     pub const KIND: &'static [u8] = b"revoker";
     pub const SIZE: u64 = 0x1000;
 
-    pub fn new(ram_base: u64, shadow_base: u64) -> Revoker {
-        Revoker {
-            base: 0,
-            top: 0,
-            control: 0,
-            epoch: 0,
-            interrupt_status: 0,
-            interrupt_requested: 0,
-            irq_pulse: false,
-            finish_cycle: 0,
-            cycle: 0,
-            ram_base,
-            shadow_base,
-        }
-    }
-
     pub fn deadline(&self) -> Option<u64> {
         None
     }
@@ -61,10 +45,6 @@ impl Revoker {
     }
 
     pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
 
     pub fn hello(
         &self,
@@ -82,8 +62,28 @@ impl Revoker {
         }
     }
 
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         self.irq_pulse
+    }
+
+    pub fn new(ram_base: u64, shadow_base: u64) -> Revoker {
+        Revoker {
+            base: 0,
+            top: 0,
+            control: 0,
+            epoch: 0,
+            interrupt_status: 0,
+            interrupt_requested: 0,
+            irq_pulse: false,
+            finish_cycle: 0,
+            cycle: 0,
+            ram_base,
+            shadow_base,
+        }
     }
 
     pub fn next_event(&self) -> Option<u64> {
@@ -112,37 +112,6 @@ impl Revoker {
     pub fn receive(&mut self, _messages: &Messages, _slot: u16) {}
 
     pub fn release(&mut self) {}
-
-    fn is_revoked(&self, memory: &Memory, granule: u64) -> bool {
-        if granule < self.ram_base {
-            return false;
-        }
-        let byte_address = self.shadow_base + ((granule - self.ram_base) >> 6);
-        if !memory.contains(byte_address, 1) {
-            return false;
-        }
-        (memory.read(byte_address, 1) >> ((granule >> 3) & 7)) & 1 != 0
-    }
-
-    fn sweep(&self, memory: &mut Memory) {
-        let start = u64::from(self.base) & !7;
-        let end = u64::from(self.top) & !7;
-        if start >= end {
-            return;
-        }
-        let mut addr = start;
-        while addr < end {
-            if memory.contains(addr, 8) && memory.read_tag(addr) {
-                let low = memory.read(addr, 4);
-                let high = memory.read(addr + 4, 4);
-                let cap = cheriot::Capability::from_parts(true, high, low);
-                if self.is_revoked(memory, cap.base()) {
-                    memory.write_tag(addr, false);
-                }
-            }
-            addr += 8;
-        }
-    }
 
     pub fn serve(&mut self, memory: &mut Memory, cycle: u64) {
         self.cycle = cycle;
@@ -176,17 +145,44 @@ impl Revoker {
                     self.finish_cycle = self.cycle.saturating_add(SWEEP_CYCLES);
                 }
             }
-            INTERRUPT_STATUS => {
-                if (word & 1) != 0 {
-                    self.interrupt_status = 0;
-                }
+            INTERRUPT_STATUS if (word & 1) != 0 => {
+                self.interrupt_status = 0;
             }
-            INTERRUPT_REQUESTED => {
-                if (word & 1) != 0 {
-                    self.interrupt_requested = 1;
-                }
+            INTERRUPT_REQUESTED if (word & 1) != 0 => {
+                self.interrupt_requested = 1;
             }
             _ => {}
+        }
+    }
+
+    fn is_revoked(&self, memory: &Memory, granule: u64) -> bool {
+        if granule < self.ram_base {
+            return false;
+        }
+        let byte_address = self.shadow_base + ((granule - self.ram_base) >> 6);
+        if !memory.contains(byte_address, 1) {
+            return false;
+        }
+        (memory.read(byte_address, 1) >> ((granule >> 3) & 7)) & 1 != 0
+    }
+
+    fn sweep(&self, memory: &mut Memory) {
+        let start = u64::from(self.base) & !7;
+        let end = u64::from(self.top) & !7;
+        if start >= end {
+            return;
+        }
+        let mut addr = start;
+        while addr < end {
+            if memory.contains(addr, 8) && memory.read_tag(addr) {
+                let low = memory.read(addr, 4);
+                let high = memory.read(addr + 4, 4);
+                let cap = cheriot::Capability::from_parts(true, high, low);
+                if self.is_revoked(memory, cap.base()) {
+                    memory.write_tag(addr, false);
+                }
+            }
+            addr += 8;
         }
     }
 }

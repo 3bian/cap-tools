@@ -7,7 +7,6 @@ use crate::devices::stage::Attachment;
 use crate::error::Error;
 
 pub const ABOUT: &[u8] = b"One chip select of an SPI controller, joined to a transport";
-
 pub const OPTIONS: &[OptionDefinition] = &[OptionDefinition::value(
     b"chip-select",
     b"N",

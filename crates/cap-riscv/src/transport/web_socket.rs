@@ -1,6 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod framing;
+pub mod pushed;
+
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::sha1;
@@ -10,23 +13,31 @@ use crate::error::Error;
 use crate::error::Number;
 use crate::error::Phrase;
 use crate::transport::base64;
+pub use crate::transport::web_socket::framing::Framing;
+pub use crate::transport::web_socket::pushed::Pushed;
 
-const GLOBALLY_UNIQUE_IDENTIFIER: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const VERSION: &[u8] = b"13";
-const HEAD_LIMIT: usize = 16 * 1024;
-pub const LEFTOVER_LIMIT: usize = 4096;
+pub const BINARY: u8 = 0x2;
+pub const CLOSE: u8 = 0x8;
 pub const HEADER_LIMIT: usize = 14;
+pub const LEFTOVER_LIMIT: usize = 4096;
+pub const PONG: u8 = 0xa;
 pub const REPLY_LIMIT: usize = 512;
-const KEY_LENGTH: usize = 28;
+pub const TEXT: u8 = 0x1;
 
-fn failed(what: &[u8], code: i32) -> Error {
-    let mut number = Number::new();
-    number.signed(i64::from(code));
-    Error::of(
-        ExitStatus::InputOutputFailed,
-        &[what, b" (error ", number.bytes(), b")"],
-    )
-}
+const CONTINUATION: u8 = 0x0;
+const CONTROL_LIMIT: usize = 125;
+const FINAL: u8 = 0x80;
+const GLOBALLY_UNIQUE_IDENTIFIER: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HEAD_LIMIT: usize = 16 * 1024;
+const KEY_LENGTH: usize = 28;
+const LENGTH: u8 = 0x7f;
+const LONG: u8 = 127;
+const MASK: u8 = 0x80;
+const MEDIUM: u8 = 126;
+const OPCODE: u8 = 0x0f;
+const PING: u8 = 0x9;
+const RESERVED: u8 = 0x70;
+const VERSION: &[u8] = b"13";
 
 struct Head {
     bytes: [u8; HEAD_LIMIT],
@@ -77,49 +88,6 @@ impl Head {
     fn rest(&self) -> &[u8] {
         &self.bytes[self.end + 4..self.length]
     }
-}
-
-fn trim(text: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = text.len();
-    while start < end && (text[start] == b' ' || text[start] == b'\t') {
-        start += 1;
-    }
-    while end > start && (text[end - 1] == b' ' || text[end - 1] == b'\t') {
-        end -= 1;
-    }
-    &text[start..end]
-}
-
-fn lower(byte: u8) -> u8 {
-    if byte >= b'A' && byte <= b'Z' {
-        byte + 32
-    } else {
-        byte
-    }
-}
-
-fn same_name(text: &[u8], name: &[u8]) -> bool {
-    if text.len() != name.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < text.len() {
-        if lower(text[index]) != name[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-fn keep_rest(head: &Head, leftover: &mut [u8; LEFTOVER_LIMIT]) -> Result<usize, Error> {
-    let rest = head.rest();
-    if rest.len() > LEFTOVER_LIMIT {
-        return Err(Error::input(b"too many bytes came with the handshake"));
-    }
-    leftover[..rest.len()].copy_from_slice(rest);
-    Ok(rest.len())
 }
 
 pub fn accept(
@@ -246,6 +214,43 @@ pub fn connect(
     keep_rest(&head, leftover)
 }
 
+fn failed(what: &[u8], code: i32) -> Error {
+    let mut number = Number::new();
+    number.signed(i64::from(code));
+    Error::of(
+        ExitStatus::InputOutputFailed,
+        &[what, b" (error ", number.bytes(), b")"],
+    )
+}
+
+fn find_blank_line(bytes: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index + 4 <= bytes.len() {
+        if &bytes[index..index + 4] == b"\r\n\r\n" {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn keep_rest(head: &Head, leftover: &mut [u8; LEFTOVER_LIMIT]) -> Result<usize, Error> {
+    let rest = head.rest();
+    if rest.len() > LEFTOVER_LIMIT {
+        return Err(Error::input(b"too many bytes came with the handshake"));
+    }
+    leftover[..rest.len()].copy_from_slice(rest);
+    Ok(rest.len())
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
 fn read_head(system: &mut System, file: File, head: &mut Head) -> Result<(), Error> {
     loop {
         if let Some(at) = find_blank_line(&head.bytes[..head.length]) {
@@ -267,282 +272,28 @@ fn read_head(system: &mut System, file: File, head: &mut Head) -> Result<(), Err
     }
 }
 
-fn find_blank_line(bytes: &[u8]) -> Option<usize> {
+fn same_name(text: &[u8], name: &[u8]) -> bool {
+    if text.len() != name.len() {
+        return false;
+    }
     let mut index = 0;
-    while index + 4 <= bytes.len() {
-        if &bytes[index..index + 4] == b"\r\n\r\n" {
-            return Some(index);
+    while index < text.len() {
+        if lower(text[index]) != name[index] {
+            return false;
         }
         index += 1;
     }
-    None
+    true
 }
 
-const CONTINUATION: u8 = 0x0;
-const LENGTH: u8 = 0x7f;
-const MASK: u8 = 0x80;
-const MEDIUM: u8 = 126;
-const OPCODE: u8 = 0x0f;
-const PING: u8 = 0x9;
-const RESERVED: u8 = 0x70;
-pub const BINARY: u8 = 0x2;
-pub const CLOSE: u8 = 0x8;
-const FINAL: u8 = 0x80;
-const LONG: u8 = 127;
-pub const PONG: u8 = 0xa;
-pub const TEXT: u8 = 0x1;
-const CONTROL_LIMIT: usize = 125;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Pushed {
-    pub payload: usize,
-    pub replies: usize,
-    pub failed: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Framing {
-    pub closed: bool,
-    pub file: File,
-    masked: bool,
-    serial: u32,
-    key: [u8; 4],
-    leftover: [u8; LEFTOVER_LIMIT],
-    leftover_length: usize,
-    header: [u8; HEADER_LIMIT],
-    header_length: usize,
-    in_frame: bool,
-    opcode: u8,
-    remaining: u64,
-    frame_masked: bool,
-    frame_key: [u8; 4],
-    offset: u64,
-    control: [u8; CONTROL_LIMIT],
-    control_length: usize,
-}
-
-impl Framing {
-    pub fn new(file: File, masked: bool, leftover: &[u8]) -> Framing {
-        let mut framing = Framing {
-            closed: false,
-            file,
-            masked,
-            serial: 0,
-            key: [0; 4],
-            leftover: [0; LEFTOVER_LIMIT],
-            leftover_length: 0,
-            header: [0; HEADER_LIMIT],
-            header_length: 0,
-            in_frame: false,
-            opcode: 0,
-            remaining: 0,
-            frame_masked: false,
-            frame_key: [0; 4],
-            offset: 0,
-            control: [0; CONTROL_LIMIT],
-            control_length: 0,
-        };
-        let mut count = leftover.len();
-        if count > LEFTOVER_LIMIT {
-            count = LEFTOVER_LIMIT;
-        }
-        framing.leftover[..count].copy_from_slice(&leftover[..count]);
-        framing.leftover_length = count;
-        framing
+fn trim(text: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = text.len();
+    while start < end && (text[start] == b' ' || text[start] == b'\t') {
+        start += 1;
     }
-
-    pub fn push(&mut self, bytes: &[u8], payload: &mut [u8], replies: &mut [u8]) -> Pushed {
-        let mut pushed = Pushed {
-            payload: 0,
-            replies: 0,
-            failed: false,
-        };
-        if self.leftover_length > 0 {
-            let leftover = self.leftover;
-            let count = self.leftover_length;
-            self.leftover_length = 0;
-            let mut index = 0;
-            while index < count && !self.closed && !pushed.failed {
-                self.feed(leftover[index], payload, replies, &mut pushed);
-                index += 1;
-            }
-        }
-        let mut index = 0;
-        while index < bytes.len() && !self.closed && !pushed.failed {
-            self.feed(bytes[index], payload, replies, &mut pushed);
-            index += 1;
-        }
-        pushed
+    while end > start && (text[end - 1] == b' ' || text[end - 1] == b'\t') {
+        end -= 1;
     }
-
-    fn header_needed(&self) -> usize {
-        if self.header_length < 2 {
-            return 0;
-        }
-        let mut needed = 2;
-        let length = self.header[1] & LENGTH;
-        if length == MEDIUM {
-            needed += 2;
-        } else if length == LONG {
-            needed += 8;
-        }
-        if self.header[1] & MASK != 0 {
-            needed += 4;
-        }
-        needed
-    }
-
-    fn feed(&mut self, byte: u8, payload: &mut [u8], replies: &mut [u8], pushed: &mut Pushed) {
-        if !self.in_frame {
-            self.header[self.header_length] = byte;
-            self.header_length += 1;
-            let needed = self.header_needed();
-            if needed == 0 || self.header_length < needed {
-                return;
-            }
-            self.begin_frame(pushed);
-            if !pushed.failed && self.remaining == 0 {
-                self.end_frame(replies, pushed);
-            }
-            return;
-        }
-        let mut value = byte;
-        if self.frame_masked {
-            value ^= self.frame_key[(self.offset % 4) as usize];
-        }
-        self.offset += 1;
-        self.remaining -= 1;
-        if self.opcode >= CLOSE {
-            if self.control_length < CONTROL_LIMIT {
-                self.control[self.control_length] = value;
-                self.control_length += 1;
-            }
-        } else if pushed.payload < payload.len() {
-            payload[pushed.payload] = value;
-            pushed.payload += 1;
-        } else {
-            pushed.failed = true;
-        }
-        if self.remaining == 0 {
-            self.end_frame(replies, pushed);
-        }
-    }
-
-    fn begin_frame(&mut self, pushed: &mut Pushed) {
-        self.header_length = 0;
-        if self.header[0] & RESERVED != 0 {
-            pushed.failed = true;
-            return;
-        }
-        self.opcode = self.header[0] & OPCODE;
-        let mut at = 2;
-        let mut length = u64::from(self.header[1] & LENGTH);
-        if length == u64::from(MEDIUM) {
-            length = (u64::from(self.header[2]) << 8) | u64::from(self.header[3]);
-            at += 2;
-        } else if length == u64::from(LONG) {
-            length = 0;
-            let mut index = 0;
-            while index < 8 {
-                length = (length << 8) | u64::from(self.header[at + index]);
-                index += 1;
-            }
-            at += 8;
-        }
-        self.frame_masked = self.header[1] & MASK != 0;
-        if self.frame_masked {
-            self.frame_key = [
-                self.header[at],
-                self.header[at + 1],
-                self.header[at + 2],
-                self.header[at + 3],
-            ];
-        }
-        let known = self.opcode == CONTINUATION
-            || self.opcode == TEXT
-            || self.opcode == BINARY
-            || self.opcode == CLOSE
-            || self.opcode == PING
-            || self.opcode == PONG;
-        if !known || (self.opcode >= CLOSE && length > CONTROL_LIMIT as u64) {
-            pushed.failed = true;
-            return;
-        }
-        self.in_frame = true;
-        self.remaining = length;
-        self.offset = 0;
-        self.control_length = 0;
-    }
-
-    fn end_frame(&mut self, replies: &mut [u8], pushed: &mut Pushed) {
-        self.in_frame = false;
-        if self.opcode == CLOSE {
-            self.closed = true;
-            self.reply(CLOSE, replies, pushed);
-        } else if self.opcode == PING {
-            self.reply(PONG, replies, pushed);
-        }
-    }
-
-    fn reply(&mut self, opcode: u8, replies: &mut [u8], pushed: &mut Pushed) {
-        let control = self.control;
-        let length = self.control_length;
-        let mut header = [0u8; HEADER_LIMIT];
-        let size = self.header(opcode, length, &mut header);
-        if pushed.replies + size + length > replies.len() {
-            return;
-        }
-        replies[pushed.replies..pushed.replies + size].copy_from_slice(&header[..size]);
-        pushed.replies += size;
-        let start = pushed.replies;
-        replies[start..start + length].copy_from_slice(&control[..length]);
-        self.mask(&mut replies[start..start + length], 0);
-        pushed.replies += length;
-    }
-
-    pub fn header(&mut self, opcode: u8, length: usize, out: &mut [u8; HEADER_LIMIT]) -> usize {
-        out[0] = FINAL | opcode;
-        let mask_bit = if self.masked { MASK } else { 0 };
-        let mut size = 2;
-        if length < usize::from(MEDIUM) {
-            out[1] = mask_bit | length as u8;
-        } else if length <= 0xffff {
-            out[1] = mask_bit | MEDIUM;
-            out[2] = (length >> 8) as u8;
-            out[3] = length as u8;
-            size = 4;
-        } else {
-            out[1] = mask_bit | LONG;
-            let mut index = 0;
-            while index < 8 {
-                out[2 + index] = ((length as u64) >> (56 - 8 * index)) as u8;
-                index += 1;
-            }
-            size = 10;
-        }
-        if self.masked {
-            self.serial = self.serial.wrapping_add(1);
-            let key = self.serial.wrapping_mul(0x9e37_79b9) ^ 0xa5a5_5a5a;
-            self.key = [
-                (key >> 24) as u8,
-                (key >> 16) as u8,
-                (key >> 8) as u8,
-                key as u8,
-            ];
-            out[size..size + 4].copy_from_slice(&self.key);
-            size += 4;
-        }
-        size
-    }
-
-    pub fn mask(&self, piece: &mut [u8], offset: usize) {
-        if !self.masked {
-            return;
-        }
-        let mut index = 0;
-        while index < piece.len() {
-            piece[index] ^= self.key[(offset + index) % 4];
-            index += 1;
-        }
-    }
+    &text[start..end]
 }

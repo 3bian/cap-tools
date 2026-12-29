@@ -24,30 +24,6 @@ impl GpioBlock {
     pub const KIND: &'static [u8] = b"gpio";
     pub const SIZE: u64 = 0x1000;
 
-    pub fn new(pin_count: u32) -> GpioBlock {
-        GpioBlock {
-            direction: 0,
-            enable: 0,
-            input: 0,
-            output: 0,
-            pending: 0,
-            pin_count: pin_count.clamp(1, 32),
-            reported: 0,
-        }
-    }
-
-    fn driven(&self) -> u32 {
-        self.output & self.direction & self.pin_mask()
-    }
-
-    fn pin_mask(&self) -> u32 {
-        if self.pin_count >= 32 {
-            u32::MAX
-        } else {
-            (1 << self.pin_count) - 1
-        }
-    }
-
     pub fn deadline(&self) -> Option<u64> {
         None
     }
@@ -77,10 +53,6 @@ impl GpioBlock {
 
     pub fn give_up(&mut self) {}
 
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
     pub fn hello(
         &self,
         _part: usize,
@@ -95,8 +67,24 @@ impl GpioBlock {
         outbox.integer(slot, b"pin-count", self.pin_count as u64);
     }
 
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         self.pending & self.enable != 0
+    }
+
+    pub fn new(pin_count: u32) -> GpioBlock {
+        GpioBlock {
+            direction: 0,
+            enable: 0,
+            input: 0,
+            output: 0,
+            pending: 0,
+            pin_count: pin_count.clamp(1, 32),
+            reported: 0,
+        }
     }
 
     pub fn next_event(&self) -> Option<u64> {
@@ -158,6 +146,18 @@ impl GpioBlock {
             0x0c => self.enable = value,
             0x10 => self.pending &= !value,
             _ => {}
+        }
+    }
+
+    fn driven(&self) -> u32 {
+        self.output & self.direction & self.pin_mask()
+    }
+
+    fn pin_mask(&self) -> u32 {
+        if self.pin_count >= 32 {
+            u32::MAX
+        } else {
+            (1 << self.pin_count) - 1
         }
     }
 }

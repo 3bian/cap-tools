@@ -1,16 +1,19 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::isa::Privilege;
-use crate::machine::addresses as address;
+pub mod csr_operation;
+
 use cap_common_riscv::capability::y::Capability as Y128;
 use cap_common_riscv::capability::y::PointerMode;
 
+use crate::isa::Privilege;
+use crate::machine::addresses as address;
 use crate::machine::bus::Granule;
 use crate::machine::processor::AccessKind;
 use crate::machine::processor::DataAccess;
 use crate::machine::processor::Processor;
 use crate::machine::processor::RESERVATION_SHIFT;
+pub use crate::machine::processor::y::csr_operation::CsrOperation;
 use crate::machine::translation::CapabilityLoadPolicy;
 use crate::machine::trap::ExceptionCause;
 use crate::machine::trap::Trap;
@@ -22,13 +25,6 @@ const MACHINE_THREAD_IDENTIFIER: u16 = 0x37f;
 const MAXIMUM_INTERRUPT_CAUSE: u64 = 11;
 const SUPERVISOR_THREAD_IDENTIFIER: u16 = 0x17f;
 const USER_THREAD_IDENTIFIER: u16 = 0x07f;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum CsrOperation {
-    Clear,
-    Set,
-    Write,
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CapabilityAccess {
@@ -76,10 +72,6 @@ impl Processor<'_> {
         }
     }
 
-    pub fn zyhybrid(&self) -> bool {
-        self.hart.zyhybrid
-    }
-
     pub fn jump_y(&mut self, target: u64, capability: Y128) -> Result<(), Trap> {
         self.jump(target)?;
         self.hart.y_registers.pcc = capability.set_address_checked(target, false);
@@ -92,12 +84,12 @@ impl Processor<'_> {
         link.sealed()
     }
 
-    pub fn load_y(&mut self, base: u32, offset: u64) -> Result<Y128, Trap> {
-        self.load_y_with(base, offset, false)
-    }
-
     pub fn load_reserved_y(&mut self, base: u32) -> Result<Y128, Trap> {
         self.load_y_with(base, 0, true)
+    }
+
+    pub fn load_y(&mut self, base: u32, offset: u64) -> Result<Y128, Trap> {
+        self.load_y_with(base, offset, false)
     }
 
     pub fn pcc_y(&self) -> Y128 {
@@ -120,19 +112,6 @@ impl Processor<'_> {
         }
     }
 
-    pub fn store_y(&mut self, base: u32, offset: u64, source: u32) -> Result<(), Trap> {
-        let (authority, address) = self.authorise_y(base, offset, CapabilityAccess::Write)?;
-        let value = self.stored_y(source, &authority);
-        let physical = self
-            .translate_capability(address, AccessKind::Store, value.tag)?
-            .physical;
-        self.check_protection(physical, CAPABILITY_BYTES, AccessKind::Store, address)?;
-        if !self.bus.write_y(physical, value) {
-            return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
-        }
-        Ok(())
-    }
-
     pub fn store_conditional_y(&mut self, base: u32, source: u32) -> Result<bool, Trap> {
         let (authority, address) = self.authorise_y(base, 0, CapabilityAccess::Write)?;
         let value = self.stored_y(source, &authority);
@@ -148,6 +127,19 @@ impl Processor<'_> {
             return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
         }
         Ok(true)
+    }
+
+    pub fn store_y(&mut self, base: u32, offset: u64, source: u32) -> Result<(), Trap> {
+        let (authority, address) = self.authorise_y(base, offset, CapabilityAccess::Write)?;
+        let value = self.stored_y(source, &authority);
+        let physical = self
+            .translate_capability(address, AccessKind::Store, value.tag)?
+            .physical;
+        self.check_protection(physical, CAPABILITY_BYTES, AccessKind::Store, address)?;
+        if !self.bus.write_y(physical, value) {
+            return Err(Trap::exception(ExceptionCause::StoreAccessFault, address));
+        }
+        Ok(())
     }
 
     pub fn swap_y(&mut self, base: u32, source: u32) -> Result<Y128, Trap> {
@@ -298,11 +290,37 @@ impl Processor<'_> {
         Ok(aligned.address)
     }
 
+    pub fn zyhybrid(&self) -> bool {
+        self.hart.zyhybrid
+    }
+
     fn aligned_pc(&self, address: u64) -> u64 {
         if self.compressed() {
             address & !1
         } else {
             address & !3
+        }
+    }
+
+    fn apply_load_policy(
+        loaded: Y128,
+        authority: &Y128,
+        policy: CapabilityLoadPolicy,
+        address: u64,
+    ) -> Result<Y128, Trap> {
+        if !authority.permissions().capability {
+            return Ok(loaded);
+        }
+        match policy {
+            CapabilityLoadPolicy::Normal => Ok(loaded),
+            CapabilityLoadPolicy::ClearTag => Ok(loaded.cleared_if(true)),
+            CapabilityLoadPolicy::TrapIfTagged => {
+                if loaded.tag {
+                    Err(Trap::exception(ExceptionCause::CheriLoadPageFault, address))
+                } else {
+                    Ok(loaded)
+                }
+            }
         }
     }
 
@@ -356,6 +374,10 @@ impl Processor<'_> {
         Ok(result)
     }
 
+    fn epc_read(&self, epc: Y128) -> Y128 {
+        epc.set_address_checked(self.aligned_pc(epc.address), true)
+    }
+
     fn is_new_capability_csr(csr: u16) -> bool {
         match csr {
             DEFAULT_DATA_CAPABILITY
@@ -386,28 +408,6 @@ impl Processor<'_> {
             self.hart.reservation = Some(physical >> RESERVATION_SHIFT);
         }
         Ok(loaded)
-    }
-
-    fn apply_load_policy(
-        loaded: Y128,
-        authority: &Y128,
-        policy: CapabilityLoadPolicy,
-        address: u64,
-    ) -> Result<Y128, Trap> {
-        if !authority.permissions().capability {
-            return Ok(loaded);
-        }
-        match policy {
-            CapabilityLoadPolicy::Normal => Ok(loaded),
-            CapabilityLoadPolicy::ClearTag => Ok(loaded.cleared_if(true)),
-            CapabilityLoadPolicy::TrapIfTagged => {
-                if loaded.tag {
-                    Err(Trap::exception(ExceptionCause::CheriLoadPageFault, address))
-                } else {
-                    Ok(loaded)
-                }
-            }
-        }
     }
 
     fn loaded_y(loaded: Y128, authority: &Y128) -> Y128 {
@@ -449,6 +449,13 @@ impl Processor<'_> {
         vector.cleared_if(!representable)
     }
 
+    fn y_csr_or_null(&self, csr: u16) -> Y128 {
+        match self.y_csr_read(csr) {
+            Some(value) => value,
+            None => Y128::null(),
+        }
+    }
+
     fn y_csr_read(&self, csr: u16) -> Option<Y128> {
         let registers = &self.hart.y_registers;
         let supervisor = self.hart.csrs.supervisor;
@@ -466,17 +473,6 @@ impl Processor<'_> {
             SUPERVISOR_THREAD_IDENTIFIER if supervisor => Some(registers.stidc),
             USER_THREAD_IDENTIFIER => Some(registers.utidc),
             _ => None,
-        }
-    }
-
-    fn epc_read(&self, epc: Y128) -> Y128 {
-        epc.set_address_checked(self.aligned_pc(epc.address), true)
-    }
-
-    fn y_csr_or_null(&self, csr: u16) -> Y128 {
-        match self.y_csr_read(csr) {
-            Some(value) => value,
-            None => Y128::null(),
         }
     }
 

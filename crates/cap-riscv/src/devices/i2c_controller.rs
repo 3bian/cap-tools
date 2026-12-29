@@ -8,11 +8,12 @@ use crate::protocol::message::Stamp;
 use crate::protocol::message::Value;
 use crate::transport::Outbox;
 
-const TARGETS: usize = 16;
-const ANSWERS: usize = 256;
-const OUTGOING: usize = 16;
-
 const ADDRESS: u64 = 0x00;
+const ANSWERS: usize = 256;
+const ANSWER_ACK: u8 = 0;
+const ANSWER_DATA: u8 = 1;
+const ANSWER_LOST: u8 = 2;
+const ANSWER_NACK: u8 = 3;
 const BUSY: u32 = 1 << 0;
 const COMMAND: u64 = 0x08;
 const COUNT: u64 = 0x0c;
@@ -21,18 +22,30 @@ const ENABLE: u64 = 0x14;
 const FIFO_DEPTH: usize = 16;
 const LOST: u32 = 1 << 4;
 const NACK: u32 = 1 << 1;
+const NO_ANSWER: Answer = Answer {
+    target: 0,
+    kind: 0,
+    stretch: 0,
+    bytes: [0; FIFO_DEPTH],
+    length: 0,
+};
+const NO_TRANSACTION: Transaction = Transaction {
+    cycle: 0,
+    target: 0,
+    command: 0,
+    bytes: [0; FIFO_DEPTH],
+    length: 0,
+    count: 0,
+};
+const OUTGOING: usize = 16;
 const RECEIVE_NOT_EMPTY: u32 = 1 << 2;
 const SPEED: u64 = 0x18;
 const SPEEDS: [u64; 3] = [100_000, 400_000, 1_000_000];
 const STATUS: u64 = 0x10;
+const TARGETS: usize = 16;
 const TEN_BIT: u16 = 1 << 15;
 const TEN_BIT_MASK: u32 = 0x83ff;
 const TRANSMIT_FULL: u32 = 1 << 3;
-
-const ANSWER_ACK: u8 = 0;
-const ANSWER_DATA: u8 = 1;
-const ANSWER_LOST: u8 = 2;
-const ANSWER_NACK: u8 = 3;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Answer {
@@ -42,33 +55,6 @@ struct Answer {
     bytes: [u8; FIFO_DEPTH],
     length: usize,
 }
-
-const NO_ANSWER: Answer = Answer {
-    target: 0,
-    kind: 0,
-    stretch: 0,
-    bytes: [0; FIFO_DEPTH],
-    length: 0,
-};
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Transaction {
-    cycle: u64,
-    target: u16,
-    command: u32,
-    bytes: [u8; FIFO_DEPTH],
-    length: usize,
-    count: u64,
-}
-
-const NO_TRANSACTION: Transaction = Transaction {
-    cycle: 0,
-    target: 0,
-    command: 0,
-    bytes: [0; FIFO_DEPTH],
-    length: 0,
-    count: 0,
-};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct I2cController {
@@ -96,23 +82,14 @@ pub struct I2cController {
     transmit_count: usize,
 }
 
-fn suffix(target: u16, out: &mut [u8; 8]) -> usize {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out[0] = b'/';
-    out[1] = b'0';
-    out[2] = b'x';
-    let (value, digits) = if target & TEN_BIT != 0 {
-        (target & !TEN_BIT, 3)
-    } else {
-        (target, 2)
-    };
-    let mut index = 0;
-    while index < digits {
-        let shift = 4 * (digits - 1 - index);
-        out[3 + index] = HEX[((value >> shift) & 0xf) as usize];
-        index += 1;
-    }
-    3 + digits
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Transaction {
+    cycle: u64,
+    target: u16,
+    command: u32,
+    bytes: [u8; FIFO_DEPTH],
+    length: usize,
+    count: u64,
 }
 
 impl I2cController {
@@ -142,156 +119,7 @@ impl I2cController {
         self.target_count += 1;
     }
 
-    pub fn new(clock: u64) -> I2cController {
-        I2cController {
-            address: 0,
-            answers: [NO_ANSWER; ANSWERS],
-            answer_count: 0,
-            clock,
-            command: None,
-            count: 0,
-            deadline: None,
-            enable: 0,
-            held: None,
-            interrupt_raised: false,
-            lost: false,
-            nack: false,
-            outgoing: [NO_TRANSACTION; OUTGOING],
-            outgoing_count: 0,
-            receive_fifo: [0; FIFO_DEPTH],
-            receive_count: 0,
-            speed: 0,
-            starting: false,
-            targets: [0; TARGETS],
-            target_count: 0,
-            transmit_fifo: [0; FIFO_DEPTH],
-            transmit_count: 0,
-        }
-    }
-
-    fn has_target(&self, target: u16) -> bool {
-        let mut index = 0;
-        while index < self.target_count {
-            if self.targets[index] == target {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    fn take_answer(&mut self, target: u16) -> Option<Answer> {
-        let mut index = 0;
-        while index < self.answer_count {
-            if self.answers[index].target == target {
-                let answer = self.answers[index];
-                let mut at = index + 1;
-                while at < self.answer_count {
-                    self.answers[at - 1] = self.answers[at];
-                    at += 1;
-                }
-                self.answer_count -= 1;
-                return Some(answer);
-            }
-            index += 1;
-        }
-        None
-    }
-
-    fn complete(&mut self, answer: Option<Answer>) {
-        let write_only = self.command == Some(1);
-        match answer {
-            Some(answer) if answer.kind == ANSWER_DATA && !write_only => {
-                let mut index = 0;
-                while index < answer.length && index < self.count as usize {
-                    if self.receive_count < FIFO_DEPTH {
-                        self.receive_fifo[self.receive_count] = answer.bytes[index];
-                        self.receive_count += 1;
-                    }
-                    index += 1;
-                }
-            }
-            Some(answer) if answer.kind == ANSWER_ACK && write_only => {}
-            Some(answer) if answer.kind == ANSWER_LOST => self.lost = true,
-            _ => self.nack = true,
-        }
-        self.command = None;
-        self.deadline = None;
-        self.interrupt_raised = self.enable & 1 != 0;
-    }
-
-    fn start(&mut self, cycle: u64) {
-        let command = match self.command {
-            Some(command) => command,
-            None => {
-                self.starting = false;
-                return;
-            }
-        };
-        if self.outgoing_count == OUTGOING {
-            return;
-        }
-        self.starting = false;
-        let mut transaction = NO_TRANSACTION;
-        transaction.cycle = cycle;
-        transaction.target = self.target();
-        transaction.command = command;
-        if command != 2 {
-            transaction.bytes = self.transmit_fifo;
-            transaction.length = self.transmit_count;
-            self.transmit_count = 0;
-        }
-        let read = if command == 1 { 0 } else { self.count as u64 };
-        transaction.count = read;
-        let ten_bit = self.target() & TEN_BIT != 0;
-        let address_bytes = match (ten_bit, command) {
-            (false, 1) | (false, 2) => 1,
-            (false, _) | (true, 1) => 2,
-            (true, _) => 3,
-        };
-        let bits = 9 * (transaction.length as u64 + read + address_bytes) + 2;
-        let speed_index = if (self.speed as usize) < SPEEDS.len() {
-            self.speed as usize
-        } else {
-            SPEEDS.len() - 1
-        };
-        let speed = SPEEDS[speed_index];
-        self.deadline = Some(cycle + (bits * self.clock).div_ceil(speed));
-        self.lost = false;
-        self.nack = false;
-        self.outgoing[self.outgoing_count] = transaction;
-        self.outgoing_count += 1;
-    }
-
-    fn status(&self) -> u32 {
-        let mut status = 0;
-        if self.command.is_some() {
-            status |= BUSY;
-        }
-        if self.nack {
-            status |= NACK;
-        }
-        if self.lost {
-            status |= LOST;
-        }
-        if self.receive_count > 0 {
-            status |= RECEIVE_NOT_EMPTY;
-        }
-        if self.transmit_count >= FIFO_DEPTH {
-            status |= TRANSMIT_FULL;
-        }
-        status
-    }
-
-    fn target(&self) -> u16 {
-        self.address as u16
-    }
-
     pub fn deadline(&self) -> Option<u64> {
-        self.deadline
-    }
-
-    pub fn next_event(&self) -> Option<u64> {
         self.deadline
     }
 
@@ -337,14 +165,6 @@ impl I2cController {
         }
     }
 
-    pub fn hello_count(&self) -> usize {
-        if self.target_count == 0 {
-            1
-        } else {
-            self.target_count
-        }
-    }
-
     pub fn hello(
         &self,
         part: usize,
@@ -367,8 +187,47 @@ impl I2cController {
         outbox.integer(slot, b"target", target as u64);
     }
 
+    pub fn hello_count(&self) -> usize {
+        if self.target_count == 0 {
+            1
+        } else {
+            self.target_count
+        }
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         self.interrupt_raised
+    }
+
+    pub fn new(clock: u64) -> I2cController {
+        I2cController {
+            address: 0,
+            answers: [NO_ANSWER; ANSWERS],
+            answer_count: 0,
+            clock,
+            command: None,
+            count: 0,
+            deadline: None,
+            enable: 0,
+            held: None,
+            interrupt_raised: false,
+            lost: false,
+            nack: false,
+            outgoing: [NO_TRANSACTION; OUTGOING],
+            outgoing_count: 0,
+            receive_fifo: [0; FIFO_DEPTH],
+            receive_count: 0,
+            speed: 0,
+            starting: false,
+            targets: [0; TARGETS],
+            target_count: 0,
+            transmit_fifo: [0; FIFO_DEPTH],
+            transmit_count: 0,
+        }
+    }
+
+    pub fn next_event(&self) -> Option<u64> {
+        self.deadline
     }
 
     pub fn read(&mut self, offset: u64, _length: u64) -> u64 {
@@ -537,4 +396,141 @@ impl I2cController {
             _ => {}
         }
     }
+
+    fn complete(&mut self, answer: Option<Answer>) {
+        let write_only = self.command == Some(1);
+        match answer {
+            Some(answer) if answer.kind == ANSWER_DATA && !write_only => {
+                let mut index = 0;
+                while index < answer.length && index < self.count as usize {
+                    if self.receive_count < FIFO_DEPTH {
+                        self.receive_fifo[self.receive_count] = answer.bytes[index];
+                        self.receive_count += 1;
+                    }
+                    index += 1;
+                }
+            }
+            Some(answer) if answer.kind == ANSWER_ACK && write_only => {}
+            Some(answer) if answer.kind == ANSWER_LOST => self.lost = true,
+            _ => self.nack = true,
+        }
+        self.command = None;
+        self.deadline = None;
+        self.interrupt_raised = self.enable & 1 != 0;
+    }
+
+    fn has_target(&self, target: u16) -> bool {
+        let mut index = 0;
+        while index < self.target_count {
+            if self.targets[index] == target {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn start(&mut self, cycle: u64) {
+        let command = match self.command {
+            Some(command) => command,
+            None => {
+                self.starting = false;
+                return;
+            }
+        };
+        if self.outgoing_count == OUTGOING {
+            return;
+        }
+        self.starting = false;
+        let mut transaction = NO_TRANSACTION;
+        transaction.cycle = cycle;
+        transaction.target = self.target();
+        transaction.command = command;
+        if command != 2 {
+            transaction.bytes = self.transmit_fifo;
+            transaction.length = self.transmit_count;
+            self.transmit_count = 0;
+        }
+        let read = if command == 1 { 0 } else { self.count as u64 };
+        transaction.count = read;
+        let ten_bit = self.target() & TEN_BIT != 0;
+        let address_bytes = match (ten_bit, command) {
+            (false, 1) | (false, 2) => 1,
+            (false, _) | (true, 1) => 2,
+            (true, _) => 3,
+        };
+        let bits = 9 * (transaction.length as u64 + read + address_bytes) + 2;
+        let speed_index = if (self.speed as usize) < SPEEDS.len() {
+            self.speed as usize
+        } else {
+            SPEEDS.len() - 1
+        };
+        let speed = SPEEDS[speed_index];
+        self.deadline = Some(cycle + (bits * self.clock).div_ceil(speed));
+        self.lost = false;
+        self.nack = false;
+        self.outgoing[self.outgoing_count] = transaction;
+        self.outgoing_count += 1;
+    }
+
+    fn status(&self) -> u32 {
+        let mut status = 0;
+        if self.command.is_some() {
+            status |= BUSY;
+        }
+        if self.nack {
+            status |= NACK;
+        }
+        if self.lost {
+            status |= LOST;
+        }
+        if self.receive_count > 0 {
+            status |= RECEIVE_NOT_EMPTY;
+        }
+        if self.transmit_count >= FIFO_DEPTH {
+            status |= TRANSMIT_FULL;
+        }
+        status
+    }
+
+    fn take_answer(&mut self, target: u16) -> Option<Answer> {
+        let mut index = 0;
+        while index < self.answer_count {
+            if self.answers[index].target == target {
+                let answer = self.answers[index];
+                let mut at = index + 1;
+                while at < self.answer_count {
+                    self.answers[at - 1] = self.answers[at];
+                    at += 1;
+                }
+                self.answer_count -= 1;
+                return Some(answer);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn target(&self) -> u16 {
+        self.address as u16
+    }
+}
+
+fn suffix(target: u16, out: &mut [u8; 8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out[0] = b'/';
+    out[1] = b'0';
+    out[2] = b'x';
+    let (value, digits) = if target & TEN_BIT != 0 {
+        (target & !TEN_BIT, 3)
+    } else {
+        (target, 2)
+    };
+    let mut index = 0;
+    while index < digits {
+        let shift = 4 * (digits - 1 - index);
+        out[3 + index] = HEX[((value >> shift) & 0xf) as usize];
+        index += 1;
+    }
+    3 + digits
 }

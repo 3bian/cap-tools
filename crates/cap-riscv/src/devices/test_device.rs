@@ -20,13 +20,6 @@ impl TestDevice {
     pub const KIND: &'static [u8] = b"test";
     pub const SIZE: u64 = 0x1000;
 
-    pub fn new() -> TestDevice {
-        TestDevice {
-            end_code: None,
-            reset_requested: false,
-        }
-    }
-
     pub fn deadline(&self) -> Option<u64> {
         None
     }
@@ -36,10 +29,6 @@ impl TestDevice {
     }
 
     pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
 
     pub fn hello(
         &self,
@@ -52,8 +41,19 @@ impl TestDevice {
         devices::hello(channel, base, TestDevice::KIND, outbox);
     }
 
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         false
+    }
+
+    pub fn new() -> TestDevice {
+        TestDevice {
+            end_code: None,
+            reset_requested: false,
+        }
     }
 
     pub fn next_event(&self) -> Option<u64> {

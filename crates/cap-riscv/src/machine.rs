@@ -4,17 +4,21 @@
 pub mod addresses;
 pub mod arithmetic;
 pub mod bus;
+pub mod capability_kind;
 pub mod core_timing;
 pub mod csr;
+pub mod end_reason;
 pub mod fdt;
 pub mod float;
 pub mod float_arithmetic;
 pub mod hart;
+pub mod machine_options;
 pub mod memory;
 pub mod processor;
 pub mod protection;
 pub mod sbi;
 pub mod status;
+pub mod timing;
 pub mod translation;
 pub mod trap;
 pub mod triggers;
@@ -24,8 +28,6 @@ use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::text::number;
 
-use crate::cli::ExitStatus;
-use crate::cli::similarity;
 use crate::debug::elf::ElfFile;
 use crate::devices::platform;
 use crate::error::Error;
@@ -33,24 +35,26 @@ use crate::error::Number;
 use crate::error::Phrase;
 use crate::error::codes;
 use crate::isa::Extension;
-use crate::isa::Isa;
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::isa::decode::InstructionDecoder;
 use crate::machine::addresses as address;
 use crate::machine::bus::Bus;
+pub use crate::machine::capability_kind::CapabilityKind;
 use crate::machine::core_timing::CoreTiming;
 use crate::machine::csr::ENVIRONMENT_STCE;
 use crate::machine::csr::FetchWindow;
+pub use crate::machine::end_reason::EndReason;
 use crate::machine::fdt::FdtBlob;
 use crate::machine::fdt::FdtConfig;
 use crate::machine::hart::Hart;
 use crate::machine::hart::RetireRecord;
+pub use crate::machine::machine_options::MachineOptions;
 use crate::machine::processor::AccessKind;
 use crate::machine::processor::Processor;
 use crate::machine::processor::RESERVATION_SHIFT;
-use crate::machine::protection::GUARDS;
 use crate::machine::protection::GuardRegion;
+pub use crate::machine::timing::Timing;
 use crate::machine::trap::CapabilityException;
 use crate::machine::trap::DebugCause;
 use crate::machine::trap::ExceptionCause;
@@ -61,8 +65,9 @@ use crate::protocol::message::Stamp;
 use crate::protocol::sizes;
 use crate::transport::Outbox;
 
-pub const HARTS: usize = 64;
 pub const BREAKPOINTS: usize = 64;
+pub const HARTS: usize = 64;
+
 const HART_MESSAGES: usize = 3;
 
 pub struct Machine {
@@ -119,6 +124,51 @@ impl Machine {
         stopped_hart: 0,
         waiting_for_answer: false,
     };
+
+    pub fn add_breakpoint(&mut self, address: u64) -> bool {
+        let mut position = 0;
+        while position < self.breakpoint_count && self.breakpoints[position] < address {
+            position += 1;
+        }
+        if position < self.breakpoint_count && self.breakpoints[position] == address {
+            return true;
+        }
+        if self.breakpoint_count == BREAKPOINTS {
+            return false;
+        }
+        let mut index = self.breakpoint_count;
+        while index > position {
+            self.breakpoints[index] = self.breakpoints[index - 1];
+            index -= 1;
+        }
+        self.breakpoints[position] = address;
+        self.breakpoint_count += 1;
+        true
+    }
+
+    pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
+        self.bus.add_guard(guard)
+    }
+
+    pub fn all_waiting(&self) -> bool {
+        if self.hart_count == 0 || self.end.is_some() {
+            return false;
+        }
+        let mut index = 0;
+        let mut any_running = false;
+        while index < self.hart_count {
+            let hart = &self.harts[index];
+            index += 1;
+            if hart.stopped {
+                continue;
+            }
+            any_running = true;
+            if hart.waiting_until.is_none() {
+                return false;
+            }
+        }
+        any_running
+    }
 
     pub fn build(&mut self, options: &MachineOptions) -> Result<(), Error> {
         self.release();
@@ -190,83 +240,6 @@ impl Machine {
         Ok(())
     }
 
-    pub fn release(&mut self) {
-        self.bus.release();
-        self.decoder.clear();
-    }
-
-    pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
-        self.bus.add_guard(guard)
-    }
-
-    pub fn add_breakpoint(&mut self, address: u64) -> bool {
-        let mut position = 0;
-        while position < self.breakpoint_count && self.breakpoints[position] < address {
-            position += 1;
-        }
-        if position < self.breakpoint_count && self.breakpoints[position] == address {
-            return true;
-        }
-        if self.breakpoint_count == BREAKPOINTS {
-            return false;
-        }
-        let mut index = self.breakpoint_count;
-        while index > position {
-            self.breakpoints[index] = self.breakpoints[index - 1];
-            index -= 1;
-        }
-        self.breakpoints[position] = address;
-        self.breakpoint_count += 1;
-        true
-    }
-
-    pub fn remove_breakpoint(&mut self, address: u64) {
-        let mut position = 0;
-        while position < self.breakpoint_count {
-            if self.breakpoints[position] == address {
-                let mut index = position;
-                while index + 1 < self.breakpoint_count {
-                    self.breakpoints[index] = self.breakpoints[index + 1];
-                    index += 1;
-                }
-                self.breakpoint_count -= 1;
-                return;
-            }
-            position += 1;
-        }
-    }
-
-    fn is_breakpoint(&self, address: u64) -> bool {
-        let mut index = 0;
-        while index < self.breakpoint_count {
-            if self.breakpoints[index] == address {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    pub fn skip_breakpoints_here(&mut self) {
-        let mut index = 0;
-        while index < self.hart_count {
-            self.skip[index] = self.harts[index].pc;
-            index += 1;
-        }
-        self.skip_count = self.hart_count;
-    }
-
-    fn is_skipped(&self, address: u64) -> bool {
-        let mut index = 0;
-        while index < self.skip_count {
-            if self.skip[index] == address {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
     pub fn enter_debug(&mut self, stopped: usize, cause: DebugCause) {
         let mut index = 0;
         while index < self.hart_count {
@@ -302,8 +275,11 @@ impl Machine {
         &mut self.harts[index]
     }
 
-    pub fn mid_cycle(&self) -> bool {
-        self.resume_hart != 0
+    pub fn is_linux_image_header(header: &[u8]) -> bool {
+        header.len() >= 64
+            && (&header[0x30..0x38] == b"RISCV\0\0\0"
+                || &header[0x38..0x3c] == b"RSC\x05"
+                || &header[0x30..0x35] == b"RISC\x05")
     }
 
     pub fn leave_debug(&mut self) {
@@ -329,6 +305,27 @@ impl Machine {
             }
             index += 1;
         }
+    }
+
+    pub fn load_dtb_file(&mut self, system: &mut System, path: &[u8]) -> Result<u64, Error> {
+        let mut after = self.kernel_end;
+        if let Some((_, initrd_end)) = self.initrd_range
+            && initrd_end > after
+        {
+            after = initrd_end;
+        }
+        let ram_base = self.options.board.ram_base();
+        let addr = Machine::align_up(
+            if after > ram_base {
+                after
+            } else {
+                ram_base + sizes::PAGE_SIZE
+            },
+            sizes::PAGE_SIZE,
+        );
+        let _ = self.load_raw_file_at(system, path, addr)?;
+        self.dtb_addr = Some(addr);
+        Ok(addr)
     }
 
     pub fn load_elf(&mut self, elf: &ElfFile) -> Result<(), Error> {
@@ -394,89 +391,24 @@ impl Machine {
         Ok(())
     }
 
-    fn map_elf_address(&self, elf: &ElfFile, address: u64) -> u64 {
-        if self.bus.memory.contains(address, 4) {
-            return address;
-        }
-        let mut index = 0;
-        while index < elf.segment_count() {
-            let seg = elf.segment(index);
-            let span = if seg.memory_size > seg.file_size {
-                seg.memory_size
+    pub fn load_initrd_file(
+        &mut self,
+        system: &mut System,
+        path: &[u8],
+    ) -> Result<(u64, u64), Error> {
+        let ram_base = self.options.board.ram_base();
+        let start = Machine::align_up(
+            if self.kernel_end > ram_base {
+                self.kernel_end
             } else {
-                seg.file_size
-            };
-            if seg.physical != 0
-                && address >= seg.address
-                && address < seg.address.saturating_add(span)
-            {
-                let mapped = seg.physical.wrapping_add(address.wrapping_sub(seg.address));
-                if self.bus.memory.contains(mapped, 1) {
-                    return mapped;
-                }
-            }
-            index += 1;
-        }
-        address
-    }
-
-    pub fn set_entry(&mut self, entry: u64) {
-        let mut hart = 0;
-        while hart < self.hart_count {
-            self.harts[hart].pc = entry;
-            if self.harts[hart].capabilities {
-                self.harts[hart].capability_registers.pcc = self.harts[hart]
-                    .capability_registers
-                    .pcc
-                    .set_address(entry as u32)
-                    .capability;
-            }
-            if self.harts[hart].y {
-                self.harts[hart].y_registers.pcc.address = entry;
-                self.harts[hart].y_registers.fetch_window = None;
-            }
-            hart += 1;
-        }
-    }
-
-    pub fn is_linux_image_header(header: &[u8]) -> bool {
-        header.len() >= 64
-            && (&header[0x30..0x38] == b"RISCV\0\0\0"
-                || &header[0x38..0x3c] == b"RSC\x05"
-                || &header[0x30..0x35] == b"RISC\x05")
-    }
-
-    fn linux_image_layout(header: &[u8], xlen: Xlen) -> (u64, u64) {
-        let raw_offset = u64::from_le_bytes([
-            header[0x08],
-            header[0x09],
-            header[0x0a],
-            header[0x0b],
-            header[0x0c],
-            header[0x0d],
-            header[0x0e],
-            header[0x0f],
-        ]);
-        let default_offset = match xlen {
-            Xlen::Rv64 => 0x20_0000u64,
-            Xlen::Rv32 => 0x40_0000u64,
-        };
-        let text_offset = if raw_offset == 0 {
-            default_offset
-        } else {
-            raw_offset
-        };
-        let image_size = u64::from_le_bytes([
-            header[0x10],
-            header[0x11],
-            header[0x12],
-            header[0x13],
-            header[0x14],
-            header[0x15],
-            header[0x16],
-            header[0x17],
-        ]);
-        (text_offset, image_size)
+                ram_base + sizes::PAGE_SIZE
+            },
+            sizes::PAGE_SIZE,
+        );
+        let length = self.load_raw_file_at(system, path, start)?;
+        let end = start.saturating_add(length);
+        self.initrd_range = Some((start, end));
+        Ok((start, end))
     }
 
     pub fn load_linux_image(&mut self, bytes: &[u8]) -> Result<u64, Error> {
@@ -564,125 +496,16 @@ impl Machine {
         Ok(load_addr)
     }
 
-    pub fn load_initrd_file(
-        &mut self,
-        system: &mut System,
-        path: &[u8],
-    ) -> Result<(u64, u64), Error> {
-        let ram_base = self.options.board.ram_base();
-        let start = Machine::align_up(
-            if self.kernel_end > ram_base {
-                self.kernel_end
-            } else {
-                ram_base + sizes::PAGE_SIZE
-            },
-            sizes::PAGE_SIZE,
-        );
-        let length = self.load_raw_file_at(system, path, start)?;
-        let end = start.saturating_add(length);
-        self.initrd_range = Some((start, end));
-        Ok((start, end))
-    }
-
-    pub fn load_dtb_file(&mut self, system: &mut System, path: &[u8]) -> Result<u64, Error> {
-        let mut after = self.kernel_end;
-        if let Some((_, initrd_end)) = self.initrd_range
-            && initrd_end > after
-        {
-            after = initrd_end;
+    pub fn load_memory(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        if !self.bus.memory.contains(address, bytes.len() as u64) {
+            return Err(Machine::outside_ram(bytes.len() as u64, address));
         }
-        let ram_base = self.options.board.ram_base();
-        let addr = Machine::align_up(
-            if after > ram_base {
-                after
-            } else {
-                ram_base + sizes::PAGE_SIZE
-            },
-            sizes::PAGE_SIZE,
-        );
-        let _ = self.load_raw_file_at(system, path, addr)?;
-        self.dtb_addr = Some(addr);
-        Ok(addr)
+        self.bus.memory.write_bytes(address, bytes);
+        Ok(())
     }
 
-    fn load_raw_file_at(
-        &mut self,
-        system: &mut System,
-        path: &[u8],
-        address: u64,
-    ) -> Result<u64, Error> {
-        let file = Machine::open_input(system, path)?;
-        let mut written = 0u64;
-        let mut buf = [0u8; 4096];
-        loop {
-            match system.read(file, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = self.load_memory(address + written, &buf[..n]) {
-                        system.close(file);
-                        return Err(err);
-                    }
-                    written += n as u64;
-                }
-                Err(code) => {
-                    system.close(file);
-                    return Err(Machine::read_error(path, code));
-                }
-            }
-        }
-        system.close(file);
-        Ok(written)
-    }
-
-    fn open_input(
-        system: &mut System,
-        path: &[u8],
-    ) -> Result<cap_common::system::file::File, Error> {
-        match system.open(path, Access::Read) {
-            Ok(file) => Ok(file),
-            Err(code) => Err(Machine::read_error(path, code)),
-        }
-    }
-
-    fn read_error(path: &[u8], code: i32) -> Error {
-        let mut number = Number::new();
-        number.signed(i64::from(code));
-        let text = Phrase::of(&[
-            b"could not read `",
-            path,
-            b"` (error ",
-            number.bytes(),
-            b")",
-        ]);
-        Error::input(text.bytes())
-    }
-
-    fn align_up(value: u64, align: u64) -> u64 {
-        value.div_ceil(align) * align
-    }
-
-    fn place_dtb(&mut self, bytes: &[u8]) -> Result<u64, Error> {
-        let ram_base = self.bus.memory.base;
-        let ram_end = ram_base.saturating_add(self.bus.memory.size);
-        let cap = ram_base.saturating_add(1u64 << 30);
-        let ceiling = if ram_end < cap { ram_end } else { cap };
-        let aligned_len = Machine::align_up(bytes.len() as u64, sizes::PAGE_SIZE);
-        let mut min_addr = self.kernel_end;
-        if let Some((_, initrd_end)) = self.initrd_range
-            && initrd_end > min_addr
-        {
-            min_addr = initrd_end;
-        }
-        min_addr = Machine::align_up(min_addr, sizes::PAGE_SIZE);
-        let dtb_addr = ceiling.saturating_sub(aligned_len) & !(sizes::PAGE_SIZE - 1);
-        if dtb_addr < min_addr || !self.bus.memory.contains(dtb_addr, bytes.len() as u64) {
-            return Err(Error::refused(b"not enough RAM to place the device tree")
-                .with_code(codes::FIRMWARE_FIT)
-                .with_help(b"use `--memory` to give the machine more RAM"));
-        }
-        self.load_memory(dtb_addr, bytes)?;
-        self.dtb_addr = Some(dtb_addr);
-        Ok(dtb_addr)
+    pub fn mid_cycle(&self) -> bool {
+        self.resume_hart != 0
     }
 
     pub fn prepare_sbi_boot(
@@ -723,23 +546,25 @@ impl Machine {
         Ok(dtb_addr)
     }
 
-    fn outside_ram(length: u64, at: u64) -> Error {
-        let mut text = Phrase::new();
-        text.decimal(length);
-        text.add(b" bytes at ");
-        text.hex(at);
-        text.add(b" are outside RAM");
-        Error::refused(text.bytes())
-            .with_code(codes::FIRMWARE_FIT)
-            .with_help(b"RAM starts at 0x80000000; use `--memory` to make it larger")
+    pub fn release(&mut self) {
+        self.bus.release();
+        self.decoder.clear();
     }
 
-    pub fn load_memory(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
-        if !self.bus.memory.contains(address, bytes.len() as u64) {
-            return Err(Machine::outside_ram(bytes.len() as u64, address));
+    pub fn remove_breakpoint(&mut self, address: u64) {
+        let mut position = 0;
+        while position < self.breakpoint_count {
+            if self.breakpoints[position] == address {
+                let mut index = position;
+                while index + 1 < self.breakpoint_count {
+                    self.breakpoints[index] = self.breakpoints[index + 1];
+                    index += 1;
+                }
+                self.breakpoint_count -= 1;
+                return;
+            }
+            position += 1;
         }
-        self.bus.memory.write_bytes(address, bytes);
-        Ok(())
     }
 
     pub fn run(&mut self, cycles: u64, outbox: &mut Outbox) {
@@ -769,6 +594,34 @@ impl Machine {
             }
         }
         self.bus.drain(self.cycle, outbox);
+    }
+
+    pub fn set_entry(&mut self, entry: u64) {
+        let mut hart = 0;
+        while hart < self.hart_count {
+            self.harts[hart].pc = entry;
+            if self.harts[hart].capabilities {
+                self.harts[hart].capability_registers.pcc = self.harts[hart]
+                    .capability_registers
+                    .pcc
+                    .set_address(entry as u32)
+                    .capability;
+            }
+            if self.harts[hart].y {
+                self.harts[hart].y_registers.pcc.address = entry;
+                self.harts[hart].y_registers.fetch_window = None;
+            }
+            hart += 1;
+        }
+    }
+
+    pub fn skip_breakpoints_here(&mut self) {
+        let mut index = 0;
+        while index < self.hart_count {
+            self.skip[index] = self.harts[index].pc;
+            index += 1;
+        }
+        self.skip_count = self.hart_count;
     }
 
     pub fn step(&mut self, outbox: &mut Outbox) {
@@ -839,6 +692,10 @@ impl Machine {
         if let Some(until) = self.resume_waiting {
             self.skip_waiting(until);
         }
+    }
+
+    fn align_up(value: u64, align: u64) -> u64 {
+        value.div_ceil(align) * align
     }
 
     fn begin_cycle(&mut self) -> bool {
@@ -914,6 +771,33 @@ impl Machine {
             && hart.csrs.debug.is_none()
     }
 
+    fn clear_reservations(&mut self) {
+        if self.bus.store_count == 0 && !self.bus.stores_overflowed {
+            return;
+        }
+        let mut index = 0;
+        while index < self.hart_count {
+            if index != self.current
+                && let Some(granule) = self.harts[index].reservation
+            {
+                let mut hit = self.bus.stores_overflowed;
+                let mut store = 0;
+                while !hit && store < self.bus.store_count {
+                    let (first, last) = self.bus.stores[store];
+                    hit = granule >= first >> RESERVATION_SHIFT
+                        && granule <= last >> RESERVATION_SHIFT;
+                    store += 1;
+                }
+                if hit {
+                    self.harts[index].reservation = None;
+                }
+            }
+            index += 1;
+        }
+        self.bus.store_count = 0;
+        self.bus.stores_overflowed = false;
+    }
+
     fn counted(record: &RetireRecord) -> bool {
         let mut index = 0;
         while index < record.csr_writes.count() {
@@ -924,6 +808,405 @@ impl Machine {
             index += 1;
         }
         true
+    }
+
+    fn enter_trap(&mut self, trap: Trap, outbox: &mut Outbox) {
+        let mut trap = trap;
+        if let TrapCause::Debug(cause) = trap.cause {
+            if self.debug_entry.is_none() {
+                self.debug_entry = Some((self.current, cause));
+            }
+            return;
+        }
+        let current = self.current;
+        if self.options.sbi
+            && trap.cause == TrapCause::Exception(ExceptionCause::EnvironmentCallFromSupervisor)
+        {
+            sbi::handle_ecall(
+                &mut self.harts,
+                self.hart_count,
+                current,
+                &mut self.bus,
+                &mut self.end,
+            );
+            self.instructions += 1;
+            if self.harts[current].csrs.mcountinhibit & 4 == 0 {
+                self.harts[current].csrs.minstret =
+                    self.harts[current].csrs.minstret.wrapping_add(1);
+            }
+            return;
+        }
+        let pc = self.harts[current].pc;
+        if trap.cause == TrapCause::Exception(ExceptionCause::IllegalInstruction)
+            && !self.options.illegal_instruction_value
+        {
+            trap.value = 0;
+        }
+        if self.options.trace {
+            let slot = outbox.send(Stamp::Count(self.cycle), b"trace", b"trap");
+            outbox.integer(slot, b"cause", trap.cause.code());
+            outbox.integer(slot, b"hart", current as u64);
+            outbox.boolean(slot, b"interrupt", trap.cause.is_interrupt());
+            outbox.text(slot, b"name", trap.cause.name());
+            outbox.integer(slot, b"pc", pc);
+            outbox.text(slot, b"privilege", self.harts[current].privilege.letter());
+            outbox.integer(slot, b"value", self.options.isa.xlen.unsigned(trap.value));
+        }
+        let hart = &mut self.harts[current];
+        if !trap.cause.is_interrupt() && hart.trap_target(&trap) == pc {
+            self.end = Some(EndReason::TrapLoop);
+            return;
+        }
+        hart.take_trap(trap);
+        if let Some(triggers) = hart.csrs.triggers.as_mut() {
+            triggers.update();
+        }
+    }
+
+    fn fetch(&mut self) -> Result<(Option<u32>, u64, u32), Trap> {
+        let current = self.current;
+        let pc = self.harts[current].pc;
+        self.fetch_check(pc, true)?;
+        let address = self.options.isa.xlen.unsigned(pc);
+        let physical = self.fetch_physical(address)?;
+        let low = self.bus.memory.read(physical, 2) as u32;
+        if low & 3 != 3 {
+            let hart = &self.harts[current];
+            if hart.y && hart.capability_mode() {
+                return Ok((self.decoder.expand_capability_mode(low as u16), 2, low));
+            }
+            return Ok((self.decoder.expand(low as u16), 2, low));
+        }
+        self.fetch_check(pc.wrapping_add(2), false)?;
+        let next = self.options.isa.xlen.unsigned(address.wrapping_add(2));
+        let high_physical = if next & 0xfff != 0 {
+            let high_physical = physical.wrapping_add(2);
+            if !self.fetch_allowed(high_physical) {
+                return Err(Trap::exception(AccessKind::Execute.access_fault(), next));
+            }
+            high_physical
+        } else {
+            self.fetch_physical(next)?
+        };
+        let word = low | ((self.bus.memory.read(high_physical, 2) as u32) << 16);
+        Ok((Some(word), 4, word))
+    }
+
+    fn fetch_allowed(&self, physical: u64) -> bool {
+        let hart = &self.harts[self.current];
+        self.bus.memory.contains(physical, 2)
+            && self.bus.allows_guard(physical, 2, AccessKind::Execute)
+            && hart.csrs.physical_memory_protection.allows(
+                physical,
+                2,
+                AccessKind::Execute,
+                hart.privilege,
+            )
+    }
+
+    fn fetch_check(&mut self, address: u64, first: bool) -> Result<(), Trap> {
+        let current = self.current;
+        if !self.harts[current].capabilities {
+            if self.harts[current].y {
+                return self.fetch_check_y(address, first);
+            }
+            return Ok(());
+        }
+        let registers = &mut self.harts[current].capability_registers;
+        let failure = if first && !registers.pcc.tag {
+            if !registers.mtcc.tag {
+                self.end = Some(EndReason::TrapLoop);
+            }
+            CapabilityException::Tag
+        } else if !registers.pcc.in_bounds(address as u32, 2) {
+            registers.pcc.tag = false;
+            CapabilityException::Bounds
+        } else {
+            return Ok(());
+        };
+        Err(Trap::exception(
+            ExceptionCause::Cheri,
+            failure.value(CapabilityException::PROGRAM_COUNTER),
+        ))
+    }
+
+    fn fetch_check_y(&mut self, address: u64, first: bool) -> Result<(), Trap> {
+        let current = self.current;
+        let registers = &mut self.harts[current].y_registers;
+        if let Some(window) = registers.fetch_window {
+            let mut top = window.top;
+            if top > 1u128 << 64 {
+                top = 1u128 << 64;
+            }
+            if window.metadata == registers.pcc.metadata
+                && registers.pcc.tag
+                && registers.pcc.address >= window.base
+                && (registers.pcc.address as u128) < window.top
+                && address >= window.base
+                && address as u128 + 2 <= top
+            {
+                if first {
+                    registers.pcc.address = address;
+                }
+                return Ok(());
+            }
+        }
+        if first && registers.pcc.address != address {
+            registers.pcc = registers.pcc.set_address_checked(address, false);
+        }
+        let pcc = registers.pcc;
+        let allowed = if first {
+            pcc.tag
+                && !pcc.is_malformed()
+                && !pcc.is_sealed()
+                && pcc.permissions().execute
+                && pcc.in_bounds(address, 2)
+        } else {
+            pcc.in_bounds(address, 2)
+        };
+        if allowed {
+            if first && let Some(bounds) = pcc.bounds() {
+                registers.fetch_window = Some(FetchWindow {
+                    base: bounds.base,
+                    metadata: pcc.metadata,
+                    top: bounds.top,
+                });
+            }
+            return Ok(());
+        }
+        if first && !registers.mtvec.tag {
+            self.end = Some(EndReason::TrapLoop);
+        }
+        Err(Trap::exception(ExceptionCause::CheriInstructionAccess, 0))
+    }
+
+    fn fetch_physical(&mut self, address: u64) -> Result<u64, Trap> {
+        let current = self.current;
+        let physical = translation::translate(
+            &mut self.bus,
+            &self.harts[current].csrs,
+            self.harts[current].privilege,
+            address,
+            AccessKind::Execute,
+        )?;
+        if !self.fetch_allowed(physical) {
+            return Err(Trap::exception(AccessKind::Execute.access_fault(), address));
+        }
+        Ok(physical)
+    }
+
+    fn is_breakpoint(&self, address: u64) -> bool {
+        let mut index = 0;
+        while index < self.breakpoint_count {
+            if self.breakpoints[index] == address {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn is_skipped(&self, address: u64) -> bool {
+        let mut index = 0;
+        while index < self.skip_count {
+            if self.skip[index] == address {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn linux_image_layout(header: &[u8], xlen: Xlen) -> (u64, u64) {
+        let raw_offset = u64::from_le_bytes([
+            header[0x08],
+            header[0x09],
+            header[0x0a],
+            header[0x0b],
+            header[0x0c],
+            header[0x0d],
+            header[0x0e],
+            header[0x0f],
+        ]);
+        let default_offset = match xlen {
+            Xlen::Rv64 => 0x20_0000u64,
+            Xlen::Rv32 => 0x40_0000u64,
+        };
+        let text_offset = if raw_offset == 0 {
+            default_offset
+        } else {
+            raw_offset
+        };
+        let image_size = u64::from_le_bytes([
+            header[0x10],
+            header[0x11],
+            header[0x12],
+            header[0x13],
+            header[0x14],
+            header[0x15],
+            header[0x16],
+            header[0x17],
+        ]);
+        (text_offset, image_size)
+    }
+
+    fn load_raw_file_at(
+        &mut self,
+        system: &mut System,
+        path: &[u8],
+        address: u64,
+    ) -> Result<u64, Error> {
+        let file = Machine::open_input(system, path)?;
+        let mut written = 0u64;
+        let mut buf = [0u8; 4096];
+        loop {
+            match system.read(file, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(err) = self.load_memory(address + written, &buf[..n]) {
+                        system.close(file);
+                        return Err(err);
+                    }
+                    written += n as u64;
+                }
+                Err(code) => {
+                    system.close(file);
+                    return Err(Machine::read_error(path, code));
+                }
+            }
+        }
+        system.close(file);
+        Ok(written)
+    }
+
+    fn map_elf_address(&self, elf: &ElfFile, address: u64) -> u64 {
+        if self.bus.memory.contains(address, 4) {
+            return address;
+        }
+        let mut index = 0;
+        while index < elf.segment_count() {
+            let seg = elf.segment(index);
+            let span = if seg.memory_size > seg.file_size {
+                seg.memory_size
+            } else {
+                seg.file_size
+            };
+            if seg.physical != 0
+                && address >= seg.address
+                && address < seg.address.saturating_add(span)
+            {
+                let mapped = seg.physical.wrapping_add(address.wrapping_sub(seg.address));
+                if self.bus.memory.contains(mapped, 1) {
+                    return mapped;
+                }
+            }
+            index += 1;
+        }
+        address
+    }
+
+    fn open_input(
+        system: &mut System,
+        path: &[u8],
+    ) -> Result<cap_common::system::file::File, Error> {
+        match system.open(path, Access::Read) {
+            Ok(file) => Ok(file),
+            Err(code) => Err(Machine::read_error(path, code)),
+        }
+    }
+
+    fn outside_ram(length: u64, at: u64) -> Error {
+        let mut text = Phrase::new();
+        text.decimal(length);
+        text.add(b" bytes at ");
+        text.hex(at);
+        text.add(b" are outside RAM");
+        Error::refused(text.bytes())
+            .with_code(codes::FIRMWARE_FIT)
+            .with_help(b"RAM starts at 0x80000000; use `--memory` to make it larger")
+    }
+
+    fn pending_trigger(&mut self) -> Option<Trap> {
+        let hart = &mut self.harts[self.current];
+        hart.csrs.triggers?;
+        let privilege = hart.privilege;
+        let context = hart.csrs.trigger_context();
+        let firing = {
+            let triggers = hart.csrs.triggers.as_mut()?;
+            triggers.pending(privilege, context)
+        };
+        hart.trigger_outputs |= firing.outputs;
+        firing.trap()
+    }
+
+    fn place_dtb(&mut self, bytes: &[u8]) -> Result<u64, Error> {
+        let ram_base = self.bus.memory.base;
+        let ram_end = ram_base.saturating_add(self.bus.memory.size);
+        let cap = ram_base.saturating_add(1u64 << 30);
+        let ceiling = if ram_end < cap { ram_end } else { cap };
+        let aligned_len = Machine::align_up(bytes.len() as u64, sizes::PAGE_SIZE);
+        let mut min_addr = self.kernel_end;
+        if let Some((_, initrd_end)) = self.initrd_range
+            && initrd_end > min_addr
+        {
+            min_addr = initrd_end;
+        }
+        min_addr = Machine::align_up(min_addr, sizes::PAGE_SIZE);
+        let dtb_addr = ceiling.saturating_sub(aligned_len) & !(sizes::PAGE_SIZE - 1);
+        if dtb_addr < min_addr || !self.bus.memory.contains(dtb_addr, bytes.len() as u64) {
+            return Err(Error::refused(b"not enough RAM to place the device tree")
+                .with_code(codes::FIRMWARE_FIT)
+                .with_help(b"use `--memory` to give the machine more RAM"));
+        }
+        self.load_memory(dtb_addr, bytes)?;
+        self.dtb_addr = Some(dtb_addr);
+        Ok(dtb_addr)
+    }
+
+    fn read_error(path: &[u8], code: i32) -> Error {
+        let mut number = Number::new();
+        number.signed(i64::from(code));
+        let text = Phrase::of(&[
+            b"could not read `",
+            path,
+            b"` (error ",
+            number.bytes(),
+            b")",
+        ]);
+        Error::input(text.bytes())
+    }
+
+    fn retire_fields(&self, outbox: &mut Outbox, slot: u16) {
+        let record = &self.record;
+        let xlen = self.options.isa.xlen;
+        let mut name = [0u8; 32];
+        if let Some((register, value)) = record.register_write {
+            let length = register_name(b'x', register as u64, &mut name);
+            outbox.integer(slot, &name[..length], xlen.unsigned(value));
+            if let Some((metadata, tag)) = record.register_capability {
+                name[length..length + 9].copy_from_slice(b"-metadata");
+                outbox.integer(slot, &name[..length + 9], metadata);
+                name[length..length + 4].copy_from_slice(b"-tag");
+                outbox.boolean(slot, &name[..length + 4], tag);
+            }
+        }
+        if let Some((register, value)) = record.float_register_write {
+            let length = register_name(b'f', register as u64, &mut name);
+            outbox.integer(slot, &name[..length], value);
+        }
+        let mut index = 0;
+        while index < record.csr_writes.count() {
+            let (csr, value) = record.csr_writes.entry(index);
+            name[..4].copy_from_slice(b"csr-");
+            let mut digit = 0;
+            while digit < 3 {
+                let nibble = ((csr as u64) >> (4 * (2 - digit))) & 0xf;
+                name[4 + digit] = b"0123456789abcdef"[nibble as usize];
+                digit += 1;
+            }
+            outbox.integer(slot, &name[..7], value);
+            index += 1;
+        }
     }
 
     fn run_fast(&mut self, until: u64, outbox: &mut Outbox) {
@@ -1021,284 +1304,6 @@ impl Machine {
         if self.end.is_none() && (self.instructions >= steps || cycles_done) {
             self.end = Some(EndReason::Limit);
         }
-    }
-
-    fn clear_reservations(&mut self) {
-        if self.bus.store_count == 0 && !self.bus.stores_overflowed {
-            return;
-        }
-        let mut index = 0;
-        while index < self.hart_count {
-            if index != self.current
-                && let Some(granule) = self.harts[index].reservation
-            {
-                let mut hit = self.bus.stores_overflowed;
-                let mut store = 0;
-                while !hit && store < self.bus.store_count {
-                    let (first, last) = self.bus.stores[store];
-                    hit = granule >= first >> RESERVATION_SHIFT
-                        && granule <= last >> RESERVATION_SHIFT;
-                    store += 1;
-                }
-                if hit {
-                    self.harts[index].reservation = None;
-                }
-            }
-            index += 1;
-        }
-        self.bus.store_count = 0;
-        self.bus.stores_overflowed = false;
-    }
-
-    fn enter_trap(&mut self, trap: Trap, outbox: &mut Outbox) {
-        let mut trap = trap;
-        if let TrapCause::Debug(cause) = trap.cause {
-            if self.debug_entry.is_none() {
-                self.debug_entry = Some((self.current, cause));
-            }
-            return;
-        }
-        let current = self.current;
-        if self.options.sbi
-            && trap.cause == TrapCause::Exception(ExceptionCause::EnvironmentCallFromSupervisor)
-        {
-            sbi::handle_ecall(
-                &mut self.harts,
-                self.hart_count,
-                current,
-                &mut self.bus,
-                &mut self.end,
-            );
-            self.instructions += 1;
-            if self.harts[current].csrs.mcountinhibit & 4 == 0 {
-                self.harts[current].csrs.minstret =
-                    self.harts[current].csrs.minstret.wrapping_add(1);
-            }
-            return;
-        }
-        let pc = self.harts[current].pc;
-        if trap.cause == TrapCause::Exception(ExceptionCause::IllegalInstruction)
-            && !self.options.illegal_instruction_value
-        {
-            trap.value = 0;
-        }
-        if self.options.trace {
-            let slot = outbox.send(Stamp::Count(self.cycle), b"trace", b"trap");
-            outbox.integer(slot, b"cause", trap.cause.code());
-            outbox.integer(slot, b"hart", current as u64);
-            outbox.boolean(slot, b"interrupt", trap.cause.is_interrupt());
-            outbox.text(slot, b"name", trap.cause.name());
-            outbox.integer(slot, b"pc", pc);
-            outbox.text(slot, b"privilege", self.harts[current].privilege.letter());
-            outbox.integer(slot, b"value", self.options.isa.xlen.unsigned(trap.value));
-        }
-        let hart = &mut self.harts[current];
-        if !trap.cause.is_interrupt() && hart.trap_target(&trap) == pc {
-            self.end = Some(EndReason::TrapLoop);
-            return;
-        }
-        hart.take_trap(trap);
-        if let Some(triggers) = hart.csrs.triggers.as_mut() {
-            triggers.update();
-        }
-    }
-
-    fn fetch(&mut self) -> Result<(Option<u32>, u64, u32), Trap> {
-        let current = self.current;
-        let pc = self.harts[current].pc;
-        self.fetch_check(pc, true)?;
-        let address = self.options.isa.xlen.unsigned(pc);
-        let physical = self.fetch_physical(address)?;
-        let low = self.bus.memory.read(physical, 2) as u32;
-        if low & 3 != 3 {
-            let hart = &self.harts[current];
-            if hart.y && hart.capability_mode() {
-                return Ok((self.decoder.expand_capability_mode(low as u16), 2, low));
-            }
-            return Ok((self.decoder.expand(low as u16), 2, low));
-        }
-        self.fetch_check(pc.wrapping_add(2), false)?;
-        let next = self.options.isa.xlen.unsigned(address.wrapping_add(2));
-        let high_physical = if next & 0xfff != 0 {
-            let high_physical = physical.wrapping_add(2);
-            if !self.fetch_allowed(high_physical) {
-                return Err(Trap::exception(AccessKind::Execute.access_fault(), next));
-            }
-            high_physical
-        } else {
-            self.fetch_physical(next)?
-        };
-        let word = low | ((self.bus.memory.read(high_physical, 2) as u32) << 16);
-        Ok((Some(word), 4, word))
-    }
-
-    fn fetch_allowed(&self, physical: u64) -> bool {
-        let hart = &self.harts[self.current];
-        self.bus.memory.contains(physical, 2)
-            && self.bus.allows_guard(physical, 2, AccessKind::Execute)
-            && hart.csrs.physical_memory_protection.allows(
-                physical,
-                2,
-                AccessKind::Execute,
-                hart.privilege,
-            )
-    }
-
-    fn fetch_physical(&mut self, address: u64) -> Result<u64, Trap> {
-        let current = self.current;
-        let physical = translation::translate(
-            &mut self.bus,
-            &self.harts[current].csrs,
-            self.harts[current].privilege,
-            address,
-            AccessKind::Execute,
-        )?;
-        if !self.fetch_allowed(physical) {
-            return Err(Trap::exception(AccessKind::Execute.access_fault(), address));
-        }
-        Ok(physical)
-    }
-
-    fn fetch_check(&mut self, address: u64, first: bool) -> Result<(), Trap> {
-        let current = self.current;
-        if !self.harts[current].capabilities {
-            if self.harts[current].y {
-                return self.fetch_check_y(address, first);
-            }
-            return Ok(());
-        }
-        let registers = &mut self.harts[current].capability_registers;
-        let failure = if first && !registers.pcc.tag {
-            if !registers.mtcc.tag {
-                self.end = Some(EndReason::TrapLoop);
-            }
-            CapabilityException::Tag
-        } else if !registers.pcc.in_bounds(address as u32, 2) {
-            registers.pcc.tag = false;
-            CapabilityException::Bounds
-        } else {
-            return Ok(());
-        };
-        Err(Trap::exception(
-            ExceptionCause::Cheri,
-            failure.value(CapabilityException::PROGRAM_COUNTER),
-        ))
-    }
-
-    fn fetch_check_y(&mut self, address: u64, first: bool) -> Result<(), Trap> {
-        let current = self.current;
-        let registers = &mut self.harts[current].y_registers;
-        if let Some(window) = registers.fetch_window {
-            let mut top = window.top;
-            if top > 1u128 << 64 {
-                top = 1u128 << 64;
-            }
-            if window.metadata == registers.pcc.metadata
-                && registers.pcc.tag
-                && registers.pcc.address >= window.base
-                && (registers.pcc.address as u128) < window.top
-                && address >= window.base
-                && address as u128 + 2 <= top
-            {
-                if first {
-                    registers.pcc.address = address;
-                }
-                return Ok(());
-            }
-        }
-        if first && registers.pcc.address != address {
-            registers.pcc = registers.pcc.set_address_checked(address, false);
-        }
-        let pcc = registers.pcc;
-        let allowed = if first {
-            pcc.tag
-                && !pcc.is_malformed()
-                && !pcc.is_sealed()
-                && pcc.permissions().execute
-                && pcc.in_bounds(address, 2)
-        } else {
-            pcc.in_bounds(address, 2)
-        };
-        if allowed {
-            if first && let Some(bounds) = pcc.bounds() {
-                registers.fetch_window = Some(FetchWindow {
-                    base: bounds.base,
-                    metadata: pcc.metadata,
-                    top: bounds.top,
-                });
-            }
-            return Ok(());
-        }
-        if first && !registers.mtvec.tag {
-            self.end = Some(EndReason::TrapLoop);
-        }
-        Err(Trap::exception(ExceptionCause::CheriInstructionAccess, 0))
-    }
-
-    fn pending_trigger(&mut self) -> Option<Trap> {
-        let hart = &mut self.harts[self.current];
-        hart.csrs.triggers?;
-        let privilege = hart.privilege;
-        let context = hart.csrs.trigger_context();
-        let firing = {
-            let triggers = hart.csrs.triggers.as_mut()?;
-            triggers.pending(privilege, context)
-        };
-        hart.trigger_outputs |= firing.outputs;
-        firing.trap()
-    }
-
-    fn retire_fields(&self, outbox: &mut Outbox, slot: u16) {
-        let record = &self.record;
-        let xlen = self.options.isa.xlen;
-        let mut name = [0u8; 32];
-        if let Some((register, value)) = record.register_write {
-            let length = register_name(b'x', register as u64, &mut name);
-            outbox.integer(slot, &name[..length], xlen.unsigned(value));
-            if let Some((metadata, tag)) = record.register_capability {
-                name[length..length + 9].copy_from_slice(b"-metadata");
-                outbox.integer(slot, &name[..length + 9], metadata);
-                name[length..length + 4].copy_from_slice(b"-tag");
-                outbox.boolean(slot, &name[..length + 4], tag);
-            }
-        }
-        if let Some((register, value)) = record.float_register_write {
-            let length = register_name(b'f', register as u64, &mut name);
-            outbox.integer(slot, &name[..length], value);
-        }
-        let mut index = 0;
-        while index < record.csr_writes.count() {
-            let (csr, value) = record.csr_writes.entry(index);
-            name[..4].copy_from_slice(b"csr-");
-            let mut digit = 0;
-            while digit < 3 {
-                let nibble = ((csr as u64) >> (4 * (2 - digit))) & 0xf;
-                name[4 + digit] = b"0123456789abcdef"[nibble as usize];
-                digit += 1;
-            }
-            outbox.integer(slot, &name[..7], value);
-            index += 1;
-        }
-    }
-
-    pub fn all_waiting(&self) -> bool {
-        if self.hart_count == 0 || self.end.is_some() {
-            return false;
-        }
-        let mut index = 0;
-        let mut any_running = false;
-        while index < self.hart_count {
-            let hart = &self.harts[index];
-            index += 1;
-            if hart.stopped {
-                continue;
-            }
-            any_running = true;
-            if hart.waiting_until.is_none() {
-                return false;
-            }
-        }
-        any_running
     }
 
     fn skip_waiting(&mut self, until: u64) {
@@ -1520,124 +1525,4 @@ impl Machine {
 fn register_name(letter: u8, register: u64, out: &mut [u8; 32]) -> usize {
     out[0] = letter;
     1 + number::decimal(register, &mut out[1..])
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct MachineOptions {
-    pub board: platform::Board,
-    pub capabilities: CapabilityKind,
-    pub clock: u64,
-    pub core: CoreTiming,
-    pub cycles: Option<u64>,
-    pub guards: [GuardRegion; GUARDS],
-    pub guard_count: usize,
-    pub harts: usize,
-    pub illegal_instruction_value: bool,
-    pub isa: Isa,
-    pub memory: u64,
-    pub quantum: u64,
-    pub record: bool,
-    pub sbi: bool,
-    pub steps: Option<u64>,
-    pub tcontrol: bool,
-    pub timebase: u64,
-    pub timing: Timing,
-    pub trace: bool,
-    pub uart_register_spacing: u64,
-    pub vlen: u32,
-}
-
-impl MachineOptions {
-    pub const BLANK: MachineOptions = MachineOptions {
-        board: platform::Board::Default,
-        capabilities: CapabilityKind::None,
-        clock: 1,
-        core: CoreTiming::Plain,
-        cycles: None,
-        guards: [GuardRegion::BLANK; GUARDS],
-        guard_count: 0,
-        harts: 1,
-        illegal_instruction_value: false,
-        isa: Isa::BLANK,
-        memory: 0,
-        quantum: 0,
-        record: false,
-        sbi: false,
-        steps: None,
-        tcontrol: false,
-        timebase: 1,
-        timing: Timing::Auto,
-        trace: false,
-        uart_register_spacing: 1,
-        vlen: vector::DEFAULT_VLEN,
-    };
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum CapabilityKind {
-    Cheriot,
-    None,
-    Y,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum EndReason {
-    TrapLoop,
-    Firmware(u64),
-    Limit,
-    Stopped,
-}
-
-impl EndReason {
-    pub fn code(&self) -> u64 {
-        match self {
-            EndReason::Firmware(code) => *code,
-            _ => self.status().code() as u64,
-        }
-    }
-
-    pub fn name(&self) -> &'static [u8] {
-        match self {
-            EndReason::TrapLoop => b"trap-loop",
-            EndReason::Firmware(_) => b"firmware",
-            EndReason::Limit => b"limit",
-            EndReason::Stopped => b"stopped",
-        }
-    }
-
-    pub fn status(&self) -> ExitStatus {
-        match self {
-            EndReason::TrapLoop => ExitStatus::TrapLoop,
-            EndReason::Firmware(0) | EndReason::Stopped => ExitStatus::Success,
-            EndReason::Firmware(code) => {
-                ExitStatus::Firmware(if *code > 120 { 120 } else { *code as u8 })
-            }
-            EndReason::Limit => ExitStatus::Limit,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Timing {
-    Auto,
-    Exact,
-    Live,
-}
-
-impl Timing {
-    pub fn parse(text: &[u8]) -> Result<Timing, Error> {
-        if text == b"auto" {
-            Ok(Timing::Auto)
-        } else if text == b"exact" {
-            Ok(Timing::Exact)
-        } else if text == b"live" {
-            Ok(Timing::Live)
-        } else {
-            Err(similarity::refuse_value(
-                b"timing",
-                text,
-                &[b"auto", b"exact", b"live"],
-            ))
-        }
-    }
 }

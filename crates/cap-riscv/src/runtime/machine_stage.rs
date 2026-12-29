@@ -1,6 +1,14 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod machine_phase;
+
+use cap_common::system::access::Access;
+use cap_common::system::system::System;
+use cap_common_riscv::capability::Text;
+use cap_common_riscv::capability::cheriot::Capability as CheriotCap;
+use cap_common_riscv::capability::y::Capability as Y128;
+
 use crate::cli::COMMON_OPTIONS;
 use crate::cli::CommandLine;
 use crate::cli::ExitStatus;
@@ -50,13 +58,9 @@ use crate::runtime::MACHINE_MAXIMUM;
 use crate::runtime::Progress;
 use crate::runtime::StageDescription;
 use crate::runtime::early::EarlyInputs;
+pub use crate::runtime::machine_stage::machine_phase::MachinePhase;
 use crate::transport::Io;
 use crate::transport::Outbox;
-use cap_common::system::access::Access;
-use cap_common::system::system::System;
-use cap_common_riscv::capability::Text;
-use cap_common_riscv::capability::cheriot::Capability as CheriotCap;
-use cap_common_riscv::capability::y::Capability as Y128;
 
 pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
     OptionDefinition::value(b"board", b"NAME", b"Board: default or ibex")
@@ -138,27 +142,16 @@ interrupt-enables or tcontrol.
 Exit status: 0 when the firmware passes, its own code from 1 to 120, 121 at a
 limit, 122 at a trap loop, 123 when input or output fails, 2 when the command
 line or a device is refused, and 125 for an internal error.";
-
-const QUANTUM: u64 = 10_000;
-const LINKS: usize = 8;
-const REQUEST_MESSAGES: usize = 2;
 const INPUT_MESSAGES: usize = 3;
+const LINKS: usize = 8;
+const QUANTUM: u64 = 10_000;
+const REQUEST_MESSAGES: usize = 2;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Link {
     name: Name,
     horizon: u64,
     latency: u64,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum MachinePhase {
-    RollCall,
-    Starting,
-    Running,
-    Halted,
-    Ending,
-    Finished,
 }
 
 pub struct MachineStage {
@@ -192,67 +185,6 @@ pub struct MachineStage {
     budget: usize,
 }
 
-fn smaller(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
-}
-
-fn needs_value(long: &[u8]) -> Error {
-    Error::of(ExitStatus::Refused, &[b"`--", long, b"` needs a value"])
-}
-
-fn text_value<'a>(command_line: &'a CommandLine, long: &[u8]) -> Result<&'a [u8], Error> {
-    match command_line.value(long) {
-        Some(value) => Ok(value),
-        None => Err(needs_value(long)),
-    }
-}
-
-fn required_value(command_line: &CommandLine, long: &[u8]) -> Result<u64, Error> {
-    match command_line.integer(long)? {
-        Some(value) => Ok(value),
-        None => Err(needs_value(long)),
-    }
-}
-
-fn register_name(prefix: u8, index: usize, out: &mut [u8; 4]) -> usize {
-    out[0] = prefix;
-    if index < 10 {
-        out[1] = b'0' + index as u8;
-        return 2;
-    }
-    out[1] = b'0' + (index / 10) as u8;
-    out[2] = b'0' + (index % 10) as u8;
-    3
-}
-
-fn register_number(name: &[u8], prefix: u8) -> Option<usize> {
-    if name.len() < 2 || name.len() > 4 || name[0] != prefix {
-        return None;
-    }
-    let mut value = 0;
-    let mut index = 1;
-    while index < name.len() {
-        let digit = name[index];
-        if digit < b'0' || digit > b'9' {
-            return None;
-        }
-        value = value * 10 + (digit - b'0') as usize;
-        index += 1;
-    }
-    Some(value)
-}
-
-fn is_ours(channel: &[u8]) -> bool {
-    let mut index = 0;
-    while index < channel.len() && channel[index] != b'/' {
-        if channel[index] == b'.' {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
 impl MachineStage {
     pub const BLANK: MachineStage = MachineStage {
         choice: MachineChoice::Rv32,
@@ -284,6 +216,151 @@ impl MachineStage {
         steps_remaining: 0,
         budget: 0,
     };
+
+    pub fn advance(&mut self, outbox: &mut Outbox) -> Result<Progress, Error> {
+        self.budget = outbox.room();
+        if self.closing {
+            if !self.end(outbox) {
+                return Ok(Progress::Blocked);
+            }
+            if self.input_ended {
+                return Ok(Progress::Finished(self.status()));
+            }
+            return Ok(Progress::Waiting);
+        }
+        match self.phase {
+            MachinePhase::Ending if self.input_ended => Ok(Progress::Finished(self.status())),
+            MachinePhase::Ending | MachinePhase::RollCall => Ok(Progress::Waiting),
+            MachinePhase::Finished => Ok(Progress::Finished(self.status())),
+            MachinePhase::Starting => {
+                if self.continue_start(outbox) {
+                    Ok(Progress::Running)
+                } else {
+                    Ok(Progress::Blocked)
+                }
+            }
+            MachinePhase::Halted => {
+                if !self.serve_requests(outbox) {
+                    return Ok(Progress::Blocked);
+                }
+                if self.phase != MachinePhase::Halted {
+                    return Ok(Progress::Running);
+                }
+                if self.input_ended && self.request_count == 0 {
+                    if self.machine.end.is_none() {
+                        self.machine.end = Some(EndReason::Stopped);
+                    }
+                    if !self.end(outbox) {
+                        return Ok(Progress::Blocked);
+                    }
+                    return Ok(Progress::Finished(self.status()));
+                }
+                Ok(Progress::Waiting)
+            }
+            MachinePhase::Running => self.run_chunk(outbox),
+        }
+    }
+
+    pub fn build(
+        &mut self,
+        choice: MachineChoice,
+        command_line: &CommandLine,
+    ) -> Result<(), Error> {
+        let options = MachineStage::options(choice, command_line)?;
+        self.choice = choice;
+        let cmdline = match command_line.value(b"cmdline") {
+            Some(text) => text,
+            None if options.sbi => crate::machine::sbi::DEFAULT_CMDLINE,
+            None => b"",
+        };
+        self.cmdline_len = copy_bounded(cmdline, &mut self.cmdline);
+        self.dtb_path_len = match command_line.value(b"dtb") {
+            Some(path) => copy_bounded(path, &mut self.dtb_path),
+            None => 0,
+        };
+        self.initrd_path_len = match command_line.value(b"initrd") {
+            Some(path) => copy_bounded(path, &mut self.initrd_path),
+            None => 0,
+        };
+        self.entry_given = false;
+        self.input_ended = false;
+        self.links = [None; LINKS];
+        self.replay_horizon = None;
+        self.live = false;
+        self.live_attached = false;
+        self.loaded = false;
+        self.origin_time = 0;
+        self.origin_cycle = 0;
+        self.phase = MachinePhase::RollCall;
+        self.hello_next = 0;
+        self.closing = false;
+        self.request_count = 0;
+        self.stamped_count = 0;
+        self.early.release();
+        self.steps_remaining = 0;
+        self.machine.build(&options)
+    }
+
+    pub fn describe(choice: MachineChoice) -> StageDescription {
+        let mut description = StageDescription::new(machines::PROGRAM, machines::ABOUT)
+            .with_arguments(b"FIRMWARE", b"The ELF file to run")
+            .with_options(MACHINE_OPTIONS)
+            .with_options(COMMON_OPTIONS)
+            .with_default(b"target", machines::DEFAULT_TARGET)
+            .with_default(b"timebase", choice.timebase_text());
+        description.after_help = Some(AFTER_HELP);
+        description
+    }
+
+    pub fn finish(&mut self, _outbox: &mut Outbox) -> Result<ExitStatus, Error> {
+        Ok(self.status())
+    }
+
+    pub fn load(&mut self, elf: &ElfFile) -> Result<(), Error> {
+        self.machine.load_elf(elf)?;
+        self.loaded = true;
+        Ok(())
+    }
+
+    pub fn load_firmware(&mut self, system: &mut System, path: &[u8]) -> Result<(), Error> {
+        let mut header = [0u8; 64];
+        let mut is_image = false;
+        if let Ok(file) = system.open(path, Access::Read) {
+            let mut got = 0usize;
+            while got < 64 {
+                match system.read(file, &mut header[got..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            system.close(file);
+            if got >= 64 && &header[..4] != b"\x7fELF" && Machine::is_linux_image_header(&header) {
+                is_image = true;
+            }
+        }
+        if is_image {
+            self.machine.load_linux_image_file(system, path)?;
+            self.loaded = true;
+        } else {
+            let mut elf = ElfFile::load(system, path, false)?;
+            let loaded = self.load(&elf);
+            elf.release();
+            loaded?;
+        }
+        if self.initrd_path_len > 0 {
+            let mut initrd = [0u8; 512];
+            let len = self.initrd_path_len;
+            initrd[..len].copy_from_slice(&self.initrd_path[..len]);
+            self.machine.load_initrd_file(system, &initrd[..len])?;
+        }
+        if self.dtb_path_len > 0 {
+            let mut dtb = [0u8; 512];
+            let len = self.dtb_path_len;
+            dtb[..len].copy_from_slice(&self.dtb_path[..len]);
+            self.machine.load_dtb_file(system, &dtb[..len])?;
+        }
+        Ok(())
+    }
 
     pub fn machine_isa(
         choice: MachineChoice,
@@ -411,44 +488,22 @@ impl MachineStage {
         })
     }
 
-    pub fn build(
-        &mut self,
-        choice: MachineChoice,
-        command_line: &CommandLine,
-    ) -> Result<(), Error> {
-        let options = MachineStage::options(choice, command_line)?;
-        self.choice = choice;
-        let cmdline = match command_line.value(b"cmdline") {
-            Some(text) => text,
-            None if options.sbi => crate::machine::sbi::DEFAULT_CMDLINE,
-            None => b"",
-        };
-        self.cmdline_len = copy_bounded(cmdline, &mut self.cmdline);
-        self.dtb_path_len = match command_line.value(b"dtb") {
-            Some(path) => copy_bounded(path, &mut self.dtb_path),
-            None => 0,
-        };
-        self.initrd_path_len = match command_line.value(b"initrd") {
-            Some(path) => copy_bounded(path, &mut self.initrd_path),
-            None => 0,
-        };
-        self.entry_given = false;
-        self.input_ended = false;
-        self.links = [None; LINKS];
-        self.replay_horizon = None;
-        self.live = false;
-        self.live_attached = false;
-        self.loaded = false;
-        self.origin_time = 0;
-        self.origin_cycle = 0;
-        self.phase = MachinePhase::RollCall;
-        self.hello_next = 0;
-        self.closing = false;
-        self.request_count = 0;
-        self.stamped_count = 0;
-        self.early.release();
-        self.steps_remaining = 0;
-        self.machine.build(&options)
+    pub fn receive(&mut self, item: InputItem, outbox: &mut Outbox) -> Result<Disposition, Error> {
+        self.budget = MACHINE_MAXIMUM;
+        match item {
+            InputItem::Ended => {
+                self.input_ended = true;
+                self.machine.bus.live = false;
+                self.machine.bus.touched = true;
+                if self.phase == MachinePhase::RollCall {
+                    self.begin_running(outbox)?;
+                }
+                Ok(Disposition::Take)
+            }
+            InputItem::Transport { .. } => Ok(Disposition::Take),
+            InputItem::Mark => Ok(Disposition::Take),
+            InputItem::Message(slot) => self.receive_message(slot, outbox),
+        }
     }
 
     pub fn release(&mut self) {
@@ -456,133 +511,32 @@ impl MachineStage {
         self.machine.release();
     }
 
-    pub fn describe(choice: MachineChoice) -> StageDescription {
-        let mut description = StageDescription::new(machines::PROGRAM, machines::ABOUT)
-            .with_arguments(b"FIRMWARE", b"The ELF file to run")
-            .with_options(MACHINE_OPTIONS)
-            .with_options(COMMON_OPTIONS)
-            .with_default(b"target", machines::DEFAULT_TARGET)
-            .with_default(b"timebase", choice.timebase_text());
-        description.after_help = Some(AFTER_HELP);
-        description
-    }
-
-    pub fn load(&mut self, elf: &ElfFile) -> Result<(), Error> {
-        self.machine.load_elf(elf)?;
-        self.loaded = true;
-        Ok(())
-    }
-
-    pub fn load_firmware(&mut self, system: &mut System, path: &[u8]) -> Result<(), Error> {
-        let mut header = [0u8; 64];
-        let mut is_image = false;
-        if let Ok(file) = system.open(path, Access::Read) {
-            let mut got = 0usize;
-            while got < 64 {
-                match system.read(file, &mut header[got..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            system.close(file);
-            if got >= 64 && &header[..4] != b"\x7fELF" && Machine::is_linux_image_header(&header) {
-                is_image = true;
-            }
-        }
-        if is_image {
-            self.machine.load_linux_image_file(system, path)?;
-            self.loaded = true;
+    pub fn start(
+        &mut self,
+        _io: &mut Io<'_>,
+        outbox: &mut Outbox,
+        _printer: &Status,
+    ) -> Result<(), Error> {
+        let isa = self.machine.options.isa;
+        pipeline::version(outbox, b"*");
+        let hello = outbox.send(Stamp::Count(0), b"*", b"hello");
+        outbox.integer(hello, b"clock", self.machine.options.clock);
+        outbox.text(hello, b"core", self.machine.options.core.name());
+        outbox.integer(hello, b"harts", self.machine.hart_count() as u64);
+        let mut canonical = Phrase::new();
+        isa.canonical(&mut canonical);
+        outbox.text(hello, b"isa", canonical.bytes());
+        outbox.text(hello, b"machine", self.choice.name());
+        let privileges: &[u8] = if isa.has(Extension::S) {
+            b"msu"
+        } else if isa.has(Extension::U) {
+            b"mu"
         } else {
-            let mut elf = ElfFile::load(system, path, false)?;
-            let loaded = self.load(&elf);
-            elf.release();
-            loaded?;
-        }
-        if self.initrd_path_len > 0 {
-            let mut initrd = [0u8; 512];
-            let len = self.initrd_path_len;
-            initrd[..len].copy_from_slice(&self.initrd_path[..len]);
-            self.machine.load_initrd_file(system, &initrd[..len])?;
-        }
-        if self.dtb_path_len > 0 {
-            let mut dtb = [0u8; 512];
-            let len = self.dtb_path_len;
-            dtb[..len].copy_from_slice(&self.dtb_path[..len]);
-            self.machine.load_dtb_file(system, &dtb[..len])?;
-        }
+            b"m"
+        };
+        outbox.text(hello, b"privileges", privileges);
+        pipeline::begin(outbox, b"*");
         Ok(())
-    }
-
-    fn spend(&mut self, count: usize) {
-        self.budget = self.budget.saturating_sub(count);
-    }
-
-    fn insert_stamped(&mut self, cycle: u64, slot: u16) {
-        let mut at = self.stamped_count;
-        while at > 0 && self.stamped_cycles[at - 1] > cycle {
-            self.stamped_cycles[at] = self.stamped_cycles[at - 1];
-            self.stamped_slots[at] = self.stamped_slots[at - 1];
-            at -= 1;
-        }
-        self.stamped_cycles[at] = cycle;
-        self.stamped_slots[at] = slot;
-        self.stamped_count += 1;
-    }
-
-    fn first_stamped(&self) -> Option<u64> {
-        if self.stamped_count > 0 {
-            Some(self.stamped_cycles[0])
-        } else {
-            None
-        }
-    }
-
-    fn first_held(&self) -> Option<u64> {
-        match (self.first_stamped(), self.early.first()) {
-            (Some(a), Some(b)) => Some(smaller(a, b)),
-            (Some(a), None) => Some(a),
-            (None, b) => b,
-        }
-    }
-
-    fn take_stamped(&mut self) -> u16 {
-        let slot = self.stamped_slots[0];
-        let mut at = 1;
-        while at < self.stamped_count {
-            self.stamped_cycles[at - 1] = self.stamped_cycles[at];
-            self.stamped_slots[at - 1] = self.stamped_slots[at];
-            at += 1;
-        }
-        self.stamped_count -= 1;
-        slot
-    }
-
-    fn take_request(&mut self) -> u16 {
-        let slot = self.requests[0];
-        let mut at = 1;
-        while at < self.request_count {
-            self.requests[at - 1] = self.requests[at];
-            at += 1;
-        }
-        self.request_count -= 1;
-        slot
-    }
-
-    fn answer(&mut self, outbox: &mut Outbox, kind: &[u8], request: u64) -> u16 {
-        self.spend(1);
-        let slot = outbox.send(Stamp::Count(self.machine.cycle), b"control", kind);
-        outbox.integer(slot, b"request", request);
-        slot
-    }
-
-    fn refuse(&mut self, outbox: &mut Outbox, request: u64, text: &[u8]) {
-        let slot = self.answer(outbox, b"refused", request);
-        outbox.text(slot, b"text", text);
-    }
-
-    fn notice(&mut self, outbox: &mut Outbox, kind: &[u8]) -> u16 {
-        self.spend(1);
-        outbox.send(Stamp::Count(self.machine.cycle), b"control", kind)
     }
 
     fn act(&mut self, slot: u16, outbox: &mut Outbox) {
@@ -711,6 +665,379 @@ impl MachineStage {
                 self.write_register(outbox, request, hart, name, value)
             }
         }
+    }
+
+    fn add_link(&mut self, outbox: &mut Outbox, slot: u16) -> Result<(), Error> {
+        let mut name = [0u8; 32];
+        let length = outbox.messages.required_text(slot, b"link", &mut name)?;
+        let horizon = outbox.messages.required_integer(slot, b"horizon")?;
+        let mut latency = outbox.messages.required_integer(slot, b"latency")?;
+        if latency < 2 {
+            latency = 2;
+        }
+        let link = Link {
+            name: Name::new(&name[..length]),
+            horizon,
+            latency,
+        };
+        let mut free = None;
+        let mut index = 0;
+        while index < LINKS {
+            match self.links[index] {
+                Some(existing) if existing.name.is(&name[..length]) => {
+                    self.links[index] = Some(link);
+                    return Ok(());
+                }
+                None if free.is_none() => free = Some(index),
+                _ => {}
+            }
+            index += 1;
+        }
+        match free {
+            Some(index) => {
+                self.links[index] = Some(link);
+                Ok(())
+            }
+            None => Err(Error::refused(b"a run has at most 8 links")),
+        }
+    }
+
+    fn answer(&mut self, outbox: &mut Outbox, kind: &[u8], request: u64) -> u16 {
+        self.spend(1);
+        let slot = outbox.send(Stamp::Count(self.machine.cycle), b"control", kind);
+        outbox.integer(slot, b"request", request);
+        slot
+    }
+
+    fn attach(&mut self, outbox: &mut Outbox, slot: u16) -> Result<(), Error> {
+        let mut kind_buffer = [0u8; 32];
+        let kind_length = outbox
+            .messages
+            .required_text(slot, b"device", &mut kind_buffer)?;
+        let kind = &kind_buffer[..kind_length];
+        let base = outbox.messages.required_integer(slot, b"at")?;
+        if outbox.messages.integer_of(slot, b"live") == Some(1) {
+            self.live_attached = true;
+        }
+        let target = match outbox.messages.integer_of(slot, b"target") {
+            Some(target) if target & 0x8000 != 0 => Some((target & 0x83ff) as u16),
+            Some(target) => Some((target & 0x7f) as u16),
+            None => None,
+        };
+        let chip_select = match outbox.messages.integer_of(slot, b"chip-select") {
+            Some(chip_select) => Some((chip_select & 3) as u8),
+            None => None,
+        };
+        let device_count = self.machine.bus.device_count();
+        let mut index = 0;
+        while index < device_count {
+            let device = self.machine.bus.device_mut(index);
+            if device.base == base && device.model.kind() == kind {
+                match &mut device.model {
+                    DeviceModel::I2cController(controller) if target.is_some() => {
+                        if let Some(target) = target {
+                            controller.add_target(target);
+                        }
+                        return Ok(());
+                    }
+                    DeviceModel::SpiController(controller) if chip_select.is_some() => {
+                        if let Some(chip_select) = chip_select {
+                            controller.add_chip_select(chip_select);
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        let mut count: u64 = 0;
+        let mut high_interrupts: u32 = 0;
+        index = 0;
+        while index < device_count {
+            let device = self.machine.bus.device(index);
+            if device.model.kind() == kind {
+                count += 1;
+            }
+            if device.interrupt >= 11 {
+                high_interrupts += 1;
+            }
+            index += 1;
+        }
+        let interrupt = match outbox.messages.integer_of(slot, b"interrupt") {
+            Some(interrupt) => interrupt as u32,
+            None => 11 + high_interrupts,
+        };
+        let clock = self.machine.options.clock;
+        let model = if kind == b"gpio" {
+            let pins = match outbox.messages.integer_of(slot, b"pin-count") {
+                Some(pins) => pins,
+                None => 32,
+            };
+            DeviceModel::GpioBlock(GpioBlock::new(pins as u32))
+        } else if kind == b"i2c" {
+            let mut controller = I2cController::new(clock);
+            if let Some(target) = target {
+                controller.add_target(target);
+            }
+            DeviceModel::I2cController(controller)
+        } else if kind == b"spi" {
+            let mut controller = SpiController::new(clock);
+            if let Some(chip_select) = chip_select {
+                controller.add_chip_select(chip_select);
+            }
+            DeviceModel::SpiController(controller)
+        } else if kind == b"block" {
+            DeviceModel::VirtioBlock(VirtioBlock::new(
+                clock,
+                integer_or(outbox, slot, b"capacity", 0),
+                integer_or(outbox, slot, b"read-only", 0) != 0,
+                integer_or(outbox, slot, b"latency", 0),
+                integer_or(outbox, slot, b"rate", u64::MAX),
+            ))
+        } else if kind == b"ethernet" {
+            let mac = integer_or(outbox, slot, b"mac", 0);
+            DeviceModel::VirtioNetwork(VirtioNetwork::new([
+                (mac >> 40) as u8,
+                (mac >> 32) as u8,
+                (mac >> 24) as u8,
+                (mac >> 16) as u8,
+                (mac >> 8) as u8,
+                mac as u8,
+            ]))
+        } else if kind == b"uart" {
+            DeviceModel::Uart16550(Uart16550::new(self.machine.options.uart_register_spacing))
+        } else if kind == b"usb" {
+            if outbox.messages.text_is(slot, b"role", b"host") {
+                return Err(Error::not_built(b"the `usb` host role"));
+            }
+            DeviceModel::UsbDeviceController(UsbDeviceController::new())
+        } else {
+            return Err(Error::not_built(
+                Phrase::of(&[b"the `", kind, b"` device"]).bytes(),
+            ));
+        };
+        let mut channel = Phrase::of(&[kind]);
+        channel.decimal(count);
+        self.machine
+            .bus
+            .attach(MappedDevice::new(base, channel.bytes(), interrupt, model))
+    }
+
+    fn begin_running(&mut self, outbox: &mut Outbox) -> Result<(), Error> {
+        if !self.loaded {
+            return Err(
+                Error::refused(b"no firmware was loaded").with_help(b"name an ELF file to run")
+            );
+        }
+        let _ = self.entry_given;
+        if self.machine.options.sbi {
+            let mut cmd = [0u8; 1024];
+            let len = self.cmdline_len;
+            cmd[..len].copy_from_slice(&self.cmdline[..len]);
+            self.machine.prepare_sbi_boot(&cmd[..len], None)?;
+        }
+        self.live = match self.machine.options.timing {
+            Timing::Auto => self.live_attached,
+            Timing::Exact => false,
+            Timing::Live => true,
+        };
+        self.spend(1);
+        let timing: &[u8] = if self.live { b"live" } else { b"exact" };
+        pipeline::start(outbox, b"*", timing);
+        self.phase = MachinePhase::Starting;
+        self.hello_next = 0;
+        self.continue_start(outbox);
+        Ok(())
+    }
+
+    fn continue_start(&mut self, outbox: &mut Outbox) -> bool {
+        while self.hello_next < self.machine.bus.hello_count() {
+            if self.budget == 0 {
+                return false;
+            }
+            self.spend(1);
+            self.machine.bus.hello(self.hello_next, outbox);
+            self.hello_next += 1;
+        }
+        self.machine.bus.live = self.live && !self.input_ended;
+        self.origin_time = outbox.now;
+        self.origin_cycle = self.machine.cycle;
+        self.phase = MachinePhase::Running;
+        self.serve_requests(outbox);
+        true
+    }
+
+    fn deliver_stamped(&mut self, outbox: &mut Outbox) -> Result<bool, Error> {
+        loop {
+            let early = match (self.early.first(), self.first_stamped()) {
+                (Some(a), Some(b)) => a <= b,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let due = match self.first_held() {
+                Some(cycle) => cycle <= self.machine.cycle,
+                None => false,
+            };
+            if !due {
+                return Ok(true);
+            }
+            let needed = if early {
+                INPUT_MESSAGES + 1
+            } else {
+                INPUT_MESSAGES
+            };
+            if self.budget < needed || (early && outbox.messages.free_count() == 0) {
+                return Ok(false);
+            }
+            let slot = if early {
+                self.spend(1);
+                self.early.take(&mut outbox.messages)?
+            } else {
+                self.take_stamped()
+            };
+            let disposition = self.receive_to_machine(slot, outbox)?;
+            if disposition != Disposition::Hold {
+                outbox.messages.free(slot);
+            }
+        }
+    }
+
+    fn end(&mut self, outbox: &mut Outbox) -> bool {
+        let reason = match self.machine.end {
+            Some(reason) => reason,
+            None => return true,
+        };
+        self.phase = MachinePhase::Ending;
+        self.closing = true;
+        if !self.machine.bus.drain(self.machine.cycle, outbox) {
+            return false;
+        }
+        if self.budget < 2 && outbox.room() < 2 {
+            return false;
+        }
+        self.spend(2);
+        pipeline::end(
+            outbox,
+            b"*",
+            self.machine.cycle,
+            reason.name(),
+            reason.code(),
+            self.machine.instructions,
+        );
+        pipeline::bye(outbox, b"*", self.machine.cycle);
+        self.closing = false;
+        true
+    }
+
+    fn first_held(&self) -> Option<u64> {
+        match (self.first_stamped(), self.early.first()) {
+            (Some(a), Some(b)) => Some(smaller(a, b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+
+    fn first_stamped(&self) -> Option<u64> {
+        if self.stamped_count > 0 {
+            Some(self.stamped_cycles[0])
+        } else {
+            None
+        }
+    }
+
+    fn halt(&mut self, reason: &[u8], cause: DebugCause, outbox: &mut Outbox) {
+        self.phase = MachinePhase::Halted;
+        let stopped = self.machine.stopped_hart;
+        self.machine.enter_debug(stopped, cause);
+        let pc = self.machine.hart(stopped).pc;
+        let slot = self.notice(outbox, b"halted");
+        outbox.integer(slot, b"hart", stopped as u64);
+        outbox.integer(slot, b"pc", pc);
+        outbox.text(slot, b"reason", reason);
+    }
+
+    fn has_links(&self) -> bool {
+        let mut index = 0;
+        while index < LINKS {
+            if self.links[index].is_some() {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn horizon(&self) -> Option<u64> {
+        if self.live || self.input_ended {
+            return None;
+        }
+        let mut lowest = None;
+        let mut index = 0;
+        while index < LINKS {
+            if let Some(link) = self.links[index] {
+                lowest = match lowest {
+                    Some(low) if low <= link.horizon => Some(low),
+                    _ => Some(link.horizon),
+                };
+            }
+            index += 1;
+        }
+        lowest
+    }
+
+    fn insert_stamped(&mut self, cycle: u64, slot: u16) {
+        let mut at = self.stamped_count;
+        while at > 0 && self.stamped_cycles[at - 1] > cycle {
+            self.stamped_cycles[at] = self.stamped_cycles[at - 1];
+            self.stamped_slots[at] = self.stamped_slots[at - 1];
+            at -= 1;
+        }
+        self.stamped_cycles[at] = cycle;
+        self.stamped_slots[at] = slot;
+        self.stamped_count += 1;
+    }
+
+    fn load_memory(&mut self, outbox: &Outbox, slot: u16) -> Result<(), Error> {
+        let address = outbox.messages.required_integer(slot, b"address")?;
+        let (start, length) = match outbox.messages.find(slot, b"bytes") {
+            Some(Value::Bytes { start, length }) => (start, length),
+            _ => return Err(Error::message(b"`memory` needs `bytes`")),
+        };
+        let mut piece = [0u8; 4096];
+        let mut offset = 0;
+        while offset < length as usize {
+            let count = outbox
+                .messages
+                .payload(slot, start, length, offset, &mut piece);
+            if count == 0 {
+                break;
+            }
+            self.machine
+                .load_memory(address.wrapping_add(offset as u64), &piece[..count])?;
+            offset += count;
+        }
+        Ok(())
+    }
+
+    fn lowest_latency(&self) -> Option<u64> {
+        let mut lowest = None;
+        let mut index = 0;
+        while index < LINKS {
+            if let Some(link) = self.links[index] {
+                lowest = match lowest {
+                    Some(low) if low <= link.latency => Some(low),
+                    _ => Some(link.latency),
+                };
+            }
+            index += 1;
+        }
+        lowest
+    }
+
+    fn notice(&mut self, outbox: &mut Outbox, kind: &[u8]) -> u16 {
+        self.spend(1);
+        outbox.send(Stamp::Count(self.machine.cycle), b"control", kind)
     }
 
     fn read_memory(&mut self, outbox: &mut Outbox, request: u64, address: u64, length: u64) {
@@ -876,216 +1203,43 @@ impl MachineStage {
         }
     }
 
-    fn write_memory(&mut self, outbox: &mut Outbox, request: u64, slot: u16, address: u64) {
-        let (start, length) = match outbox.messages.find(slot, b"bytes") {
-            Some(Value::Bytes { start, length }) => (start, length),
-            _ => (0, 0),
-        };
-        let mut piece = [0u8; 256];
-        let mut offset = 0;
-        while offset < length as usize {
-            let count = outbox
-                .messages
-                .payload(slot, start, length, offset, &mut piece);
-            if count == 0 {
-                break;
-            }
-            let mut index = 0;
-            while index < count {
-                let at = address.wrapping_add((offset + index) as u64);
-                if !self.machine.bus.write(at, 1, piece[index] as u64) {
-                    let mut text = Phrase::of(&[b"there is nothing at "]);
-                    text.hex(at);
-                    self.refuse(outbox, request, text.bytes());
-                    return;
+    fn receive_message(&mut self, slot: u16, outbox: &mut Outbox) -> Result<Disposition, Error> {
+        let channel = outbox.messages.channel(slot);
+        if !is_ours(channel.as_bytes()) {
+            return Ok(Disposition::Pass);
+        }
+        let stamp = outbox.messages.stamp(slot);
+        if !stamp.is_to_center() {
+            if channel.is(b"*") {
+                let kind = outbox.messages.kind(slot);
+                if kind.is(b"begin") && self.phase == MachinePhase::RollCall {
+                    self.begin_running(outbox)?;
                 }
-                index += 1;
-            }
-            offset += count;
-        }
-        self.answer(outbox, b"done", request);
-    }
-
-    fn write_register(
-        &mut self,
-        outbox: &mut Outbox,
-        request: u64,
-        hart: usize,
-        name: Name,
-        value: u64,
-    ) {
-        let xlen = self.machine.options.isa.xlen;
-        let name = name.as_bytes();
-        let count = if self.machine.hart(hart).embedded {
-            16
-        } else {
-            32
-        };
-        if let (Some(index), Some(format)) = (
-            register_number(name, b'f'),
-            self.machine.hart(hart).float_format,
-        ) && index < 32
-        {
-            self.machine.hart_mut(hart).float_registers[index] = value & format.mask();
-            self.answer(outbox, b"done", request);
-            return;
-        }
-        if name == b"pc" {
-            let value = xlen.unsigned(value);
-            let target = self.machine.hart_mut(hart);
-            target.pc = value;
-            if target.csrs.debug_mode
-                && let Some(debug) = &mut target.csrs.debug
-            {
-                debug.pc = value;
-            }
-            self.answer(outbox, b"done", request);
-            return;
-        }
-        if let Some(index) = register_number(name, b'x')
-            && index < count
-        {
-            if index != 0 {
-                let target = self.machine.hart_mut(hart);
-                target.registers[index] = xlen.normalize(value);
-                target.metadata[index] = 0;
-                target.tags &= !(1 << index);
-            }
-            self.answer(outbox, b"done", request);
-            return;
-        }
-        let text = Phrase::of(&[b"there is no register `", name, b"`"]);
-        self.refuse(outbox, request, text.bytes());
-    }
-
-    fn serve_requests(&mut self, outbox: &mut Outbox) -> bool {
-        while self.steps_remaining == 0
-            && (self.phase == MachinePhase::Running || self.phase == MachinePhase::Halted)
-            && self.request_count > 0
-        {
-            if self.budget < REQUEST_MESSAGES {
-                return false;
-            }
-            let slot = self.take_request();
-            self.act(slot, outbox);
-            outbox.messages.free(slot);
-        }
-        true
-    }
-
-    fn attach(&mut self, outbox: &mut Outbox, slot: u16) -> Result<(), Error> {
-        let mut kind_buffer = [0u8; 32];
-        let kind_length = outbox
-            .messages
-            .required_text(slot, b"device", &mut kind_buffer)?;
-        let kind = &kind_buffer[..kind_length];
-        let base = outbox.messages.required_integer(slot, b"at")?;
-        if outbox.messages.integer_of(slot, b"live") == Some(1) {
-            self.live_attached = true;
-        }
-        let target = match outbox.messages.integer_of(slot, b"target") {
-            Some(target) if target & 0x8000 != 0 => Some((target & 0x83ff) as u16),
-            Some(target) => Some((target & 0x7f) as u16),
-            None => None,
-        };
-        let chip_select = match outbox.messages.integer_of(slot, b"chip-select") {
-            Some(chip_select) => Some((chip_select & 3) as u8),
-            None => None,
-        };
-        let device_count = self.machine.bus.device_count();
-        let mut index = 0;
-        while index < device_count {
-            let device = self.machine.bus.device_mut(index);
-            if device.base == base && device.model.kind() == kind {
-                match &mut device.model {
-                    DeviceModel::I2cController(controller) if target.is_some() => {
-                        if let Some(target) = target {
-                            controller.add_target(target);
-                        }
-                        return Ok(());
-                    }
-                    DeviceModel::SpiController(controller) if chip_select.is_some() => {
-                        if let Some(chip_select) = chip_select {
-                            controller.add_chip_select(chip_select);
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
+                if kind.is(b"bye") && self.phase == MachinePhase::Ending && !self.closing {
+                    self.phase = MachinePhase::Finished;
                 }
             }
-            index += 1;
+            return Ok(Disposition::Take);
         }
-        let mut count: u64 = 0;
-        let mut high_interrupts: u32 = 0;
-        index = 0;
-        while index < device_count {
-            let device = self.machine.bus.device(index);
-            if device.model.kind() == kind {
-                count += 1;
-            }
-            if device.interrupt >= 11 {
-                high_interrupts += 1;
-            }
-            index += 1;
+        let device_input = !channel.is(b"*") && !channel.is(b"control");
+        let early = self.phase == MachinePhase::RollCall || self.phase == MachinePhase::Starting;
+        if stamp == Stamp::Next && device_input && early {
+            self.early
+                .hold(self.machine.cycle, &outbox.messages, slot)?;
+            return Ok(Disposition::Take);
         }
-        let interrupt = match outbox.messages.integer_of(slot, b"interrupt") {
-            Some(interrupt) => interrupt as u32,
-            None => 11 + high_interrupts,
-        };
-        let clock = self.machine.options.clock;
-        let model = if kind == b"gpio" {
-            let pins = match outbox.messages.integer_of(slot, b"pin-count") {
-                Some(pins) => pins,
-                None => 32,
-            };
-            DeviceModel::GpioBlock(GpioBlock::new(pins as u32))
-        } else if kind == b"i2c" {
-            let mut controller = I2cController::new(clock);
-            if let Some(target) = target {
-                controller.add_target(target);
+        if let Stamp::At(cycle) = stamp {
+            if early {
+                self.early.hold(cycle, &outbox.messages, slot)?;
+                return Ok(Disposition::Take);
             }
-            DeviceModel::I2cController(controller)
-        } else if kind == b"spi" {
-            let mut controller = SpiController::new(clock);
-            if let Some(chip_select) = chip_select {
-                controller.add_chip_select(chip_select);
+            let acting = self.phase == MachinePhase::Running || self.phase == MachinePhase::Halted;
+            if cycle > self.machine.cycle || !acting {
+                self.insert_stamped(cycle, slot);
+                return Ok(Disposition::Hold);
             }
-            DeviceModel::SpiController(controller)
-        } else if kind == b"block" {
-            DeviceModel::VirtioBlock(VirtioBlock::new(
-                clock,
-                integer_or(outbox, slot, b"capacity", 0),
-                integer_or(outbox, slot, b"read-only", 0) != 0,
-                integer_or(outbox, slot, b"latency", 0),
-                integer_or(outbox, slot, b"rate", u64::MAX),
-            ))
-        } else if kind == b"ethernet" {
-            let mac = integer_or(outbox, slot, b"mac", 0);
-            DeviceModel::VirtioNetwork(VirtioNetwork::new([
-                (mac >> 40) as u8,
-                (mac >> 32) as u8,
-                (mac >> 24) as u8,
-                (mac >> 16) as u8,
-                (mac >> 8) as u8,
-                mac as u8,
-            ]))
-        } else if kind == b"uart" {
-            DeviceModel::Uart16550(Uart16550::new(self.machine.options.uart_register_spacing))
-        } else if kind == b"usb" {
-            if outbox.messages.text_is(slot, b"role", b"host") {
-                return Err(Error::not_built(b"the `usb` host role"));
-            }
-            DeviceModel::UsbDeviceController(UsbDeviceController::new())
-        } else {
-            return Err(Error::not_built(
-                Phrase::of(&[b"the `", kind, b"` device"]).bytes(),
-            ));
-        };
-        let mut channel = Phrase::of(&[kind]);
-        channel.decimal(count);
-        self.machine
-            .bus
-            .attach(MappedDevice::new(base, channel.bytes(), interrupt, model))
+        }
+        self.receive_to_machine(slot, outbox)
     }
 
     fn receive_to_machine(&mut self, slot: u16, outbox: &mut Outbox) -> Result<Disposition, Error> {
@@ -1176,273 +1330,9 @@ impl MachineStage {
         Ok(Disposition::Pass)
     }
 
-    fn add_link(&mut self, outbox: &mut Outbox, slot: u16) -> Result<(), Error> {
-        let mut name = [0u8; 32];
-        let length = outbox.messages.required_text(slot, b"link", &mut name)?;
-        let horizon = outbox.messages.required_integer(slot, b"horizon")?;
-        let mut latency = outbox.messages.required_integer(slot, b"latency")?;
-        if latency < 2 {
-            latency = 2;
-        }
-        let link = Link {
-            name: Name::new(&name[..length]),
-            horizon,
-            latency,
-        };
-        let mut free = None;
-        let mut index = 0;
-        while index < LINKS {
-            match self.links[index] {
-                Some(existing) if existing.name.is(&name[..length]) => {
-                    self.links[index] = Some(link);
-                    return Ok(());
-                }
-                None if free.is_none() => free = Some(index),
-                _ => {}
-            }
-            index += 1;
-        }
-        match free {
-            Some(index) => {
-                self.links[index] = Some(link);
-                Ok(())
-            }
-            None => Err(Error::refused(b"a run has at most 8 links")),
-        }
-    }
-
-    fn load_memory(&mut self, outbox: &Outbox, slot: u16) -> Result<(), Error> {
-        let address = outbox.messages.required_integer(slot, b"address")?;
-        let (start, length) = match outbox.messages.find(slot, b"bytes") {
-            Some(Value::Bytes { start, length }) => (start, length),
-            _ => return Err(Error::message(b"`memory` needs `bytes`")),
-        };
-        let mut piece = [0u8; 4096];
-        let mut offset = 0;
-        while offset < length as usize {
-            let count = outbox
-                .messages
-                .payload(slot, start, length, offset, &mut piece);
-            if count == 0 {
-                break;
-            }
-            self.machine
-                .load_memory(address.wrapping_add(offset as u64), &piece[..count])?;
-            offset += count;
-        }
-        Ok(())
-    }
-
-    fn deliver_stamped(&mut self, outbox: &mut Outbox) -> Result<bool, Error> {
-        loop {
-            let early = match (self.early.first(), self.first_stamped()) {
-                (Some(a), Some(b)) => a <= b,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            let due = match self.first_held() {
-                Some(cycle) => cycle <= self.machine.cycle,
-                None => false,
-            };
-            if !due {
-                return Ok(true);
-            }
-            let needed = if early {
-                INPUT_MESSAGES + 1
-            } else {
-                INPUT_MESSAGES
-            };
-            if self.budget < needed || (early && outbox.messages.free_count() == 0) {
-                return Ok(false);
-            }
-            let slot = if early {
-                self.spend(1);
-                self.early.take(&mut outbox.messages)?
-            } else {
-                self.take_stamped()
-            };
-            let disposition = self.receive_to_machine(slot, outbox)?;
-            if disposition != Disposition::Hold {
-                outbox.messages.free(slot);
-            }
-        }
-    }
-
-    fn begin_running(&mut self, outbox: &mut Outbox) -> Result<(), Error> {
-        if !self.loaded {
-            return Err(
-                Error::refused(b"no firmware was loaded").with_help(b"name an ELF file to run")
-            );
-        }
-        let _ = self.entry_given;
-        if self.machine.options.sbi {
-            let mut cmd = [0u8; 1024];
-            let len = self.cmdline_len;
-            cmd[..len].copy_from_slice(&self.cmdline[..len]);
-            self.machine.prepare_sbi_boot(&cmd[..len], None)?;
-        }
-        self.live = match self.machine.options.timing {
-            Timing::Auto => self.live_attached,
-            Timing::Exact => false,
-            Timing::Live => true,
-        };
-        self.spend(1);
-        let timing: &[u8] = if self.live { b"live" } else { b"exact" };
-        pipeline::start(outbox, b"*", timing);
-        self.phase = MachinePhase::Starting;
-        self.hello_next = 0;
-        self.continue_start(outbox);
-        Ok(())
-    }
-
-    fn continue_start(&mut self, outbox: &mut Outbox) -> bool {
-        while self.hello_next < self.machine.bus.hello_count() {
-            if self.budget == 0 {
-                return false;
-            }
-            self.spend(1);
-            self.machine.bus.hello(self.hello_next, outbox);
-            self.hello_next += 1;
-        }
-        self.machine.bus.live = self.live && !self.input_ended;
-        self.origin_time = outbox.now;
-        self.origin_cycle = self.machine.cycle;
-        self.phase = MachinePhase::Running;
-        self.serve_requests(outbox);
-        true
-    }
-
-    fn end(&mut self, outbox: &mut Outbox) -> bool {
-        let reason = match self.machine.end {
-            Some(reason) => reason,
-            None => return true,
-        };
-        self.phase = MachinePhase::Ending;
-        self.closing = true;
-        if !self.machine.bus.drain(self.machine.cycle, outbox) {
-            return false;
-        }
-        if self.budget < 2 && outbox.room() < 2 {
-            return false;
-        }
-        self.spend(2);
-        pipeline::end(
-            outbox,
-            b"*",
-            self.machine.cycle,
-            reason.name(),
-            reason.code(),
-            self.machine.instructions,
-        );
-        pipeline::bye(outbox, b"*", self.machine.cycle);
-        self.closing = false;
-        true
-    }
-
-    fn halt(&mut self, reason: &[u8], cause: DebugCause, outbox: &mut Outbox) {
-        self.phase = MachinePhase::Halted;
-        let stopped = self.machine.stopped_hart;
-        self.machine.enter_debug(stopped, cause);
-        let pc = self.machine.hart(stopped).pc;
-        let slot = self.notice(outbox, b"halted");
-        outbox.integer(slot, b"hart", stopped as u64);
-        outbox.integer(slot, b"pc", pc);
-        outbox.text(slot, b"reason", reason);
-    }
-
-    fn horizon(&self) -> Option<u64> {
-        if self.live || self.input_ended {
-            return None;
-        }
-        let mut lowest = None;
-        let mut index = 0;
-        while index < LINKS {
-            if let Some(link) = self.links[index] {
-                lowest = match lowest {
-                    Some(low) if low <= link.horizon => Some(low),
-                    _ => Some(link.horizon),
-                };
-            }
-            index += 1;
-        }
-        lowest
-    }
-
-    fn lowest_latency(&self) -> Option<u64> {
-        let mut lowest = None;
-        let mut index = 0;
-        while index < LINKS {
-            if let Some(link) = self.links[index] {
-                lowest = match lowest {
-                    Some(low) if low <= link.latency => Some(low),
-                    _ => Some(link.latency),
-                };
-            }
-            index += 1;
-        }
-        lowest
-    }
-
-    fn has_links(&self) -> bool {
-        let mut index = 0;
-        while index < LINKS {
-            if self.links[index].is_some() {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    fn status(&self) -> ExitStatus {
-        match self.machine.end {
-            Some(reason) => reason.status(),
-            None => ExitStatus::Success,
-        }
-    }
-
-    pub fn advance(&mut self, outbox: &mut Outbox) -> Result<Progress, Error> {
-        self.budget = outbox.room();
-        if self.closing {
-            if !self.end(outbox) {
-                return Ok(Progress::Blocked);
-            }
-            if self.input_ended {
-                return Ok(Progress::Finished(self.status()));
-            }
-            return Ok(Progress::Waiting);
-        }
-        match self.phase {
-            MachinePhase::Ending if self.input_ended => Ok(Progress::Finished(self.status())),
-            MachinePhase::Ending | MachinePhase::RollCall => Ok(Progress::Waiting),
-            MachinePhase::Finished => Ok(Progress::Finished(self.status())),
-            MachinePhase::Starting => {
-                if self.continue_start(outbox) {
-                    Ok(Progress::Running)
-                } else {
-                    Ok(Progress::Blocked)
-                }
-            }
-            MachinePhase::Halted => {
-                if !self.serve_requests(outbox) {
-                    return Ok(Progress::Blocked);
-                }
-                if self.phase != MachinePhase::Halted {
-                    return Ok(Progress::Running);
-                }
-                if self.input_ended && self.request_count == 0 {
-                    if self.machine.end.is_none() {
-                        self.machine.end = Some(EndReason::Stopped);
-                    }
-                    if !self.end(outbox) {
-                        return Ok(Progress::Blocked);
-                    }
-                    return Ok(Progress::Finished(self.status()));
-                }
-                Ok(Progress::Waiting)
-            }
-            MachinePhase::Running => self.run_chunk(outbox),
-        }
+    fn refuse(&mut self, outbox: &mut Outbox, request: u64, text: &[u8]) {
+        let slot = self.answer(outbox, b"refused", request);
+        outbox.text(slot, b"text", text);
     }
 
     fn run_chunk(&mut self, outbox: &mut Outbox) -> Result<Progress, Error> {
@@ -1569,93 +1459,135 @@ impl MachineStage {
         Ok(Progress::Running)
     }
 
-    pub fn finish(&mut self, _outbox: &mut Outbox) -> Result<ExitStatus, Error> {
-        Ok(self.status())
+    fn serve_requests(&mut self, outbox: &mut Outbox) -> bool {
+        while self.steps_remaining == 0
+            && (self.phase == MachinePhase::Running || self.phase == MachinePhase::Halted)
+            && self.request_count > 0
+        {
+            if self.budget < REQUEST_MESSAGES {
+                return false;
+            }
+            let slot = self.take_request();
+            self.act(slot, outbox);
+            outbox.messages.free(slot);
+        }
+        true
     }
 
-    pub fn receive(&mut self, item: InputItem, outbox: &mut Outbox) -> Result<Disposition, Error> {
-        self.budget = MACHINE_MAXIMUM;
-        match item {
-            InputItem::Ended => {
-                self.input_ended = true;
-                self.machine.bus.live = false;
-                self.machine.bus.touched = true;
-                if self.phase == MachinePhase::RollCall {
-                    self.begin_running(outbox)?;
-                }
-                Ok(Disposition::Take)
-            }
-            InputItem::Transport { .. } => Ok(Disposition::Take),
-            InputItem::Mark => Ok(Disposition::Take),
-            InputItem::Message(slot) => self.receive_message(slot, outbox),
+    fn spend(&mut self, count: usize) {
+        self.budget = self.budget.saturating_sub(count);
+    }
+
+    fn status(&self) -> ExitStatus {
+        match self.machine.end {
+            Some(reason) => reason.status(),
+            None => ExitStatus::Success,
         }
     }
 
-    fn receive_message(&mut self, slot: u16, outbox: &mut Outbox) -> Result<Disposition, Error> {
-        let channel = outbox.messages.channel(slot);
-        if !is_ours(channel.as_bytes()) {
-            return Ok(Disposition::Pass);
+    fn take_request(&mut self) -> u16 {
+        let slot = self.requests[0];
+        let mut at = 1;
+        while at < self.request_count {
+            self.requests[at - 1] = self.requests[at];
+            at += 1;
         }
-        let stamp = outbox.messages.stamp(slot);
-        if !stamp.is_to_center() {
-            if channel.is(b"*") {
-                let kind = outbox.messages.kind(slot);
-                if kind.is(b"begin") && self.phase == MachinePhase::RollCall {
-                    self.begin_running(outbox)?;
-                }
-                if kind.is(b"bye") && self.phase == MachinePhase::Ending && !self.closing {
-                    self.phase = MachinePhase::Finished;
-                }
-            }
-            return Ok(Disposition::Take);
-        }
-        let device_input = !channel.is(b"*") && !channel.is(b"control");
-        let early = self.phase == MachinePhase::RollCall || self.phase == MachinePhase::Starting;
-        if stamp == Stamp::Next && device_input && early {
-            self.early
-                .hold(self.machine.cycle, &outbox.messages, slot)?;
-            return Ok(Disposition::Take);
-        }
-        if let Stamp::At(cycle) = stamp {
-            if early {
-                self.early.hold(cycle, &outbox.messages, slot)?;
-                return Ok(Disposition::Take);
-            }
-            let acting = self.phase == MachinePhase::Running || self.phase == MachinePhase::Halted;
-            if cycle > self.machine.cycle || !acting {
-                self.insert_stamped(cycle, slot);
-                return Ok(Disposition::Hold);
-            }
-        }
-        self.receive_to_machine(slot, outbox)
+        self.request_count -= 1;
+        slot
     }
 
-    pub fn start(
-        &mut self,
-        _io: &mut Io<'_>,
-        outbox: &mut Outbox,
-        _printer: &Status,
-    ) -> Result<(), Error> {
-        let isa = self.machine.options.isa;
-        pipeline::version(outbox, b"*");
-        let hello = outbox.send(Stamp::Count(0), b"*", b"hello");
-        outbox.integer(hello, b"clock", self.machine.options.clock);
-        outbox.text(hello, b"core", self.machine.options.core.name());
-        outbox.integer(hello, b"harts", self.machine.hart_count() as u64);
-        let mut canonical = Phrase::new();
-        isa.canonical(&mut canonical);
-        outbox.text(hello, b"isa", canonical.bytes());
-        outbox.text(hello, b"machine", self.choice.name());
-        let privileges: &[u8] = if isa.has(Extension::S) {
-            b"msu"
-        } else if isa.has(Extension::U) {
-            b"mu"
-        } else {
-            b"m"
+    fn take_stamped(&mut self) -> u16 {
+        let slot = self.stamped_slots[0];
+        let mut at = 1;
+        while at < self.stamped_count {
+            self.stamped_cycles[at - 1] = self.stamped_cycles[at];
+            self.stamped_slots[at - 1] = self.stamped_slots[at];
+            at += 1;
+        }
+        self.stamped_count -= 1;
+        slot
+    }
+
+    fn write_memory(&mut self, outbox: &mut Outbox, request: u64, slot: u16, address: u64) {
+        let (start, length) = match outbox.messages.find(slot, b"bytes") {
+            Some(Value::Bytes { start, length }) => (start, length),
+            _ => (0, 0),
         };
-        outbox.text(hello, b"privileges", privileges);
-        pipeline::begin(outbox, b"*");
-        Ok(())
+        let mut piece = [0u8; 256];
+        let mut offset = 0;
+        while offset < length as usize {
+            let count = outbox
+                .messages
+                .payload(slot, start, length, offset, &mut piece);
+            if count == 0 {
+                break;
+            }
+            let mut index = 0;
+            while index < count {
+                let at = address.wrapping_add((offset + index) as u64);
+                if !self.machine.bus.write(at, 1, piece[index] as u64) {
+                    let mut text = Phrase::of(&[b"there is nothing at "]);
+                    text.hex(at);
+                    self.refuse(outbox, request, text.bytes());
+                    return;
+                }
+                index += 1;
+            }
+            offset += count;
+        }
+        self.answer(outbox, b"done", request);
+    }
+
+    fn write_register(
+        &mut self,
+        outbox: &mut Outbox,
+        request: u64,
+        hart: usize,
+        name: Name,
+        value: u64,
+    ) {
+        let xlen = self.machine.options.isa.xlen;
+        let name = name.as_bytes();
+        let count = if self.machine.hart(hart).embedded {
+            16
+        } else {
+            32
+        };
+        if let (Some(index), Some(format)) = (
+            register_number(name, b'f'),
+            self.machine.hart(hart).float_format,
+        ) && index < 32
+        {
+            self.machine.hart_mut(hart).float_registers[index] = value & format.mask();
+            self.answer(outbox, b"done", request);
+            return;
+        }
+        if name == b"pc" {
+            let value = xlen.unsigned(value);
+            let target = self.machine.hart_mut(hart);
+            target.pc = value;
+            if target.csrs.debug_mode
+                && let Some(debug) = &mut target.csrs.debug
+            {
+                debug.pc = value;
+            }
+            self.answer(outbox, b"done", request);
+            return;
+        }
+        if let Some(index) = register_number(name, b'x')
+            && index < count
+        {
+            if index != 0 {
+                let target = self.machine.hart_mut(hart);
+                target.registers[index] = xlen.normalize(value);
+                target.metadata[index] = 0;
+                target.tags &= !(1 << index);
+            }
+            self.answer(outbox, b"done", request);
+            return;
+        }
+        let text = Phrase::of(&[b"there is no register `", name, b"`"]);
+        self.refuse(outbox, request, text.bytes());
     }
 }
 
@@ -1677,5 +1609,66 @@ fn integer_or(outbox: &Outbox, slot: u16, name: &[u8], default: u64) -> u64 {
     match outbox.messages.integer_of(slot, name) {
         Some(value) => value,
         None => default,
+    }
+}
+
+fn is_ours(channel: &[u8]) -> bool {
+    let mut index = 0;
+    while index < channel.len() && channel[index] != b'/' {
+        if channel[index] == b'.' {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn needs_value(long: &[u8]) -> Error {
+    Error::of(ExitStatus::Refused, &[b"`--", long, b"` needs a value"])
+}
+
+fn register_name(prefix: u8, index: usize, out: &mut [u8; 4]) -> usize {
+    out[0] = prefix;
+    if index < 10 {
+        out[1] = b'0' + index as u8;
+        return 2;
+    }
+    out[1] = b'0' + (index / 10) as u8;
+    out[2] = b'0' + (index % 10) as u8;
+    3
+}
+
+fn register_number(name: &[u8], prefix: u8) -> Option<usize> {
+    if name.len() < 2 || name.len() > 4 || name[0] != prefix {
+        return None;
+    }
+    let mut value = 0;
+    let mut index = 1;
+    while index < name.len() {
+        let digit = name[index];
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        value = value * 10 + (digit - b'0') as usize;
+        index += 1;
+    }
+    Some(value)
+}
+
+fn required_value(command_line: &CommandLine, long: &[u8]) -> Result<u64, Error> {
+    match command_line.integer(long)? {
+        Some(value) => Ok(value),
+        None => Err(needs_value(long)),
+    }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn text_value<'a>(command_line: &'a CommandLine, long: &[u8]) -> Result<&'a [u8], Error> {
+    match command_line.value(long) {
+        Some(value) => Ok(value),
+        None => Err(needs_value(long)),
     }
 }

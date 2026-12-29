@@ -17,12 +17,6 @@ impl XhciController {
     pub const KIND: &'static [u8] = b"usb-host";
     pub const SIZE: u64 = 0x1000;
 
-    pub fn new() -> XhciController {
-        XhciController {
-            registers: [0; REGISTER_COUNT],
-        }
-    }
-
     pub fn deadline(&self) -> Option<u64> {
         None
     }
@@ -32,10 +26,6 @@ impl XhciController {
     }
 
     pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
 
     pub fn hello(
         &self,
@@ -49,8 +39,18 @@ impl XhciController {
         outbox.integer(slot, b"interrupt", interrupt as u64);
     }
 
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         false
+    }
+
+    pub fn new() -> XhciController {
+        XhciController {
+            registers: [0; REGISTER_COUNT],
+        }
     }
 
     pub fn next_event(&self) -> Option<u64> {

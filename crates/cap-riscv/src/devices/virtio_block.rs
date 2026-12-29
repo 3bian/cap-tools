@@ -12,6 +12,9 @@ use crate::protocol::message::Value;
 use crate::protocol::sizes;
 use crate::transport::Outbox;
 
+const ANSWER_DATA: u8 = 0;
+const ANSWER_DONE: u8 = 1;
+const ANSWER_ERROR: u8 = 2;
 const BLOCK_DEVICE: u32 = 2;
 const CONFIGURATION_LENGTH: usize = 0x40;
 const FEATURE_FLUSH: u64 = 1 << 9;
@@ -26,16 +29,12 @@ const IN: u32 = 0;
 const IO_ERROR: u8 = 1;
 const OK: u8 = 0;
 const OUT: u32 = 1;
-const SECTOR_SIZE: u64 = 512;
-const UNSUPPORTED: u8 = 2;
-
 const PIECE: usize = 4096;
+const SECTOR_SIZE: u64 = 512;
+const SEND_FLUSH: u8 = 2;
 const SEND_READ: u8 = 0;
 const SEND_WRITE: u8 = 1;
-const SEND_FLUSH: u8 = 2;
-const ANSWER_DATA: u8 = 0;
-const ANSWER_DONE: u8 = 1;
-const ANSWER_ERROR: u8 = 2;
+const UNSUPPORTED: u8 = 2;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct VirtioBlock {
@@ -52,31 +51,83 @@ pub struct VirtioBlock {
     transport: VirtioTransport,
 }
 
-fn put_little(queue: &mut ByteQueue, value: u64, width: usize) {
-    let mut bytes = [0u8; 8];
-    let mut index = 0;
-    while index < width {
-        bytes[index] = (value >> (8 * index)) as u8;
-        index += 1;
-    }
-    queue.push(&bytes[..width]);
-}
-
-fn take_little(queue: &mut ByteQueue, width: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    queue.take(&mut bytes[..width]);
-    let mut value = 0u64;
-    let mut index = 0;
-    while index < width {
-        value |= (bytes[index] as u64) << (8 * index);
-        index += 1;
-    }
-    value
-}
-
 impl VirtioBlock {
     pub const KIND: &'static [u8] = b"block";
     pub const SIZE: u64 = 0x1000;
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    pub fn drain(&mut self, channel: &[u8], _cycle: u64, outbox: &mut Outbox) -> bool {
+        while !self.outgoing.is_empty() {
+            if outbox.room() == 0 {
+                return false;
+            }
+            let cycle = take_little(&mut self.outgoing, 8);
+            let send = take_little(&mut self.outgoing, 1) as u8;
+            let sector = take_little(&mut self.outgoing, 8);
+            let length = take_little(&mut self.outgoing, 8);
+            if send == SEND_READ {
+                let slot = outbox.send(Stamp::Count(cycle), channel, b"read");
+                outbox.integer(slot, b"length", length);
+                outbox.integer(slot, b"sector", sector);
+            } else if send == SEND_WRITE {
+                let slot = outbox.send(Stamp::Count(cycle), channel, b"write");
+                let offset = outbox
+                    .messages
+                    .reserve_bytes(slot, b"bytes", length as usize);
+                let mut piece = [0u8; PIECE];
+                let mut done = 0;
+                while done < length as usize {
+                    let mut count = length as usize - done;
+                    if count > PIECE {
+                        count = PIECE;
+                    }
+                    let got = self.outgoing.take(&mut piece[..count]);
+                    if got == 0 {
+                        break;
+                    }
+                    outbox
+                        .messages
+                        .put_bytes(slot, offset + done, &piece[..got]);
+                    done += got;
+                }
+                outbox.integer(slot, b"sector", sector);
+            } else {
+                outbox.send(Stamp::Count(cycle), channel, b"flush");
+            }
+        }
+        true
+    }
+
+    pub fn give_up(&mut self) {
+        if self.request.is_some() {
+            put_little(&mut self.answers, ANSWER_ERROR as u64, 1);
+            put_little(&mut self.answers, 0, 4);
+        }
+    }
+
+    pub fn hello(
+        &self,
+        _part: usize,
+        channel: &[u8],
+        base: u64,
+        interrupt: u32,
+        outbox: &mut Outbox,
+    ) {
+        let slot = devices::hello(channel, base, VirtioBlock::KIND, outbox);
+        outbox.integer(slot, b"capacity", self.capacity);
+        outbox.integer(slot, b"interrupt", interrupt as u64);
+    }
+
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        self.transport.interrupt_pending()
+    }
 
     pub fn new(clock: u64, capacity: u64, read_only: bool, latency: u64, rate: u64) -> VirtioBlock {
         let mut features = FEATURE_VERSION_1 | FEATURE_FLUSH;
@@ -102,6 +153,89 @@ impl VirtioBlock {
             request: None,
             transport: VirtioTransport::new(BLOCK_DEVICE, features, 1, &configuration),
         }
+    }
+
+    pub fn next_event(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    pub fn read(&mut self, offset: u64, length: u64) -> u64 {
+        self.transport.read(offset, length)
+    }
+
+    pub fn receive(&mut self, messages: &Messages, slot: u16) {
+        let kind = messages.kind(slot);
+        let answer = if kind.is(b"data") {
+            ANSWER_DATA
+        } else if kind.is(b"done") {
+            ANSWER_DONE
+        } else if kind.is(b"error") {
+            ANSWER_ERROR
+        } else {
+            return;
+        };
+        let length = match messages.find(slot, b"bytes") {
+            Some(Value::Bytes { length, .. }) => length as u64,
+            _ => 0,
+        };
+        put_little(&mut self.answers, answer as u64, 1);
+        put_little(&mut self.answers, length, 4);
+        if length > 0 {
+            devices::bytes_into(messages, slot, b"bytes", &mut self.answers);
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.answers.release();
+        self.outgoing.release();
+    }
+
+    pub fn serve(&mut self, memory: &mut Memory, cycle: u64) {
+        if self.transport.take_reset() {
+            self.answers.clear();
+            self.deadline = None;
+            self.pending = false;
+            self.request = None;
+        }
+        if self.transport.take_notified(0) {
+            self.pending = true;
+        }
+        loop {
+            if self.request.is_some() {
+                if let Some(deadline) = self.deadline
+                    && cycle < deadline
+                {
+                    return;
+                }
+                if self.answers.is_empty() {
+                    return;
+                }
+                self.complete(memory);
+            }
+            if !self.pending {
+                return;
+            }
+            let chain = match self.transport.queue(0) {
+                Some(queue) => match queue.take(memory) {
+                    Some(chain) => chain,
+                    None => {
+                        self.pending = false;
+                        return;
+                    }
+                },
+                None => {
+                    self.pending = false;
+                    return;
+                }
+            };
+            self.start(memory, chain, cycle);
+        }
+    }
+
+    pub fn tick(&mut self, _cycle: u64) {}
+
+    pub fn write(&mut self, offset: u64, length: u64, value: u64) {
+        self.transport.write(offset, length, value);
     }
 
     fn complete(&mut self, memory: &mut Memory) {
@@ -277,161 +411,26 @@ impl VirtioBlock {
         self.deadline = Some(cycle + self.duration(length));
         self.request = Some((chain, kind));
     }
+}
 
-    pub fn deadline(&self) -> Option<u64> {
-        self.deadline
+fn put_little(queue: &mut ByteQueue, value: u64, width: usize) {
+    let mut bytes = [0u8; 8];
+    let mut index = 0;
+    while index < width {
+        bytes[index] = (value >> (8 * index)) as u8;
+        index += 1;
     }
+    queue.push(&bytes[..width]);
+}
 
-    pub fn drain(&mut self, channel: &[u8], _cycle: u64, outbox: &mut Outbox) -> bool {
-        while !self.outgoing.is_empty() {
-            if outbox.room() == 0 {
-                return false;
-            }
-            let cycle = take_little(&mut self.outgoing, 8);
-            let send = take_little(&mut self.outgoing, 1) as u8;
-            let sector = take_little(&mut self.outgoing, 8);
-            let length = take_little(&mut self.outgoing, 8);
-            if send == SEND_READ {
-                let slot = outbox.send(Stamp::Count(cycle), channel, b"read");
-                outbox.integer(slot, b"length", length);
-                outbox.integer(slot, b"sector", sector);
-            } else if send == SEND_WRITE {
-                let slot = outbox.send(Stamp::Count(cycle), channel, b"write");
-                let offset = outbox
-                    .messages
-                    .reserve_bytes(slot, b"bytes", length as usize);
-                let mut piece = [0u8; PIECE];
-                let mut done = 0;
-                while done < length as usize {
-                    let mut count = length as usize - done;
-                    if count > PIECE {
-                        count = PIECE;
-                    }
-                    let got = self.outgoing.take(&mut piece[..count]);
-                    if got == 0 {
-                        break;
-                    }
-                    outbox
-                        .messages
-                        .put_bytes(slot, offset + done, &piece[..got]);
-                    done += got;
-                }
-                outbox.integer(slot, b"sector", sector);
-            } else {
-                outbox.send(Stamp::Count(cycle), channel, b"flush");
-            }
-        }
-        true
+fn take_little(queue: &mut ByteQueue, width: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    queue.take(&mut bytes[..width]);
+    let mut value = 0u64;
+    let mut index = 0;
+    while index < width {
+        value |= (bytes[index] as u64) << (8 * index);
+        index += 1;
     }
-
-    pub fn give_up(&mut self) {
-        if self.request.is_some() {
-            put_little(&mut self.answers, ANSWER_ERROR as u64, 1);
-            put_little(&mut self.answers, 0, 4);
-        }
-    }
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
-    pub fn hello(
-        &self,
-        _part: usize,
-        channel: &[u8],
-        base: u64,
-        interrupt: u32,
-        outbox: &mut Outbox,
-    ) {
-        let slot = devices::hello(channel, base, VirtioBlock::KIND, outbox);
-        outbox.integer(slot, b"capacity", self.capacity);
-        outbox.integer(slot, b"interrupt", interrupt as u64);
-    }
-
-    pub fn interrupt_pending(&self) -> bool {
-        self.transport.interrupt_pending()
-    }
-
-    pub fn next_event(&self) -> Option<u64> {
-        self.deadline
-    }
-
-    pub fn read(&mut self, offset: u64, length: u64) -> u64 {
-        self.transport.read(offset, length)
-    }
-
-    pub fn receive(&mut self, messages: &Messages, slot: u16) {
-        let kind = messages.kind(slot);
-        let answer = if kind.is(b"data") {
-            ANSWER_DATA
-        } else if kind.is(b"done") {
-            ANSWER_DONE
-        } else if kind.is(b"error") {
-            ANSWER_ERROR
-        } else {
-            return;
-        };
-        let length = match messages.find(slot, b"bytes") {
-            Some(Value::Bytes { length, .. }) => length as u64,
-            _ => 0,
-        };
-        put_little(&mut self.answers, answer as u64, 1);
-        put_little(&mut self.answers, length, 4);
-        if length > 0 {
-            devices::bytes_into(messages, slot, b"bytes", &mut self.answers);
-        }
-    }
-
-    pub fn release(&mut self) {
-        self.answers.release();
-        self.outgoing.release();
-    }
-
-    pub fn serve(&mut self, memory: &mut Memory, cycle: u64) {
-        if self.transport.take_reset() {
-            self.answers.clear();
-            self.deadline = None;
-            self.pending = false;
-            self.request = None;
-        }
-        if self.transport.take_notified(0) {
-            self.pending = true;
-        }
-        loop {
-            if self.request.is_some() {
-                if let Some(deadline) = self.deadline
-                    && cycle < deadline
-                {
-                    return;
-                }
-                if self.answers.is_empty() {
-                    return;
-                }
-                self.complete(memory);
-            }
-            if !self.pending {
-                return;
-            }
-            let chain = match self.transport.queue(0) {
-                Some(queue) => match queue.take(memory) {
-                    Some(chain) => chain,
-                    None => {
-                        self.pending = false;
-                        return;
-                    }
-                },
-                None => {
-                    self.pending = false;
-                    return;
-                }
-            };
-            self.start(memory, chain, cycle);
-        }
-    }
-
-    pub fn tick(&mut self, _cycle: u64) {}
-
-    pub fn write(&mut self, offset: u64, length: u64, value: u64) {
-        self.transport.write(offset, length, value);
-    }
+    value
 }

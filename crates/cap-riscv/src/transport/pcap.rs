@@ -10,13 +10,6 @@ const MAJOR_VERSION: u16 = 2;
 const MINOR_VERSION: u16 = 4;
 const SNAPSHOT_LENGTH: u32 = 0x0004_0000;
 
-fn put32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at] = value as u8;
-    bytes[at + 1] = (value >> 8) as u8;
-    bytes[at + 2] = (value >> 16) as u8;
-    bytes[at + 3] = (value >> 24) as u8;
-}
-
 pub fn header() -> [u8; 24] {
     let mut bytes = [0u8; 24];
     put32(&mut bytes, 0, MAGIC_MICROSECONDS);
@@ -50,4 +43,11 @@ pub fn record(
     put32(&mut head, 12, length as u32);
     transport.write(outbox, &head);
     transport.write_field(outbox, slot, name);
+}
+
+fn put32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at] = value as u8;
+    bytes[at + 1] = (value >> 8) as u8;
+    bytes[at + 2] = (value >> 16) as u8;
+    bytes[at + 3] = (value >> 24) as u8;
 }

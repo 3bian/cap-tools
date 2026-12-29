@@ -42,6 +42,58 @@ impl Uart16550 {
         }
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        None
+    }
+
+    pub fn drain(&mut self, channel: &[u8], cycle: u64, outbox: &mut Outbox) -> bool {
+        if self.configuration_changed {
+            if outbox.room() == 0 {
+                return false;
+            }
+            self.configuration_changed = false;
+            let slot = outbox.send(Stamp::Count(cycle), channel, b"config");
+            outbox.integer(slot, b"baud", self.baud());
+            outbox.integer(slot, b"bits", (self.line_control & 3) as u64 + 5);
+            outbox.text(slot, b"parity", self.parity());
+            outbox.integer(slot, b"stop", self.stop_bits());
+        }
+        while !self.transmitted.is_empty() {
+            if outbox.room() == 0 {
+                return false;
+            }
+            let slot = outbox.send(Stamp::Count(cycle), channel, b"data");
+            devices::queue_into(outbox, slot, b"bytes", &mut self.transmitted);
+        }
+        true
+    }
+
+    pub fn give_up(&mut self) {}
+
+    pub fn hello(
+        &self,
+        _part: usize,
+        channel: &[u8],
+        base: u64,
+        interrupt: u32,
+        outbox: &mut Outbox,
+    ) {
+        let slot = devices::hello(channel, base, b"16550", outbox);
+        outbox.integer(slot, b"baud", self.baud());
+        outbox.integer(slot, b"bits", (self.line_control & 3) as u64 + 5);
+        outbox.integer(slot, b"interrupt", interrupt as u64);
+        outbox.text(slot, b"parity", self.parity());
+        outbox.integer(slot, b"stop", self.stop_bits());
+    }
+
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        self.interrupt_identification() & 1 == 0
+    }
+
     pub fn new(register_spacing: u64) -> Uart16550 {
         Uart16550 {
             configuration_changed: false,
@@ -71,52 +123,8 @@ impl Uart16550 {
         uart
     }
 
-    fn interrupt_identification(&self) -> u8 {
-        if self.interrupt_enable & 1 != 0 && self.receive_count > 0 {
-            return 0xc4;
-        }
-        if self.interrupt_enable & 2 != 0 && self.transmit_empty_interrupt {
-            return 0xc2;
-        }
-        0xc1
-    }
-
-    fn parity(&self) -> &'static [u8] {
-        match (self.line_control >> 3) & 3 {
-            1 => b"odd",
-            3 => b"even",
-            _ => b"none",
-        }
-    }
-
-    fn register(&self, offset: u64) -> Option<u64> {
-        if offset.is_multiple_of(self.register_spacing) {
-            Some(offset / self.register_spacing)
-        } else {
-            None
-        }
-    }
-
-    fn pop_fifo(&mut self) -> u8 {
-        if self.receive_count == 0 {
-            return 0;
-        }
-        let byte = self.receive_fifo[0];
-        let mut index = 1;
-        while index < self.receive_count {
-            self.receive_fifo[index - 1] = self.receive_fifo[index];
-            index += 1;
-        }
-        self.receive_count -= 1;
-        byte
-    }
-
-    fn stop_bits(&self) -> u64 {
-        if self.line_control & 4 != 0 { 2 } else { 1 }
-    }
-
-    pub fn push_tx(&mut self, byte: u8) {
-        self.transmitted.push_byte(byte);
+    pub fn next_event(&self) -> Option<u64> {
+        None
     }
 
     pub fn pop_rx(&mut self) -> Option<u8> {
@@ -126,60 +134,8 @@ impl Uart16550 {
         self.pending_input.pop()
     }
 
-    pub fn deadline(&self) -> Option<u64> {
-        None
-    }
-
-    pub fn drain(&mut self, channel: &[u8], cycle: u64, outbox: &mut Outbox) -> bool {
-        if self.configuration_changed {
-            if outbox.room() == 0 {
-                return false;
-            }
-            self.configuration_changed = false;
-            let slot = outbox.send(Stamp::Count(cycle), channel, b"config");
-            outbox.integer(slot, b"baud", self.baud());
-            outbox.integer(slot, b"bits", (self.line_control & 3) as u64 + 5);
-            outbox.text(slot, b"parity", self.parity());
-            outbox.integer(slot, b"stop", self.stop_bits());
-        }
-        while !self.transmitted.is_empty() {
-            if outbox.room() == 0 {
-                return false;
-            }
-            let slot = outbox.send(Stamp::Count(cycle), channel, b"data");
-            devices::queue_into(outbox, slot, b"bytes", &mut self.transmitted);
-        }
-        true
-    }
-
-    pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
-    pub fn hello(
-        &self,
-        _part: usize,
-        channel: &[u8],
-        base: u64,
-        interrupt: u32,
-        outbox: &mut Outbox,
-    ) {
-        let slot = devices::hello(channel, base, b"16550", outbox);
-        outbox.integer(slot, b"baud", self.baud());
-        outbox.integer(slot, b"bits", (self.line_control & 3) as u64 + 5);
-        outbox.integer(slot, b"interrupt", interrupt as u64);
-        outbox.text(slot, b"parity", self.parity());
-        outbox.integer(slot, b"stop", self.stop_bits());
-    }
-
-    pub fn interrupt_pending(&self) -> bool {
-        self.interrupt_identification() & 1 == 0
-    }
-
-    pub fn next_event(&self) -> Option<u64> {
-        None
+    pub fn push_tx(&mut self, byte: u8) {
+        self.transmitted.push_byte(byte);
     }
 
     pub fn read(&mut self, offset: u64, _length: u64) -> u64 {
@@ -280,5 +236,49 @@ impl Uart16550 {
             7 => self.scratch = byte,
             _ => {}
         }
+    }
+
+    fn interrupt_identification(&self) -> u8 {
+        if self.interrupt_enable & 1 != 0 && self.receive_count > 0 {
+            return 0xc4;
+        }
+        if self.interrupt_enable & 2 != 0 && self.transmit_empty_interrupt {
+            return 0xc2;
+        }
+        0xc1
+    }
+
+    fn parity(&self) -> &'static [u8] {
+        match (self.line_control >> 3) & 3 {
+            1 => b"odd",
+            3 => b"even",
+            _ => b"none",
+        }
+    }
+
+    fn pop_fifo(&mut self) -> u8 {
+        if self.receive_count == 0 {
+            return 0;
+        }
+        let byte = self.receive_fifo[0];
+        let mut index = 1;
+        while index < self.receive_count {
+            self.receive_fifo[index - 1] = self.receive_fifo[index];
+            index += 1;
+        }
+        self.receive_count -= 1;
+        byte
+    }
+
+    fn register(&self, offset: u64) -> Option<u64> {
+        if offset.is_multiple_of(self.register_spacing) {
+            Some(offset / self.register_spacing)
+        } else {
+            None
+        }
+    }
+
+    fn stop_bits(&self) -> u64 {
+        if self.line_control & 4 != 0 { 2 } else { 1 }
     }
 }

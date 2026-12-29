@@ -1,18 +1,21 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod chain_state;
 pub mod trigger;
+pub mod trigger_context;
+pub mod trigger_firing;
+pub mod trigger_payload;
 
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::addresses as address;
-use crate::machine::status;
-use crate::machine::trap::DebugCause;
-use crate::machine::trap::ExceptionCause;
-use crate::machine::trap::Trap;
-use crate::machine::trap::TrapCause;
+pub use crate::machine::triggers::chain_state::ChainState;
 use crate::machine::triggers::trigger::Trigger;
 use crate::machine::triggers::trigger::TriggerExtra;
+pub use crate::machine::triggers::trigger_context::TriggerContext;
+pub use crate::machine::triggers::trigger_firing::TriggerFiring;
+pub use crate::machine::triggers::trigger_payload::TriggerPayload;
 
 pub const COUNT: usize = 16;
 
@@ -36,9 +39,9 @@ pub struct Triggers {
 }
 
 impl Triggers {
-    pub const MAXIMUM_CHAIN_LENGTH: usize = 4;
     pub const ETRIGGER_EXCEPTIONS: u64 = 0x000d_bbff;
     pub const ITRIGGER_INTERRUPTS: u64 = 0x3eee;
+    pub const MAXIMUM_CHAIN_LENGTH: usize = 4;
     pub const VERSION: u64 = 1;
 
     pub fn fire_before(&mut self) {
@@ -479,13 +482,6 @@ impl Triggers {
         }
     }
 
-    fn masked(&self, value: u64, tdata2: u64, high: bool) -> bool {
-        let half = self.xlen.bits() / 2;
-        let half_mask = (1u64 << half) - 1;
-        let tested = (if high { value >> half } else { value }) & half_mask;
-        (tested & (tdata2 >> half) & half_mask) == (tdata2 & half_mask)
-    }
-
     fn create(&self, index: usize, value: u64, tdata2: u64, textra: TriggerExtra) -> Trigger {
         let top = self.xlen.bits();
         let kind = value >> (top - 4);
@@ -586,13 +582,6 @@ impl Triggers {
         (Triggers::VERSION << 24) | information
     }
 
-    fn is_napot_comparison(comparison: u64) -> bool {
-        match comparison {
-            1 | 9 => true,
-            _ => false,
-        }
-    }
-
     fn is_action_supported(&self, value: u64) -> bool {
         let top = self.xlen.bits();
         match Triggers::action_of(value >> (top - 4), value) {
@@ -623,6 +612,13 @@ impl Triggers {
         before + 1 + after <= Triggers::MAXIMUM_CHAIN_LENGTH
     }
 
+    fn is_napot_comparison(comparison: u64) -> bool {
+        match comparison {
+            1 | 9 => true,
+            _ => false,
+        }
+    }
+
     fn is_napot_valid(&self, tdata2: u64) -> bool {
         let lowest_zero = (!self.xlen.unsigned(tdata2)).trailing_zeros();
         lowest_zero < self.xlen.bits() - 1
@@ -646,6 +642,13 @@ impl Triggers {
             (4 | 5, true) => self.xlen == Xlen::Rv64,
             _ => true,
         }
+    }
+
+    fn masked(&self, value: u64, tdata2: u64, high: bool) -> bool {
+        let half = self.xlen.bits() / 2;
+        let half_mask = (1u64 << half) - 1;
+        let tested = (if high { value >> half } else { value }) & half_mask;
+        (tested & (tdata2 >> half) & half_mask) == (tdata2 & half_mask)
     }
 
     fn match_mcontrol6(
@@ -937,120 +940,6 @@ impl Triggers {
         }
         updated
     }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct TriggerContext {
-    pub asid: u64,
-    pub machine_trigger_enable: bool,
-    pub medeleg: u64,
-    pub mstatus: u64,
-    pub uses_tcontrol: bool,
-}
-
-impl TriggerContext {
-    pub fn is_prevented(&self, privilege: Privilege) -> bool {
-        if self.uses_tcontrol {
-            return privilege == Privilege::Machine && !self.machine_trigger_enable;
-        }
-        match privilege {
-            Privilege::Machine => self.mstatus & status::MIE == 0,
-            Privilege::Supervisor => {
-                self.medeleg & (1 << ExceptionCause::Breakpoint.code()) != 0
-                    && self.mstatus & status::SIE == 0
-            }
-            Privilege::User => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct TriggerFiring {
-    pub breakpoint: Option<u64>,
-    pub debug: bool,
-    pub outputs: u64,
-}
-
-impl TriggerFiring {
-    pub const NONE: TriggerFiring = TriggerFiring {
-        breakpoint: None,
-        debug: false,
-        outputs: 0,
-    };
-
-    pub const BREAKPOINT: u64 = 0;
-    pub const DEBUG_MODE: u64 = 1;
-    pub const EXTERNAL_FIRST: u64 = 8;
-    pub const EXTERNAL_SECOND: u64 = 9;
-
-    pub fn add(&mut self, action: u64, value: u64) {
-        match action {
-            TriggerFiring::DEBUG_MODE => self.debug = true,
-            TriggerFiring::EXTERNAL_FIRST | TriggerFiring::EXTERNAL_SECOND => {
-                let output = action - TriggerFiring::EXTERNAL_FIRST;
-                self.outputs |= 1u64 << output;
-            }
-            _ => self.breakpoint = Some(value),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.breakpoint.is_none() && !self.debug && self.outputs == 0
-    }
-
-    pub fn trap(&self) -> Option<Trap> {
-        if self.debug {
-            return Some(Trap {
-                cause: TrapCause::Debug(DebugCause::Trigger),
-                value: 0,
-            });
-        }
-        match self.breakpoint {
-            Some(value) => Some(Trap::exception(ExceptionCause::Breakpoint, value)),
-            None => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum TriggerPayload {
-    Address {
-        address: u64,
-        load: bool,
-        store: bool,
-        width: u64,
-    },
-    AmoData {
-        address: u64,
-        loaded: u64,
-        stored: u64,
-        width: u64,
-    },
-    FetchAddress {
-        address: u64,
-    },
-    FetchInstruction {
-        address: u64,
-        bits: u64,
-        width: u64,
-    },
-    LoadData {
-        address: u64,
-        data: u64,
-        width: u64,
-    },
-    Store {
-        address: u64,
-        data: u64,
-        width: u64,
-    },
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum ChainState {
-    InChainWithMatch,
-    InChainWithoutMatch,
-    NotInChain,
 }
 
 fn bit_of(value: u64, position: u32) -> bool {

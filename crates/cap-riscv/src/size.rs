@@ -16,79 +16,12 @@ const UNITS: [(&[u8], u64); 9] = [
     (b"B", 1),
 ];
 
-pub fn trim(text: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = text.len();
-    while start < end && text[start] == b' ' {
-        start += 1;
-    }
-    while end > start && text[end - 1] == b' ' {
-        end -= 1;
-    }
-    &text[start..end]
-}
-
 pub fn number_end(text: &[u8]) -> usize {
     let mut index = 0;
     while index < text.len() && (text[index].is_ascii_digit() || text[index] == b'.') {
         index += 1;
     }
     index
-}
-
-pub fn scaled(number: &[u8], multiplier: u64) -> Option<u64> {
-    let mut whole: u128 = 0;
-    let mut fraction: u128 = 0;
-    let mut scale: u128 = 1;
-    let mut point = false;
-    let mut digits = 0;
-    let mut index = 0;
-    while index < number.len() {
-        let byte = number[index];
-        index += 1;
-        if byte == b'.' {
-            if point {
-                return None;
-            }
-            point = true;
-            continue;
-        }
-        let digit = (byte - b'0') as u128;
-        digits += 1;
-        if point {
-            if scale < 1_000_000_000_000_000_000 {
-                fraction = fraction * 10 + digit;
-                scale *= 10;
-            }
-        } else {
-            whole = whole * 10 + digit;
-            if whole > u64::MAX as u128 {
-                return None;
-            }
-        }
-    }
-    if digits == 0 {
-        return None;
-    }
-    let total = whole * multiplier as u128 + (fraction * multiplier as u128 + scale / 2) / scale;
-    if total > u64::MAX as u128 {
-        return None;
-    }
-    Some(total as u64)
-}
-
-fn same_ignoring_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < a.len() {
-        if !a[index].eq_ignore_ascii_case(&b[index]) {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 pub fn parse(text: &[u8]) -> Result<u64, Error> {
@@ -164,4 +97,71 @@ pub fn parse(text: &[u8]) -> Result<u64, Error> {
             &[b"`", text, b"` is too large"],
         )),
     }
+}
+
+pub fn scaled(number: &[u8], multiplier: u64) -> Option<u64> {
+    let mut whole: u128 = 0;
+    let mut fraction: u128 = 0;
+    let mut scale: u128 = 1;
+    let mut point = false;
+    let mut digits = 0;
+    let mut index = 0;
+    while index < number.len() {
+        let byte = number[index];
+        index += 1;
+        if byte == b'.' {
+            if point {
+                return None;
+            }
+            point = true;
+            continue;
+        }
+        let digit = (byte - b'0') as u128;
+        digits += 1;
+        if point {
+            if scale < 1_000_000_000_000_000_000 {
+                fraction = fraction * 10 + digit;
+                scale *= 10;
+            }
+        } else {
+            whole = whole * 10 + digit;
+            if whole > u64::MAX as u128 {
+                return None;
+            }
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let total = whole * multiplier as u128 + (fraction * multiplier as u128 + scale / 2) / scale;
+    if total > u64::MAX as u128 {
+        return None;
+    }
+    Some(total as u64)
+}
+
+pub fn trim(text: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = text.len();
+    while start < end && text[start] == b' ' {
+        start += 1;
+    }
+    while end > start && text[end - 1] == b' ' {
+        end -= 1;
+    }
+    &text[start..end]
+}
+
+fn same_ignoring_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if !a[index].eq_ignore_ascii_case(&b[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }

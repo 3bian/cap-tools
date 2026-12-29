@@ -16,9 +16,9 @@ const FEATURE_VERSION_1: u64 = 1 << 32;
 const HEADER_LENGTH: usize = 12;
 const NETWORK_CARD: u32 = 1;
 const NUMBER_OF_BUFFERS: usize = 10;
+const PIECE: usize = 4096;
 const RECEIVE: u16 = 0;
 const TRANSMIT: u16 = 1;
-const PIECE: usize = 4096;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct VirtioNetwork {
@@ -27,43 +27,9 @@ pub struct VirtioNetwork {
     transport: VirtioTransport,
 }
 
-fn little(value: u64, width: usize, out: &mut [u8; 8]) {
-    let mut index = 0;
-    while index < width {
-        out[index] = (value >> (8 * index)) as u8;
-        index += 1;
-    }
-}
-
-fn read_little(queue: &ByteQueue, offset: usize, width: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    queue.peek(offset, &mut bytes[..width]);
-    let mut value = 0u64;
-    let mut index = 0;
-    while index < width {
-        value |= (bytes[index] as u64) << (8 * index);
-        index += 1;
-    }
-    value
-}
-
 impl VirtioNetwork {
     pub const KIND: &'static [u8] = b"ethernet";
     pub const SIZE: u64 = 0x1000;
-
-    pub fn new(mac: [u8; 6]) -> VirtioNetwork {
-        let configuration = [mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0];
-        VirtioNetwork {
-            incoming: ByteQueue::EMPTY,
-            outgoing: ByteQueue::EMPTY,
-            transport: VirtioTransport::new(
-                NETWORK_CARD,
-                FEATURE_VERSION_1 | FEATURE_MAC,
-                2,
-                &configuration,
-            ),
-        }
-    }
 
     pub fn deadline(&self) -> Option<u64> {
         None
@@ -101,10 +67,6 @@ impl VirtioNetwork {
 
     pub fn give_up(&mut self) {}
 
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
     pub fn hello(
         &self,
         _part: usize,
@@ -117,8 +79,26 @@ impl VirtioNetwork {
         outbox.integer(slot, b"interrupt", interrupt as u64);
     }
 
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
     pub fn interrupt_pending(&self) -> bool {
         self.transport.interrupt_pending()
+    }
+
+    pub fn new(mac: [u8; 6]) -> VirtioNetwork {
+        let configuration = [mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0];
+        VirtioNetwork {
+            incoming: ByteQueue::EMPTY,
+            outgoing: ByteQueue::EMPTY,
+            transport: VirtioTransport::new(
+                NETWORK_CARD,
+                FEATURE_VERSION_1 | FEATURE_MAC,
+                2,
+                &configuration,
+            ),
+        }
     }
 
     pub fn next_event(&self) -> Option<u64> {
@@ -235,4 +215,24 @@ impl VirtioNetwork {
     pub fn write(&mut self, offset: u64, length: u64, value: u64) {
         self.transport.write(offset, length, value);
     }
+}
+
+fn little(value: u64, width: usize, out: &mut [u8; 8]) {
+    let mut index = 0;
+    while index < width {
+        out[index] = (value >> (8 * index)) as u8;
+        index += 1;
+    }
+}
+
+fn read_little(queue: &ByteQueue, offset: usize, width: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    queue.peek(offset, &mut bytes[..width]);
+    let mut value = 0u64;
+    let mut index = 0;
+    while index < width {
+        value |= (bytes[index] as u64) << (8 * index);
+        index += 1;
+    }
+    value
 }

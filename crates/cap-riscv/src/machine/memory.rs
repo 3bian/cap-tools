@@ -5,8 +5,8 @@ use cap_common::system::region;
 
 use crate::error::Error;
 
-const TAG_GRANULE_SHIFT: u32 = 3;
 const PIECE: usize = 4096;
+const TAG_GRANULE_SHIFT: u32 = 3;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Memory {
@@ -29,6 +29,11 @@ impl Memory {
         granule_shift: TAG_GRANULE_SHIFT,
         made: false,
     };
+
+    #[inline(always)]
+    pub fn contains(&self, address: u64, length: u64) -> bool {
+        address >= self.base && length <= self.size && address - self.base <= self.size - length
+    }
 
     pub fn create(base: u64, size: u64, granule: Option<u64>) -> Result<Memory, Error> {
         let region = match region::create(size as usize) {
@@ -68,6 +73,34 @@ impl Memory {
         Ok(memory)
     }
 
+    #[inline(always)]
+    pub fn read(&self, address: u64, length: u64) -> u64 {
+        if !self.contains(address, length) {
+            return 0;
+        }
+        region::load(self.region, (address - self.base) as usize, length as usize)
+    }
+
+    pub fn read_into(&self, address: u64, out: &mut [u8]) -> usize {
+        if address < self.base || address - self.base >= self.size {
+            return 0;
+        }
+        region::read(self.region, (address - self.base) as usize, out)
+    }
+
+    pub fn read_tag(&self, address: u64) -> bool {
+        if !self.tagged || !self.contains(address, 1) {
+            return false;
+        }
+        let granule = ((address - self.base) >> self.granule_shift) as usize;
+        region::byte(self.tags, granule / 8) & (1 << (granule % 8)) != 0
+    }
+
+    #[inline(always)]
+    pub fn read_word(&self, address: u64) -> u32 {
+        self.read(address, 4) as u32
+    }
+
     pub fn release(&mut self) {
         if self.made {
             region::free(self.region);
@@ -78,41 +111,8 @@ impl Memory {
         *self = Memory::BLANK;
     }
 
-    #[inline(always)]
-    pub fn contains(&self, address: u64, length: u64) -> bool {
-        address >= self.base && length <= self.size && address - self.base <= self.size - length
-    }
-
-    #[inline(always)]
-    pub fn read(&self, address: u64, length: u64) -> u64 {
-        if !self.contains(address, length) {
-            return 0;
-        }
-        region::load(self.region, (address - self.base) as usize, length as usize)
-    }
-
-    #[inline(always)]
-    pub fn read_word(&self, address: u64) -> u32 {
-        self.read(address, 4) as u32
-    }
-
-    pub fn read_into(&self, address: u64, out: &mut [u8]) -> usize {
-        if address < self.base || address - self.base >= self.size {
-            return 0;
-        }
-        region::read(self.region, (address - self.base) as usize, out)
-    }
-
     pub fn set_tag_granule(&mut self, bytes: u64) {
         self.granule_shift = bytes.trailing_zeros();
-    }
-
-    pub fn read_tag(&self, address: u64) -> bool {
-        if !self.tagged || !self.contains(address, 1) {
-            return false;
-        }
-        let granule = ((address - self.base) >> self.granule_shift) as usize;
-        region::byte(self.tags, granule / 8) & (1 << (granule % 8)) != 0
     }
 
     #[inline(always)]
@@ -138,6 +138,20 @@ impl Memory {
         }
     }
 
+    pub fn write_tag(&mut self, address: u64, tag: bool) {
+        if !self.tagged || !self.contains(address, 1) {
+            return;
+        }
+        let granule = ((address - self.base) >> self.granule_shift) as usize;
+        let old = region::byte(self.tags, granule / 8);
+        let bit = 1u8 << (granule % 8);
+        region::set_byte(
+            self.tags,
+            granule / 8,
+            if tag { old | bit } else { old & !bit },
+        );
+    }
+
     pub fn zero(&mut self, address: u64, count: u64) {
         if address < self.base || address - self.base >= self.size {
             return;
@@ -151,20 +165,6 @@ impl Memory {
         if self.tagged && length > 0 {
             self.clear_tags(offset, length);
         }
-    }
-
-    pub fn write_tag(&mut self, address: u64, tag: bool) {
-        if !self.tagged || !self.contains(address, 1) {
-            return;
-        }
-        let granule = ((address - self.base) >> self.granule_shift) as usize;
-        let old = region::byte(self.tags, granule / 8);
-        let bit = 1u8 << (granule % 8);
-        region::set_byte(
-            self.tags,
-            granule / 8,
-            if tag { old | bit } else { old & !bit },
-        );
     }
 
     fn clear_tags(&mut self, offset: usize, count: usize) {

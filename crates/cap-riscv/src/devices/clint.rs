@@ -7,12 +7,13 @@ use crate::protocol::message::Messages;
 use crate::protocol::message::Stamp;
 use crate::transport::Outbox;
 
+pub const MAXIMUM_HARTS: u64 = (MACHINE_TIME - MACHINE_TIME_COMPARE) / 8;
+
 const MACHINE_SOFTWARE_INTERRUPT: u64 = 0x0;
 const MACHINE_TIME: u64 = 0xbff8;
 const MACHINE_TIME_COMPARE: u64 = 0x4000;
 const SAFE_MACHINE_TIME: u64 = 0x10;
 const SAFE_MACHINE_TIME_COMPARE: u64 = 0x18;
-pub const MAXIMUM_HARTS: u64 = (MACHINE_TIME - MACHINE_TIME_COMPARE) / 8;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Clint {
@@ -25,40 +26,44 @@ pub struct Clint {
     time_compares: [u64; HARTS],
 }
 
-fn read_sixty_four(value: u64, offset: u64, length: u64) -> u64 {
-    let shifted = value >> (8 * (offset & 7));
-    if length >= 8 {
-        shifted
-    } else {
-        shifted & ((1u64 << (8 * length)) - 1)
-    }
-}
-
-fn write_sixty_four(old: u64, offset: u64, length: u64, value: u64) -> u64 {
-    let shift = 8 * (offset & 7);
-    let mask = if length >= 8 {
-        u64::MAX
-    } else {
-        ((1u64 << (8 * length)) - 1) << shift
-    };
-    (old & !mask) | ((value << shift) & mask)
-}
-
 impl Clint {
     pub const KIND: &'static [u8] = b"clint";
-    pub const SIZE: u64 = 0x1_0000;
     pub const SAFE_SIZE: u64 = 0x1000;
-
-    pub fn size(&self) -> u64 {
-        if self.safe_offsets {
-            Clint::SAFE_SIZE
-        } else {
-            Clint::SIZE
-        }
-    }
+    pub const SIZE: u64 = 0x1_0000;
 
     pub fn cycles_per_tick(&self) -> u64 {
         self.cycles_per_tick
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        None
+    }
+
+    pub fn drain(&mut self, _channel: &[u8], _cycle: u64, _outbox: &mut Outbox) -> bool {
+        true
+    }
+
+    pub fn give_up(&mut self) {}
+
+    pub fn hello(
+        &self,
+        _part: usize,
+        channel: &[u8],
+        base: u64,
+        _interrupt: u32,
+        outbox: &mut Outbox,
+    ) {
+        let slot = outbox.send(Stamp::Count(0), channel, b"hello");
+        outbox.integer(slot, b"at", base);
+        outbox.text(slot, b"model", Clint::KIND);
+    }
+
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        false
     }
 
     pub fn machine_time(&self) -> u64 {
@@ -89,51 +94,6 @@ impl Clint {
         let mut clint = Clint::new(harts, cycles_per_tick);
         clint.safe_offsets = true;
         clint
-    }
-
-    pub fn set_time_compare(&mut self, hart: usize, value: u64) {
-        if hart < self.harts {
-            self.time_compares[hart] = value;
-        }
-    }
-
-    pub fn software_pending(&self, hart: usize) -> bool {
-        hart < self.harts && self.software_interrupts[hart] & 1 != 0
-    }
-
-    pub fn timer_pending(&self, hart: usize) -> bool {
-        hart < self.harts && self.machine_time >= self.time_compares[hart]
-    }
-
-    pub fn deadline(&self) -> Option<u64> {
-        None
-    }
-
-    pub fn drain(&mut self, _channel: &[u8], _cycle: u64, _outbox: &mut Outbox) -> bool {
-        true
-    }
-
-    pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
-    pub fn hello(
-        &self,
-        _part: usize,
-        channel: &[u8],
-        base: u64,
-        _interrupt: u32,
-        outbox: &mut Outbox,
-    ) {
-        let slot = outbox.send(Stamp::Count(0), channel, b"hello");
-        outbox.integer(slot, b"at", base);
-        outbox.text(slot, b"model", Clint::KIND);
-    }
-
-    pub fn interrupt_pending(&self) -> bool {
-        false
     }
 
     pub fn next_event(&self) -> Option<u64> {
@@ -182,8 +142,30 @@ impl Clint {
 
     pub fn serve(&mut self, _memory: &mut Memory, _cycle: u64) {}
 
+    pub fn set_time_compare(&mut self, hart: usize, value: u64) {
+        if hart < self.harts {
+            self.time_compares[hart] = value;
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        if self.safe_offsets {
+            Clint::SAFE_SIZE
+        } else {
+            Clint::SIZE
+        }
+    }
+
+    pub fn software_pending(&self, hart: usize) -> bool {
+        hart < self.harts && self.software_interrupts[hart] & 1 != 0
+    }
+
     pub fn tick(&mut self, cycle: u64) {
         self.machine_time = (cycle / self.cycles_per_tick).wrapping_add(self.machine_time_offset);
+    }
+
+    pub fn timer_pending(&self, hart: usize) -> bool {
+        hart < self.harts && self.machine_time >= self.time_compares[hart]
     }
 
     pub fn write(&mut self, offset: u64, length: u64, value: u64) {
@@ -207,4 +189,23 @@ impl Clint {
             self.machine_time = wanted;
         }
     }
+}
+
+fn read_sixty_four(value: u64, offset: u64, length: u64) -> u64 {
+    let shifted = value >> (8 * (offset & 7));
+    if length >= 8 {
+        shifted
+    } else {
+        shifted & ((1u64 << (8 * length)) - 1)
+    }
+}
+
+fn write_sixty_four(old: u64, offset: u64, length: u64, value: u64) -> u64 {
+    let shift = 8 * (offset & 7);
+    let mask = if length >= 8 {
+        u64::MAX
+    } else {
+        ((1u64 << (8 * length)) - 1) << shift
+    };
+    (old & !mask) | ((value << shift) & mask)
 }

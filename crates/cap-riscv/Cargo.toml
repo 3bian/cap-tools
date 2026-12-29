@@ -31,4 +31,5 @@ workspace = true
 [dependencies]
 cap-common = { path = "../cap-common" }
 cap-common-elf = { path = "../cap-common-elf" }
+cap-common-json = { path = "../cap-common-json" }
 cap-common-riscv = { path = "../cap-common-riscv" }

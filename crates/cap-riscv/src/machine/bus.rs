@@ -1,11 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod granule;
+
+use cap_common_riscv::capability::cheriot;
+use cap_common_riscv::capability::y;
+
 use crate::devices::DeviceModel;
 use crate::devices::MappedDevice;
 use crate::error::Error;
 use crate::error::Phrase;
 use crate::error::codes;
+pub use crate::machine::bus::granule::Granule;
 use crate::machine::memory::Memory;
 use crate::machine::processor::AccessKind;
 use crate::machine::protection::GUARDS;
@@ -14,18 +20,9 @@ use crate::machine::trap::InterruptCause;
 use crate::protocol::message::Messages;
 use crate::protocol::sizes;
 use crate::transport::Outbox;
-use cap_common_riscv::capability::cheriot;
-use cap_common_riscv::capability::y;
 
 pub const DEVICES: usize = 32;
 pub const STORES: usize = 16;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Granule {
-    pub address: u64,
-    pub metadata: u64,
-    pub tag: bool,
-}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Bus {
@@ -71,47 +68,6 @@ impl Bus {
         watching_stores: false,
     };
 
-    pub fn build(&mut self, memory: Memory, physical_limit: u64) {
-        self.release();
-        self.cycle = 0;
-        self.deadline = None;
-        self.end_code = None;
-        self.guard_count = 0;
-        self.live = false;
-        self.memory = memory;
-        self.next_event = None;
-        self.physical_limit = physical_limit;
-        self.shadow_base = crate::devices::platform::SHADOW;
-        self.store_count = 0;
-        self.stores_overflowed = false;
-        self.tohost = None;
-        self.touched = true;
-        self.watching_stores = false;
-    }
-
-    pub fn release(&mut self) {
-        let mut index = 0;
-        while index < self.device_count {
-            self.devices[index].model.release();
-            self.devices[index] = MappedDevice::EMPTY;
-            index += 1;
-        }
-        self.device_count = 0;
-        self.memory.release();
-    }
-
-    pub fn device_count(&self) -> usize {
-        self.device_count
-    }
-
-    pub fn device(&self, index: usize) -> &MappedDevice {
-        &self.devices[index]
-    }
-
-    pub fn device_mut(&mut self, index: usize) -> &mut MappedDevice {
-        &mut self.devices[index]
-    }
-
     pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
         if self.guard_count >= GUARDS {
             let mut help = Phrase::of(&[b"a machine holds at most "]);
@@ -126,14 +82,6 @@ impl Bus {
         Ok(())
     }
 
-    pub fn guard_count(&self) -> usize {
-        self.guard_count
-    }
-
-    pub fn guard(&self, index: usize) -> GuardRegion {
-        self.guards[index]
-    }
-
     pub fn allows_guard(&self, address: u64, length: u64, access: AccessKind) -> bool {
         if self.guard_count == 0 {
             return true;
@@ -146,25 +94,6 @@ impl Bus {
             index += 1;
         }
         true
-    }
-
-    fn refuse(kind: &[u8], base: u64, what: &[u8]) -> Phrase {
-        let mut text = Phrase::of(&[b"`", kind, b"` at "]);
-        text.hex(base);
-        text.add(what);
-        text
-    }
-
-    fn suggestion(&self, from: u64, size: u64) -> Phrase {
-        match self.free_address(from, size) {
-            Some(free) => {
-                let mut text = Phrase::of(&[b"use `at="]);
-                text.hex(free);
-                text.add(b"`");
-                text
-            }
-            None => Phrase::of(&[b"use an address outside RAM and the other devices"]),
-        }
     }
 
     pub fn attach(&mut self, device: MappedDevice) -> Result<(), Error> {
@@ -223,6 +152,24 @@ impl Bus {
         Ok(())
     }
 
+    pub fn build(&mut self, memory: Memory, physical_limit: u64) {
+        self.release();
+        self.cycle = 0;
+        self.deadline = None;
+        self.end_code = None;
+        self.guard_count = 0;
+        self.live = false;
+        self.memory = memory;
+        self.next_event = None;
+        self.physical_limit = physical_limit;
+        self.shadow_base = crate::devices::platform::SHADOW;
+        self.store_count = 0;
+        self.stores_overflowed = false;
+        self.tohost = None;
+        self.touched = true;
+        self.watching_stores = false;
+    }
+
     pub fn clock(&self) -> (u64, u64) {
         let mut index = 0;
         while index < self.device_count {
@@ -232,6 +179,18 @@ impl Bus {
             index += 1;
         }
         (1, 0)
+    }
+
+    pub fn device(&self, index: usize) -> &MappedDevice {
+        &self.devices[index]
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.device_count
+    }
+
+    pub fn device_mut(&mut self, index: usize) -> &mut MappedDevice {
+        &mut self.devices[index]
     }
 
     pub fn drain(&mut self, cycle: u64, outbox: &mut Outbox) -> bool {
@@ -255,6 +214,14 @@ impl Bus {
         }
         self.touched = true;
         self.refresh_deadline();
+    }
+
+    pub fn guard(&self, index: usize) -> GuardRegion {
+        self.guards[index]
+    }
+
+    pub fn guard_count(&self) -> usize {
+        self.guard_count
     }
 
     pub fn hardware_interrupts(&self, hart: usize) -> u64 {
@@ -285,19 +252,6 @@ impl Bus {
         pending
     }
 
-    pub fn hello_count(&self) -> usize {
-        let mut count = 0;
-        let mut index = 0;
-        while index < self.device_count {
-            let device = &self.devices[index];
-            if Bus::is_channel(device.channel.as_bytes()) {
-                count += device.model.hello_count();
-            }
-            index += 1;
-        }
-        count
-    }
-
     pub fn hello(&self, n: usize, outbox: &mut Outbox) {
         let mut left = n;
         let mut index = 0;
@@ -321,6 +275,19 @@ impl Bus {
         }
     }
 
+    pub fn hello_count(&self) -> usize {
+        let mut count = 0;
+        let mut index = 0;
+        while index < self.device_count {
+            let device = &self.devices[index];
+            if Bus::is_channel(device.channel.as_bytes()) {
+                count += device.model.hello_count();
+            }
+            index += 1;
+        }
+        count
+    }
+
     pub fn machine_time(&self) -> u64 {
         let mut index = 0;
         while index < self.device_count {
@@ -330,53 +297,6 @@ impl Bus {
             index += 1;
         }
         0
-    }
-
-    pub fn set_clint_time_compare(&mut self, hart: usize, value: u64) {
-        let mut index = 0;
-        while index < self.device_count {
-            if let DeviceModel::Clint(clint) = &mut self.devices[index].model {
-                clint.set_time_compare(hart, value);
-                self.touched = true;
-                self.refresh_deadline();
-                return;
-            }
-            index += 1;
-        }
-    }
-
-    pub fn write_console_byte(&mut self, byte: u8) {
-        let mut index = 0;
-        while index < self.device_count {
-            if let DeviceModel::Uart16550(uart) = &mut self.devices[index].model {
-                uart.push_tx(byte);
-                self.touched = true;
-                return;
-            }
-            index += 1;
-        }
-    }
-
-    pub fn read_console_byte(&mut self) -> Option<u8> {
-        let mut index = 0;
-        while index < self.device_count {
-            if let DeviceModel::Uart16550(uart) = &mut self.devices[index].model {
-                return uart.pop_rx();
-            }
-            index += 1;
-        }
-        None
-    }
-
-    fn find(&self, address: u64, length: u64) -> Option<usize> {
-        let mut index = 0;
-        while index < self.device_count {
-            if self.devices[index].contains(address, length) {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
     }
 
     pub fn read(&mut self, address: u64, length: u64) -> Option<u64> {
@@ -402,6 +322,17 @@ impl Bus {
         }
     }
 
+    pub fn read_console_byte(&mut self) -> Option<u8> {
+        let mut index = 0;
+        while index < self.device_count {
+            if let DeviceModel::Uart16550(uart) = &mut self.devices[index].model {
+                return uart.pop_rx();
+            }
+            index += 1;
+        }
+        None
+    }
+
     pub fn read_y(&mut self, address: u64) -> Option<y::Capability> {
         match self.read_granule(address, y::GRANULE_BYTES) {
             Some(granule) => Some(y::Capability::from_parts(
@@ -411,24 +342,6 @@ impl Bus {
             )),
             None => None,
         }
-    }
-
-    fn read_granule(&mut self, address: u64, size: u64) -> Option<Granule> {
-        let half = size / 2;
-        if self.memory.contains(address, size) {
-            return Some(Granule {
-                address: self.memory.read(address, half),
-                metadata: self.memory.read(address + half, half),
-                tag: self.memory.read_tag(address),
-            });
-        }
-        let low = self.read(address, half)?;
-        let high = self.read(address + half, half)?;
-        Some(Granule {
-            address: low,
-            metadata: high,
-            tag: false,
-        })
     }
 
     pub fn receive(&mut self, messages: &Messages, slot: u16) -> bool {
@@ -447,6 +360,30 @@ impl Bus {
             index += 1;
         }
         false
+    }
+
+    pub fn release(&mut self) {
+        let mut index = 0;
+        while index < self.device_count {
+            self.devices[index].model.release();
+            self.devices[index] = MappedDevice::EMPTY;
+            index += 1;
+        }
+        self.device_count = 0;
+        self.memory.release();
+    }
+
+    pub fn set_clint_time_compare(&mut self, hart: usize, value: u64) {
+        let mut index = 0;
+        while index < self.device_count {
+            if let DeviceModel::Clint(clint) = &mut self.devices[index].model {
+                clint.set_time_compare(hart, value);
+                self.touched = true;
+                self.refresh_deadline();
+                return;
+            }
+            index += 1;
+        }
     }
 
     pub fn tick(&mut self, cycle: u64) {
@@ -485,18 +422,6 @@ impl Bus {
             index += 1;
         }
         self.refresh_deadline();
-    }
-
-    fn note_store(&mut self, first: u64, last: u64) {
-        if !self.watching_stores {
-            return;
-        }
-        if self.store_count == STORES {
-            self.stores_overflowed = true;
-            return;
-        }
-        self.stores[self.store_count] = (first, last);
-        self.store_count += 1;
     }
 
     pub fn write(&mut self, address: u64, length: u64, value: u64) -> bool {
@@ -540,6 +465,18 @@ impl Bus {
         self.write_granule(address, cheriot::GRANULE_BYTES, granule)
     }
 
+    pub fn write_console_byte(&mut self, byte: u8) {
+        let mut index = 0;
+        while index < self.device_count {
+            if let DeviceModel::Uart16550(uart) = &mut self.devices[index].model {
+                uart.push_tx(byte);
+                self.touched = true;
+                return;
+            }
+            index += 1;
+        }
+    }
+
     pub fn write_y(&mut self, address: u64, value: y::Capability) -> bool {
         let granule = Granule {
             address: value.address,
@@ -549,20 +486,15 @@ impl Bus {
         self.write_granule(address, y::GRANULE_BYTES, granule)
     }
 
-    fn write_granule(&mut self, address: u64, size: u64, value: Granule) -> bool {
-        let half = size / 2;
-        if self.memory.contains(address, size) {
-            self.memory.write(address, half, value.address);
-            self.memory.write(address + half, half, value.metadata);
-            self.memory.write_tag(address, value.tag);
-            self.note_store(address, address + size - 1);
-            return true;
+    fn find(&self, address: u64, length: u64) -> Option<usize> {
+        let mut index = 0;
+        while index < self.device_count {
+            if self.devices[index].contains(address, length) {
+                return Some(index);
+            }
+            index += 1;
         }
-        self.write(address, half, value.address) && self.write(address + half, half, value.metadata)
-    }
-
-    fn page_up(value: u64) -> u64 {
-        value.div_ceil(sizes::PAGE_SIZE) * sizes::PAGE_SIZE
+        None
     }
 
     fn free_address(&self, from: u64, size: u64) -> Option<u64> {
@@ -594,6 +526,40 @@ impl Bus {
         !(channel == b"clint" || channel == b"plic" || channel == b"test")
     }
 
+    fn note_store(&mut self, first: u64, last: u64) {
+        if !self.watching_stores {
+            return;
+        }
+        if self.store_count == STORES {
+            self.stores_overflowed = true;
+            return;
+        }
+        self.stores[self.store_count] = (first, last);
+        self.store_count += 1;
+    }
+
+    fn page_up(value: u64) -> u64 {
+        value.div_ceil(sizes::PAGE_SIZE) * sizes::PAGE_SIZE
+    }
+
+    fn read_granule(&mut self, address: u64, size: u64) -> Option<Granule> {
+        let half = size / 2;
+        if self.memory.contains(address, size) {
+            return Some(Granule {
+                address: self.memory.read(address, half),
+                metadata: self.memory.read(address + half, half),
+                tag: self.memory.read_tag(address),
+            });
+        }
+        let low = self.read(address, half)?;
+        let high = self.read(address + half, half)?;
+        Some(Granule {
+            address: low,
+            metadata: high,
+            tag: false,
+        })
+    }
+
     fn refresh_deadline(&mut self) {
         let mut deadline: Option<u64> = None;
         let mut next_event: Option<u64> = None;
@@ -618,5 +584,36 @@ impl Bus {
         }
         self.deadline = deadline;
         self.next_event = next_event;
+    }
+
+    fn refuse(kind: &[u8], base: u64, what: &[u8]) -> Phrase {
+        let mut text = Phrase::of(&[b"`", kind, b"` at "]);
+        text.hex(base);
+        text.add(what);
+        text
+    }
+
+    fn suggestion(&self, from: u64, size: u64) -> Phrase {
+        match self.free_address(from, size) {
+            Some(free) => {
+                let mut text = Phrase::of(&[b"use `at="]);
+                text.hex(free);
+                text.add(b"`");
+                text
+            }
+            None => Phrase::of(&[b"use an address outside RAM and the other devices"]),
+        }
+    }
+
+    fn write_granule(&mut self, address: u64, size: u64, value: Granule) -> bool {
+        let half = size / 2;
+        if self.memory.contains(address, size) {
+            self.memory.write(address, half, value.address);
+            self.memory.write(address + half, half, value.metadata);
+            self.memory.write_tag(address, value.tag);
+            self.note_store(address, address + size - 1);
+            return true;
+        }
+        self.write(address, half, value.address) && self.write(address + half, half, value.metadata)
     }
 }

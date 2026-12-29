@@ -1,9 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::system::file::File;
-use cap_common::system::region;
+pub mod card_storage;
+
 use cap_common::system::system::System;
+
+pub use crate::devices::sd_card::card_storage::CardStorage;
 
 pub const BLOCK_SIZE: usize = 512;
 pub const CAPACITY_UNIT: u64 = 512 * 1024;
@@ -30,190 +32,11 @@ const CID: [u8; 15] = [
 ];
 const HIGH_CAPACITY: u32 = 1 << 30;
 const OCR_VOLTAGES: u32 = 0x00ff_8000;
+const OUTPUT: usize = 1024;
+const OVERLAY_START: usize = 256;
 const POWERED_UP: u32 = 1 << 31;
 const REFUSED_BUSY: usize = 1;
 const STOP_BUSY: usize = 2;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct CardStorage {
-    blocks: u64,
-    file: Option<File>,
-    region: Option<u32>,
-    overlay: Option<u32>,
-    overlay_capacity: usize,
-    overlay_count: usize,
-}
-
-const OVERLAY_START: usize = 256;
-
-impl CardStorage {
-    pub fn file(file: File, blocks: u64) -> CardStorage {
-        CardStorage {
-            blocks,
-            file: Some(file),
-            region: None,
-            overlay: None,
-            overlay_capacity: 0,
-            overlay_count: 0,
-        }
-    }
-
-    pub fn snapshot(file: File, blocks: u64) -> Option<CardStorage> {
-        let overlay = CardStorage::overlay_region(OVERLAY_START)?;
-        Some(CardStorage {
-            blocks,
-            file: Some(file),
-            region: None,
-            overlay: Some(overlay),
-            overlay_capacity: OVERLAY_START,
-            overlay_count: 0,
-        })
-    }
-
-    pub fn memory(blocks: u64) -> Option<CardStorage> {
-        let region = region::create(blocks as usize * BLOCK_SIZE)?;
-        Some(CardStorage {
-            blocks,
-            file: None,
-            region: Some(region),
-            overlay: None,
-            overlay_capacity: 0,
-            overlay_count: 0,
-        })
-    }
-
-    pub fn region(&self) -> Option<u32> {
-        self.region
-    }
-
-    pub fn release(&mut self) {
-        if let Some(region) = self.region {
-            region::free(region);
-        }
-        self.region = None;
-        if let Some(overlay) = self.overlay {
-            region::free(overlay);
-        }
-        self.overlay = None;
-    }
-
-    pub fn block_count(&self) -> u64 {
-        self.blocks
-    }
-
-    fn overlay_region(capacity: usize) -> Option<u32> {
-        let region_handle = region::create(capacity * (8 + BLOCK_SIZE))?;
-        region::fill(region_handle, 0, capacity * 8, 0);
-        Some(region_handle)
-    }
-
-    fn overlay_entry(overlay: u32, capacity: usize, block: u64) -> (usize, bool) {
-        let mut entry = (block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & (capacity - 1);
-        loop {
-            let key = region::load(overlay, entry * 8, 8);
-            if key == 0 {
-                return (entry, false);
-            }
-            if key == block + 1 {
-                return (entry, true);
-            }
-            entry = (entry + 1) & (capacity - 1);
-        }
-    }
-
-    fn grow_overlay(&mut self) -> bool {
-        let old = match self.overlay {
-            Some(old) => old,
-            None => return false,
-        };
-        let capacity = self.overlay_capacity * 2;
-        let new = match CardStorage::overlay_region(capacity) {
-            Some(new) => new,
-            None => return false,
-        };
-        let mut block = [0u8; BLOCK_SIZE];
-        let mut entry = 0;
-        while entry < self.overlay_capacity {
-            let key = region::load(old, entry * 8, 8);
-            if key != 0 {
-                region::read(
-                    old,
-                    self.overlay_capacity * 8 + entry * BLOCK_SIZE,
-                    &mut block,
-                );
-                let (to, _) = CardStorage::overlay_entry(new, capacity, key - 1);
-                region::store(new, to * 8, 8, key);
-                region::write(new, capacity * 8 + to * BLOCK_SIZE, &block);
-            }
-            entry += 1;
-        }
-        region::free(old);
-        self.overlay = Some(new);
-        self.overlay_capacity = capacity;
-        true
-    }
-
-    pub fn read_block(&mut self, system: &mut System, block: u64, bytes: &mut [u8]) -> bool {
-        if let Some(overlay) = self.overlay {
-            let (entry, found) = CardStorage::overlay_entry(overlay, self.overlay_capacity, block);
-            if found {
-                let at = self.overlay_capacity * 8 + entry * BLOCK_SIZE;
-                return region::read(overlay, at, bytes) == bytes.len();
-            }
-        }
-        if let Some(region) = self.region {
-            return region::read(region, block as usize * BLOCK_SIZE, bytes) == bytes.len();
-        }
-        let file = match self.file {
-            Some(file) => file,
-            None => return false,
-        };
-        if system.seek(file, block * BLOCK_SIZE as u64).is_err() {
-            return false;
-        }
-        let mut got = 0;
-        while got < bytes.len() {
-            match system.read(file, &mut bytes[got..]) {
-                Ok(0) => return false,
-                Ok(count) => got += count,
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    pub fn write_block(&mut self, system: &mut System, block: u64, bytes: &[u8]) -> bool {
-        if self.overlay.is_some() {
-            if (self.overlay_count + 1) * 4 > self.overlay_capacity * 3 && !self.grow_overlay() {
-                return false;
-            }
-            let overlay = match self.overlay {
-                Some(overlay) => overlay,
-                None => return false,
-            };
-            let (entry, found) = CardStorage::overlay_entry(overlay, self.overlay_capacity, block);
-            if !found {
-                region::store(overlay, entry * 8, 8, block + 1);
-                self.overlay_count += 1;
-            }
-            let at = self.overlay_capacity * 8 + entry * BLOCK_SIZE;
-            return region::write(overlay, at, bytes) == bytes.len();
-        }
-        if let Some(region) = self.region {
-            return region::write(region, block as usize * BLOCK_SIZE, bytes) == bytes.len();
-        }
-        let file = match self.file {
-            Some(file) => file,
-            None => return false,
-        };
-        if system.seek(file, block * BLOCK_SIZE as u64).is_err() {
-            return false;
-        }
-        system.write(file, bytes).is_ok()
-    }
-}
-
-const OUTPUT: usize = 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Activity {
@@ -249,27 +72,11 @@ pub struct SdCard {
 }
 
 impl SdCard {
-    pub fn new(storage: CardStorage, read_only: bool) -> SdCard {
-        SdCard {
-            activity: Activity::Commands,
-            application: false,
-            attempts: 0,
-            busy: false,
-            command: [0; 6],
-            command_length: 0,
-            condition_checked: false,
-            crc_on: false,
-            received: [0; BLOCK_SIZE + 2],
-            received_length: 0,
-            output: [0; OUTPUT],
-            output_head: 0,
-            output_count: 0,
-            ready: false,
-            read_only,
-            spi_mode: false,
-            status: 0,
-            storage,
-        }
+    pub fn cid() -> [u8; 16] {
+        let mut cid = [0; 16];
+        cid[..15].copy_from_slice(&CID);
+        cid[15] = (crc7(&CID) << 1) | 1;
+        cid
     }
 
     pub fn csd(&self) -> [u8; 16] {
@@ -295,51 +102,6 @@ impl SdCard {
         ];
         csd[15] = (crc7(&csd[..15]) << 1) | 1;
         csd
-    }
-
-    pub fn cid() -> [u8; 16] {
-        let mut cid = [0; 16];
-        cid[..15].copy_from_slice(&CID);
-        cid[15] = (crc7(&CID) << 1) | 1;
-        cid
-    }
-
-    fn push(&mut self, byte: u8) {
-        if self.output_count < OUTPUT {
-            self.output[(self.output_head + self.output_count) % OUTPUT] = byte;
-            self.output_count += 1;
-        }
-    }
-
-    fn push_all(&mut self, bytes: &[u8]) {
-        let mut index = 0;
-        while index < bytes.len() {
-            self.push(bytes[index]);
-            index += 1;
-        }
-    }
-
-    fn push_repeated(&mut self, byte: u8, count: usize) {
-        let mut index = 0;
-        while index < count {
-            self.push(byte);
-            index += 1;
-        }
-    }
-
-    fn pop(&mut self) -> Option<u8> {
-        if self.output_count == 0 {
-            return None;
-        }
-        let byte = self.output[self.output_head];
-        self.output_head = (self.output_head + 1) % OUTPUT;
-        self.output_count -= 1;
-        Some(byte)
-    }
-
-    fn clear_output(&mut self) {
-        self.output_head = 0;
-        self.output_count = 0;
     }
 
     pub fn deselect(&mut self) {
@@ -375,8 +137,36 @@ impl SdCard {
         }
     }
 
+    pub fn new(storage: CardStorage, read_only: bool) -> SdCard {
+        SdCard {
+            activity: Activity::Commands,
+            application: false,
+            attempts: 0,
+            busy: false,
+            command: [0; 6],
+            command_length: 0,
+            condition_checked: false,
+            crc_on: false,
+            received: [0; BLOCK_SIZE + 2],
+            received_length: 0,
+            output: [0; OUTPUT],
+            output_head: 0,
+            output_count: 0,
+            ready: false,
+            read_only,
+            spi_mode: false,
+            status: 0,
+            storage,
+        }
+    }
+
     fn block_in_range(&self, block: u64) -> bool {
         block < self.storage.block_count()
+    }
+
+    fn clear_output(&mut self) {
+        self.output_head = 0;
+        self.output_count = 0;
     }
 
     fn finish_block(&mut self, system: &mut System, block: u64, multiple: bool) {
@@ -414,6 +204,39 @@ impl SdCard {
         } else {
             Activity::Commands
         };
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.output_count == 0 {
+            return None;
+        }
+        let byte = self.output[self.output_head];
+        self.output_head = (self.output_head + 1) % OUTPUT;
+        self.output_count -= 1;
+        Some(byte)
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.output_count < OUTPUT {
+            self.output[(self.output_head + self.output_count) % OUTPUT] = byte;
+            self.output_count += 1;
+        }
+    }
+
+    fn push_all(&mut self, bytes: &[u8]) {
+        let mut index = 0;
+        while index < bytes.len() {
+            self.push(bytes[index]);
+            index += 1;
+        }
+    }
+
+    fn push_repeated(&mut self, byte: u8, count: usize) {
+        let mut index = 0;
+        while index < count {
+            self.push(byte);
+            index += 1;
+        }
     }
 
     fn queue_block(&mut self, system: &mut System, block: u64) {
@@ -619,6 +442,7 @@ impl SdCard {
             self.run(system, index, argument, crc_good);
         }
     }
+
     fn transfer(&mut self, system: &mut System, index: u8, argument: u32, stuff: u8) {
         let block = u64::from(argument);
         match index {
@@ -661,6 +485,25 @@ impl SdCard {
     }
 }
 
+pub fn crc16(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    let mut index = 0;
+    while index < bytes.len() {
+        crc ^= u16::from(bytes[index]) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+            bit += 1;
+        }
+        index += 1;
+    }
+    crc
+}
+
 pub fn crc7(bytes: &[u8]) -> u8 {
     let mut crc = 0u8;
     let mut index = 0;
@@ -675,25 +518,6 @@ pub fn crc7(bytes: &[u8]) -> u8 {
             if incoming ^ top != 0 {
                 crc ^= 0x09;
             }
-        }
-        index += 1;
-    }
-    crc
-}
-
-pub fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    let mut index = 0;
-    while index < bytes.len() {
-        crc ^= u16::from(bytes[index]) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-            bit += 1;
         }
         index += 1;
     }

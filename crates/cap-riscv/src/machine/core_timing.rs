@@ -19,14 +19,16 @@ const CVA6_MULTIPLY: u64 = 1;
 const DIVIDE: u64 = 36;
 const DIVIDE_BY_ZERO: u64 = 1;
 const FENCE: u32 = 0x0f;
+const FENCE_INSTRUCTION: u32 = 1;
 const FLOAT_LOAD: u32 = 0x07;
 const FLOAT_STORE: u32 = 0x27;
-const FENCE_INSTRUCTION: u32 = 1;
 const JUMP: u64 = 1;
 const JUMP_AND_LINK: u32 = 0x6f;
 const JUMP_AND_LINK_REGISTER: u32 = 0x67;
 const LOAD: u32 = 0x03;
 const MEMORY: u64 = 1;
+const MEPC: u32 = 0x341;
+const MSCRATCH: u32 = 0x340;
 const MULTIPLY: u64 = 2;
 const MULTIPLY_FUNCTION: u32 = 1;
 const MULTIPLY_HIGH: u64 = 3;
@@ -35,23 +37,6 @@ const OPERATION_WORD: u32 = 0x3b;
 const PIPELINE_FLUSH: u64 = 1;
 const STORE: u32 = 0x23;
 const SYSTEM: u32 = 0x73;
-const MSCRATCH: u32 = 0x340;
-const MEPC: u32 = 0x341;
-
-fn is_ibex_extension(extension: Extension) -> bool {
-    match extension {
-        Extension::C
-        | Extension::E
-        | Extension::I
-        | Extension::M
-        | Extension::Sdext
-        | Extension::Sdtrig
-        | Extension::U
-        | Extension::Zicsr
-        | Extension::Zifencei => true,
-        _ => false,
-    }
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum CoreTiming {
@@ -72,23 +57,6 @@ impl CoreTiming {
             5 => first.cast_signed() >= second.cast_signed(),
             6 => first < second,
             _ => first >= second,
-        }
-    }
-
-    pub fn cva6_stall(word: u32) -> u64 {
-        let opcode = word & 0x7f;
-        let function = (word >> 12) & 7;
-        match opcode {
-            LOAD | STORE | FLOAT_LOAD | FLOAT_STORE | ATOMIC => CVA6_MEMORY,
-            CAPABILITY if function >= 1 && function <= 3 => CVA6_MEMORY,
-            OPERATION | OPERATION_WORD if word >> 25 == MULTIPLY_FUNCTION => {
-                if function < 4 {
-                    CVA6_MULTIPLY
-                } else {
-                    CVA6_DIVIDE
-                }
-            }
-            _ => 0,
         }
     }
 
@@ -126,6 +94,23 @@ impl CoreTiming {
             index += 1;
         }
         Ok(())
+    }
+
+    pub fn cva6_stall(word: u32) -> u64 {
+        let opcode = word & 0x7f;
+        let function = (word >> 12) & 7;
+        match opcode {
+            LOAD | STORE | FLOAT_LOAD | FLOAT_STORE | ATOMIC => CVA6_MEMORY,
+            CAPABILITY if function >= 1 && function <= 3 => CVA6_MEMORY,
+            OPERATION | OPERATION_WORD if word >> 25 == MULTIPLY_FUNCTION => {
+                if function < 4 {
+                    CVA6_MULTIPLY
+                } else {
+                    CVA6_DIVIDE
+                }
+            }
+            _ => 0,
+        }
     }
 
     pub fn name(self) -> &'static [u8] {
@@ -180,5 +165,20 @@ impl CoreTiming {
 
             _ => 0,
         }
+    }
+}
+
+fn is_ibex_extension(extension: Extension) -> bool {
+    match extension {
+        Extension::C
+        | Extension::E
+        | Extension::I
+        | Extension::M
+        | Extension::Sdext
+        | Extension::Sdtrig
+        | Extension::U
+        | Extension::Zicsr
+        | Extension::Zifencei => true,
+        _ => false,
     }
 }

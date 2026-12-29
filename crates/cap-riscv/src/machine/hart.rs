@@ -1,6 +1,12 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod csr_writes;
+pub mod retire_record;
+
+use cap_common_riscv::capability::y::Capability as Y128;
+use cap_common_riscv::capability::y::PointerMode;
+
 use crate::isa::Extension;
 use crate::isa::Isa;
 use crate::isa::Privilege;
@@ -10,14 +16,14 @@ use crate::machine::csr::Csrs;
 use crate::machine::csr::YRegisters;
 use crate::machine::csr::{ENVIRONMENT_CAPABILITIES, ENVIRONMENT_CAPABILITIES_ZCHERI};
 use crate::machine::float::FloatFormat;
+pub use crate::machine::hart::csr_writes::CsrWrites;
+pub use crate::machine::hart::retire_record::RetireRecord;
 use crate::machine::status;
 use crate::machine::trap::InterruptCause;
 use crate::machine::trap::Trap;
 use crate::machine::trap::TrapCause;
 use crate::machine::vector::DEFAULT_VLEN;
 use crate::machine::vector::VectorState;
-use cap_common_riscv::capability::y::Capability as Y128;
-use cap_common_riscv::capability::y::PointerMode;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Hart {
@@ -75,6 +81,23 @@ impl Hart {
         zyhybrid: false,
     };
 
+    pub fn capability_mode(&self) -> bool {
+        self.y
+            && self.capability_registers_enabled()
+            && self.y_registers.pcc.mode() == PointerMode::Capability
+    }
+
+    pub fn capability_registers_enabled(&self) -> bool {
+        let cre = ENVIRONMENT_CAPABILITIES | ENVIRONMENT_CAPABILITIES_ZCHERI;
+        let machine = self.csrs.menvcfg & cre != 0;
+        let supervisor = self.csrs.senvcfg & cre != 0;
+        match self.privilege {
+            Privilege::Machine => true,
+            Privilege::Supervisor => machine,
+            Privilege::User => machine && (!self.csrs.supervisor || supervisor),
+        }
+    }
+
     pub fn new(identifier: u64, isa: &Isa, entry: u64) -> Hart {
         Hart {
             capabilities: isa.has(Extension::Xcheriot),
@@ -110,11 +133,6 @@ impl Hart {
         }
     }
 
-    pub fn set_vlen(&mut self, vlen: u32) {
-        self.vector_state = VectorState::new(vlen);
-        self.csrs.set_vlen(self.vector_state.vlen);
-    }
-
     pub fn pending_interrupt(&self) -> Option<InterruptCause> {
         let pending = self.csrs.pending_interrupts() & self.csrs.mie;
         if pending == 0 {
@@ -144,6 +162,11 @@ impl Hart {
             }
         }
         None
+    }
+
+    pub fn set_vlen(&mut self, vlen: u32) {
+        self.vector_state = VectorState::new(vlen);
+        self.csrs.set_vlen(self.vector_state.vlen);
     }
 
     pub fn take_trap(&mut self, trap: Trap) {
@@ -242,23 +265,6 @@ impl Hart {
         }
     }
 
-    pub fn capability_mode(&self) -> bool {
-        self.y
-            && self.capability_registers_enabled()
-            && self.y_registers.pcc.mode() == PointerMode::Capability
-    }
-
-    pub fn capability_registers_enabled(&self) -> bool {
-        let cre = ENVIRONMENT_CAPABILITIES | ENVIRONMENT_CAPABILITIES_ZCHERI;
-        let machine = self.csrs.menvcfg & cre != 0;
-        let supervisor = self.csrs.senvcfg & cre != 0;
-        match self.privilege {
-            Privilege::Machine => true,
-            Privilege::Supervisor => machine,
-            Privilege::User => machine && (!self.csrs.supervisor || supervisor),
-        }
-    }
-
     pub fn trap_target(&self, trap: &Trap) -> u64 {
         let interrupt = trap.cause.is_interrupt();
         let delegation = if interrupt {
@@ -288,65 +294,5 @@ impl Hart {
             pc & !3
         };
         moved.set_address_checked(aligned, true)
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct CsrWrites {
-    count: usize,
-    entries: [(u16, u64); 6],
-}
-
-impl CsrWrites {
-    pub const EMPTY: CsrWrites = CsrWrites {
-        count: 0,
-        entries: [(0, 0); 6],
-    };
-
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    pub fn entry(&self, index: usize) -> (u16, u64) {
-        self.entries[index]
-    }
-
-    pub fn clear(&mut self) {
-        self.count = 0;
-    }
-
-    pub fn push(&mut self, write: (u16, u64)) {
-        if self.count < 6 {
-            self.entries[self.count] = write;
-            self.count += 1;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct RetireRecord {
-    pub csr_writes: CsrWrites,
-    pub float_register_write: Option<(u32, u64)>,
-    pub register_capability: Option<(u64, bool)>,
-    pub register_write: Option<(u32, u64)>,
-}
-
-impl RetireRecord {
-    pub const BLANK: RetireRecord = RetireRecord {
-        csr_writes: CsrWrites::EMPTY,
-        float_register_write: None,
-        register_capability: None,
-        register_write: None,
-    };
-
-    pub fn reset(&mut self) {
-        self.csr_writes.clear();
-        self.float_register_write = None;
-        self.register_capability = None;
-        self.register_write = None;
     }
 }

@@ -15,16 +15,6 @@ pub struct DescriptorChain {
 }
 
 impl DescriptorChain {
-    pub fn new(head: u16) -> DescriptorChain {
-        DescriptorChain {
-            head,
-            readable: [(0, 0); SEGMENTS],
-            readable_count: 0,
-            writable: [(0, 0); SEGMENTS],
-            writable_count: 0,
-        }
-    }
-
     pub fn fill(&self, memory: &mut Memory, bytes: &[u8]) -> u32 {
         self.fill_at(memory, 0, bytes) as u32
     }
@@ -52,24 +42,14 @@ impl DescriptorChain {
         written
     }
 
-    pub fn writable_length(&self) -> u64 {
-        let mut total = 0;
-        let mut index = 0;
-        while index < self.writable_count {
-            total += self.writable[index].1;
-            index += 1;
+    pub fn new(head: u16) -> DescriptorChain {
+        DescriptorChain {
+            head,
+            readable: [(0, 0); SEGMENTS],
+            readable_count: 0,
+            writable: [(0, 0); SEGMENTS],
+            writable_count: 0,
         }
-        total
-    }
-
-    pub fn readable_length(&self) -> u64 {
-        let mut total = 0;
-        let mut index = 0;
-        while index < self.readable_count {
-            total += self.readable[index].1;
-            index += 1;
-        }
-        total
     }
 
     pub fn read(&self, memory: &Memory, offset: u64, out: &mut [u8]) -> usize {
@@ -96,5 +76,25 @@ impl DescriptorChain {
             }
         }
         done
+    }
+
+    pub fn readable_length(&self) -> u64 {
+        let mut total = 0;
+        let mut index = 0;
+        while index < self.readable_count {
+            total += self.readable[index].1;
+            index += 1;
+        }
+        total
+    }
+
+    pub fn writable_length(&self) -> u64 {
+        let mut total = 0;
+        let mut index = 0;
+        while index < self.writable_count {
+            total += self.writable[index].1;
+            index += 1;
+        }
+        total
     }
 }

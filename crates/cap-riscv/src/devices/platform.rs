@@ -1,70 +1,37 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod board;
+
 use crate::devices::DeviceModel;
 use crate::devices::MappedDevice;
 use crate::devices::clint::Clint;
+pub use crate::devices::platform::board::Board;
 use crate::devices::plic::Plic;
 use crate::devices::revoker::Revoker;
 use crate::devices::test_device::TestDevice;
 use crate::devices::uart16550::Uart16550;
 use crate::error::Error;
 use crate::error::Phrase;
-use crate::error::codes;
 use crate::isa::Xlen;
 use crate::machine::bus::Bus;
 use crate::machine::memory::Memory;
 
 pub const CLINT: u64 = 0x0200_0000;
-pub const PLIC: u64 = 0x0c00_0000;
-pub const RAM: u64 = 0x8000_0000;
-pub const SHADOW: u64 = 0x8300_0000;
-pub const TEST: u64 = 0x0010_0000;
-pub const UART: u64 = 0x1000_0000;
-pub const UART_INTERRUPT: u32 = 10;
-
 pub const IBEX_CLINT: u64 = 0x1400_1000;
+pub const IBEX_MIN_MEMORY: u64 = 0x0010_0000;
 pub const IBEX_PLIC: u64 = 0x1000_0000;
 pub const IBEX_RAM: u64 = 0x2004_0000;
 pub const IBEX_REVOKER: u64 = 0x1400_0000;
 pub const IBEX_REVOKER_INTERRUPT: u32 = 1;
 pub const IBEX_SHADOW: u64 = 0x200f_e000;
 pub const IBEX_UART: u64 = 0x8f00_b000;
-pub const IBEX_MIN_MEMORY: u64 = 0x0010_0000;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Board {
-    Default,
-    IbexSafeSimulator,
-}
-
-impl Board {
-    pub fn parse(text: &[u8]) -> Result<Board, Error> {
-        if text == b"default" || text == b"sail" {
-            Ok(Board::Default)
-        } else if text == b"ibex-safe-simulator" || text == b"ibex" {
-            Ok(Board::IbexSafeSimulator)
-        } else {
-            Err(Error::refused(b"unknown `--board` value")
-                .with_code(codes::FLAG_VALUE)
-                .with_help(b"use `default` or `ibex-safe-simulator`"))
-        }
-    }
-
-    pub fn ram_base(self) -> u64 {
-        match self {
-            Board::Default => RAM,
-            Board::IbexSafeSimulator => IBEX_RAM,
-        }
-    }
-
-    pub fn shadow_base(self) -> u64 {
-        match self {
-            Board::Default => SHADOW,
-            Board::IbexSafeSimulator => IBEX_SHADOW,
-        }
-    }
-}
+pub const PLIC: u64 = 0x0c00_0000;
+pub const RAM: u64 = 0x8000_0000;
+pub const SHADOW: u64 = 0x8300_0000;
+pub const TEST: u64 = 0x0010_0000;
+pub const UART: u64 = 0x1000_0000;
+pub const UART_INTERRUPT: u32 = 10;
 
 pub fn build(
     bus: &mut Bus,
@@ -87,6 +54,7 @@ pub fn build(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_board(
     bus: &mut Bus,
     board: Board,

@@ -6,28 +6,6 @@ use crate::error::Error;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub fn encoded_length(length: usize) -> usize {
-    length.div_ceil(3) * 4
-}
-
-fn refused(text: &[u8], why: &[u8]) -> Error {
-    Error::of(
-        ExitStatus::InputOutputFailed,
-        &[b"`", text, b"` is not base64: ", why],
-    )
-}
-
-fn position(character: u8) -> Option<u32> {
-    let mut index = 0;
-    while index < ALPHABET.len() {
-        if ALPHABET[index] == character {
-            return Some(index as u32);
-        }
-        index += 1;
-    }
-    None
-}
-
 pub fn decode(text: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     if !text.len().is_multiple_of(4) {
         return Err(refused(text, b"its length is not a multiple of 4"));
@@ -107,4 +85,26 @@ pub fn encode(bytes: &[u8], out: &mut [u8]) -> usize {
         start += 3;
     }
     written
+}
+
+pub fn encoded_length(length: usize) -> usize {
+    length.div_ceil(3) * 4
+}
+
+fn position(character: u8) -> Option<u32> {
+    let mut index = 0;
+    while index < ALPHABET.len() {
+        if ALPHABET[index] == character {
+            return Some(index as u32);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn refused(text: &[u8], why: &[u8]) -> Error {
+    Error::of(
+        ExitStatus::InputOutputFailed,
+        &[b"`", text, b"` is not base64: ", why],
+    )
 }

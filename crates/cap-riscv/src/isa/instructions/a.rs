@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::encoding::fields;
+
 use crate::machine::arithmetic;
 use crate::machine::processor::Amo;
 use crate::machine::processor::DataAccess;
 use crate::machine::processor::Processor;
 use crate::machine::trap::Trap;
-use cap_common_riscv::encoding::fields;
 
 #[inline(always)]
 pub fn amoadd_d(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {

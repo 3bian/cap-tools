@@ -7,7 +7,6 @@ use crate::devices::stage::Attachment;
 use crate::error::Error;
 
 pub const ABOUT: &[u8] = b"A block of GPIO pins, joined to a transport";
-
 pub const OPTIONS: &[OptionDefinition] =
     &[OptionDefinition::value(b"pin-count", b"N", b"How many pins").with_default(b"32")];
 

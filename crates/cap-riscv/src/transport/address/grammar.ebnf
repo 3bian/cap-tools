@@ -1,0 +1,28 @@
+(* Transport and --device address specification grammar for cap-riscv.
+   Every non-lexical rule `<rule>` maps 1-to-1 to `parse_<rule>` in
+   `crates/cap-riscv/src/transport/address/transport_address.rs`. *)
+
+address          = terminal | stdio | prefixed_address | file_path ;
+terminal         = "/dev/tty" ;
+stdio            = "stdio" | "-" ;
+prefixed_address = scheme , ":" , payload ;
+scheme           = "capture"
+                 | "device"
+                 | "program"
+                 | "tcp"
+                 | "tcp-listen"
+                 | "unix"
+                 | "unix-listen"
+                 | "usbip-listen"
+                 | "websocket"
+                 | "websocket-listen" ;
+payload          = listen_endpoint | PAYLOAD_TEXT ;
+listen_endpoint  = [ loopback_host , ":" ] , PORT_TEXT ;
+loopback_host    = "127.0.0.1" | "localhost" | "[::1]" ;
+file_path        = PATH_TEXT ;
+
+(* Lexical rules *)
+PAYLOAD_TEXT     = { ANY_CHAR } ;
+PORT_TEXT        = { ANY_CHAR } ;
+PATH_TEXT        = { ANY_CHAR } ;
+ANY_CHAR         = any - "\n" ;

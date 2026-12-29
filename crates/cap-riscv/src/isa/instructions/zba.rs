@@ -1,9 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::encoding::fields;
+
 use crate::machine::processor::Processor;
 use crate::machine::trap::Trap;
-use cap_common_riscv::encoding::fields;
 
 #[inline(always)]
 pub fn add_uw(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {

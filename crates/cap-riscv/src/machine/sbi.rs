@@ -1,6 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::capability::y::Capability as Y128;
+use cap_common_riscv::capability::y::PointerMode;
+
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::machine::EndReason;
@@ -12,39 +15,33 @@ use crate::machine::hart::Hart;
 use crate::machine::status;
 use crate::machine::trap::ExceptionCause;
 use crate::machine::trap::InterruptCause;
-use cap_common_riscv::capability::y::Capability as Y128;
-use cap_common_riscv::capability::y::PointerMode;
 
 pub const DEFAULT_CMDLINE: &[u8] = b"earlycon=sbi console=ttyS0";
-
-pub const SBI_SUCCESS: u64 = 0;
-pub const SBI_ERR_FAILED: u64 = (-1i64) as u64;
-pub const SBI_ERR_NOT_SUPPORTED: u64 = (-2i64) as u64;
-pub const SBI_ERR_INVALID_PARAM: u64 = (-3i64) as u64;
-pub const SBI_ERR_INVALID_ADDRESS: u64 = (-5i64) as u64;
-pub const SBI_ERR_ALREADY_AVAILABLE: u64 = (-6i64) as u64;
-
-pub const EID_LEGACY_SET_TIMER: u64 = 0x00;
-pub const EID_LEGACY_CONSOLE_PUTCHAR: u64 = 0x01;
-pub const EID_LEGACY_CONSOLE_GETCHAR: u64 = 0x02;
+pub const EID_BASE: u64 = 0x10;
+pub const EID_DBCN: u64 = 0x4442_434e;
+pub const EID_HSM: u64 = 0x0048_534d;
+pub const EID_IPI: u64 = 0x0073_5049;
 pub const EID_LEGACY_CLEAR_IPI: u64 = 0x03;
-pub const EID_LEGACY_SEND_IPI: u64 = 0x04;
+pub const EID_LEGACY_CONSOLE_GETCHAR: u64 = 0x02;
+pub const EID_LEGACY_CONSOLE_PUTCHAR: u64 = 0x01;
 pub const EID_LEGACY_REMOTE_FENCE_I: u64 = 0x05;
 pub const EID_LEGACY_REMOTE_SFENCE_VMA: u64 = 0x06;
 pub const EID_LEGACY_REMOTE_SFENCE_VMA_ASID: u64 = 0x07;
+pub const EID_LEGACY_SEND_IPI: u64 = 0x04;
+pub const EID_LEGACY_SET_TIMER: u64 = 0x00;
 pub const EID_LEGACY_SHUTDOWN: u64 = 0x08;
-
-pub const EID_BASE: u64 = 0x10;
-pub const EID_TIME: u64 = 0x5449_4d45;
-pub const EID_IPI: u64 = 0x0073_5049;
 pub const EID_RFNC: u64 = 0x5246_4e43;
-pub const EID_HSM: u64 = 0x0048_534d;
 pub const EID_SRST: u64 = 0x5352_5354;
-pub const EID_DBCN: u64 = 0x4442_434e;
-
-pub const SBI_SPEC_VERSION: u64 = 0x0200_0000;
+pub const EID_TIME: u64 = 0x5449_4d45;
+pub const SBI_ERR_ALREADY_AVAILABLE: u64 = (-6i64) as u64;
+pub const SBI_ERR_FAILED: u64 = (-1i64) as u64;
+pub const SBI_ERR_INVALID_ADDRESS: u64 = (-5i64) as u64;
+pub const SBI_ERR_INVALID_PARAM: u64 = (-3i64) as u64;
+pub const SBI_ERR_NOT_SUPPORTED: u64 = (-2i64) as u64;
 pub const SBI_IMPL_ID: u64 = 0x0043_4150;
 pub const SBI_IMPL_VERSION: u64 = 1;
+pub const SBI_SPEC_VERSION: u64 = 0x0200_0000;
+pub const SBI_SUCCESS: u64 = 0;
 
 const HSM_STARTED: u64 = 0;
 const HSM_STOPPED: u64 = 1;
@@ -104,92 +101,6 @@ pub fn boot_setup(harts: &mut [Hart], hart_count: usize, bus: &mut Bus, xlen: Xl
             hart.stopped = true;
         }
         index += 1;
-    }
-}
-
-fn set_int_reg(hart: &mut Hart, reg: usize, value: u64) {
-    hart.registers[reg] = hart.xlen.normalize(value);
-    hart.metadata[reg] = 0;
-    hart.tags &= !(1 << reg);
-}
-
-fn set_boot_pointer(hart: &mut Hart, reg: usize, address: u64) {
-    if hart.y {
-        let root = if hart.zyhybrid {
-            Y128::root()
-        } else {
-            Y128::root().with_mode(PointerMode::Capability)
-        };
-        let cap = root.set_address_checked(address, false);
-        hart.registers[reg] = cap.address;
-        hart.metadata[reg] = cap.metadata;
-        if cap.tag {
-            hart.tags |= 1 << reg;
-        } else {
-            hart.tags &= !(1 << reg);
-        }
-    } else {
-        set_int_reg(hart, reg, address);
-    }
-}
-
-fn set_timer(hart: &mut Hart, hart_index: usize, bus: &mut Bus, stime: u64) {
-    hart.csrs.stimecmp = stime;
-    hart.csrs.mip &= !InterruptCause::SupervisorTimer.bit();
-    bus.set_clint_time_compare(hart_index, stime);
-}
-
-fn send_ipi(harts: &mut [Hart], hart_count: usize, xlen: Xlen, mask: u64, base: u64) {
-    let ssip = InterruptCause::SupervisorSoftware.bit();
-    let broadcast = match xlen {
-        Xlen::Rv32 => (base & 0xffff_ffff) == 0xffff_ffff,
-        Xlen::Rv64 => base == u64::MAX,
-    };
-    if broadcast {
-        let mut index = 0;
-        while index < hart_count {
-            if !harts[index].stopped {
-                harts[index].csrs.mip |= ssip;
-                harts[index].waiting_until = None;
-            }
-            index += 1;
-        }
-        return;
-    }
-    let width = xlen.bits();
-    let mut bit = 0u32;
-    while bit < width {
-        if (mask >> bit) & 1 != 0 {
-            let target = base.wrapping_add(u64::from(bit));
-            if (target as usize) < hart_count {
-                let h = target as usize;
-                harts[h].csrs.mip |= ssip;
-                harts[h].waiting_until = None;
-            }
-        }
-        bit += 1;
-    }
-}
-
-fn probe_extension(eid: u64) -> u64 {
-    match eid {
-        EID_LEGACY_SET_TIMER
-        | EID_LEGACY_CONSOLE_PUTCHAR
-        | EID_LEGACY_CONSOLE_GETCHAR
-        | EID_LEGACY_CLEAR_IPI
-        | EID_LEGACY_SEND_IPI
-        | EID_LEGACY_REMOTE_FENCE_I
-        | EID_LEGACY_REMOTE_SFENCE_VMA
-        | EID_LEGACY_REMOTE_SFENCE_VMA_ASID
-        | EID_LEGACY_SHUTDOWN
-        | EID_BASE
-        | EID_TIME
-        | EID_IPI
-        | EID_RFNC
-        | EID_HSM
-        | EID_SRST
-        | EID_DBCN => 1,
-        _ => 0,
     }
 }
 
@@ -428,4 +339,90 @@ pub fn handle_ecall(
     };
     set_int_reg(&mut harts[current], 10, error);
     set_int_reg(&mut harts[current], 11, value);
+}
+
+fn probe_extension(eid: u64) -> u64 {
+    match eid {
+        EID_LEGACY_SET_TIMER
+        | EID_LEGACY_CONSOLE_PUTCHAR
+        | EID_LEGACY_CONSOLE_GETCHAR
+        | EID_LEGACY_CLEAR_IPI
+        | EID_LEGACY_SEND_IPI
+        | EID_LEGACY_REMOTE_FENCE_I
+        | EID_LEGACY_REMOTE_SFENCE_VMA
+        | EID_LEGACY_REMOTE_SFENCE_VMA_ASID
+        | EID_LEGACY_SHUTDOWN
+        | EID_BASE
+        | EID_TIME
+        | EID_IPI
+        | EID_RFNC
+        | EID_HSM
+        | EID_SRST
+        | EID_DBCN => 1,
+        _ => 0,
+    }
+}
+
+fn send_ipi(harts: &mut [Hart], hart_count: usize, xlen: Xlen, mask: u64, base: u64) {
+    let ssip = InterruptCause::SupervisorSoftware.bit();
+    let broadcast = match xlen {
+        Xlen::Rv32 => (base & 0xffff_ffff) == 0xffff_ffff,
+        Xlen::Rv64 => base == u64::MAX,
+    };
+    if broadcast {
+        let mut index = 0;
+        while index < hart_count {
+            if !harts[index].stopped {
+                harts[index].csrs.mip |= ssip;
+                harts[index].waiting_until = None;
+            }
+            index += 1;
+        }
+        return;
+    }
+    let width = xlen.bits();
+    let mut bit = 0u32;
+    while bit < width {
+        if (mask >> bit) & 1 != 0 {
+            let target = base.wrapping_add(u64::from(bit));
+            if (target as usize) < hart_count {
+                let h = target as usize;
+                harts[h].csrs.mip |= ssip;
+                harts[h].waiting_until = None;
+            }
+        }
+        bit += 1;
+    }
+}
+
+fn set_boot_pointer(hart: &mut Hart, reg: usize, address: u64) {
+    if hart.y {
+        let root = if hart.zyhybrid {
+            Y128::root()
+        } else {
+            Y128::root().with_mode(PointerMode::Capability)
+        };
+        let cap = root.set_address_checked(address, false);
+        hart.registers[reg] = cap.address;
+        hart.metadata[reg] = cap.metadata;
+        if cap.tag {
+            hart.tags |= 1 << reg;
+        } else {
+            hart.tags &= !(1 << reg);
+        }
+    } else {
+        set_int_reg(hart, reg, address);
+    }
+}
+
+fn set_int_reg(hart: &mut Hart, reg: usize, value: u64) {
+    hart.registers[reg] = hart.xlen.normalize(value);
+    hart.metadata[reg] = 0;
+    hart.tags &= !(1 << reg);
+}
+
+fn set_timer(hart: &mut Hart, hart_index: usize, bus: &mut Bus, stime: u64) {
+    hart.csrs.stimecmp = stime;
+    hart.csrs.mip &= !InterruptCause::SupervisorTimer.bit();
+    bus.set_clint_time_compare(hart_index, stime);
 }

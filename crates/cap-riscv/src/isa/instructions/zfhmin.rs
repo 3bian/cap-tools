@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::encoding::fields;
+
 use crate::machine::float::FloatFormat;
 use crate::machine::float_arithmetic;
 use crate::machine::processor::DataAccess;
 use crate::machine::processor::Processor;
 use crate::machine::trap::Trap;
-use cap_common_riscv::encoding::fields;
 
 #[inline(always)]
 pub fn fcvt_d_h(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {

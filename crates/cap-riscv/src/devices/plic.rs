@@ -8,6 +8,7 @@ use crate::protocol::message::Messages;
 use crate::transport::Outbox;
 
 const CLAIM_COMPLETE: u64 = 4;
+const CONTEXTS: usize = 2 * HARTS;
 const CONTEXT_BASE: u64 = 0x20_0000;
 const CONTEXT_STRIDE: u64 = 0x1000;
 const ENABLE_BASE: u64 = 0x2000;
@@ -15,7 +16,6 @@ const ENABLE_STRIDE: u64 = 0x80;
 const PENDING_BASE: u64 = 0x1000;
 const SOURCE_COUNT: usize = 1024;
 const WORDS: usize = SOURCE_COUNT / 32;
-const CONTEXTS: usize = 2 * HARTS;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Plic {
@@ -37,6 +37,35 @@ impl Plic {
         self.best(context).is_some()
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        None
+    }
+
+    pub fn drain(&mut self, _channel: &[u8], _cycle: u64, _outbox: &mut Outbox) -> bool {
+        true
+    }
+
+    pub fn give_up(&mut self) {}
+
+    pub fn hello(
+        &self,
+        _part: usize,
+        channel: &[u8],
+        base: u64,
+        _interrupt: u32,
+        outbox: &mut Outbox,
+    ) {
+        devices::hello(channel, base, Plic::KIND, outbox);
+    }
+
+    pub fn hello_count(&self) -> usize {
+        1
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        false
+    }
+
     pub fn new(harts: usize) -> Plic {
         let contexts = 2 * harts;
         Plic {
@@ -55,6 +84,10 @@ impl Plic {
         }
     }
 
+    pub fn next_event(&self) -> Option<u64> {
+        None
+    }
+
     pub fn pending_sources(&self) -> usize {
         let mut count = 0;
         let mut source = 0;
@@ -65,85 +98,6 @@ impl Plic {
             source += 1;
         }
         count
-    }
-
-    pub fn set_level(&mut self, source: u32, level: bool) {
-        let source = source as usize;
-        if source == 0 || source >= SOURCE_COUNT {
-            return;
-        }
-        self.levels[source] = level;
-        if level && !self.claimed[source] {
-            self.set_pending(source, true);
-        }
-    }
-
-    fn set_pending(&mut self, source: usize, pending: bool) {
-        if self.pending[source] != pending {
-            self.pending[source] = pending;
-            if pending {
-                self.pending_count += 1;
-            } else {
-                self.pending_count -= 1;
-            }
-        }
-    }
-
-    fn best(&self, context: usize) -> Option<usize> {
-        if context >= self.contexts || self.pending_count == 0 {
-            return None;
-        }
-        let threshold = self.thresholds[context];
-        let mut best: Option<usize> = None;
-        let mut highest = 0;
-        let mut source = 1;
-        while source < SOURCE_COUNT {
-            let is_enabled = self.enables[context][source / 32] & (1 << (source % 32)) != 0;
-            let priority = self.priorities[source];
-            if self.pending[source]
-                && is_enabled
-                && priority > threshold
-                && (best.is_none() || priority > highest)
-            {
-                best = Some(source);
-                highest = priority;
-            }
-            source += 1;
-        }
-        best
-    }
-
-    pub fn deadline(&self) -> Option<u64> {
-        None
-    }
-
-    pub fn drain(&mut self, _channel: &[u8], _cycle: u64, _outbox: &mut Outbox) -> bool {
-        true
-    }
-
-    pub fn give_up(&mut self) {}
-
-    pub fn hello_count(&self) -> usize {
-        1
-    }
-
-    pub fn hello(
-        &self,
-        _part: usize,
-        channel: &[u8],
-        base: u64,
-        _interrupt: u32,
-        outbox: &mut Outbox,
-    ) {
-        devices::hello(channel, base, Plic::KIND, outbox);
-    }
-
-    pub fn interrupt_pending(&self) -> bool {
-        false
-    }
-
-    pub fn next_event(&self) -> Option<u64> {
-        None
     }
 
     pub fn read(&mut self, offset: u64, _length: u64) -> u64 {
@@ -196,6 +150,17 @@ impl Plic {
 
     pub fn serve(&mut self, _memory: &mut Memory, _cycle: u64) {}
 
+    pub fn set_level(&mut self, source: u32, level: bool) {
+        let source = source as usize;
+        if source == 0 || source >= SOURCE_COUNT {
+            return;
+        }
+        self.levels[source] = level;
+        if level && !self.claimed[source] {
+            self.set_pending(source, true);
+        }
+    }
+
     pub fn tick(&mut self, _cycle: u64) {}
 
     pub fn write(&mut self, offset: u64, _length: u64, value: u64) {
@@ -222,6 +187,41 @@ impl Plic {
                 }
             } else {
                 self.thresholds[context] = value & 7;
+            }
+        }
+    }
+
+    fn best(&self, context: usize) -> Option<usize> {
+        if context >= self.contexts || self.pending_count == 0 {
+            return None;
+        }
+        let threshold = self.thresholds[context];
+        let mut best: Option<usize> = None;
+        let mut highest = 0;
+        let mut source = 1;
+        while source < SOURCE_COUNT {
+            let is_enabled = self.enables[context][source / 32] & (1 << (source % 32)) != 0;
+            let priority = self.priorities[source];
+            if self.pending[source]
+                && is_enabled
+                && priority > threshold
+                && (best.is_none() || priority > highest)
+            {
+                best = Some(source);
+                highest = priority;
+            }
+            source += 1;
+        }
+        best
+    }
+
+    fn set_pending(&mut self, source: usize, pending: bool) {
+        if self.pending[source] != pending {
+            self.pending[source] = pending;
+            if pending {
+                self.pending_count += 1;
+            } else {
+                self.pending_count -= 1;
             }
         }
     }

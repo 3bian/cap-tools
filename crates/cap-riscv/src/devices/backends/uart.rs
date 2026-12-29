@@ -7,7 +7,6 @@ use crate::devices::stage::Attachment;
 use crate::error::Error;
 
 pub const ABOUT: &[u8] = b"A UART, joined to a transport";
-
 pub const OPTIONS: &[OptionDefinition] = &[OptionDefinition::value(
     b"baud",
     b"N",

@@ -1,11 +1,12 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::encoding::fields;
+
 use crate::isa::Xlen;
 use crate::machine::arithmetic;
 use crate::machine::processor::Processor;
 use crate::machine::trap::Trap;
-use cap_common_riscv::encoding::fields;
 
 #[inline(always)]
 pub fn andn(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {

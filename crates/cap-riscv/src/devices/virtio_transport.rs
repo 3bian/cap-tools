@@ -3,8 +3,8 @@
 
 use crate::devices::virtqueue::Virtqueue;
 
-pub const QUEUES: usize = 4;
 pub const CONFIGURATION_BYTES: usize = 64;
+pub const QUEUES: usize = 4;
 
 const CONFIGURATION: u64 = 0x100;
 const DEVICE_FEATURES: u64 = 0x010;

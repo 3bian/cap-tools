@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common_riscv::capability::cheriot::Capability;
+use cap_common_riscv::encoding::fields;
+
 use crate::machine::processor::Processor;
 use crate::machine::status;
 use crate::machine::trap::CapabilityException;
 use crate::machine::trap::Trap;
-use cap_common_riscv::capability::cheriot::Capability;
-use cap_common_riscv::encoding::fields;
 
 #[inline(always)]
 pub fn auicgp(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
@@ -33,6 +34,14 @@ pub fn auipcc(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
         fields::destination(word),
         changed.cleared_if(!representable),
     );
+    Ok(())
+}
+
+#[inline(always)]
+pub fn camoswap_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
+    let value = processor.read_capability(fields::source2(word));
+    let old = processor.swap_capability(fields::source1(word), value)?;
+    processor.write_capability(fields::destination(word), old);
     Ok(())
 }
 
@@ -220,6 +229,13 @@ pub fn cjalr(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
 }
 
 #[inline(always)]
+pub fn clr_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
+    let capability = processor.load_reserved_capability(fields::source1(word))?;
+    processor.write_capability(fields::destination(word), capability);
+    Ok(())
+}
+
+#[inline(always)]
 pub fn cmove(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
     let capability = processor.read_capability(fields::source1(word));
     processor.write_capability(fields::destination(word), capability);
@@ -243,6 +259,14 @@ pub fn crrl(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
         fields::destination(word),
         u64::from(Capability::representable_length(length)),
     );
+    Ok(())
+}
+
+#[inline(always)]
+pub fn csc_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
+    let value = processor.read_capability(fields::source2(word));
+    let stored = processor.store_conditional_capability(fields::source1(word), value)?;
+    processor.write(fields::destination(word), if stored { 0 } else { 1 });
     Ok(())
 }
 
@@ -465,27 +489,4 @@ pub fn lc(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
 pub fn sc(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
     let value = processor.read_capability(fields::source2(word));
     processor.store_capability(fields::source1(word), fields::immediate_s(word), value)
-}
-
-#[inline(always)]
-pub fn clr_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
-    let capability = processor.load_reserved_capability(fields::source1(word))?;
-    processor.write_capability(fields::destination(word), capability);
-    Ok(())
-}
-
-#[inline(always)]
-pub fn csc_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
-    let value = processor.read_capability(fields::source2(word));
-    let stored = processor.store_conditional_capability(fields::source1(word), value)?;
-    processor.write(fields::destination(word), if stored { 0 } else { 1 });
-    Ok(())
-}
-
-#[inline(always)]
-pub fn camoswap_c(processor: &mut Processor<'_>, word: u32) -> Result<(), Trap> {
-    let value = processor.read_capability(fields::source2(word));
-    let old = processor.swap_capability(fields::source1(word), value)?;
-    processor.write_capability(fields::destination(word), old);
-    Ok(())
 }

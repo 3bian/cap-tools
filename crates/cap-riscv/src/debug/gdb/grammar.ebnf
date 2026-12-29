@@ -1,0 +1,60 @@
+(* GDB Remote Serial Protocol (RSP) wire-frame and command grammar for cap-riscv.
+   Every non-lexical rule `<rule>` maps 1-to-1 to `parse_<rule>` across
+   `crates/cap-riscv/src/debug/gdb/remote_packet.rs` and
+   `crates/cap-riscv/src/debug/gdb/gdb_stage/commands.rs`. *)
+
+frame              = ack | nak | interrupt | packet ;
+ack                = "+" ;
+nak                = "-" ;
+interrupt          = CTRL_C ;
+packet             = "$" , packet_body , "#" , checksum ;
+packet_body        = { escaped_byte | BODY_BYTE } ;
+escaped_byte       = "}" , ANY_BYTE ;
+checksum           = HEX , HEX ;
+
+command            = stop_reason
+                   | continue_cmd
+                   | step_cmd
+                   | detach_cmd
+                   | read_regs_cmd
+                   | write_regs_cmd
+                   | thread_op_cmd
+                   | kill_cmd
+                   | read_mem_cmd
+                   | write_mem_cmd
+                   | read_reg_cmd
+                   | write_reg_cmd
+                   | query_cmd
+                   | thread_alive_cmd
+                   | breakpoint_cmd ;
+
+stop_reason        = "?" ;
+continue_cmd       = "c" , [ hex_value ] ;
+step_cmd           = "s" , [ hex_value ] ;
+detach_cmd         = "D" ;
+read_regs_cmd      = "g" ;
+write_regs_cmd     = "G" , hex_bytes ;
+thread_op_cmd      = "H" , ( "c" | "g" ) , thread_id ;
+thread_id          = "-1" | "0" | hex_value ;
+kill_cmd           = "k" ;
+read_mem_cmd       = "m" , hex_value , "," , hex_value ;
+write_mem_cmd      = "M" , hex_value , "," , hex_value , ":" , hex_bytes ;
+read_reg_cmd       = "p" , hex_value ;
+write_reg_cmd      = "P" , hex_value , "=" , hex_bytes ;
+query_cmd          = "q" , ( rcmd_query | xfer_query | thread_extra_query | QUERY_NAME ) ;
+rcmd_query         = "Rcmd," , hex_bytes ;
+xfer_query         = "Xfer:features:read:target.xml:" , hex_value , "," , hex_value ;
+thread_extra_query = "ThreadExtraInfo," , hex_value ;
+thread_alive_cmd   = "T" , hex_value ;
+breakpoint_cmd     = ( "Z" | "z" ) , DECIMAL , "," , hex_value , "," , hex_value ;
+hex_value          = HEX , { HEX } ;
+hex_bytes          = { HEX , HEX } ;
+
+(* Lexical rules *)
+CTRL_C             = "\x03" ;
+ANY_BYTE           = any - "\n" ;
+BODY_BYTE          = any - ( "#" | "}" ) ;
+DECIMAL            = DIGIT , { DIGIT } ;
+DIGIT              = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+HEX                = DIGIT | "a" | "b" | "c" | "d" | "e" | "f" | "A" | "B" | "C" | "D" | "E" | "F" ;
+QUERY_NAME         = { ANY_BYTE } ;

@@ -6,13 +6,14 @@ use crate::machine::float::FloatValue;
 use crate::machine::float::Order;
 use crate::machine::float::RoundingMode;
 
-const ALIGNED_TOP: i32 = 124;
 pub const DIVIDE_BY_ZERO: u64 = 0x08;
-const DIVISION_TOP: i32 = 63;
 pub const INEXACT: u64 = 0x01;
 pub const INVALID: u64 = 0x10;
 pub const OVERFLOW: u64 = 0x04;
 pub const UNDERFLOW: u64 = 0x02;
+
+const ALIGNED_TOP: i32 = 124;
+const DIVISION_TOP: i32 = 63;
 
 pub fn add(a: u64, b: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64) {
     sum(
@@ -21,11 +22,6 @@ pub fn add(a: u64, b: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64
         format,
         mode,
     )
-}
-
-fn aligned(exponent: i32, significand: u128, top: i32) -> (i32, u128) {
-    let shift = top - top_bit(significand);
-    (exponent - shift, significand << shift)
 }
 
 pub fn classify(bits: u64, format: FloatFormat) -> u64 {
@@ -112,14 +108,6 @@ pub fn equal(a: u64, b: u64, format: FloatFormat) -> (u64, u64) {
     )
 }
 
-fn extend(value: i128, width: u32) -> u64 {
-    if width == 32 {
-        i64::from((value as u32).cast_signed()) as u64
-    } else {
-        value as u64
-    }
-}
-
 pub fn from_integer(
     value: u64,
     signed: bool,
@@ -138,38 +126,6 @@ pub fn from_integer(
         return (format.zero(false), 0);
     }
     round(negative, 0, magnitude, format, mode)
-}
-
-fn integer_limit(negative: bool, signed: bool, width: u32) -> i128 {
-    match (negative, signed) {
-        (true, true) => -(1 << (width - 1)),
-        (true, false) => 0,
-        (false, true) => (1 << (width - 1)) - 1,
-        (false, false) => (1 << width) - 1,
-    }
-}
-
-fn integer_square_root(value: u128) -> u128 {
-    let mut bit = 1u128 << 126;
-    while bit > value {
-        bit >>= 2;
-    }
-    let mut remainder = value;
-    let mut root = 0u128;
-    while bit != 0 {
-        if remainder >= root + bit {
-            remainder -= root + bit;
-            root = (root >> 1) + bit;
-        } else {
-            root >>= 1;
-        }
-        bit >>= 2;
-    }
-    root
-}
-
-fn invalid_if(condition: bool) -> u64 {
-    if condition { INVALID } else { 0 }
 }
 
 pub fn less(a: u64, b: u64, format: FloatFormat) -> (u64, u64) {
@@ -245,6 +201,186 @@ pub fn multiply_add(a: u64, b: u64, c: u64, format: FloatFormat, mode: RoundingM
         Some(value) => sum(value, addend, format, mode),
         None => (format.canonical_nan(), INVALID),
     }
+}
+
+pub fn round_to_integral(
+    bits: u64,
+    format: FloatFormat,
+    mode: RoundingMode,
+    exact: bool,
+) -> (u64, u64) {
+    let (exponent, negative, significand) = match FloatValue::unpack(bits, format) {
+        FloatValue::NotANumber { signaling } => {
+            return (format.canonical_nan(), invalid_if(signaling));
+        }
+        FloatValue::Finite {
+            exponent,
+            negative,
+            significand,
+        } if exponent < 0 => (exponent, negative, significand),
+        _ => return (bits, 0),
+    };
+    let (rounded, inexact) = round_at(negative, exponent, significand, 0, mode);
+    let flags = if inexact && exact { INEXACT } else { 0 };
+    if rounded == 0 {
+        return (format.zero(negative), flags);
+    }
+    (round(negative, 0, rounded, format, mode).0, flags)
+}
+
+pub fn square_root(a: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64) {
+    match FloatValue::unpack(a, format) {
+        FloatValue::NotANumber { signaling } => (format.canonical_nan(), invalid_if(signaling)),
+        FloatValue::Zero { negative } => (format.zero(negative), 0),
+        FloatValue::Infinity { negative: false } => (format.infinity(false), 0),
+        FloatValue::Infinity { .. } | FloatValue::Finite { negative: true, .. } => {
+            (format.canonical_nan(), INVALID)
+        }
+        FloatValue::Finite {
+            exponent,
+            significand,
+            ..
+        } => {
+            let (mut exponent, mut significand) = aligned(exponent, significand, ALIGNED_TOP);
+            if exponent.rem_euclid(2) != 0 {
+                exponent -= 1;
+                significand <<= 1;
+            }
+            let root = integer_square_root(significand);
+            let inexact = root * root != significand;
+            round(
+                false,
+                exponent / 2 - 1,
+                (root << 1) | u128::from(inexact),
+                format,
+                mode,
+            )
+        }
+    }
+}
+
+pub fn subtract(a: u64, b: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64) {
+    add(a, b ^ format.sign(true), format, mode)
+}
+
+pub fn to_integer(
+    bits: u64,
+    format: FloatFormat,
+    mode: RoundingMode,
+    signed: bool,
+    width: u32,
+) -> (u64, u64) {
+    let (negative, rounded, inexact) = match FloatValue::unpack(bits, format) {
+        FloatValue::NotANumber { .. } => return invalid_integer(false, signed, width),
+        FloatValue::Infinity { negative } => return invalid_integer(negative, signed, width),
+        FloatValue::Zero { .. } => return (0, 0),
+        FloatValue::Finite {
+            exponent,
+            negative,
+            significand,
+        } => {
+            if top_bit(significand) + exponent >= 64 {
+                return invalid_integer(negative, signed, width);
+            }
+            let (rounded, inexact) = round_at(negative, exponent, significand, 0, mode);
+            (negative, rounded, inexact)
+        }
+    };
+    let limit = integer_limit(negative, signed, width).unsigned_abs();
+    if rounded > limit {
+        return invalid_integer(negative, signed, width);
+    }
+    let magnitude = rounded.cast_signed();
+    let value = if negative { -magnitude } else { magnitude };
+    (extend(value, width), if inexact { INEXACT } else { 0 })
+}
+
+pub fn to_integer_modular(bits: u64, format: FloatFormat) -> (u64, u64) {
+    let (exponent, negative, significand) = match FloatValue::unpack(bits, format) {
+        FloatValue::Zero { .. } => return (0, 0),
+        FloatValue::NotANumber { .. } | FloatValue::Infinity { .. } => return (0, INVALID),
+        FloatValue::Finite {
+            exponent,
+            negative,
+            significand,
+        } => (exponent, negative, significand),
+    };
+    let magnitude_exponent = top_bit(significand) + exponent;
+    if magnitude_exponent >= 84 {
+        return (0, INVALID);
+    }
+    if magnitude_exponent < 0 {
+        return (0, INEXACT);
+    }
+    let (integer, fractional) = if exponent >= 0 {
+        (significand << exponent, false)
+    } else {
+        let shift = -exponent;
+        (significand >> shift, significand & ((1 << shift) - 1) != 0)
+    };
+    let low = (integer & 0xffff_ffff) as u32;
+    let limit = if negative { 0x8000_0000 } else { 0x7fff_ffff };
+    let flags = if magnitude_exponent > 31 || low > limit {
+        INVALID
+    } else if fractional {
+        INEXACT
+    } else {
+        0
+    };
+    let result = if negative { low.wrapping_neg() } else { low };
+    (i64::from(result.cast_signed()) as u64, flags)
+}
+
+fn aligned(exponent: i32, significand: u128, top: i32) -> (i32, u128) {
+    let shift = top - top_bit(significand);
+    (exponent - shift, significand << shift)
+}
+
+fn extend(value: i128, width: u32) -> u64 {
+    if width == 32 {
+        i64::from((value as u32).cast_signed()) as u64
+    } else {
+        value as u64
+    }
+}
+
+fn integer_limit(negative: bool, signed: bool, width: u32) -> i128 {
+    match (negative, signed) {
+        (true, true) => -(1 << (width - 1)),
+        (true, false) => 0,
+        (false, true) => (1 << (width - 1)) - 1,
+        (false, false) => (1 << width) - 1,
+    }
+}
+
+fn integer_square_root(value: u128) -> u128 {
+    let mut bit = 1u128 << 126;
+    while bit > value {
+        bit >>= 2;
+    }
+    let mut remainder = value;
+    let mut root = 0u128;
+    while bit != 0 {
+        if remainder >= root + bit {
+            remainder -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+fn invalid_if(condition: bool) -> u64 {
+    if condition { INVALID } else { 0 }
+}
+
+fn invalid_integer(negative: bool, signed: bool, width: u32) -> (u64, u64) {
+    (
+        extend(integer_limit(negative, signed, width), width),
+        INVALID,
+    )
 }
 
 fn numeric_order(bits: u64, format: FloatFormat) -> i128 {
@@ -400,31 +536,6 @@ fn round_at(
     (kept + u128::from(up), inexact)
 }
 
-pub fn round_to_integral(
-    bits: u64,
-    format: FloatFormat,
-    mode: RoundingMode,
-    exact: bool,
-) -> (u64, u64) {
-    let (exponent, negative, significand) = match FloatValue::unpack(bits, format) {
-        FloatValue::NotANumber { signaling } => {
-            return (format.canonical_nan(), invalid_if(signaling));
-        }
-        FloatValue::Finite {
-            exponent,
-            negative,
-            significand,
-        } if exponent < 0 => (exponent, negative, significand),
-        _ => return (bits, 0),
-    };
-    let (rounded, inexact) = round_at(negative, exponent, significand, 0, mode);
-    let flags = if inexact && exact { INEXACT } else { 0 };
-    if rounded == 0 {
-        return (format.zero(negative), flags);
-    }
-    (round(negative, 0, rounded, format, mode).0, flags)
-}
-
 fn select(a: u64, b: u64, format: FloatFormat, larger: bool) -> (u64, u64) {
     let first = FloatValue::unpack(a, format);
     let second = FloatValue::unpack(b, format);
@@ -439,56 +550,12 @@ fn select(a: u64, b: u64, format: FloatFormat, larger: bool) -> (u64, u64) {
     (result, flags)
 }
 
-fn total_order(bits: u64, format: FloatFormat) -> i128 {
-    let magnitude = i128::from(bits & format.mask() & !format.sign(true));
-    if bits & format.sign(true) != 0 {
-        -magnitude - 1
-    } else {
-        magnitude
-    }
-}
-
 fn shift_right_jam(value: u128, shift: i32) -> u128 {
     match shift {
         0 => value,
         1..=127 => (value >> shift) | u128::from(value & ((1 << shift) - 1) != 0),
         _ => u128::from(value != 0),
     }
-}
-
-pub fn square_root(a: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64) {
-    match FloatValue::unpack(a, format) {
-        FloatValue::NotANumber { signaling } => (format.canonical_nan(), invalid_if(signaling)),
-        FloatValue::Zero { negative } => (format.zero(negative), 0),
-        FloatValue::Infinity { negative: false } => (format.infinity(false), 0),
-        FloatValue::Infinity { .. } | FloatValue::Finite { negative: true, .. } => {
-            (format.canonical_nan(), INVALID)
-        }
-        FloatValue::Finite {
-            exponent,
-            significand,
-            ..
-        } => {
-            let (mut exponent, mut significand) = aligned(exponent, significand, ALIGNED_TOP);
-            if exponent.rem_euclid(2) != 0 {
-                exponent -= 1;
-                significand <<= 1;
-            }
-            let root = integer_square_root(significand);
-            let inexact = root * root != significand;
-            round(
-                false,
-                exponent / 2 - 1,
-                (root << 1) | u128::from(inexact),
-                format,
-                mode,
-            )
-        }
-    }
-}
-
-pub fn subtract(a: u64, b: u64, format: FloatFormat, mode: RoundingMode) -> (u64, u64) {
-    add(a, b ^ format.sign(true), format, mode)
 }
 
 fn sum(
@@ -576,81 +643,15 @@ fn sum(
     }
 }
 
-pub fn to_integer(
-    bits: u64,
-    format: FloatFormat,
-    mode: RoundingMode,
-    signed: bool,
-    width: u32,
-) -> (u64, u64) {
-    let (negative, rounded, inexact) = match FloatValue::unpack(bits, format) {
-        FloatValue::NotANumber { .. } => return invalid_integer(false, signed, width),
-        FloatValue::Infinity { negative } => return invalid_integer(negative, signed, width),
-        FloatValue::Zero { .. } => return (0, 0),
-        FloatValue::Finite {
-            exponent,
-            negative,
-            significand,
-        } => {
-            if top_bit(significand) + exponent >= 64 {
-                return invalid_integer(negative, signed, width);
-            }
-            let (rounded, inexact) = round_at(negative, exponent, significand, 0, mode);
-            (negative, rounded, inexact)
-        }
-    };
-    let limit = integer_limit(negative, signed, width).unsigned_abs();
-    if rounded > limit {
-        return invalid_integer(negative, signed, width);
-    }
-    let magnitude = rounded.cast_signed();
-    let value = if negative { -magnitude } else { magnitude };
-    (extend(value, width), if inexact { INEXACT } else { 0 })
-}
-
-fn invalid_integer(negative: bool, signed: bool, width: u32) -> (u64, u64) {
-    (
-        extend(integer_limit(negative, signed, width), width),
-        INVALID,
-    )
-}
-
-pub fn to_integer_modular(bits: u64, format: FloatFormat) -> (u64, u64) {
-    let (exponent, negative, significand) = match FloatValue::unpack(bits, format) {
-        FloatValue::Zero { .. } => return (0, 0),
-        FloatValue::NotANumber { .. } | FloatValue::Infinity { .. } => return (0, INVALID),
-        FloatValue::Finite {
-            exponent,
-            negative,
-            significand,
-        } => (exponent, negative, significand),
-    };
-    let magnitude_exponent = top_bit(significand) + exponent;
-    if magnitude_exponent >= 84 {
-        return (0, INVALID);
-    }
-    if magnitude_exponent < 0 {
-        return (0, INEXACT);
-    }
-    let (integer, fractional) = if exponent >= 0 {
-        (significand << exponent, false)
-    } else {
-        let shift = -exponent;
-        (significand >> shift, significand & ((1 << shift) - 1) != 0)
-    };
-    let low = (integer & 0xffff_ffff) as u32;
-    let limit = if negative { 0x8000_0000 } else { 0x7fff_ffff };
-    let flags = if magnitude_exponent > 31 || low > limit {
-        INVALID
-    } else if fractional {
-        INEXACT
-    } else {
-        0
-    };
-    let result = if negative { low.wrapping_neg() } else { low };
-    (i64::from(result.cast_signed()) as u64, flags)
-}
-
 fn top_bit(value: u128) -> i32 {
     127 - value.leading_zeros().cast_signed()
+}
+
+fn total_order(bits: u64, format: FloatFormat) -> i128 {
+    let magnitude = i128::from(bits & format.mask() & !format.sign(true));
+    if bits & format.sign(true) != 0 {
+        -magnitude - 1
+    } else {
+        magnitude
+    }
 }
