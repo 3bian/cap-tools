@@ -1,36 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod role;
+pub mod slot;
+
+pub use crate::encoding::order::role::Role;
+pub use crate::encoding::order::slot::Slot;
 use crate::tables::operand::Class;
 use crate::tables::row::Row;
 use crate::tables::set::Set;
 
 pub const SLOTS: usize = 8;
-
 pub const SP: u16 = u16::MAX;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Value,
-    Base,
-    Offset,
-}
-
-#[derive(Clone, Copy)]
-pub struct Slot {
-    pub operand: u16,
-    pub role: Role,
-    pub optional: bool,
-    pub default: i64,
-}
-
-#[derive(Clone, Copy)]
-pub struct Order {
-    pub slots: [Slot; SLOTS],
-    pub count: usize,
-    pub memory: bool,
-    pub no_offset: bool,
-}
 
 const EMPTY: Slot = Slot {
     operand: SP,
@@ -39,108 +20,17 @@ const EMPTY: Slot = Slot {
     default: 0,
 };
 
-pub fn whole(set: &Set, o: usize) -> usize {
-    let p = set.operands[o].part_of;
-    if p.is_empty() {
-        return o;
-    }
-    match set.operand(p.get()) {
-        Some(w) => w,
-        None => o,
-    }
-}
-
-pub(crate) fn destination(name: &[u8]) -> bool {
-    name.starts_with(b"rd")
-        || name.starts_with(b"fd")
-        || name.starts_with(b"cd")
-        || name == b"vd"
-        || name == b"vs3"
-        || name == b"p_rd_p"
-        || name.starts_with(b"zvt_mtd")
-}
-
-fn flag(name: &[u8]) -> Option<i64> {
-    match name {
-        b"vm" => Some(1),
-        b"rm" => Some(7),
-        b"aq" | b"rl" | b"aqrl" | b"nf" => Some(0),
-        _ => None,
-    }
-}
-
-fn base(name: &[u8]) -> bool {
-    name == b"rs1" || name == b"rs1_p" || name == b"cs1" || name == b"cs1_n0" || name == b"cs1_p"
-}
-
-pub fn class_in(set: &Set, r: usize, o: usize) -> Class {
-    let op = &set.operands[o];
-    let row = &set.rows[r];
-    if op.class == Class::Integer && row.wide && row.matched & 0x7f == 0x57 {
-        let funct3 = (row.matched >> 12) & 7;
-        let n = op.name.get();
-        if (funct3 == 5 && n == b"rs1") || (funct3 == 1 && n == b"rd") {
-            return Class::Float;
-        }
-    }
-    op.class
-}
-
-fn multiply_add(name: &[u8]) -> bool {
-    if name.is_empty() || name[0] != b'v' {
-        return false;
-    }
-    let mut end = 0;
-    while end < name.len() && name[end] != b'.' {
-        end += 1;
-    }
-    let base = &name[..end];
-    base.ends_with(b"macc")
-        || base.ends_with(b"maccu")
-        || base.ends_with(b"maccsu")
-        || base.ends_with(b"maccus")
-        || base.ends_with(b"msac")
-        || base.ends_with(b"madd")
-        || base.ends_with(b"msub")
-        || base.ends_with(b"maccbf16")
-}
-
-fn vector(name: &[u8]) -> bool {
-    name == b"vd"
-        || name == b"vs1"
-        || name == b"vs2"
-        || name == b"vs3"
-        || name == b"vs2x8"
-        || name == b"vm"
-}
-
-fn memory(set: &Set, row: &Row, w: &[usize]) -> bool {
-    let name = row.name.get();
-    let mut i = 0;
-    while i < w.len() {
-        let n = set.operands[w[i]].name.get();
-        if (!row.wide && n.starts_with(b"c_uimm")) || n == b"cs1_n0" {
-            return true;
-        }
-        i += 1;
-    }
-    if !row.wide {
-        return false;
-    }
-    if name.starts_with(b"hlv")
-        || name.starts_with(b"hsv")
-        || name.starts_with(b"prefetch.")
-        || name.starts_with(b"cbo.")
-    {
-        return true;
-    }
-    let major = row.matched & 0x7f;
-    major == 0x03 || major == 0x07 || major == 0x23 || major == 0x27 || major == 0x2f
-}
-
 struct Builder {
     order: Order,
     used: [bool; SLOTS],
+}
+
+#[derive(Clone, Copy)]
+pub struct Order {
+    pub slots: [Slot; SLOTS],
+    pub count: usize,
+    pub memory: bool,
+    pub no_offset: bool,
 }
 
 impl Builder {
@@ -162,6 +52,19 @@ impl Builder {
             self.add(w[i] as u16, role);
         }
     }
+}
+
+pub fn class_in(set: &Set, r: usize, o: usize) -> Class {
+    let op = &set.operands[o];
+    let row = &set.rows[r];
+    if op.class == Class::Integer && row.wide && row.matched & 0x7f == 0x57 {
+        let funct3 = (row.matched >> 12) & 7;
+        let n = op.name.get();
+        if (funct3 == 5 && n == b"rs1") || (funct3 == 1 && n == b"rd") {
+            return Class::Float;
+        }
+    }
+    op.class
 }
 
 pub fn of(set: &Set, r: usize) -> Order {
@@ -371,6 +274,31 @@ pub fn of(set: &Set, r: usize) -> Order {
     b.order
 }
 
+pub fn whole(set: &Set, o: usize) -> usize {
+    let p = set.operands[o].part_of;
+    if p.is_empty() {
+        return o;
+    }
+    match set.operand(p.get()) {
+        Some(w) => w,
+        None => o,
+    }
+}
+
+fn base(name: &[u8]) -> bool {
+    name == b"rs1" || name == b"rs1_p" || name == b"cs1" || name == b"cs1_n0" || name == b"cs1_p"
+}
+
+pub(crate) fn destination(name: &[u8]) -> bool {
+    name.starts_with(b"rd")
+        || name.starts_with(b"fd")
+        || name.starts_with(b"cd")
+        || name == b"vd"
+        || name == b"vs3"
+        || name == b"p_rd_p"
+        || name.starts_with(b"zvt_mtd")
+}
+
 fn fence(set: &Set, w: &[usize], b: &mut Builder) {
     let mut i = 0;
     while i < w.len() {
@@ -396,4 +324,65 @@ fn fence(set: &Set, w: &[usize], b: &mut Builder) {
         };
         k += 1;
     }
+}
+
+fn flag(name: &[u8]) -> Option<i64> {
+    match name {
+        b"vm" => Some(1),
+        b"rm" => Some(7),
+        b"aq" | b"rl" | b"aqrl" | b"nf" => Some(0),
+        _ => None,
+    }
+}
+
+fn memory(set: &Set, row: &Row, w: &[usize]) -> bool {
+    let name = row.name.get();
+    let mut i = 0;
+    while i < w.len() {
+        let n = set.operands[w[i]].name.get();
+        if (!row.wide && n.starts_with(b"c_uimm")) || n == b"cs1_n0" {
+            return true;
+        }
+        i += 1;
+    }
+    if !row.wide {
+        return false;
+    }
+    if name.starts_with(b"hlv")
+        || name.starts_with(b"hsv")
+        || name.starts_with(b"prefetch.")
+        || name.starts_with(b"cbo.")
+    {
+        return true;
+    }
+    let major = row.matched & 0x7f;
+    major == 0x03 || major == 0x07 || major == 0x23 || major == 0x27 || major == 0x2f
+}
+
+fn multiply_add(name: &[u8]) -> bool {
+    if name.is_empty() || name[0] != b'v' {
+        return false;
+    }
+    let mut end = 0;
+    while end < name.len() && name[end] != b'.' {
+        end += 1;
+    }
+    let base = &name[..end];
+    base.ends_with(b"macc")
+        || base.ends_with(b"maccu")
+        || base.ends_with(b"maccsu")
+        || base.ends_with(b"maccus")
+        || base.ends_with(b"msac")
+        || base.ends_with(b"madd")
+        || base.ends_with(b"msub")
+        || base.ends_with(b"maccbf16")
+}
+
+fn vector(name: &[u8]) -> bool {
+    name == b"vd"
+        || name == b"vs1"
+        || name == b"vs2"
+        || name == b"vs3"
+        || name == b"vs2x8"
+        || name == b"vm"
 }

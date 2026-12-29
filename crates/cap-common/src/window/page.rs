@@ -3,9 +3,9 @@
 
 use crate::system::pool;
 
-pub const SIZE: usize = 4096;
-pub const POOL: usize = 32768;
 pub const NONE: u64 = u64::MAX;
+pub const POOL: usize = 32768;
+pub const SIZE: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Page {
@@ -13,15 +13,14 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new(count: usize) -> Option<Page> {
-        if let Some(slot) = pool::claim(count) {
-            return Some(Page { slot });
+    pub fn at(self, offset: u32) -> Page {
+        Page {
+            slot: self.slot + offset,
         }
-        None
     }
 
-    pub fn release(self, count: usize) {
-        pool::release(self.slot, count);
+    pub fn byte(self, at: usize) -> u8 {
+        pool::byte(self.slot, at)
     }
 
     pub fn clear(self) {
@@ -29,10 +28,12 @@ impl Page {
         self.set_length(0);
     }
 
-    pub fn at(self, offset: u32) -> Page {
-        Page {
-            slot: self.slot + offset,
-        }
+    pub fn dirty(self) -> bool {
+        pool::dirty(self.slot)
+    }
+
+    pub fn fill(self, at: usize, count: usize, value: u8) {
+        pool::fill(self.slot, at, count, value);
     }
 
     pub fn find(self, count: u32, number: u64) -> Option<Page> {
@@ -42,20 +43,59 @@ impl Page {
         None
     }
 
+    pub fn in_use() -> usize {
+        pool::in_use()
+    }
+
+    pub fn length(self) -> usize {
+        pool::length(self.slot)
+    }
+
+    pub fn new(count: usize) -> Option<Page> {
+        if let Some(slot) = pool::claim(count) {
+            return Some(Page { slot });
+        }
+        None
+    }
+
+    pub fn number(self) -> u64 {
+        pool::number(self.slot)
+    }
+
+    pub fn peak() -> usize {
+        pool::peak()
+    }
+
     pub fn pick_victim(self, count: u32, start: u32) -> (u32, u32) {
         pool::pick_victim(self.slot, count, start)
     }
 
-    pub fn byte(self, at: usize) -> u8 {
-        pool::byte(self.slot, at)
+    pub fn read(self, at: usize, into: &mut [u8]) -> usize {
+        pool::read(self.slot, at, into)
+    }
+
+    pub fn release(self, count: usize) {
+        pool::release(self.slot, count);
+    }
+
+    pub fn reset_peak() {
+        pool::reset_peak();
     }
 
     pub fn set_byte(self, at: usize, value: u8) {
         pool::set_byte(self.slot, at, value);
     }
 
-    pub fn read(self, at: usize, into: &mut [u8]) -> usize {
-        pool::read(self.slot, at, into)
+    pub fn set_dirty(self, dirty: bool) {
+        pool::set_dirty(self.slot, dirty);
+    }
+
+    pub fn set_length(self, length: usize) {
+        pool::set_length(self.slot, length);
+    }
+
+    pub fn set_number(self, number: u64) {
+        pool::set_number(self.slot, number);
     }
 
     pub fn write(self, at: usize, from: &[u8]) -> usize {
@@ -64,45 +104,5 @@ impl Page {
 
     pub fn write_dirty(self, at: usize, from: &[u8]) -> usize {
         pool::write_dirty(self.slot, at, from)
-    }
-
-    pub fn fill(self, at: usize, count: usize, value: u8) {
-        pool::fill(self.slot, at, count, value);
-    }
-
-    pub fn number(self) -> u64 {
-        pool::number(self.slot)
-    }
-
-    pub fn set_number(self, number: u64) {
-        pool::set_number(self.slot, number);
-    }
-
-    pub fn length(self) -> usize {
-        pool::length(self.slot)
-    }
-
-    pub fn set_length(self, length: usize) {
-        pool::set_length(self.slot, length);
-    }
-
-    pub fn dirty(self) -> bool {
-        pool::dirty(self.slot)
-    }
-
-    pub fn set_dirty(self, dirty: bool) {
-        pool::set_dirty(self.slot, dirty);
-    }
-
-    pub fn in_use() -> usize {
-        pool::in_use()
-    }
-
-    pub fn peak() -> usize {
-        pool::peak()
-    }
-
-    pub fn reset_peak() {
-        pool::reset_peak();
     }
 }

@@ -1,10 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::order::whole;
 use crate::tables::bits::Bits;
 use crate::tables::operand::Operand;
 use crate::tables::set::Set;
+
+use super::order::whole;
 
 pub fn fields(set: &Set, r: usize, w: usize) -> Bits {
     let row = &set.rows[r];
@@ -25,40 +26,6 @@ pub fn fields(set: &Set, r: usize, w: usize) -> Bits {
     bits
 }
 
-pub fn value_mask(bits: &Bits) -> u64 {
-    let mut m = 0u64;
-    let mut i = 0;
-    while i < bits.count {
-        let f = bits.fields[i];
-        let width = (f.vhi - f.vlo + 1) as u32;
-        let ones = if width >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << width) - 1
-        };
-        m |= ones << f.vlo;
-        i += 1;
-    }
-    m
-}
-
-pub fn read(op: &Operand, bits: &Bits, word: u32) -> i64 {
-    let raw = bits.get(word);
-    let mask = value_mask(bits);
-    if op.signed && mask != 0 {
-        let top = 63 - mask.leading_zeros();
-        if raw & (1u64 << top) != 0 {
-            let fill = if top >= 63 {
-                0
-            } else {
-                u64::MAX.wrapping_shl(top + 1)
-            };
-            return (raw | fill) as i64;
-        }
-    }
-    raw as i64
-}
-
 pub fn fits(op: &Operand, bits: &Bits, v: i64) -> bool {
     let placed = bits.set(0, v as u64);
     if read(op, bits, placed) != v {
@@ -77,29 +44,21 @@ pub fn fits(op: &Operand, bits: &Bits, v: i64) -> bool {
     true
 }
 
-fn mapping(op: &Operand) -> (u8, i64, i64) {
-    if op.value_count > 1 {
-        let step = op.values[1] - op.values[0];
-        let mut linear = step > 0;
-        let mut i = 2;
-        while i < op.value_count {
-            if op.values[i] - op.values[i - 1] != step {
-                linear = false;
-            }
-            i += 1;
+pub fn read(op: &Operand, bits: &Bits, word: u32) -> i64 {
+    let raw = bits.get(word);
+    let mask = value_mask(bits);
+    if op.signed && mask != 0 {
+        let top = 63 - mask.leading_zeros();
+        if raw & (1u64 << top) != 0 {
+            let fill = if top >= 63 {
+                0
+            } else {
+                u64::MAX.wrapping_shl(top + 1)
+            };
+            return (raw | fill) as i64;
         }
-        if !linear {
-            return (2, 0, 1);
-        }
-        let start = if op.values[0] >= 8 { 8 } else { 0 };
-        return (1, start, step);
     }
-    if let Some((lo, _)) = op.range
-        && lo == 8
-    {
-        return (1, 8, 1);
-    }
-    (0, 0, 1)
+    raw as i64
 }
 
 pub fn register_field(op: &Operand, reg: u8) -> Option<u64> {
@@ -137,4 +96,46 @@ pub fn register_of(op: &Operand, field: u64) -> u8 {
         }
         _ => field as u8,
     }
+}
+
+pub fn value_mask(bits: &Bits) -> u64 {
+    let mut m = 0u64;
+    let mut i = 0;
+    while i < bits.count {
+        let f = bits.fields[i];
+        let width = (f.vhi - f.vlo + 1) as u32;
+        let ones = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        m |= ones << f.vlo;
+        i += 1;
+    }
+    m
+}
+
+fn mapping(op: &Operand) -> (u8, i64, i64) {
+    if op.value_count > 1 {
+        let step = op.values[1] - op.values[0];
+        let mut linear = step > 0;
+        let mut i = 2;
+        while i < op.value_count {
+            if op.values[i] - op.values[i - 1] != step {
+                linear = false;
+            }
+            i += 1;
+        }
+        if !linear {
+            return (2, 0, 1);
+        }
+        let start = if op.values[0] >= 8 { 8 } else { 0 };
+        return (1, start, step);
+    }
+    if let Some((lo, _)) = op.range
+        && lo == 8
+    {
+        return (1, 8, 1);
+    }
+    (0, 0, 1)
 }

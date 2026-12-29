@@ -1,6 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+use cap_common::text::number::align_up;
+use cap_common::window::output::Output;
+use cap_common::window::store::Store;
+
 use crate::error::Error;
 use crate::flags::Flags;
 use crate::header::Header;
@@ -11,10 +16,6 @@ use crate::section_type::SectionType;
 use crate::segment::Segment;
 use crate::strings::Strings;
 use crate::symbol::Symbol;
-use cap_common::system::system::System;
-use cap_common::text::number::align_up;
-use cap_common::window::output::Output;
-use cap_common::window::store::Store;
 
 const DECLARING: u32 = 0;
 const FILLING: u32 = 1;
@@ -29,13 +30,6 @@ pub struct Writer {
     sections: Store,
     segments: Store,
     stage: u32,
-}
-
-fn window(result: Result<(), cap_common::window::error::Error>) -> Result<(), Error> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(Error::Window(e)),
-    }
 }
 
 impl Writer {
@@ -54,24 +48,6 @@ impl Writer {
         }
         window(output.write(system, data))?;
         self.filled += data.len() as u64;
-        Ok(())
-    }
-
-    fn check_filled(&mut self, system: &mut System, index: u32) -> Result<(), Error> {
-        if self.current != 0 {
-            let section = self.get(system, self.current)?;
-            if section.kind != SectionType::Nobits && self.filled != section.size {
-                return Err(Error::Size);
-            }
-        }
-        let mut skipped = self.current + 1;
-        while skipped < index {
-            let section = self.get(system, skipped)?;
-            if section.kind != SectionType::Nobits && section.size != 0 {
-                return Err(Error::Size);
-            }
-            skipped += 1;
-        }
         Ok(())
     }
 
@@ -232,21 +208,6 @@ impl Writer {
         self.bytes(system, output, &bytes[..n])
     }
 
-    fn pad(&mut self, system: &mut System, output: &mut Output, to: u64) -> Result<(), Error> {
-        let zeros = [0u8; 256];
-        let at = output.length() - self.base;
-        if at > to {
-            return Err(Error::Layout);
-        }
-        let mut left = to - at;
-        while left > 0 {
-            let n = if left < 256 { left as usize } else { 256 };
-            window(output.write(system, &zeros[..n]))?;
-            left -= n as u64;
-        }
-        Ok(())
-    }
-
     pub fn relocations(
         &mut self,
         system: &mut System,
@@ -356,5 +317,45 @@ impl Writer {
             i += 1;
         }
         Ok(())
+    }
+
+    fn check_filled(&mut self, system: &mut System, index: u32) -> Result<(), Error> {
+        if self.current != 0 {
+            let section = self.get(system, self.current)?;
+            if section.kind != SectionType::Nobits && self.filled != section.size {
+                return Err(Error::Size);
+            }
+        }
+        let mut skipped = self.current + 1;
+        while skipped < index {
+            let section = self.get(system, skipped)?;
+            if section.kind != SectionType::Nobits && section.size != 0 {
+                return Err(Error::Size);
+            }
+            skipped += 1;
+        }
+        Ok(())
+    }
+
+    fn pad(&mut self, system: &mut System, output: &mut Output, to: u64) -> Result<(), Error> {
+        let zeros = [0u8; 256];
+        let at = output.length() - self.base;
+        if at > to {
+            return Err(Error::Layout);
+        }
+        let mut left = to - at;
+        while left > 0 {
+            let n = if left < 256 { left as usize } else { 256 };
+            window(output.write(system, &zeros[..n]))?;
+            left -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+fn window(result: Result<(), cap_common::window::error::Error>) -> Result<(), Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Error::Window(e)),
     }
 }

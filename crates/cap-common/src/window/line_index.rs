@@ -1,11 +1,12 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::system::system::System;
+use crate::text::field::Field;
+
 use super::error::Error;
 use super::input::Input;
 use super::store::Store;
-use crate::system::system::System;
-use crate::text::field::Field;
 
 pub struct LineIndex {
     starts: Store,
@@ -13,17 +14,12 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<LineIndex, Error> {
-        let mut starts = Store::new(system, directory, 8, pages)?;
+    pub fn clear(&mut self, system: &mut System) -> Result<(), Error> {
+        self.starts.truncate(0);
         let zero = [0u8; 8];
-        if let Err(e) = starts.add(system, &zero) {
-            starts.finish(system);
-            return Err(e);
-        }
-        Ok(LineIndex {
-            starts,
-            total_len: 0,
-        })
+        self.starts.add(system, &zero)?;
+        self.total_len = 0;
+        Ok(())
     }
 
     pub fn feed(&mut self, system: &mut System, bytes: &[u8]) -> Result<(), Error> {
@@ -39,6 +35,11 @@ impl LineIndex {
             i += 1;
         }
         Ok(())
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.starts.finish(system);
+        self.total_len = 0;
     }
 
     pub fn from_bytes(
@@ -90,28 +91,6 @@ impl LineIndex {
         Ok(index)
     }
 
-    fn start_at(&mut self, system: &mut System, idx: u64) -> Result<u64, Error> {
-        let mut rec = [0u8; 8];
-        self.starts.get(system, idx, &mut rec)?;
-        Ok(Field::get64(&rec, 0))
-    }
-
-    pub fn line_count(&self) -> u32 {
-        self.starts.length() as u32
-    }
-
-    pub fn total_bytes(&self) -> u64 {
-        self.total_len
-    }
-
-    pub fn line_start(&mut self, system: &mut System, line: u32) -> Result<Option<u64>, Error> {
-        if line == 0 || (line as u64) > self.starts.length() {
-            return Ok(None);
-        }
-        let off = self.start_at(system, (line - 1) as u64)?;
-        Ok(Some(off))
-    }
-
     pub fn line_col(&mut self, system: &mut System, offset: u64) -> Result<(u32, u32), Error> {
         let clamped = if offset > self.total_len {
             self.total_len
@@ -139,6 +118,31 @@ impl LineIndex {
     pub fn line_col_zero(&mut self, system: &mut System, offset: u64) -> Result<(u32, u32), Error> {
         let (line, col) = self.line_col(system, offset)?;
         Ok((line - 1, col - 1))
+    }
+
+    pub fn line_count(&self) -> u32 {
+        self.starts.length() as u32
+    }
+
+    pub fn line_start(&mut self, system: &mut System, line: u32) -> Result<Option<u64>, Error> {
+        if line == 0 || (line as u64) > self.starts.length() {
+            return Ok(None);
+        }
+        let off = self.start_at(system, (line - 1) as u64)?;
+        Ok(Some(off))
+    }
+
+    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<LineIndex, Error> {
+        let mut starts = Store::new(system, directory, 8, pages)?;
+        let zero = [0u8; 8];
+        if let Err(e) = starts.add(system, &zero) {
+            starts.finish(system);
+            return Err(e);
+        }
+        Ok(LineIndex {
+            starts,
+            total_len: 0,
+        })
     }
 
     pub fn offset_of(
@@ -183,16 +187,13 @@ impl LineIndex {
         self.offset_of(system, line + 1, col + 1)
     }
 
-    pub fn clear(&mut self, system: &mut System) -> Result<(), Error> {
-        self.starts.truncate(0);
-        let zero = [0u8; 8];
-        self.starts.add(system, &zero)?;
-        self.total_len = 0;
-        Ok(())
+    pub fn total_bytes(&self) -> u64 {
+        self.total_len
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.starts.finish(system);
-        self.total_len = 0;
+    fn start_at(&mut self, system: &mut System, idx: u64) -> Result<u64, Error> {
+        let mut rec = [0u8; 8];
+        self.starts.get(system, idx, &mut rec)?;
+        Ok(Field::get64(&rec, 0))
     }
 }

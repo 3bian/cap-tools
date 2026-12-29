@@ -1,11 +1,12 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::system::file::File;
+use crate::system::system::System;
+
 use super::error::Error;
 use super::page::{NONE, SIZE};
 use super::window::Window;
-use crate::system::file::File;
-use crate::system::system::System;
 
 const CACHE: usize = 512;
 
@@ -22,52 +23,6 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn new(
-        system: &mut System,
-        source: File,
-        spill: Option<File>,
-        pages: u32,
-    ) -> Result<Input, Error> {
-        let seekable = system.seek(source, 0).is_ok();
-        let backing = if seekable { Some(source) } else { spill };
-        let window = Window::new(system, backing, pages)?;
-        Ok(Input {
-            window,
-            source,
-            seekable,
-            position: 0,
-            fetched: 0,
-            end: NONE,
-            cache_start: NONE,
-            cache_len: 0,
-            cache: [0; CACHE],
-        })
-    }
-
-    fn fetch(&mut self, system: &mut System, number: u64) -> Result<(), Error> {
-        while self.fetched <= number && self.end == NONE {
-            let page = self.window.evict(system)?;
-            let mut bytes = [0u8; SIZE];
-            let mut got = 0;
-            while got < SIZE {
-                match system.read(self.source, &mut bytes[got..]) {
-                    Ok(0) => break,
-                    Ok(n) => got += n,
-                    Err(e) => return Err(Error::System(e)),
-                }
-            }
-            page.write(0, &bytes[..got]);
-            page.set_length(got);
-            page.set_number(self.fetched);
-            page.set_dirty(self.window.backing.is_some());
-            if got < SIZE {
-                self.end = self.fetched * SIZE as u64 + got as u64;
-            }
-            self.fetched += 1;
-        }
-        Ok(())
-    }
-
     pub fn byte(&mut self, system: &mut System, offset: u64) -> Result<Option<u8>, Error> {
         if self.cache_start != NONE
             && offset >= self.cache_start
@@ -109,24 +64,8 @@ impl Input {
         Ok(None)
     }
 
-    pub fn next(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
-        let b = self.byte(system, self.position)?;
-        if b.is_some() {
-            self.position += 1;
-        }
-        Ok(b)
-    }
-
-    pub fn peek(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
-        self.byte(system, self.position)
-    }
-
-    pub fn position(&self) -> u64 {
-        self.position
-    }
-
-    pub fn replay(&mut self, offset: u64) {
-        self.position = offset;
+    pub fn finish(&mut self) {
+        self.window.discard();
     }
 
     pub fn history(
@@ -149,11 +88,73 @@ impl Input {
         Ok(n)
     }
 
-    pub fn finish(&mut self) {
-        self.window.discard();
+    pub fn new(
+        system: &mut System,
+        source: File,
+        spill: Option<File>,
+        pages: u32,
+    ) -> Result<Input, Error> {
+        let seekable = system.seek(source, 0).is_ok();
+        let backing = if seekable { Some(source) } else { spill };
+        let window = Window::new(system, backing, pages)?;
+        Ok(Input {
+            window,
+            source,
+            seekable,
+            position: 0,
+            fetched: 0,
+            end: NONE,
+            cache_start: NONE,
+            cache_len: 0,
+            cache: [0; CACHE],
+        })
+    }
+
+    pub fn next(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
+        let b = self.byte(system, self.position)?;
+        if b.is_some() {
+            self.position += 1;
+        }
+        Ok(b)
+    }
+
+    pub fn peek(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
+        self.byte(system, self.position)
+    }
+
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub fn replay(&mut self, offset: u64) {
+        self.position = offset;
     }
 
     pub fn source(&self) -> File {
         self.source
+    }
+
+    fn fetch(&mut self, system: &mut System, number: u64) -> Result<(), Error> {
+        while self.fetched <= number && self.end == NONE {
+            let page = self.window.evict(system)?;
+            let mut bytes = [0u8; SIZE];
+            let mut got = 0;
+            while got < SIZE {
+                match system.read(self.source, &mut bytes[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) => return Err(Error::System(e)),
+                }
+            }
+            page.write(0, &bytes[..got]);
+            page.set_length(got);
+            page.set_number(self.fetched);
+            page.set_dirty(self.window.backing.is_some());
+            if got < SIZE {
+                self.end = self.fetched * SIZE as u64 + got as u64;
+            }
+            self.fetched += 1;
+        }
+        Ok(())
     }
 }

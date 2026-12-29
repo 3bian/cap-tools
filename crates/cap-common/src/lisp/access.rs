@@ -6,10 +6,6 @@ use crate::lisp::node::{NO_NODE, Node};
 use crate::lisp::nodes::Nodes;
 use crate::system::system::System;
 
-pub fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Error> {
-    nodes.get(system, index)
-}
-
 pub fn child(system: &mut System, nodes: &mut Nodes, index: u32, n: u32) -> Result<u32, Error> {
     if index == NO_NODE {
         return Ok(NO_NODE);
@@ -20,11 +16,11 @@ pub fn child(system: &mut System, nodes: &mut Nodes, index: u32, n: u32) -> Resu
     }
 }
 
-pub fn next(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, Error> {
+pub fn children(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, Error> {
     if index == NO_NODE {
-        return Ok(NO_NODE);
+        return Ok(0);
     }
-    Ok(nodes.get(system, index)?.next)
+    Ok(nodes.get(system, index)?.children)
 }
 
 pub fn first(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, Error> {
@@ -34,11 +30,8 @@ pub fn first(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, 
     Ok(nodes.get(system, index)?.first)
 }
 
-pub fn children(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, Error> {
-    if index == NO_NODE {
-        return Ok(0);
-    }
-    Ok(nodes.get(system, index)?.children)
+pub fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Error> {
+    nodes.get(system, index)
 }
 
 pub fn is_map(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<bool, Error> {
@@ -63,4 +56,11 @@ pub fn lookup(system: &mut System, nodes: &mut Nodes, map: u32, key: &[u8]) -> R
         Some(v) => Ok(v),
         None => Ok(NO_NODE),
     }
+}
+
+pub fn next(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<u32, Error> {
+    if index == NO_NODE {
+        return Ok(NO_NODE);
+    }
+    Ok(nodes.get(system, index)?.next)
 }

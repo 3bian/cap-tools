@@ -13,6 +13,10 @@ pub struct Column {
 }
 
 impl Column {
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_length]
+    }
+
     pub fn new(name: &[u8], kind: Kind) -> Option<Column> {
         if name.len() > NAME {
             return None;
@@ -24,9 +28,5 @@ impl Column {
         };
         c.name[..name.len()].copy_from_slice(name);
         Some(c)
-    }
-
-    pub fn name(&self) -> &[u8] {
-        &self.name[..self.name_length]
     }
 }

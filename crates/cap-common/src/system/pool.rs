@@ -6,11 +6,8 @@ use std::sync::Mutex;
 
 use crate::window::page::{NONE, POOL, SIZE};
 
-struct Table {
-    used: Vec<bool>,
-    in_use: usize,
-    peak: usize,
-}
+const NO_MAP: u32 = u32::MAX;
+const NO_SLOT: u32 = u32::MAX;
 
 static TABLE: Mutex<Table> = Mutex::new(Table {
     used: Vec::new(),
@@ -18,8 +15,11 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     peak: 0,
 });
 
-const NO_SLOT: u32 = u32::MAX;
-const NO_MAP: u32 = u32::MAX;
+thread_local! {
+    static SLOTS: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+    static MAPS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
+    static FREE_MAPS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 struct Slot {
     bytes: Option<Box<[u8; SIZE]>>,
@@ -31,85 +31,21 @@ struct Slot {
     index_id: u32,
 }
 
-thread_local! {
-    static SLOTS: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
-    static MAPS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-    static FREE_MAPS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+struct Table {
+    used: Vec<bool>,
+    in_use: usize,
+    peak: usize,
 }
 
-#[inline]
-fn hash_page(number: u64, mask: usize) -> usize {
-    (number.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
-}
-
-fn map_remove(map: &mut [u32], slots: &[Slot], slot: u32, old_number: u64) {
-    let mask = map.len() - 1;
-    let mut i = hash_page(old_number, mask);
-    loop {
-        let cur = map[i];
-        if cur == NO_SLOT {
-            return;
-        }
-        if cur == slot {
-            break;
-        }
-        i = (i + 1) & mask;
-    }
-    let mut hole = i;
-    let mut j = (hole + 1) & mask;
-    loop {
-        let cur = map[j];
-        if cur == NO_SLOT {
-            map[hole] = NO_SLOT;
-            return;
-        }
-        let home = hash_page(slots[cur as usize].number, mask);
-        let dist_j = j.wrapping_sub(home) & mask;
-        let dist_hole = hole.wrapping_sub(home) & mask;
-        if dist_hole < dist_j {
-            map[hole] = cur;
-            hole = j;
-        }
-        j = (j + 1) & mask;
-    }
-}
-
-fn map_insert(map: &mut [u32], slot: u32, number: u64) {
-    let mask = map.len() - 1;
-    let mut i = hash_page(number, mask);
-    loop {
-        let cur = map[i];
-        if cur == NO_SLOT || cur == slot {
-            map[i] = slot;
-            return;
-        }
-        i = (i + 1) & mask;
-    }
-}
-
-fn table() -> std::sync::MutexGuard<'static, Table> {
-    match TABLE.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn held_slot(slots: &mut [Slot], slot: u32) -> &mut Slot {
-    match slots.get_mut(slot as usize) {
-        Some(s) if s.held => s,
-        _ => panic!("page slot {slot} used on a thread that did not claim it"),
-    }
-}
-
-fn with<R>(slot: u32, f: impl FnOnce(&mut Slot) -> R) -> R {
-    SLOTS.with_borrow_mut(|slots| f(held_slot(slots, slot)))
-}
-
-fn look<R>(slot: u32, f: impl FnOnce(&Slot) -> R) -> R {
-    SLOTS.with_borrow(|slots| match slots.get(slot as usize) {
-        Some(s) if s.held => f(s),
-        _ => panic!("page slot {slot} used on a thread that did not claim it"),
+pub fn byte(slot: u32, at: usize) -> u8 {
+    look(slot, |s| match &s.bytes {
+        Some(bytes) => bytes[at],
+        None => 0,
     })
+}
+
+fn bytes(s: &mut Slot) -> &mut [u8; SIZE] {
+    s.bytes.get_or_insert_with(|| Box::new([0; SIZE]))
 }
 
 pub fn claim(count: usize) -> Option<u32> {
@@ -177,87 +113,8 @@ pub fn claim(count: usize) -> Option<u32> {
     None
 }
 
-pub fn release(slot: u32, count: usize) {
-    let index_id = SLOTS.with_borrow_mut(|slots| {
-        let id = if count > 0 {
-            held_slot(slots, slot).index_id
-        } else {
-            NO_MAP
-        };
-        let mut i = 0;
-        while i < count {
-            let s = held_slot(slots, slot + i as u32);
-            s.held = false;
-            s.number = NONE;
-            s.referenced = false;
-            s.index_id = NO_MAP;
-            i += 1;
-        }
-        id
-    });
-    if index_id != NO_MAP {
-        FREE_MAPS.with_borrow_mut(|f| f.push(index_id));
-    }
-    let mut t = table();
-    let at = slot as usize;
-    t.used[at..at + count].fill(false);
-    t.in_use -= count;
-}
-
-pub fn in_use() -> usize {
-    table().in_use
-}
-
-pub fn peak() -> usize {
-    table().peak
-}
-
-pub fn reset_peak() {
-    let mut t = table();
-    t.peak = t.in_use;
-}
-
-fn bytes(s: &mut Slot) -> &mut [u8; SIZE] {
-    s.bytes.get_or_insert_with(|| Box::new([0; SIZE]))
-}
-
-pub fn byte(slot: u32, at: usize) -> u8 {
-    look(slot, |s| match &s.bytes {
-        Some(bytes) => bytes[at],
-        None => 0,
-    })
-}
-
-pub fn set_byte(slot: u32, at: usize, value: u8) {
-    with(slot, |s| bytes(s)[at] = value);
-}
-
-pub fn read(slot: u32, at: usize, into: &mut [u8]) -> usize {
-    look(slot, |s| {
-        let n = into.len().min(SIZE - at);
-        match &s.bytes {
-            Some(bytes) => into[..n].copy_from_slice(&bytes[at..at + n]),
-            None => into[..n].fill(0),
-        }
-        n
-    })
-}
-
-pub fn write(slot: u32, at: usize, from: &[u8]) -> usize {
-    with(slot, |s| {
-        let n = from.len().min(SIZE - at);
-        bytes(s)[at..at + n].copy_from_slice(&from[..n]);
-        n
-    })
-}
-
-pub fn write_dirty(slot: u32, at: usize, from: &[u8]) -> usize {
-    with(slot, |s| {
-        let n = from.len().min(SIZE - at);
-        bytes(s)[at..at + n].copy_from_slice(&from[..n]);
-        s.dirty = true;
-        n
-    })
+pub fn dirty(slot: u32) -> bool {
+    look(slot, |s| s.dirty)
 }
 
 pub fn fill(slot: u32, at: usize, count: usize, value: u8) {
@@ -315,6 +172,86 @@ pub fn find(first: u32, count: u32, number: u64) -> Option<u32> {
     })
 }
 
+#[inline]
+fn hash_page(number: u64, mask: usize) -> usize {
+    (number.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
+}
+
+fn held_slot(slots: &mut [Slot], slot: u32) -> &mut Slot {
+    match slots.get_mut(slot as usize) {
+        Some(s) if s.held => s,
+        _ => panic!("page slot {slot} used on a thread that did not claim it"),
+    }
+}
+
+pub fn in_use() -> usize {
+    table().in_use
+}
+
+pub fn length(slot: u32) -> usize {
+    look(slot, |s| s.length as usize)
+}
+
+fn look<R>(slot: u32, f: impl FnOnce(&Slot) -> R) -> R {
+    SLOTS.with_borrow(|slots| match slots.get(slot as usize) {
+        Some(s) if s.held => f(s),
+        _ => panic!("page slot {slot} used on a thread that did not claim it"),
+    })
+}
+
+fn map_insert(map: &mut [u32], slot: u32, number: u64) {
+    let mask = map.len() - 1;
+    let mut i = hash_page(number, mask);
+    loop {
+        let cur = map[i];
+        if cur == NO_SLOT || cur == slot {
+            map[i] = slot;
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+fn map_remove(map: &mut [u32], slots: &[Slot], slot: u32, old_number: u64) {
+    let mask = map.len() - 1;
+    let mut i = hash_page(old_number, mask);
+    loop {
+        let cur = map[i];
+        if cur == NO_SLOT {
+            return;
+        }
+        if cur == slot {
+            break;
+        }
+        i = (i + 1) & mask;
+    }
+    let mut hole = i;
+    let mut j = (hole + 1) & mask;
+    loop {
+        let cur = map[j];
+        if cur == NO_SLOT {
+            map[hole] = NO_SLOT;
+            return;
+        }
+        let home = hash_page(slots[cur as usize].number, mask);
+        let dist_j = j.wrapping_sub(home) & mask;
+        let dist_hole = hole.wrapping_sub(home) & mask;
+        if dist_hole < dist_j {
+            map[hole] = cur;
+            hole = j;
+        }
+        j = (j + 1) & mask;
+    }
+}
+
+pub fn number(slot: u32) -> u64 {
+    look(slot, |s| s.number)
+}
+
+pub fn peak() -> usize {
+    table().peak
+}
+
 pub fn pick_victim(first: u32, count: u32, start: u32) -> (u32, u32) {
     SLOTS.with_borrow_mut(|slots| {
         let from = first as usize;
@@ -336,8 +273,59 @@ pub fn pick_victim(first: u32, count: u32, start: u32) -> (u32, u32) {
     })
 }
 
-pub fn number(slot: u32) -> u64 {
-    look(slot, |s| s.number)
+pub fn read(slot: u32, at: usize, into: &mut [u8]) -> usize {
+    look(slot, |s| {
+        let n = into.len().min(SIZE - at);
+        match &s.bytes {
+            Some(bytes) => into[..n].copy_from_slice(&bytes[at..at + n]),
+            None => into[..n].fill(0),
+        }
+        n
+    })
+}
+
+pub fn release(slot: u32, count: usize) {
+    let index_id = SLOTS.with_borrow_mut(|slots| {
+        let id = if count > 0 {
+            held_slot(slots, slot).index_id
+        } else {
+            NO_MAP
+        };
+        let mut i = 0;
+        while i < count {
+            let s = held_slot(slots, slot + i as u32);
+            s.held = false;
+            s.number = NONE;
+            s.referenced = false;
+            s.index_id = NO_MAP;
+            i += 1;
+        }
+        id
+    });
+    if index_id != NO_MAP {
+        FREE_MAPS.with_borrow_mut(|f| f.push(index_id));
+    }
+    let mut t = table();
+    let at = slot as usize;
+    t.used[at..at + count].fill(false);
+    t.in_use -= count;
+}
+
+pub fn reset_peak() {
+    let mut t = table();
+    t.peak = t.in_use;
+}
+
+pub fn set_byte(slot: u32, at: usize, value: u8) {
+    with(slot, |s| bytes(s)[at] = value);
+}
+
+pub fn set_dirty(slot: u32, dirty: bool) {
+    with(slot, |s| s.dirty = dirty);
+}
+
+pub fn set_length(slot: u32, length: usize) {
+    with(slot, |s| s.length = length as u16);
 }
 
 pub fn set_number(slot: u32, number: u64) {
@@ -372,18 +360,30 @@ pub fn set_number(slot: u32, number: u64) {
     });
 }
 
-pub fn length(slot: u32) -> usize {
-    look(slot, |s| s.length as usize)
+fn table() -> std::sync::MutexGuard<'static, Table> {
+    match TABLE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
 }
 
-pub fn set_length(slot: u32, length: usize) {
-    with(slot, |s| s.length = length as u16);
+fn with<R>(slot: u32, f: impl FnOnce(&mut Slot) -> R) -> R {
+    SLOTS.with_borrow_mut(|slots| f(held_slot(slots, slot)))
 }
 
-pub fn dirty(slot: u32) -> bool {
-    look(slot, |s| s.dirty)
+pub fn write(slot: u32, at: usize, from: &[u8]) -> usize {
+    with(slot, |s| {
+        let n = from.len().min(SIZE - at);
+        bytes(s)[at..at + n].copy_from_slice(&from[..n]);
+        n
+    })
 }
 
-pub fn set_dirty(slot: u32, dirty: bool) {
-    with(slot, |s| s.dirty = dirty);
+pub fn write_dirty(slot: u32, at: usize, from: &[u8]) -> usize {
+    with(slot, |s| {
+        let n = from.len().min(SIZE - at);
+        bytes(s)[at..at + n].copy_from_slice(&from[..n]);
+        s.dirty = true;
+        n
+    })
 }

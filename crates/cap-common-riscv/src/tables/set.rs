@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod scr;
+
 use cap_common::lisp::builtin::Builtin;
 use cap_common::lisp::error::Error;
 use cap_common::lisp::kind::Kind;
@@ -12,26 +14,34 @@ use cap_common::target::problem::Problem;
 use cap_common::target::target::Target;
 use cap_common::text::number::decimal;
 
+use crate::compress::{Compress, PARTS, SP};
+pub use crate::tables::set::scr::Scr;
+
 use super::bits::Field;
 use super::name::Name;
 use super::operand::{Class, NOTS, Operand, VALUES};
 use super::row::{NONE, REQUIRES, ROW_OPERANDS, Row, SAME};
 use super::status::Status;
 use super::table::{MODULES, RV32, RV32E, RV32Y, RV64, RV64Y, Table, VERSION};
-use crate::compress::{Compress, PARTS, SP};
 
-pub const TABLES: usize = 160;
-pub const ROWS: usize = 2048;
-pub const OPERANDS: usize = 256;
-pub const IMPORTS: usize = 256;
-pub const SCRS: usize = 32;
 pub const COMPRESSES: usize = 128;
+pub const IMPORTS: usize = 256;
+pub const OPERANDS: usize = 256;
+pub const ROWS: usize = 2048;
+pub const SCRS: usize = 32;
+pub const TABLES: usize = 160;
 
-#[derive(Clone, Copy)]
-pub struct Scr {
-    pub insn: Name,
-    pub name: Name,
-    pub number: u32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    Operands,
+    Tables,
+    Counts,
+}
+
+struct Form<'a> {
+    nodes: &'a mut Nodes,
+    what: &'a [u8],
+    number: u32,
 }
 
 pub struct Set {
@@ -52,51 +62,59 @@ pub struct Set {
     pub compress_count: usize,
 }
 
-fn shape(parts: &[&[u8]]) -> Problem {
-    Problem::new(b"E002", parts)
-}
-
-fn unknown(parts: &[&[u8]]) -> Problem {
-    Problem::new(b"E003", parts)
-}
-
-fn reading(e: Error, what: &[u8], form: u32) -> Problem {
-    match e {
-        Error::Window(_) => Problem::new(b"C006", &[b"cannot read ", what]),
-        _ => {
-            let mut n = [0u8; 12];
-            let k = decimal(form as u64, &mut n);
-            Problem::new(
-                code(e),
-                &[what, b", form ", &n[..k], b": ", e.message().as_bytes()],
-            )
+impl Form<'_> {
+    fn attribute(
+        &mut self,
+        system: &mut System,
+        attributes: &mut Attributes,
+    ) -> Result<Option<Attribute>, Problem> {
+        match attributes.next(system, self.nodes) {
+            Ok(Some(a)) if a.key_length == 0 => {
+                Err(self.bad(b"attributes are one map, {:key VALUE, ...}, several values a vector"))
+            }
+            Ok(a) => Ok(a),
+            Err(e) => Err(reading(e, self.what, self.number)),
         }
     }
-}
 
-fn code(e: Error) -> &'static [u8] {
-    e.code().as_bytes()
-}
+    fn bad(&self, text: &[u8]) -> Problem {
+        let mut n = [0u8; 12];
+        let k = decimal(self.number as u64, &mut n);
+        shape(&[self.what, b", form ", &n[..k], b": ", text])
+    }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Contents {
-    Operands,
-    Tables,
-    Counts,
-}
-
-struct Form<'a> {
-    nodes: &'a mut Nodes,
-    what: &'a [u8],
-    number: u32,
-}
-
-impl Form<'_> {
     fn get(&mut self, system: &mut System, index: u32) -> Result<Node, Problem> {
         match self.nodes.get(system, index) {
             Ok(n) => Ok(n),
             Err(e) => Err(reading(e, self.what, self.number)),
         }
+    }
+
+    fn integer(&self, node: &Node) -> Result<i64, Problem> {
+        if node.kind != Kind::Integer || node.value > i64::MAX as u128 {
+            return Err(self.bad(b"expected an integer"));
+        }
+        if node.negative {
+            Ok(-(node.value as i64))
+        } else {
+            Ok(node.value as i64)
+        }
+    }
+
+    fn keyword(
+        &mut self,
+        system: &mut System,
+        node: &Node,
+        out: &mut [u8; 24],
+    ) -> Result<usize, Problem> {
+        if node.kind != Kind::List || node.first == NO_NODE {
+            return Ok(0);
+        }
+        let head = self.get(system, node.first)?;
+        if head.kind != Kind::Symbol || head.text_length > 24 {
+            return Ok(0);
+        }
+        self.text(system, &head, out)
     }
 
     fn name(&mut self, system: &mut System, node: &Node) -> Result<Name, Problem> {
@@ -124,56 +142,62 @@ impl Form<'_> {
             Err(e) => Err(reading(e, self.what, self.number)),
         }
     }
-
-    fn integer(&self, node: &Node) -> Result<i64, Problem> {
-        if node.kind != Kind::Integer || node.value > i64::MAX as u128 {
-            return Err(self.bad(b"expected an integer"));
-        }
-        if node.negative {
-            Ok(-(node.value as i64))
-        } else {
-            Ok(node.value as i64)
-        }
-    }
-
-    fn bad(&self, text: &[u8]) -> Problem {
-        let mut n = [0u8; 12];
-        let k = decimal(self.number as u64, &mut n);
-        shape(&[self.what, b", form ", &n[..k], b": ", text])
-    }
-
-    fn attribute(
-        &mut self,
-        system: &mut System,
-        attributes: &mut Attributes,
-    ) -> Result<Option<Attribute>, Problem> {
-        match attributes.next(system, self.nodes) {
-            Ok(Some(a)) if a.key_length == 0 => {
-                Err(self.bad(b"attributes are one map, {:key VALUE, ...}, several values a vector"))
-            }
-            Ok(a) => Ok(a),
-            Err(e) => Err(reading(e, self.what, self.number)),
-        }
-    }
-
-    fn keyword(
-        &mut self,
-        system: &mut System,
-        node: &Node,
-        out: &mut [u8; 24],
-    ) -> Result<usize, Problem> {
-        if node.kind != Kind::List || node.first == NO_NODE {
-            return Ok(0);
-        }
-        let head = self.get(system, node.first)?;
-        if head.kind != Kind::Symbol || head.text_length > 24 {
-            return Ok(0);
-        }
-        self.text(system, &head, out)
-    }
 }
 
 impl Set {
+    pub fn check_counts(
+        &mut self,
+        system: &mut System,
+        directory: &[u8],
+        bytes: &[u8],
+    ) -> Result<(), Problem> {
+        let mut t = 0;
+        while t < self.table_count {
+            self.tables[t].counted = false;
+            t += 1;
+        }
+        self.forms(
+            system,
+            directory,
+            bytes,
+            b"tables/summary.lisp",
+            Contents::Counts,
+        )?;
+        t = 0;
+        while t < self.table_count {
+            if !self.tables[t].counted {
+                return Err(shape(&[
+                    b"table ",
+                    self.tables[t].name.get(),
+                    b" is not in tables/summary.lisp",
+                ]));
+            }
+            t += 1;
+        }
+        Ok(())
+    }
+
+    pub fn compression(&self, i: usize) -> Option<Compress> {
+        if i < self.compress_count {
+            Some(self.compresses[i])
+        } else {
+            None
+        }
+    }
+
+    pub fn find(&self, table: &[u8], name: &[u8]) -> Option<usize> {
+        let t = self.table(table)?;
+        let first = self.tables[t].first_row;
+        let mut i = first;
+        while i < first + self.tables[t].row_count {
+            if self.rows[i].name.get() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub const fn new() -> Set {
         Set {
             tables: [Table::new(); TABLES],
@@ -198,65 +222,28 @@ impl Set {
         }
     }
 
-    pub fn compression(&self, i: usize) -> Option<Compress> {
-        if i < self.compress_count {
-            Some(self.compresses[i])
-        } else {
-            None
+    pub fn operand(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.operand_count {
+            if self.operands[i].name.get() == name {
+                return Some(i);
+            }
+            i += 1;
         }
+        None
     }
 
-    fn forms(
+    pub fn read(
         &mut self,
         system: &mut System,
         directory: &[u8],
         bytes: &[u8],
         what: &[u8],
-        contents: Contents,
     ) -> Result<(), Problem> {
-        let mut reader = match Builtin::open(system, directory, bytes) {
-            Ok(r) => r,
-            Err(e) => return Err(reading(e, what, 0)),
-        };
-        let mut nodes = match Nodes::new(system, directory, 4) {
-            Ok(n) => n,
-            Err(e) => {
-                reader.input.finish();
-                system.close(reader.input.source());
-                return Err(reading(e, what, 0));
-            }
-        };
-        let mut number = 0;
-        let mut result = Ok(());
-        loop {
-            number += 1;
-            match reader.run(system, &mut nodes) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    result = Err(reading(e, what, number));
-                    break;
-                }
-            }
-            let mut form = Form {
-                nodes: &mut nodes,
-                what,
-                number,
-            };
-            let r = match contents {
-                Contents::Operands => self.operand_form(system, &mut form),
-                Contents::Tables => self.table_form(system, &mut form),
-                Contents::Counts => self.count_form(system, &mut form),
-            };
-            if r.is_err() {
-                result = r;
-                break;
-            }
+        if self.operand_count == 0 {
+            return Err(shape(&[what, b": the operands must be read first"]));
         }
-        nodes.finish(system);
-        reader.input.finish();
-        system.close(reader.input.source());
-        result
+        self.forms(system, directory, bytes, what, Contents::Tables)
     }
 
     pub fn read_operands(
@@ -289,47 +276,188 @@ impl Set {
         Ok(())
     }
 
-    pub fn read(
-        &mut self,
-        system: &mut System,
-        directory: &[u8],
-        bytes: &[u8],
-        what: &[u8],
-    ) -> Result<(), Problem> {
-        if self.operand_count == 0 {
-            return Err(shape(&[what, b": the operands must be read first"]));
-        }
-        self.forms(system, directory, bytes, what, Contents::Tables)
-    }
-
-    pub fn check_counts(
-        &mut self,
-        system: &mut System,
-        directory: &[u8],
-        bytes: &[u8],
-    ) -> Result<(), Problem> {
+    pub fn select(&mut self, target: &Target) -> Result<(), Problem> {
+        let mut y_version = [0u8; VERSION];
+        let mut y_length = 0;
         let mut t = 0;
         while t < self.table_count {
-            self.tables[t].counted = false;
+            let table = self.tables[t];
+            let mut enabled = true;
+            if table.status.gated() {
+                let mut i = 0;
+                while i < table.module_count || (table.y() && i == 0) {
+                    let key: &[u8] = if table.y() {
+                        b"y"
+                    } else {
+                        table.modules[i].get()
+                    };
+                    match target.allowed_version(key) {
+                        None => enabled = false,
+                        Some(given) => {
+                            if given != table.version() {
+                                return Err(Problem::new(
+                                    b"C005",
+                                    &[
+                                        b"--allow-draft ",
+                                        key,
+                                        b"=",
+                                        given,
+                                        b" does not match the tables, which are version ",
+                                        table.spec_version(),
+                                    ],
+                                ));
+                            }
+                        }
+                    }
+                    if table.y() {
+                        break;
+                    }
+                    i += 1;
+                }
+                if table.y() && y_length == 0 {
+                    y_length = table.version().len();
+                    y_version[..y_length].copy_from_slice(table.version());
+                }
+            }
+            self.tables[t].usable = enabled && self.fits(t, target);
             t += 1;
         }
-        self.forms(
-            system,
-            directory,
-            bytes,
-            b"tables/summary.lisp",
-            Contents::Counts,
-        )?;
+        if target.capabilities.y_hardware() && target.allowed_version(b"y").is_none() {
+            return Err(Problem::new(
+                b"C005",
+                &[
+                    b"module y is a draft; enable it with --allow-draft y=",
+                    &y_version[..y_length],
+                ],
+            ));
+        }
+        let mut r = 0;
+        while r < self.row_count {
+            let usable = self.tables[self.rows[r].table as usize].usable && self.holds(r, target);
+            self.rows[r].usable = usable;
+            self.rows[r].replaced_by = NONE;
+            r += 1;
+        }
         t = 0;
         while t < self.table_count {
-            if !self.tables[t].counted {
-                return Err(shape(&[
-                    b"table ",
-                    self.tables[t].name.get(),
-                    b" is not in tables/summary.lisp",
-                ]));
+            if self.tables[t].usable {
+                let first = self.tables[t].first_import;
+                let mut i = first;
+                while i < first + self.tables[t].import_count {
+                    let (table, row) = self.imports[i];
+                    match self.find(table.get(), row.get()) {
+                        Some(x) => {
+                            if self.holds(x, target) {
+                                self.rows[x].usable = true;
+                            }
+                        }
+                        None => {
+                            return Err(unknown(&[
+                                b"table ",
+                                self.tables[t].name.get(),
+                                b" imports unknown row ",
+                                table.get(),
+                                b"::",
+                                row.get(),
+                            ]));
+                        }
+                    }
+                    i += 1;
+                }
             }
             t += 1;
+        }
+        r = 0;
+        while r < self.row_count {
+            if self.rows[r].usable && !self.rows[r].slot.is_empty() {
+                let slot = self.rows[r].slot;
+                let mut x = 0;
+                while x < self.row_count {
+                    if x != r && self.rows[x].usable && self.rows[x].name == slot {
+                        self.rows[x].usable = false;
+                        self.rows[x].replaced_by = r as u16;
+                    }
+                    x += 1;
+                }
+            }
+            r += 1;
+        }
+        self.resolve_aliases()
+    }
+
+    pub fn table(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.table_count {
+            if self.tables[i].name.get() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn usable(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.row_count {
+            if self.rows[i].usable && self.rows[i].name.get() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn usable_count(&self) -> usize {
+        let mut n = 0;
+        let mut r = 0;
+        while r < self.row_count {
+            if self.rows[r].usable {
+                n += 1;
+            }
+            r += 1;
+        }
+        n
+    }
+
+    fn compress_part(
+        &mut self,
+        system: &mut System,
+        form: &mut Form,
+        key: &[u8],
+        first: u32,
+        count: u32,
+        c: usize,
+    ) -> Result<(), Problem> {
+        if count as usize > PARTS || (key == b":equal" && count != 2) {
+            return Err(form.bad(b":from and :fixed take at most three values, :equal two"));
+        }
+        let mut at = first;
+        let mut i = 0;
+        while i < count as usize {
+            let node = form.get(system, at)?;
+            at = node.next;
+            if key == b":fixed" {
+                if !is_vector(&node) || node.children != 2 {
+                    return Err(form.bad(b":fixed holds [OPERAND VALUE] pairs"));
+                }
+                let operand = form.get(system, node.first)?;
+                let value = form.get(system, operand.next)?;
+                let index = Set::operand_number(form, &operand)?;
+                self.compresses[c].fixed[i] = (index, form.integer(&value)?);
+            } else if key == b":from" && node.kind == Kind::Symbol {
+                let n = form.name(system, &node)?;
+                if n.get() != b"sp" {
+                    return Err(form.bad(b":from holds operand numbers or sp"));
+                }
+                self.compresses[c].from[i] = SP;
+            } else if key == b":from" {
+                self.compresses[c].from[i] = Set::operand_number(form, &node)?;
+            } else if i == 0 {
+                self.compresses[c].equal.0 = Set::operand_number(form, &node)?;
+            } else {
+                self.compresses[c].equal.1 = Set::operand_number(form, &node)?;
+            }
+            i += 1;
         }
         Ok(())
     }
@@ -387,50 +515,252 @@ impl Set {
         Ok(())
     }
 
-    pub fn operand(&self, name: &[u8]) -> Option<usize> {
+    fn fits(&self, t: usize, target: &Target) -> bool {
+        let table = &self.tables[t];
+        let bits = target.isa.bits;
+        let y = target.capabilities.y_hardware();
+        let base = (table.bases & RV32 != 0 && bits == 32)
+            || (table.bases & RV64 != 0 && bits == 64)
+            || (table.bases & RV32E != 0 && bits == 32 && target.isa.embedded)
+            || (table.bases & RV64Y != 0 && bits == 64 && y)
+            || (table.bases & RV32Y != 0 && bits == 32 && y);
+        if !base {
+            return false;
+        }
         let mut i = 0;
-        while i < self.operand_count {
-            if self.operands[i].name.get() == name {
-                return Some(i);
+        while i < table.module_count {
+            let m = table.modules[i].get();
+            let held = match m {
+                b"i" => true,
+                b"y" => y,
+                b"zcy" => y && target.has(b"zcy"),
+                b"v" => {
+                    target.has(b"v")
+                        || target.has(b"zve32x")
+                        || target.has(b"zve32f")
+                        || target.has(b"zve64x")
+                        || target.has(b"zve64f")
+                        || target.has(b"zve64d")
+                }
+                b"system" | b"s" | b"aliases" => true,
+                b"xcheriot" => target.capabilities.cheriot_hardware(),
+                _ => target.has(m),
+            };
+            if !held {
+                return false;
             }
             i += 1;
         }
-        None
+        true
     }
 
-    pub fn table(&self, name: &[u8]) -> Option<usize> {
-        let mut i = 0;
-        while i < self.table_count {
-            if self.tables[i].name.get() == name {
-                return Some(i);
+    fn forms(
+        &mut self,
+        system: &mut System,
+        directory: &[u8],
+        bytes: &[u8],
+        what: &[u8],
+        contents: Contents,
+    ) -> Result<(), Problem> {
+        let mut reader = match Builtin::open(system, directory, bytes) {
+            Ok(r) => r,
+            Err(e) => return Err(reading(e, what, 0)),
+        };
+        let mut nodes = match Nodes::new(system, directory, 4) {
+            Ok(n) => n,
+            Err(e) => {
+                reader.input.finish();
+                system.close(reader.input.source());
+                return Err(reading(e, what, 0));
             }
-            i += 1;
+        };
+        let mut number = 0;
+        let mut result = Ok(());
+        loop {
+            number += 1;
+            match reader.run(system, &mut nodes) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    result = Err(reading(e, what, number));
+                    break;
+                }
+            }
+            let mut form = Form {
+                nodes: &mut nodes,
+                what,
+                number,
+            };
+            let r = match contents {
+                Contents::Operands => self.operand_form(system, &mut form),
+                Contents::Tables => self.table_form(system, &mut form),
+                Contents::Counts => self.count_form(system, &mut form),
+            };
+            if r.is_err() {
+                result = r;
+                break;
+            }
         }
-        None
+        nodes.finish(system);
+        reader.input.finish();
+        system.close(reader.input.source());
+        result
     }
 
-    pub fn find(&self, table: &[u8], name: &[u8]) -> Option<usize> {
-        let t = self.table(table)?;
-        let first = self.tables[t].first_row;
-        let mut i = first;
-        while i < first + self.tables[t].row_count {
-            if self.rows[i].name.get() == name {
-                return Some(i);
-            }
-            i += 1;
+    fn header(&mut self, system: &mut System, form: &mut Form, root: &Node) -> Result<(), Problem> {
+        if self.table_count == TABLES {
+            return Err(form.bad(b"too many tables"));
         }
-        None
+        let head = form.get(system, root.first)?;
+        if head.next == NO_NODE {
+            return Err(form.bad(b"a table needs a name"));
+        }
+        let name_node = form.get(system, head.next)?;
+        let mut t = Table::new();
+        t.name = form.name(system, &name_node)?;
+        if self.table(t.name.get()).is_some() {
+            return Err(form.bad(b"a table is defined twice"));
+        }
+        t.first_row = self.row_count;
+        t.first_import = self.import_count;
+        let mut seen = 0u8;
+        let mut attributes = Attributes::new(name_node.next);
+        while let Some(a) = form.attribute(system, &mut attributes)? {
+            let mut v = a.first;
+            let mut left = a.count;
+            match a.key() {
+                b":bases" => {
+                    seen |= 1;
+                    while left > 0 {
+                        let node = form.get(system, v)?;
+                        let n = form.name(system, &node)?;
+                        t.bases |= match n.get() {
+                            b"rv32" => RV32,
+                            b"rv64" => RV64,
+                            b"rv32e" => RV32E,
+                            b"rv64y" => RV64Y,
+                            b"rv32y" => RV32Y,
+                            _ => return Err(form.bad(b"unknown base")),
+                        };
+                        v = node.next;
+                        left -= 1;
+                    }
+                }
+                b":modules" => {
+                    seen |= 2;
+                    while left > 0 {
+                        let node = form.get(system, v)?;
+                        if t.module_count == MODULES {
+                            return Err(form.bad(b"too many modules"));
+                        }
+                        t.modules[t.module_count] = form.name(system, &node)?;
+                        t.module_count += 1;
+                        v = node.next;
+                        left -= 1;
+                    }
+                }
+                b":status" => {
+                    seen |= 4;
+                    let node = form.get(system, v)?;
+                    let n = form.name(system, &node)?;
+                    t.status = match Status::parse(n.get()) {
+                        Some(s) => s,
+                        None => return Err(form.bad(b"unknown status")),
+                    };
+                }
+                b":source" => {
+                    seen |= 8;
+                    let node = form.get(system, v)?;
+                    t.source = form.name(system, &node)?;
+                }
+                b":spec-version" => {
+                    let node = form.get(system, v)?;
+                    let mut text = [0u8; VERSION];
+                    t.spec_version_length = form.text(system, &node, &mut text)?;
+                    t.spec_version = text;
+                }
+                b":imports" => {
+                    while left > 0 {
+                        let node = form.get(system, v)?;
+                        let (table, row) = Set::qualified(system, form, &node)?;
+                        if self.import_count == IMPORTS {
+                            return Err(form.bad(b"too many imports"));
+                        }
+                        self.imports[self.import_count] = (table, row);
+                        self.import_count += 1;
+                        t.import_count += 1;
+                        v = node.next;
+                        left -= 1;
+                    }
+                }
+                _ => return Err(form.bad(b"unknown table attribute")),
+            }
+        }
+        if seen != 15 {
+            return Err(form.bad(b"a table needs :bases, :modules, :status and :source"));
+        }
+        if t.status.gated() && t.spec_version_length == 0 {
+            return Err(form.bad(b"a draft or unratified table needs :spec-version"));
+        }
+        self.tables[self.table_count] = t;
+        self.table_count += 1;
+        Ok(())
     }
 
-    pub fn usable(&self, name: &[u8]) -> Option<usize> {
+    fn hex(form: &mut Form, node: &Node) -> Result<(u32, bool), Problem> {
+        if node.kind != Kind::Integer || node.negative || node.value > u32::MAX as u128 {
+            return Err(form.bad(b"MATCH and MASK are #x numbers"));
+        }
+        match node.length {
+            6 if node.value <= 0xffff => Ok((node.value as u32, false)),
+            10 => Ok((node.value as u32, true)),
+            _ => Err(form.bad(b"MATCH and MASK have four or eight hex digits")),
+        }
+    }
+
+    fn holds(&self, r: usize, target: &Target) -> bool {
+        let row = &self.rows[r];
         let mut i = 0;
-        while i < self.row_count {
-            if self.rows[i].usable && self.rows[i].name.get() == name {
-                return Some(i);
+        while i < row.requires_count {
+            if !target.has(row.requires[i].get()) {
+                return false;
             }
             i += 1;
         }
-        None
+        true
+    }
+
+    fn modified_form(
+        &mut self,
+        system: &mut System,
+        form: &mut Form,
+        root: &Node,
+    ) -> Result<(), Problem> {
+        let head = form.get(system, root.first)?;
+        if head.next == NO_NODE {
+            return Err(form.bad(b"(modified TABLE [NAME...])"));
+        }
+        let table_node = form.get(system, head.next)?;
+        let table = form.name(system, &table_node)?;
+        let mut at = table_node.next;
+        if at == NO_NODE {
+            return Err(form.bad(b"(modified TABLE [NAME...])"));
+        }
+        let v = form.get(system, at)?;
+        if !is_vector(&v) || v.next != NO_NODE {
+            return Err(form.bad(b"(modified TABLE [NAME...])"));
+        }
+        at = v.first;
+        while at != NO_NODE {
+            let node = form.get(system, at)?;
+            if self.modified_count == self.modified.len() {
+                return Err(form.bad(b"too many modified rows"));
+            }
+            self.modified[self.modified_count] = (table, form.name(system, &node)?);
+            self.modified_count += 1;
+            at = node.next;
+        }
+        Ok(())
     }
 
     fn operand_form(&mut self, system: &mut System, form: &mut Form) -> Result<(), Problem> {
@@ -574,117 +904,12 @@ impl Set {
         Ok(())
     }
 
-    fn table_form(&mut self, system: &mut System, form: &mut Form) -> Result<(), Problem> {
-        let root = form.get(system, 0)?;
-        let mut word = [0u8; 24];
-        let k = form.keyword(system, &root, &mut word)?;
-        match &word[..k] {
-            b"table" => self.header(system, form, &root),
-            b"insn" | b"alias" => self.row(system, form, &root, word[0] == b'a'),
-            b"scr" => self.scr(system, form, &root),
-            b"modified" => self.modified_form(system, form, &root),
-            _ => Err(form.bad(b"expected table, insn, alias, scr or modified")),
+    fn operand_number(form: &mut Form, node: &Node) -> Result<u8, Problem> {
+        let v = form.integer(node)?;
+        if v < 0 || v > 7 {
+            return Err(form.bad(b"an operand number is 0 to 7"));
         }
-    }
-
-    fn header(&mut self, system: &mut System, form: &mut Form, root: &Node) -> Result<(), Problem> {
-        if self.table_count == TABLES {
-            return Err(form.bad(b"too many tables"));
-        }
-        let head = form.get(system, root.first)?;
-        if head.next == NO_NODE {
-            return Err(form.bad(b"a table needs a name"));
-        }
-        let name_node = form.get(system, head.next)?;
-        let mut t = Table::new();
-        t.name = form.name(system, &name_node)?;
-        if self.table(t.name.get()).is_some() {
-            return Err(form.bad(b"a table is defined twice"));
-        }
-        t.first_row = self.row_count;
-        t.first_import = self.import_count;
-        let mut seen = 0u8;
-        let mut attributes = Attributes::new(name_node.next);
-        while let Some(a) = form.attribute(system, &mut attributes)? {
-            let mut v = a.first;
-            let mut left = a.count;
-            match a.key() {
-                b":bases" => {
-                    seen |= 1;
-                    while left > 0 {
-                        let node = form.get(system, v)?;
-                        let n = form.name(system, &node)?;
-                        t.bases |= match n.get() {
-                            b"rv32" => RV32,
-                            b"rv64" => RV64,
-                            b"rv32e" => RV32E,
-                            b"rv64y" => RV64Y,
-                            b"rv32y" => RV32Y,
-                            _ => return Err(form.bad(b"unknown base")),
-                        };
-                        v = node.next;
-                        left -= 1;
-                    }
-                }
-                b":modules" => {
-                    seen |= 2;
-                    while left > 0 {
-                        let node = form.get(system, v)?;
-                        if t.module_count == MODULES {
-                            return Err(form.bad(b"too many modules"));
-                        }
-                        t.modules[t.module_count] = form.name(system, &node)?;
-                        t.module_count += 1;
-                        v = node.next;
-                        left -= 1;
-                    }
-                }
-                b":status" => {
-                    seen |= 4;
-                    let node = form.get(system, v)?;
-                    let n = form.name(system, &node)?;
-                    t.status = match Status::parse(n.get()) {
-                        Some(s) => s,
-                        None => return Err(form.bad(b"unknown status")),
-                    };
-                }
-                b":source" => {
-                    seen |= 8;
-                    let node = form.get(system, v)?;
-                    t.source = form.name(system, &node)?;
-                }
-                b":spec-version" => {
-                    let node = form.get(system, v)?;
-                    let mut text = [0u8; VERSION];
-                    t.spec_version_length = form.text(system, &node, &mut text)?;
-                    t.spec_version = text;
-                }
-                b":imports" => {
-                    while left > 0 {
-                        let node = form.get(system, v)?;
-                        let (table, row) = Set::qualified(system, form, &node)?;
-                        if self.import_count == IMPORTS {
-                            return Err(form.bad(b"too many imports"));
-                        }
-                        self.imports[self.import_count] = (table, row);
-                        self.import_count += 1;
-                        t.import_count += 1;
-                        v = node.next;
-                        left -= 1;
-                    }
-                }
-                _ => return Err(form.bad(b"unknown table attribute")),
-            }
-        }
-        if seen != 15 {
-            return Err(form.bad(b"a table needs :bases, :modules, :status and :source"));
-        }
-        if t.status.gated() && t.spec_version_length == 0 {
-            return Err(form.bad(b"a draft or unratified table needs :spec-version"));
-        }
-        self.tables[self.table_count] = t;
-        self.table_count += 1;
-        Ok(())
+        Ok(v as u8)
     }
 
     fn qualified(
@@ -858,68 +1083,6 @@ impl Set {
         Ok(())
     }
 
-    fn compress_part(
-        &mut self,
-        system: &mut System,
-        form: &mut Form,
-        key: &[u8],
-        first: u32,
-        count: u32,
-        c: usize,
-    ) -> Result<(), Problem> {
-        if count as usize > PARTS || (key == b":equal" && count != 2) {
-            return Err(form.bad(b":from and :fixed take at most three values, :equal two"));
-        }
-        let mut at = first;
-        let mut i = 0;
-        while i < count as usize {
-            let node = form.get(system, at)?;
-            at = node.next;
-            if key == b":fixed" {
-                if !is_vector(&node) || node.children != 2 {
-                    return Err(form.bad(b":fixed holds [OPERAND VALUE] pairs"));
-                }
-                let operand = form.get(system, node.first)?;
-                let value = form.get(system, operand.next)?;
-                let index = Set::operand_number(form, &operand)?;
-                self.compresses[c].fixed[i] = (index, form.integer(&value)?);
-            } else if key == b":from" && node.kind == Kind::Symbol {
-                let n = form.name(system, &node)?;
-                if n.get() != b"sp" {
-                    return Err(form.bad(b":from holds operand numbers or sp"));
-                }
-                self.compresses[c].from[i] = SP;
-            } else if key == b":from" {
-                self.compresses[c].from[i] = Set::operand_number(form, &node)?;
-            } else if i == 0 {
-                self.compresses[c].equal.0 = Set::operand_number(form, &node)?;
-            } else {
-                self.compresses[c].equal.1 = Set::operand_number(form, &node)?;
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    fn operand_number(form: &mut Form, node: &Node) -> Result<u8, Problem> {
-        let v = form.integer(node)?;
-        if v < 0 || v > 7 {
-            return Err(form.bad(b"an operand number is 0 to 7"));
-        }
-        Ok(v as u8)
-    }
-
-    fn hex(form: &mut Form, node: &Node) -> Result<(u32, bool), Problem> {
-        if node.kind != Kind::Integer || node.negative || node.value > u32::MAX as u128 {
-            return Err(form.bad(b"MATCH and MASK are #x numbers"));
-        }
-        match node.length {
-            6 if node.value <= 0xffff => Ok((node.value as u32, false)),
-            10 => Ok((node.value as u32, true)),
-            _ => Err(form.bad(b"MATCH and MASK have four or eight hex digits")),
-        }
-    }
-
     fn scr(&mut self, system: &mut System, form: &mut Form, root: &Node) -> Result<(), Problem> {
         let head = form.get(system, root.first)?;
         if head.next == NO_NODE {
@@ -960,208 +1123,42 @@ impl Set {
         Ok(())
     }
 
-    fn modified_form(
-        &mut self,
-        system: &mut System,
-        form: &mut Form,
-        root: &Node,
-    ) -> Result<(), Problem> {
-        let head = form.get(system, root.first)?;
-        if head.next == NO_NODE {
-            return Err(form.bad(b"(modified TABLE [NAME...])"));
+    fn table_form(&mut self, system: &mut System, form: &mut Form) -> Result<(), Problem> {
+        let root = form.get(system, 0)?;
+        let mut word = [0u8; 24];
+        let k = form.keyword(system, &root, &mut word)?;
+        match &word[..k] {
+            b"table" => self.header(system, form, &root),
+            b"insn" | b"alias" => self.row(system, form, &root, word[0] == b'a'),
+            b"scr" => self.scr(system, form, &root),
+            b"modified" => self.modified_form(system, form, &root),
+            _ => Err(form.bad(b"expected table, insn, alias, scr or modified")),
         }
-        let table_node = form.get(system, head.next)?;
-        let table = form.name(system, &table_node)?;
-        let mut at = table_node.next;
-        if at == NO_NODE {
-            return Err(form.bad(b"(modified TABLE [NAME...])"));
-        }
-        let v = form.get(system, at)?;
-        if !is_vector(&v) || v.next != NO_NODE {
-            return Err(form.bad(b"(modified TABLE [NAME...])"));
-        }
-        at = v.first;
-        while at != NO_NODE {
-            let node = form.get(system, at)?;
-            if self.modified_count == self.modified.len() {
-                return Err(form.bad(b"too many modified rows"));
-            }
-            self.modified[self.modified_count] = (table, form.name(system, &node)?);
-            self.modified_count += 1;
-            at = node.next;
-        }
-        Ok(())
     }
+}
 
-    fn fits(&self, t: usize, target: &Target) -> bool {
-        let table = &self.tables[t];
-        let bits = target.isa.bits;
-        let y = target.capabilities.y_hardware();
-        let base = (table.bases & RV32 != 0 && bits == 32)
-            || (table.bases & RV64 != 0 && bits == 64)
-            || (table.bases & RV32E != 0 && bits == 32 && target.isa.embedded)
-            || (table.bases & RV64Y != 0 && bits == 64 && y)
-            || (table.bases & RV32Y != 0 && bits == 32 && y);
-        if !base {
-            return false;
-        }
-        let mut i = 0;
-        while i < table.module_count {
-            let m = table.modules[i].get();
-            let held = match m {
-                b"i" => true,
-                b"y" => y,
-                b"zcy" => y && target.has(b"zcy"),
-                b"v" => {
-                    target.has(b"v")
-                        || target.has(b"zve32x")
-                        || target.has(b"zve32f")
-                        || target.has(b"zve64x")
-                        || target.has(b"zve64f")
-                        || target.has(b"zve64d")
-                }
-                b"system" | b"s" | b"aliases" => true,
-                b"xcheriot" => target.capabilities.cheriot_hardware(),
-                _ => target.has(m),
-            };
-            if !held {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
+fn code(e: Error) -> &'static [u8] {
+    e.code().as_bytes()
+}
 
-    pub fn select(&mut self, target: &Target) -> Result<(), Problem> {
-        let mut y_version = [0u8; VERSION];
-        let mut y_length = 0;
-        let mut t = 0;
-        while t < self.table_count {
-            let table = self.tables[t];
-            let mut enabled = true;
-            if table.status.gated() {
-                let mut i = 0;
-                while i < table.module_count || (table.y() && i == 0) {
-                    let key: &[u8] = if table.y() {
-                        b"y"
-                    } else {
-                        table.modules[i].get()
-                    };
-                    match target.allowed_version(key) {
-                        None => enabled = false,
-                        Some(given) => {
-                            if given != table.version() {
-                                return Err(Problem::new(
-                                    b"C005",
-                                    &[
-                                        b"--allow-draft ",
-                                        key,
-                                        b"=",
-                                        given,
-                                        b" does not match the tables, which are version ",
-                                        table.spec_version(),
-                                    ],
-                                ));
-                            }
-                        }
-                    }
-                    if table.y() {
-                        break;
-                    }
-                    i += 1;
-                }
-                if table.y() && y_length == 0 {
-                    y_length = table.version().len();
-                    y_version[..y_length].copy_from_slice(table.version());
-                }
-            }
-            self.tables[t].usable = enabled && self.fits(t, target);
-            t += 1;
+fn reading(e: Error, what: &[u8], form: u32) -> Problem {
+    match e {
+        Error::Window(_) => Problem::new(b"C006", &[b"cannot read ", what]),
+        _ => {
+            let mut n = [0u8; 12];
+            let k = decimal(form as u64, &mut n);
+            Problem::new(
+                code(e),
+                &[what, b", form ", &n[..k], b": ", e.message().as_bytes()],
+            )
         }
-        if target.capabilities.y_hardware() && target.allowed_version(b"y").is_none() {
-            return Err(Problem::new(
-                b"C005",
-                &[
-                    b"module y is a draft; enable it with --allow-draft y=",
-                    &y_version[..y_length],
-                ],
-            ));
-        }
-        let mut r = 0;
-        while r < self.row_count {
-            let usable = self.tables[self.rows[r].table as usize].usable && self.holds(r, target);
-            self.rows[r].usable = usable;
-            self.rows[r].replaced_by = NONE;
-            r += 1;
-        }
-        t = 0;
-        while t < self.table_count {
-            if self.tables[t].usable {
-                let first = self.tables[t].first_import;
-                let mut i = first;
-                while i < first + self.tables[t].import_count {
-                    let (table, row) = self.imports[i];
-                    match self.find(table.get(), row.get()) {
-                        Some(x) => {
-                            if self.holds(x, target) {
-                                self.rows[x].usable = true;
-                            }
-                        }
-                        None => {
-                            return Err(unknown(&[
-                                b"table ",
-                                self.tables[t].name.get(),
-                                b" imports unknown row ",
-                                table.get(),
-                                b"::",
-                                row.get(),
-                            ]));
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            t += 1;
-        }
-        r = 0;
-        while r < self.row_count {
-            if self.rows[r].usable && !self.rows[r].slot.is_empty() {
-                let slot = self.rows[r].slot;
-                let mut x = 0;
-                while x < self.row_count {
-                    if x != r && self.rows[x].usable && self.rows[x].name == slot {
-                        self.rows[x].usable = false;
-                        self.rows[x].replaced_by = r as u16;
-                    }
-                    x += 1;
-                }
-            }
-            r += 1;
-        }
-        self.resolve_aliases()
     }
+}
 
-    fn holds(&self, r: usize, target: &Target) -> bool {
-        let row = &self.rows[r];
-        let mut i = 0;
-        while i < row.requires_count {
-            if !target.has(row.requires[i].get()) {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
+fn shape(parts: &[&[u8]]) -> Problem {
+    Problem::new(b"E002", parts)
+}
 
-    pub fn usable_count(&self) -> usize {
-        let mut n = 0;
-        let mut r = 0;
-        while r < self.row_count {
-            if self.rows[r].usable {
-                n += 1;
-            }
-            r += 1;
-        }
-        n
-    }
+fn unknown(parts: &[&[u8]]) -> Problem {
+    Problem::new(b"E003", parts)
 }

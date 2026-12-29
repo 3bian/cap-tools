@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::error::Error;
-use super::page::{Page, SIZE};
-use super::window::Window;
 use crate::system::access::Access;
 use crate::system::file::File;
 use crate::system::system::System;
+
+use super::error::Error;
+use super::page::{Page, SIZE};
+use super::window::Window;
 
 pub struct Store {
     window: Window,
@@ -18,6 +19,34 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn add(&mut self, system: &mut System, record: &[u8]) -> Result<u64, Error> {
+        let index = self.length;
+        self.length += 1;
+        self.set(system, index, record)?;
+        Ok(index)
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.window.discard();
+        system.close(self.file);
+    }
+
+    pub fn get(&mut self, system: &mut System, index: u64, out: &mut [u8]) -> Result<(), Error> {
+        let page = self.page(system, index / self.per_page, false)?;
+        let start = (index % self.per_page) as usize * self.width;
+        let n = if self.width < out.len() {
+            self.width
+        } else {
+            out.len()
+        };
+        page.read(start, &mut out[..n]);
+        Ok(())
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     pub fn new(
         system: &mut System,
         directory: &[u8],
@@ -68,25 +97,6 @@ impl Store {
         Ok(page)
     }
 
-    pub fn add(&mut self, system: &mut System, record: &[u8]) -> Result<u64, Error> {
-        let index = self.length;
-        self.length += 1;
-        self.set(system, index, record)?;
-        Ok(index)
-    }
-
-    pub fn get(&mut self, system: &mut System, index: u64, out: &mut [u8]) -> Result<(), Error> {
-        let page = self.page(system, index / self.per_page, false)?;
-        let start = (index % self.per_page) as usize * self.width;
-        let n = if self.width < out.len() {
-            self.width
-        } else {
-            out.len()
-        };
-        page.read(start, &mut out[..n]);
-        Ok(())
-    }
-
     pub fn set(&mut self, system: &mut System, index: u64, record: &[u8]) -> Result<(), Error> {
         let page = self.page(system, index / self.per_page, false)?;
         let start = (index % self.per_page) as usize * self.width;
@@ -102,22 +112,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn length(&self) -> u64 {
-        self.length
-    }
-
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
     pub fn truncate(&mut self, length: u64) {
         if length < self.length {
             self.length = length;
         }
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.window.discard();
-        system.close(self.file);
+    pub fn width(&self) -> usize {
+        self.width
     }
 }

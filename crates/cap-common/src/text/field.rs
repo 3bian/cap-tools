@@ -28,14 +28,6 @@ impl Field {
         value
     }
 
-    pub fn set(bytes: &mut [u8], at: usize, width: usize, value: u64) {
-        let mut i = 0;
-        while i < width {
-            bytes[at + i] = (value >> (8 * i)) as u8;
-            i += 1;
-        }
-    }
-
     pub fn get32(bytes: &[u8], at: usize) -> u32 {
         Field::get(bytes, at, 4) as u32
     }
@@ -50,6 +42,14 @@ impl Field {
 
     pub fn put64(bytes: &mut [u8], at: usize, value: u64) {
         Field::set(bytes, at, 8, value);
+    }
+
+    pub fn set(bytes: &mut [u8], at: usize, width: usize, value: u64) {
+        let mut i = 0;
+        while i < width {
+            bytes[at + i] = (value >> (8 * i)) as u8;
+            i += 1;
+        }
     }
 
     pub fn set_big(bytes: &mut [u8], at: usize, width: usize, value: u64) {

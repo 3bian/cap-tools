@@ -18,6 +18,30 @@ pub fn def_head(system: &mut System, nodes: &mut Nodes, root: u32) -> Result<&'s
     }
 }
 
+pub fn integer(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<Option<u128>, Error> {
+    if at == NO_NODE {
+        return Ok(None);
+    }
+    let mut v = at;
+    let n = nodes.get(system, at)?;
+    if n.kind == Kind::List {
+        if n.first == NO_NODE {
+            return Ok(None);
+        }
+        let h = nodes.get(system, n.first)?;
+        let t = child(system, nodes, at, 1)?;
+        v = next(system, nodes, t)?;
+        if !nodes.is(system, &h, b"the")? || v == NO_NODE || next(system, nodes, v)? != NO_NODE {
+            return Ok(None);
+        }
+    }
+    let x = nodes.get(system, v)?;
+    if x.kind != Kind::Integer || x.negative {
+        return Ok(None);
+    }
+    Ok(Some(x.value))
+}
+
 pub fn origin(
     system: &mut System,
     nodes: &mut Nodes,
@@ -63,28 +87,4 @@ pub fn origin_span(
         (Some(s), Some(e)) => Ok(Some((s as u64, e as u64))),
         _ => Ok(None),
     }
-}
-
-pub fn integer(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<Option<u128>, Error> {
-    if at == NO_NODE {
-        return Ok(None);
-    }
-    let mut v = at;
-    let n = nodes.get(system, at)?;
-    if n.kind == Kind::List {
-        if n.first == NO_NODE {
-            return Ok(None);
-        }
-        let h = nodes.get(system, n.first)?;
-        let t = child(system, nodes, at, 1)?;
-        v = next(system, nodes, t)?;
-        if !nodes.is(system, &h, b"the")? || v == NO_NODE || next(system, nodes, v)? != NO_NODE {
-            return Ok(None);
-        }
-    }
-    let x = nodes.get(system, v)?;
-    if x.kind != Kind::Integer || x.negative {
-        return Ok(None);
-    }
-    Ok(Some(x.value))
 }

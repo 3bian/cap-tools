@@ -1,9 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Profile names (`rva23u64`, ...): the built-in `tables/profiles.lisp`.
-
-use super::isa::Isa;
 use crate::lisp::builtin::Builtin;
 use crate::lisp::error::Error;
 use crate::lisp::kind::Kind;
@@ -11,13 +8,13 @@ use crate::lisp::node::NO_NODE;
 use crate::lisp::nodes::Nodes;
 use crate::system::system::System;
 
+use super::isa::Isa;
+
 const TABLE: &[u8] = include_bytes!("../../../../tables/profiles.lisp");
 
 pub struct Profiles {}
 
 impl Profiles {
-    /// The ISA of profile `name`, or `None` if there is no such profile.
-    /// Each form is `(profile NAME rv32|rv64 (EXTENSION...))`.
     pub fn find(system: &mut System, directory: &[u8], name: &[u8]) -> Result<Option<Isa>, Error> {
         let mut reader = Builtin::open(system, directory, TABLE)?;
         let mut nodes = Nodes::new(system, directory, 2)?;
@@ -38,7 +35,6 @@ impl Profiles {
             } else {
                 Isa::new(64)
             };
-            // `[EXTENSION...]` (task 7.19.1).
             let list = nodes.get(system, base.next)?;
             if !crate::lisp::shape::is_vector(&list) {
                 return Err(Error::BadToken);

@@ -1,15 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::system::file::File;
+use crate::system::system::System;
+use crate::window::input::Input;
+use crate::window::output::Output;
+
 use super::error::Error;
 use super::limits::Limits;
 use super::nodes::Nodes;
 use super::printer::Printer;
 use super::reader::Reader;
-use crate::system::file::File;
-use crate::system::system::System;
-use crate::window::input::Input;
-use crate::window::output::Output;
 
 pub struct Filter {
     pub reader: Reader,
@@ -20,6 +21,15 @@ pub struct Filter {
 }
 
 impl Filter {
+    pub fn finish(&mut self, system: &mut System) -> Result<(), Error> {
+        self.nodes.finish(system);
+        self.reader.input.finish();
+        match self.output.finish(system) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(Error::Window(e)),
+        }
+    }
+
     pub fn new(
         system: &mut System,
         directory: &[u8],
@@ -54,11 +64,6 @@ impl Filter {
         Ok(more)
     }
 
-    pub fn write(&mut self, system: &mut System) -> Result<(), Error> {
-        self.printer
-            .source(system, &mut self.nodes, &mut self.output)
-    }
-
     pub fn run(&mut self, system: &mut System) -> Result<(), Error> {
         while self.next(system)? {
             self.write(system)?;
@@ -66,12 +71,8 @@ impl Filter {
         self.write(system)
     }
 
-    pub fn finish(&mut self, system: &mut System) -> Result<(), Error> {
-        self.nodes.finish(system);
-        self.reader.input.finish();
-        match self.output.finish(system) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(Error::Window(e)),
-        }
+    pub fn write(&mut self, system: &mut System) -> Result<(), Error> {
+        self.printer
+            .source(system, &mut self.nodes, &mut self.output)
     }
 }

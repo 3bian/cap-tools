@@ -1,12 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-const FORMS: &[u8] = include_bytes!("../../../../tables/language/forms.lisp");
-
-pub fn is_head(name: &[u8]) -> bool {
-    row(b"(form ", name).is_some() || row(b"(expression ", name).is_some()
-}
-
 pub const BUILT_IN_TYPES: [&[u8]; 29] = [
     b"bool",
     b"i8",
@@ -38,7 +32,6 @@ pub const BUILT_IN_TYPES: [&[u8]; 29] = [
     b"char16",
     b"nullptr-t",
 ];
-
 pub const TYPE_CONSTRUCTORS: [&[u8]; 44] = [
     b"array",
     b"slice",
@@ -86,6 +79,17 @@ pub const TYPE_CONSTRUCTORS: [&[u8]; 44] = [
     b"generator",
 ];
 
+const FORMS: &[u8] = include_bytes!("../../../../tables/language/forms.lisp");
+
+pub fn group(name: &[u8]) -> Option<&'static [u8]> {
+    let rest = row(b"(expression ", name)?;
+    let mut end = 0;
+    while end < rest.len() && rest[end] != b')' && rest[end] != b' ' {
+        end += 1;
+    }
+    Some(&rest[..end])
+}
+
 pub fn is_built_in_type(name: &[u8]) -> bool {
     let mut i = 0;
     while i < BUILT_IN_TYPES.len() {
@@ -97,6 +101,10 @@ pub fn is_built_in_type(name: &[u8]) -> bool {
     false
 }
 
+pub fn is_head(name: &[u8]) -> bool {
+    row(b"(form ", name).is_some() || row(b"(expression ", name).is_some()
+}
+
 pub fn is_type_constructor(name: &[u8]) -> bool {
     let mut i = 0;
     while i < TYPE_CONSTRUCTORS.len() {
@@ -106,15 +114,6 @@ pub fn is_type_constructor(name: &[u8]) -> bool {
         i += 1;
     }
     false
-}
-
-pub fn group(name: &[u8]) -> Option<&'static [u8]> {
-    let rest = row(b"(expression ", name)?;
-    let mut end = 0;
-    while end < rest.len() && rest[end] != b')' && rest[end] != b' ' {
-        end += 1;
-    }
-    Some(&rest[..end])
 }
 
 fn row(kind: &[u8], name: &[u8]) -> Option<&'static [u8]> {

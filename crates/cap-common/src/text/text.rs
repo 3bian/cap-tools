@@ -1,9 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::bytes::Bytes;
 use crate::system::system::System;
 use crate::window::error::Error;
+
+use super::bytes::Bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Text {
@@ -12,10 +13,6 @@ pub struct Text {
 }
 
 impl Text {
-    pub fn new(start: u64, length: u64) -> Text {
-        Text { start, length }
-    }
-
     pub fn add(
         &mut self,
         system: &mut System,
@@ -51,5 +48,9 @@ impl Text {
 
     pub fn length(self) -> u64 {
         self.length
+    }
+
+    pub fn new(start: u64, length: u64) -> Text {
+        Text { start, length }
     }
 }

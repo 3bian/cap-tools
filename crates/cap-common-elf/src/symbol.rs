@@ -23,12 +23,12 @@ impl Symbol {
     pub const FUNCTION: u8 = 2;
     pub const NOTYPE: u8 = 0;
     pub const OBJECT: u8 = 1;
+    pub const RESERVED: u32 = 0xff00;
     pub const SECTION: u8 = 3;
     pub const TLS: u8 = 6;
     pub const UNDEFINED: u32 = 0;
     pub const VARIANT_CC: u8 = 0x80;
     pub const XINDEX: u32 = 0xffff;
-    pub const RESERVED: u32 = 0xff00;
 
     pub fn new(name: u32, binding: Binding, kind: u8, section: u32, value: u64) -> Symbol {
         Symbol {

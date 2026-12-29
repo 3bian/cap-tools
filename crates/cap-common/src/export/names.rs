@@ -19,19 +19,19 @@ pub fn foreign(name: &[u8]) -> Option<(Language, &[u8])> {
     Some((language, &name[prefix.len()..]))
 }
 
-pub fn separator(target: Language) -> &'static [u8] {
-    match target {
-        Language::Cpp | Language::Rust => b"::",
-        _ => b"_",
-    }
-}
-
 pub fn segment_end(name: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < name.len() && name[i] != b'.' {
         i += 1;
     }
     i
+}
+
+pub fn separator(target: Language) -> &'static [u8] {
+    match target {
+        Language::Cpp | Language::Rust => b"::",
+        _ => b"_",
+    }
 }
 
 pub fn under(open: &[u8], name: &[u8]) -> usize {

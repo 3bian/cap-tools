@@ -1,17 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::column::Column;
-use super::error::Error;
-use super::kind::Kind;
-use super::relation::Relation;
-use super::relations::Relations;
 use crate::lisp::kind::Kind as Datum;
 use crate::lisp::node::{NO_NODE, Node};
 use crate::lisp::nodes::Nodes;
 use crate::lisp::reader::Reader as Lisp;
 use crate::lisp::shape;
 use crate::system::system::System;
+
+use super::column::Column;
+use super::error::Error;
+use super::kind::Kind;
+use super::relation::Relation;
+use super::relations::Relations;
 
 pub struct Reader {
     pub lisp: Lisp,
@@ -20,81 +21,7 @@ pub struct Reader {
     pub rows: u64,
 }
 
-fn lisp(e: crate::lisp::error::Error) -> Error {
-    Error::Lisp(e)
-}
-
-pub fn symbol(
-    system: &mut System,
-    nodes: &mut Nodes,
-    node: &Node,
-    out: &mut [u8],
-) -> Result<Option<usize>, Error> {
-    if node.kind != Datum::Symbol || node.text_length as usize > out.len() {
-        return Ok(None);
-    }
-    match nodes.text(system, node, out) {
-        Ok(n) => Ok(Some(n)),
-        Err(e) => Err(lisp(e)),
-    }
-}
-
-fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Error> {
-    match nodes.get(system, index) {
-        Ok(n) => Ok(n),
-        Err(e) => Err(lisp(e)),
-    }
-}
-
-pub fn fits(node: &Node, kind: Kind) -> bool {
-    match kind {
-        Kind::Bool => node.kind == Datum::Boolean,
-        Kind::Str => node.kind == Datum::Text,
-        Kind::Sym => node.kind == Datum::Symbol,
-        Kind::U32 => {
-            node.kind == Datum::Integer && !node.negative && node.value <= u32::MAX as u128
-        }
-        Kind::U64 => {
-            node.kind == Datum::Integer && !node.negative && node.value <= u64::MAX as u128
-        }
-        Kind::I64 => {
-            node.kind == Datum::Integer
-                && ((!node.negative && node.value <= i64::MAX as u128)
-                    || (node.negative && node.value <= 1u128 << 63))
-        }
-    }
-}
-
 impl Reader {
-    pub fn new(lisp: Lisp, nodes: Nodes) -> Reader {
-        Reader {
-            lisp,
-            nodes,
-            relations: Relations::new(),
-            rows: 0,
-        }
-    }
-
-    fn heads(
-        &mut self,
-        system: &mut System,
-        head: &mut [u8; 16],
-        name: &mut [u8; 32],
-    ) -> Result<(usize, usize), Error> {
-        let root = get(system, &mut self.nodes, 0)?;
-        if root.kind != Datum::List || root.children < 2 {
-            return Err(Error::Shape);
-        }
-        let first = get(system, &mut self.nodes, root.first)?;
-        let second = get(system, &mut self.nodes, first.next)?;
-        let h = symbol(system, &mut self.nodes, &first, head)?;
-        let n = symbol(system, &mut self.nodes, &second, name)?;
-        match (h, n) {
-            (Some(h), Some(n)) => Ok((h, n)),
-            _ => Err(Error::Shape),
-        }
-    }
-
     pub fn facts(&mut self, system: &mut System) -> Result<Option<bool>, Error> {
         match self.lisp.run(system, &mut self.nodes) {
             Ok(false) => return Ok(None),
@@ -124,6 +51,20 @@ impl Reader {
         };
         self.relation(system, &relation)?;
         Ok(Some(false))
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.nodes.finish(system);
+        self.lisp.input.finish();
+    }
+
+    pub fn new(lisp: Lisp, nodes: Nodes) -> Reader {
+        Reader {
+            lisp,
+            nodes,
+            relations: Relations::new(),
+            rows: 0,
+        }
     }
 
     pub fn relation(&mut self, system: &mut System, relation: &Relation) -> Result<(), Error> {
@@ -160,14 +101,6 @@ impl Reader {
             i += 1;
         }
         Ok(())
-    }
-
-    fn word(&mut self, system: &mut System, index: u32, out: &mut [u8]) -> Result<usize, Error> {
-        let node = get(system, &mut self.nodes, index)?;
-        match symbol(system, &mut self.nodes, &node, out)? {
-            Some(n) => Ok(n),
-            None => Err(Error::Shape),
-        }
     }
 
     pub fn schema(&mut self, system: &mut System) -> Result<Relation, Error> {
@@ -245,8 +178,76 @@ impl Reader {
         Ok(relation)
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.nodes.finish(system);
-        self.lisp.input.finish();
+    fn heads(
+        &mut self,
+        system: &mut System,
+        head: &mut [u8; 16],
+        name: &mut [u8; 32],
+    ) -> Result<(usize, usize), Error> {
+        let root = get(system, &mut self.nodes, 0)?;
+        if root.kind != Datum::List || root.children < 2 {
+            return Err(Error::Shape);
+        }
+        let first = get(system, &mut self.nodes, root.first)?;
+        let second = get(system, &mut self.nodes, first.next)?;
+        let h = symbol(system, &mut self.nodes, &first, head)?;
+        let n = symbol(system, &mut self.nodes, &second, name)?;
+        match (h, n) {
+            (Some(h), Some(n)) => Ok((h, n)),
+            _ => Err(Error::Shape),
+        }
     }
+
+    fn word(&mut self, system: &mut System, index: u32, out: &mut [u8]) -> Result<usize, Error> {
+        let node = get(system, &mut self.nodes, index)?;
+        match symbol(system, &mut self.nodes, &node, out)? {
+            Some(n) => Ok(n),
+            None => Err(Error::Shape),
+        }
+    }
+}
+
+pub fn fits(node: &Node, kind: Kind) -> bool {
+    match kind {
+        Kind::Bool => node.kind == Datum::Boolean,
+        Kind::Str => node.kind == Datum::Text,
+        Kind::Sym => node.kind == Datum::Symbol,
+        Kind::U32 => {
+            node.kind == Datum::Integer && !node.negative && node.value <= u32::MAX as u128
+        }
+        Kind::U64 => {
+            node.kind == Datum::Integer && !node.negative && node.value <= u64::MAX as u128
+        }
+        Kind::I64 => {
+            node.kind == Datum::Integer
+                && ((!node.negative && node.value <= i64::MAX as u128)
+                    || (node.negative && node.value <= 1u128 << 63))
+        }
+    }
+}
+
+pub fn symbol(
+    system: &mut System,
+    nodes: &mut Nodes,
+    node: &Node,
+    out: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    if node.kind != Datum::Symbol || node.text_length as usize > out.len() {
+        return Ok(None);
+    }
+    match nodes.text(system, node, out) {
+        Ok(n) => Ok(Some(n)),
+        Err(e) => Err(lisp(e)),
+    }
+}
+
+fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, Error> {
+    match nodes.get(system, index) {
+        Ok(n) => Ok(n),
+        Err(e) => Err(lisp(e)),
+    }
+}
+
+fn lisp(e: crate::lisp::error::Error) -> Error {
+    Error::Lisp(e)
 }

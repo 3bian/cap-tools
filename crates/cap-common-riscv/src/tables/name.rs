@@ -17,6 +17,14 @@ impl Name {
         }
     }
 
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.length as usize]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
     pub fn new(text: &[u8]) -> Option<Name> {
         if text.len() > NAME {
             return None;
@@ -25,13 +33,5 @@ impl Name {
         n.bytes[..text.len()].copy_from_slice(text);
         n.length = text.len() as u8;
         Some(n)
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length as usize]
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
     }
 }

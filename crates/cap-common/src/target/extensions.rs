@@ -1,10 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-//! A set of extension names, in lower case.
-
-pub const NAME: usize = 32;
 pub const EXTENSIONS: usize = 128;
+pub const NAME: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Extensions {
@@ -14,16 +12,17 @@ pub struct Extensions {
 }
 
 impl Extensions {
-    pub fn new() -> Extensions {
-        Extensions {
-            names: [[0; NAME]; EXTENSIONS],
-            lengths: [0; EXTENSIONS],
-            count: 0,
+    pub fn add(&mut self, name: &[u8]) -> bool {
+        if self.has(name) {
+            return true;
         }
-    }
-
-    pub fn length(&self) -> usize {
-        self.count
+        if self.count == EXTENSIONS || name.len() > NAME || name.is_empty() {
+            return false;
+        }
+        self.names[self.count][..name.len()].copy_from_slice(name);
+        self.lengths[self.count] = name.len() as u8;
+        self.count += 1;
+        true
     }
 
     pub fn get(&self, index: usize) -> &[u8] {
@@ -41,18 +40,16 @@ impl Extensions {
         false
     }
 
-    /// Adds `name`; false if it does not fit.
-    pub fn add(&mut self, name: &[u8]) -> bool {
-        if self.has(name) {
-            return true;
+    pub fn length(&self) -> usize {
+        self.count
+    }
+
+    pub fn new() -> Extensions {
+        Extensions {
+            names: [[0; NAME]; EXTENSIONS],
+            lengths: [0; EXTENSIONS],
+            count: 0,
         }
-        if self.count == EXTENSIONS || name.len() > NAME || name.is_empty() {
-            return false;
-        }
-        self.names[self.count][..name.len()].copy_from_slice(name);
-        self.lengths[self.count] = name.len() as u8;
-        self.count += 1;
-        true
     }
 
     pub fn remove(&mut self, name: &[u8]) {

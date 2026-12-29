@@ -8,6 +8,7 @@ pub mod emitter;
 pub mod error;
 pub mod filter;
 pub mod form_index;
+pub mod form_stream;
 pub mod forms;
 pub mod kind;
 pub mod limits;
@@ -23,3 +24,4 @@ pub mod span;
 pub mod trivia;
 
 pub use form_index::{FormEntry, FormIndex, FormKind};
+pub use form_stream::FormStream;

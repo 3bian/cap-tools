@@ -1,6 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+use cap_common::window::input::Input;
+
 use crate::error::Error;
 use crate::header::Header;
 use crate::note::{DESCRIPTION, NAME, Note};
@@ -9,8 +12,6 @@ use crate::section::Section;
 use crate::section_type::SectionType;
 use crate::segment::Segment;
 use crate::symbol::Symbol;
-use cap_common::system::system::System;
-use cap_common::window::input::Input;
 
 pub struct Reader {
     base: u64,

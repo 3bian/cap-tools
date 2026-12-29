@@ -10,15 +10,6 @@ pub enum Trivia {
 }
 
 impl Trivia {
-    pub fn number(self) -> u8 {
-        match self {
-            Trivia::Block => 0,
-            Trivia::Line => 1,
-            Trivia::Skip => 2,
-            Trivia::Space => 3,
-        }
-    }
-
     pub fn from_number(n: u8) -> Trivia {
         match n {
             0 => Trivia::Block,
@@ -34,6 +25,15 @@ impl Trivia {
             Trivia::Line => "line",
             Trivia::Skip => "skip",
             Trivia::Space => "space",
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        match self {
+            Trivia::Block => 0,
+            Trivia::Line => 1,
+            Trivia::Skip => 2,
+            Trivia::Space => 3,
         }
     }
 }

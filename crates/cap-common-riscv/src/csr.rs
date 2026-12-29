@@ -472,6 +472,10 @@ pub const CSRS: [(&[u8], u16); 468] = [
     (b"vxsat", 0x009),
 ];
 
+pub fn debug_only(number: u16) -> bool {
+    number >= 0x7b0 && number <= 0x7bf
+}
+
 pub fn find(name: &[u8]) -> Option<u16> {
     let mut lo = 0;
     let mut hi = CSRS.len();
@@ -510,14 +514,10 @@ pub fn name(number: u16) -> Option<&'static [u8]> {
     None
 }
 
-pub fn read_only(number: u16) -> bool {
-    (number >> 10) & 3 == 3
-}
-
 pub fn privilege(number: u16) -> u8 {
     ((number >> 8) & 3) as u8
 }
 
-pub fn debug_only(number: u16) -> bool {
-    number >= 0x7b0 && number <= 0x7bf
+pub fn read_only(number: u16) -> bool {
+    (number >> 10) & 3 == 3
 }

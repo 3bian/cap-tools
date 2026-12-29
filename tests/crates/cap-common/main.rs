@@ -1,11 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod buffers;
 mod child;
 mod coverage;
 mod export;
 mod facts;
 mod form_index;
+mod form_stream;
 mod indexes;
 mod lisp;
 mod nearest;
@@ -14,9 +16,11 @@ mod reader;
 mod report;
 mod sha1;
 mod stores;
+mod streams;
 mod system;
 mod system_io;
 mod target;
+mod tool;
 mod window;
 
 use std::path::PathBuf;

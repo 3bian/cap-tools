@@ -1,149 +1,28 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod code;
+
 use crate::lisp::builtin::Builtin;
 use crate::lisp::error::Error;
 use crate::lisp::kind::Kind;
 use crate::lisp::node::NO_NODE;
 use crate::lisp::nodes::Nodes;
 use crate::lisp::reader::Reader;
+pub use crate::report::codes::code::Code;
 use crate::system::system::System;
 
-const TABLE: &[u8] = include_bytes!("../../../../tables/codes.lisp");
-const MAXIMUM: usize = 256;
 pub const MESSAGE: usize = 128;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Code {
-    pub name: [u8; 4],
-    pub name_length: usize,
-    pub message: [u8; MESSAGE],
-    pub message_length: usize,
-}
+const MAXIMUM: usize = 256;
+const TABLE: &[u8] = include_bytes!("../../../../tables/codes.lisp");
 
 pub struct Codes {
     codes: [Code; MAXIMUM],
     count: usize,
 }
 
-fn text_of(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    kind: Kind,
-    out: &mut [u8],
-) -> Result<Option<usize>, Error> {
-    if index == NO_NODE {
-        return Ok(None);
-    }
-    let node = nodes.get(system, index)?;
-    if node.kind != kind || node.text_length as usize > out.len() {
-        return Ok(None);
-    }
-    Ok(Some(nodes.text(system, &node, out)?))
-}
-
-fn entry(
-    system: &mut System,
-    reader: &mut Reader,
-    nodes: &mut Nodes,
-    head: &[u8],
-    name: &mut [u8],
-    text: &mut [u8],
-) -> Result<Option<(usize, usize)>, Error> {
-    if !reader.run(system, nodes)? {
-        return Ok(None);
-    }
-    let root = nodes.get(system, 0)?;
-    if root.kind != Kind::List || root.children != 3 {
-        return Err(Error::BadToken);
-    }
-    let mut word = [0u8; 16];
-    let first = nodes.child(system, 0, 0)?;
-    let w = text_of(
-        system,
-        nodes,
-        first.unwrap_or(NO_NODE),
-        Kind::Symbol,
-        &mut word,
-    )?;
-    if w != Some(head.len()) || &word[..head.len()] != head {
-        return Err(Error::BadToken);
-    }
-    let second = nodes.child(system, 0, 1)?.unwrap_or(NO_NODE);
-    let third = nodes.child(system, 0, 2)?.unwrap_or(NO_NODE);
-    let n = text_of(system, nodes, second, Kind::Symbol, name)?;
-    let t = text_of(system, nodes, third, Kind::Text, text)?;
-    match (n, t) {
-        (Some(n), Some(t)) => Ok(Some((n, t))),
-        _ => Err(Error::BadToken),
-    }
-}
-
 impl Codes {
-    pub fn new(system: &mut System, directory: &[u8]) -> Result<Codes, Error> {
-        let mut reader = Builtin::open(system, directory, TABLE)?;
-        let mut nodes = Nodes::new(system, directory, 2)?;
-        let mut codes = Codes {
-            codes: [Code {
-                name: [0; 4],
-                name_length: 0,
-                message: [0; MESSAGE],
-                message_length: 0,
-            }; MAXIMUM],
-            count: 0,
-        };
-        loop {
-            let mut name = [0u8; 4];
-            let mut message = [0u8; MESSAGE];
-            let found = entry(
-                system,
-                &mut reader,
-                &mut nodes,
-                b"code",
-                &mut name,
-                &mut message,
-            )?;
-            let (n, m) = match found {
-                Some(lengths) => lengths,
-                None => break,
-            };
-            if codes.count == MAXIMUM || codes.find(&name[..n]).is_some() {
-                return Err(Error::Limit);
-            }
-            codes.codes[codes.count] = Code {
-                name,
-                name_length: n,
-                message,
-                message_length: m,
-            };
-            codes.count += 1;
-        }
-        nodes.finish(system);
-        reader.input.finish();
-        Ok(codes)
-    }
-
-    pub fn length(&self) -> usize {
-        self.count
-    }
-
-    pub fn get(&self, index: usize) -> Code {
-        self.codes[index]
-    }
-
-    pub fn find(&self, name: &[u8]) -> Option<Code> {
-        let mut i = 0;
-        while i < self.count {
-            let c = self.codes[i];
-            if &c.name[..c.name_length] == name {
-                return Some(c);
-            }
-            i += 1;
-        }
-        None
-    }
-
     pub fn explain(
         &self,
         system: &mut System,
@@ -205,4 +84,121 @@ impl Codes {
         reader.input.finish();
         Ok(result)
     }
+
+    pub fn find(&self, name: &[u8]) -> Option<Code> {
+        let mut i = 0;
+        while i < self.count {
+            let c = self.codes[i];
+            if &c.name[..c.name_length] == name {
+                return Some(c);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn get(&self, index: usize) -> Code {
+        self.codes[index]
+    }
+
+    pub fn length(&self) -> usize {
+        self.count
+    }
+
+    pub fn new(system: &mut System, directory: &[u8]) -> Result<Codes, Error> {
+        let mut reader = Builtin::open(system, directory, TABLE)?;
+        let mut nodes = Nodes::new(system, directory, 2)?;
+        let mut codes = Codes {
+            codes: [Code {
+                name: [0; 4],
+                name_length: 0,
+                message: [0; MESSAGE],
+                message_length: 0,
+            }; MAXIMUM],
+            count: 0,
+        };
+        loop {
+            let mut name = [0u8; 4];
+            let mut message = [0u8; MESSAGE];
+            let found = entry(
+                system,
+                &mut reader,
+                &mut nodes,
+                b"code",
+                &mut name,
+                &mut message,
+            )?;
+            let (n, m) = match found {
+                Some(lengths) => lengths,
+                None => break,
+            };
+            if codes.count == MAXIMUM || codes.find(&name[..n]).is_some() {
+                return Err(Error::Limit);
+            }
+            codes.codes[codes.count] = Code {
+                name,
+                name_length: n,
+                message,
+                message_length: m,
+            };
+            codes.count += 1;
+        }
+        nodes.finish(system);
+        reader.input.finish();
+        Ok(codes)
+    }
+}
+
+fn entry(
+    system: &mut System,
+    reader: &mut Reader,
+    nodes: &mut Nodes,
+    head: &[u8],
+    name: &mut [u8],
+    text: &mut [u8],
+) -> Result<Option<(usize, usize)>, Error> {
+    if !reader.run(system, nodes)? {
+        return Ok(None);
+    }
+    let root = nodes.get(system, 0)?;
+    if root.kind != Kind::List || root.children != 3 {
+        return Err(Error::BadToken);
+    }
+    let mut word = [0u8; 16];
+    let first = nodes.child(system, 0, 0)?;
+    let w = text_of(
+        system,
+        nodes,
+        first.unwrap_or(NO_NODE),
+        Kind::Symbol,
+        &mut word,
+    )?;
+    if w != Some(head.len()) || &word[..head.len()] != head {
+        return Err(Error::BadToken);
+    }
+    let second = nodes.child(system, 0, 1)?.unwrap_or(NO_NODE);
+    let third = nodes.child(system, 0, 2)?.unwrap_or(NO_NODE);
+    let n = text_of(system, nodes, second, Kind::Symbol, name)?;
+    let t = text_of(system, nodes, third, Kind::Text, text)?;
+    match (n, t) {
+        (Some(n), Some(t)) => Ok(Some((n, t))),
+        _ => Err(Error::BadToken),
+    }
+}
+
+fn text_of(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    kind: Kind,
+    out: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    if index == NO_NODE {
+        return Ok(None);
+    }
+    let node = nodes.get(system, index)?;
+    if node.kind != kind || node.text_length as usize > out.len() {
+        return Ok(None);
+    }
+    Ok(Some(nodes.text(system, &node, out)?))
 }

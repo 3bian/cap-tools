@@ -20,22 +20,6 @@ pub const GROUPED: [&[u8]; 13] = [
     b".gcc_except_table",
 ];
 
-pub fn family(name: &[u8], prefix: &[u8]) -> bool {
-    name == prefix
-        || (name.len() > prefix.len() && name.starts_with(prefix) && name[prefix.len()] == b'.')
-}
-
-pub fn grouped(name: &[u8]) -> Option<&'static [u8]> {
-    let mut i = 0;
-    while i < GROUPED.len() {
-        if family(name, GROUPED[i]) {
-            return Some(GROUPED[i]);
-        }
-        i += 1;
-    }
-    None
-}
-
 pub fn defaults(name: &[u8]) -> (Flags, SectionType) {
     if family(name, b".text") {
         return (
@@ -94,4 +78,20 @@ pub fn defaults(name: &[u8]) -> (Flags, SectionType) {
         return (Flags::new(0), SectionType::Note);
     }
     (Flags::new(0), SectionType::Progbits)
+}
+
+pub fn family(name: &[u8], prefix: &[u8]) -> bool {
+    name == prefix
+        || (name.len() > prefix.len() && name.starts_with(prefix) && name[prefix.len()] == b'.')
+}
+
+pub fn grouped(name: &[u8]) -> Option<&'static [u8]> {
+    let mut i = 0;
+    while i < GROUPED.len() {
+        if family(name, GROUPED[i]) {
+            return Some(GROUPED[i]);
+        }
+        i += 1;
+    }
+    None
 }

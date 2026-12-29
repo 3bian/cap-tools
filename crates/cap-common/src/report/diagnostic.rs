@@ -1,16 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::codes::{Code, Codes};
-use super::fix::Fix;
-use super::severity::Severity;
 use crate::lisp::position::Position;
 use crate::lisp::span::Span;
 use crate::text::words::copy;
 
+use super::codes::{Code, Codes};
+use super::fix::Fix;
+use super::severity::Severity;
+
+pub const DATA: usize = 512;
 pub const DETAIL: usize = 256;
 pub const FILE: usize = 256;
-pub const DATA: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -27,6 +28,34 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn bare(codes: &Codes, severity: Severity, name: &[u8]) -> Option<Diagnostic> {
+        Diagnostic::new(codes, severity, name, b"", Span::new(0, Position::new(), 0))
+    }
+
+    pub fn data(&mut self, text: &[u8]) {
+        self.data_length = copy(&mut self.data, text);
+    }
+
+    pub fn detail(&mut self, text: &[u8]) {
+        self.detail_length = copy(&mut self.detail, text);
+    }
+
+    pub fn fix(&mut self, fix: Fix) {
+        self.fix = Some(fix);
+    }
+
+    pub fn has_file(&self) -> bool {
+        self.file_length > 0
+    }
+
+    pub fn message(&self) -> &[u8] {
+        &self.code.message[..self.code.message_length]
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.code.name[..self.code.name_length]
+    }
+
     pub fn new(
         codes: &Codes,
         severity: Severity,
@@ -49,33 +78,5 @@ impl Diagnostic {
         };
         d.file_length = copy(&mut d.file, file);
         Some(d)
-    }
-
-    pub fn bare(codes: &Codes, severity: Severity, name: &[u8]) -> Option<Diagnostic> {
-        Diagnostic::new(codes, severity, name, b"", Span::new(0, Position::new(), 0))
-    }
-
-    pub fn detail(&mut self, text: &[u8]) {
-        self.detail_length = copy(&mut self.detail, text);
-    }
-
-    pub fn data(&mut self, text: &[u8]) {
-        self.data_length = copy(&mut self.data, text);
-    }
-
-    pub fn fix(&mut self, fix: Fix) {
-        self.fix = Some(fix);
-    }
-
-    pub fn name(&self) -> &[u8] {
-        &self.code.name[..self.code.name_length]
-    }
-
-    pub fn message(&self) -> &[u8] {
-        &self.code.message[..self.code.message_length]
-    }
-
-    pub fn has_file(&self) -> bool {
-        self.file_length > 0
     }
 }

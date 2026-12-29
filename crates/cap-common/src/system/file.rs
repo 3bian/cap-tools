@@ -7,9 +7,9 @@ pub struct File {
 }
 
 impl File {
+    pub const ERROR: File = File { index: 2 };
     pub const INPUT: File = File { index: 0 };
     pub const OUTPUT: File = File { index: 1 };
-    pub const ERROR: File = File { index: 2 };
 
     pub fn new(index: u32) -> File {
         File { index }

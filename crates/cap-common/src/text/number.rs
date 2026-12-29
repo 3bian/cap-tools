@@ -1,6 +1,14 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub fn align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        value
+    } else {
+        value.div_ceil(align) * align
+    }
+}
+
 pub fn decimal(value: u64, out: &mut [u8]) -> usize {
     decimal_wide(value as u128, out)
 }
@@ -26,22 +34,6 @@ pub fn decimal_wide(value: u128, out: &mut [u8]) -> usize {
         i += 1;
     }
     d
-}
-
-pub fn signed(value: i64, out: &mut [u8]) -> usize {
-    signed_wide(value as i128, out)
-}
-
-pub fn signed_wide(value: i128, out: &mut [u8]) -> usize {
-    if value >= 0 {
-        return decimal_wide(value as u128, out);
-    }
-    if out.is_empty() {
-        return 0;
-    }
-    out[0] = b'-';
-    let n = decimal_wide(value.unsigned_abs(), &mut out[1..]);
-    if n == 0 { 0 } else { n + 1 }
 }
 
 pub fn hex(value: u64, prefix: &[u8], out: &mut [u8]) -> usize {
@@ -83,10 +75,18 @@ pub fn parse_decimal(text: &[u8], most: u64) -> Option<u64> {
     Some(n)
 }
 
-pub fn align_up(value: u64, align: u64) -> u64 {
-    if align <= 1 {
-        value
-    } else {
-        value.div_ceil(align) * align
+pub fn signed(value: i64, out: &mut [u8]) -> usize {
+    signed_wide(value as i128, out)
+}
+
+pub fn signed_wide(value: i128, out: &mut [u8]) -> usize {
+    if value >= 0 {
+        return decimal_wide(value as u128, out);
     }
+    if out.is_empty() {
+        return 0;
+    }
+    out[0] = b'-';
+    let n = decimal_wide(value.unsigned_abs(), &mut out[1..]);
+    if n == 0 { 0 } else { n + 1 }
 }

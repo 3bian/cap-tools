@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::common::{COMMON, VERSION};
-use super::flag::Flag;
-use super::takes::Takes;
 use crate::report::color::{CYAN, Color, GREEN, PLACEHOLDER, RESET};
 use crate::system::file::File;
 use crate::system::system::System;
+
+use super::common::{COMMON, VERSION};
+use super::flag::Flag;
+use super::takes::Takes;
 
 pub const ARGUMENT: usize = 4096;
 
@@ -24,166 +25,8 @@ pub struct Arguments {
 }
 
 impl Arguments {
-    pub fn new(
-        program: &'static [u8],
-        summary: &'static [u8],
-        flags: &'static [Flag],
-    ) -> Arguments {
-        Arguments {
-            program,
-            summary,
-            flags,
-            index: 1,
-            rest: false,
-            found: None,
-            joined: &[],
-            value: [0; ARGUMENT],
-            value_length: 0,
-            color: Color::Automatic,
-        }
-    }
-
-    pub fn set_color(&mut self, color: Color) {
-        self.color = color;
-    }
-
-    pub fn join(&mut self, names: &'static [&'static [u8]]) {
-        self.joined = names;
-    }
-
-    fn find(&self, name: &[u8]) -> Option<Flag> {
-        let mut i = 0;
-        while i < self.flags.len() {
-            let f = self.flags[i];
-            if f.takes != Takes::Position && f.name == name {
-                return Some(f);
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < COMMON.len() {
-            if COMMON[i].name == name {
-                return Some(COMMON[i]);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    fn keep(&mut self, text: &[u8]) {
-        let mut n = text.len();
-        if n > ARGUMENT {
-            n = ARGUMENT;
-        }
-        self.value[..n].copy_from_slice(&text[..n]);
-        self.value_length = n;
-    }
-
-    pub fn next(&mut self, system: &mut System) -> Result<bool, &'static [u8]> {
-        let mut text = [0u8; ARGUMENT];
-        let n = match system.arguments(self.index, &mut text) {
-            Some(n) => n,
-            None => return Ok(false),
-        };
-        self.index += 1;
-        let word = &text[..n];
-        let flagged = !self.rest && n > 1 && word[0] == b'-';
-        if !flagged {
-            self.found = None;
-            self.keep(word);
-            return Ok(true);
-        }
-        if word == b"--" {
-            self.rest = true;
-            return self.next(system);
-        }
-        let mut name_end = n;
-        let mut i = 0;
-        while i < n {
-            if word[i] == b'=' {
-                name_end = i;
-                break;
-            }
-            i += 1;
-        }
-        let flag = match self.find(&word[..name_end]) {
-            Some(f) => f,
-            None if n > 2 && self.joined.contains(&&word[..2]) => match self.find(&word[..2]) {
-                Some(f) if f.takes == Takes::Value => {
-                    self.found = Some(f);
-                    self.keep(&word[2..]);
-                    return Ok(true);
-                }
-                _ => {
-                    self.keep(&word[..name_end]);
-                    return Err(b"C001");
-                }
-            },
-            None => {
-                self.keep(&word[..name_end]);
-                return Err(b"C001");
-            }
-        };
-        self.found = Some(flag);
-        if flag.takes == Takes::Nothing {
-            if name_end < n {
-                self.keep(word);
-                return Err(b"C002");
-            }
-            self.value_length = 0;
-            return Ok(true);
-        }
-        if name_end < n {
-            self.keep(&word[name_end + 1..]);
-            if flag.name == b"--color"
-                && let Some(c) = Color::parse(&self.value[..self.value_length])
-            {
-                self.color = c;
-            }
-            return Ok(true);
-        }
-        let mut value = [0u8; ARGUMENT];
-        match system.arguments(self.index, &mut value) {
-            Some(m) => {
-                self.index += 1;
-                self.keep(&value[..m]);
-                if flag.name == b"--color"
-                    && let Some(c) = Color::parse(&self.value[..self.value_length])
-                {
-                    self.color = c;
-                }
-                Ok(true)
-            }
-            None => {
-                self.keep(flag.name);
-                Err(b"C002")
-            }
-        }
-    }
-
     pub fn flag(&self) -> Option<Flag> {
         self.found
-    }
-
-    pub fn is(&self, name: &[u8]) -> bool {
-        match self.found {
-            Some(f) => f.name == name,
-            None => false,
-        }
-    }
-
-    pub fn value(&self) -> &[u8] {
-        &self.value[..self.value_length]
-    }
-
-    pub fn version(&self, system: &mut System, file: File) {
-        let mut out = [0u8; 256];
-        let mut n = 0;
-        n = put(&mut out, n, self.program);
-        n = put(&mut out, n, b" ");
-        n = put(&mut out, n, VERSION);
-        n = put(&mut out, n, b"\n");
-        let _ = system.write(file, &out[..n]);
     }
 
     pub fn help(&self, system: &mut System, file: File) {
@@ -292,39 +135,164 @@ impl Arguments {
         }
         let _ = system.write(file, &out[..n]);
     }
-}
 
-fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
-    let mut n = at;
-    let mut i = 0;
-    while i < bytes.len() && n < out.len() {
-        out[n] = bytes[i];
-        n += 1;
-        i += 1;
-    }
-    n
-}
-
-fn string(out: &mut [u8], at: usize, text: &[u8]) -> usize {
-    let mut n = put(out, at, b"\"");
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == b'"' || text[i] == b'\\' {
-            n = put(out, n, b"\\");
+    pub fn is(&self, name: &[u8]) -> bool {
+        match self.found {
+            Some(f) => f.name == name,
+            None => false,
         }
-        n = put(out, n, &text[i..i + 1]);
-        i += 1;
     }
-    put(out, n, b"\"")
-}
 
-fn styled(out: &mut [u8], at: usize, colored: bool, ansi: &[u8], text: &[u8]) -> usize {
-    if !colored {
-        return put(out, at, text);
+    pub fn join(&mut self, names: &'static [&'static [u8]]) {
+        self.joined = names;
     }
-    let n = put(out, at, ansi);
-    let n = put(out, n, text);
-    put(out, n, RESET)
+
+    pub fn new(
+        program: &'static [u8],
+        summary: &'static [u8],
+        flags: &'static [Flag],
+    ) -> Arguments {
+        Arguments {
+            program,
+            summary,
+            flags,
+            index: 1,
+            rest: false,
+            found: None,
+            joined: &[],
+            value: [0; ARGUMENT],
+            value_length: 0,
+            color: Color::Automatic,
+        }
+    }
+
+    pub fn next(&mut self, system: &mut System) -> Result<bool, &'static [u8]> {
+        let mut text = [0u8; ARGUMENT];
+        let n = match system.arguments(self.index, &mut text) {
+            Some(n) => n,
+            None => return Ok(false),
+        };
+        self.index += 1;
+        let word = &text[..n];
+        let flagged = !self.rest && n > 1 && word[0] == b'-';
+        if !flagged {
+            self.found = None;
+            self.keep(word);
+            return Ok(true);
+        }
+        if word == b"--" {
+            self.rest = true;
+            return self.next(system);
+        }
+        let mut name_end = n;
+        let mut i = 0;
+        while i < n {
+            if word[i] == b'=' {
+                name_end = i;
+                break;
+            }
+            i += 1;
+        }
+        let flag = match self.find(&word[..name_end]) {
+            Some(f) => f,
+            None if n > 2 && self.joined.contains(&&word[..2]) => match self.find(&word[..2]) {
+                Some(f) if f.takes == Takes::Value => {
+                    self.found = Some(f);
+                    self.keep(&word[2..]);
+                    return Ok(true);
+                }
+                _ => {
+                    self.keep(&word[..name_end]);
+                    return Err(b"C001");
+                }
+            },
+            None => {
+                self.keep(&word[..name_end]);
+                return Err(b"C001");
+            }
+        };
+        self.found = Some(flag);
+        if flag.takes == Takes::Nothing {
+            if name_end < n {
+                self.keep(word);
+                return Err(b"C002");
+            }
+            self.value_length = 0;
+            return Ok(true);
+        }
+        if name_end < n {
+            self.keep(&word[name_end + 1..]);
+            if flag.name == b"--color"
+                && let Some(c) = Color::parse(&self.value[..self.value_length])
+            {
+                self.color = c;
+            }
+            return Ok(true);
+        }
+        let mut value = [0u8; ARGUMENT];
+        match system.arguments(self.index, &mut value) {
+            Some(m) => {
+                self.index += 1;
+                self.keep(&value[..m]);
+                if flag.name == b"--color"
+                    && let Some(c) = Color::parse(&self.value[..self.value_length])
+                {
+                    self.color = c;
+                }
+                Ok(true)
+            }
+            None => {
+                self.keep(flag.name);
+                Err(b"C002")
+            }
+        }
+    }
+
+    pub fn set_color(&mut self, color: Color) {
+        self.color = color;
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value[..self.value_length]
+    }
+
+    pub fn version(&self, system: &mut System, file: File) {
+        let mut out = [0u8; 256];
+        let mut n = 0;
+        n = put(&mut out, n, self.program);
+        n = put(&mut out, n, b" ");
+        n = put(&mut out, n, VERSION);
+        n = put(&mut out, n, b"\n");
+        let _ = system.write(file, &out[..n]);
+    }
+
+    fn find(&self, name: &[u8]) -> Option<Flag> {
+        let mut i = 0;
+        while i < self.flags.len() {
+            let f = self.flags[i];
+            if f.takes != Takes::Position && f.name == name {
+                return Some(f);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < COMMON.len() {
+            if COMMON[i].name == name {
+                return Some(COMMON[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn keep(&mut self, text: &[u8]) {
+        let mut n = text.len();
+        if n > ARGUMENT {
+            n = ARGUMENT;
+        }
+        self.value[..n].copy_from_slice(&text[..n]);
+        self.value_length = n;
+    }
 }
 
 fn line(out: &mut [u8], at: usize, f: Flag, colored: bool) -> usize {
@@ -401,4 +369,37 @@ fn lisp(out: &mut [u8], at: usize, f: Flag) -> usize {
     n = put(out, n, b" ");
     n = string(out, n, f.help);
     put(out, n, b")\n")
+}
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+    let mut n = at;
+    let mut i = 0;
+    while i < bytes.len() && n < out.len() {
+        out[n] = bytes[i];
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+fn string(out: &mut [u8], at: usize, text: &[u8]) -> usize {
+    let mut n = put(out, at, b"\"");
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'"' || text[i] == b'\\' {
+            n = put(out, n, b"\\");
+        }
+        n = put(out, n, &text[i..i + 1]);
+        i += 1;
+    }
+    put(out, n, b"\"")
+}
+
+fn styled(out: &mut [u8], at: usize, colored: bool, ansi: &[u8], text: &[u8]) -> usize {
+    if !colored {
+        return put(out, at, text);
+    }
+    let n = put(out, at, ansi);
+    let n = put(out, n, text);
+    put(out, n, RESET)
 }

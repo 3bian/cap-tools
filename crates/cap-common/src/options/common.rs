@@ -1,25 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::arguments::{ARGUMENT, Arguments};
-use super::flag::Flag;
-use super::takes::Takes;
 use crate::report::color::Color;
 use crate::report::format::Format;
 use crate::window::window::{DEFAULT_PAGES, Window};
 
-pub const UNIT_FLAG: Flag = Flag::new(
-    b"--unit",
-    Takes::Value,
-    b"N",
-    b"the facts' unit: the compilation's number (default 0)",
-);
-
-pub fn parse_unit(text: &[u8]) -> Option<u64> {
-    crate::text::number::parse_decimal(text, (1 << 22) - 1)
-}
-
-pub const VERSION: &[u8] = b"0.1.0";
+use super::arguments::{ARGUMENT, Arguments};
+use super::flag::Flag;
+use super::takes::Takes;
 
 pub const COMMON: [Flag; 12] = [
     Flag::new(b"-h", Takes::Nothing, b"", b"show this help"),
@@ -70,6 +58,13 @@ pub const COMMON: [Flag; 12] = [
         b"print status lines on standard error",
     ),
 ];
+pub const UNIT_FLAG: Flag = Flag::new(
+    b"--unit",
+    Takes::Value,
+    b"N",
+    b"the facts' unit: the compilation's number (default 0)",
+);
+pub const VERSION: &[u8] = b"0.1.0";
 
 pub struct Common {
     pub help: bool,
@@ -84,22 +79,6 @@ pub struct Common {
     pub color: Color,
     pub quiet: bool,
     pub verbose: bool,
-}
-
-fn number(text: &[u8]) -> Option<u32> {
-    if text.is_empty() || text.len() > 9 {
-        return None;
-    }
-    let mut v: u32 = 0;
-    let mut i = 0;
-    while i < text.len() {
-        if !text[i].is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + (text[i] - b'0') as u32;
-        i += 1;
-    }
-    Some(v)
 }
 
 impl Common {
@@ -178,4 +157,24 @@ impl Common {
         }
         &self.temp_dir[..self.temp_dir_length]
     }
+}
+
+pub fn parse_unit(text: &[u8]) -> Option<u64> {
+    crate::text::number::parse_decimal(text, (1 << 22) - 1)
+}
+
+fn number(text: &[u8]) -> Option<u32> {
+    if text.is_empty() || text.len() > 9 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if !text[i].is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (text[i] - b'0') as u32;
+        i += 1;
+    }
+    Some(v)
 }

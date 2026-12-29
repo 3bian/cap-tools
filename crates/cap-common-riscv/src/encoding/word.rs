@@ -1,45 +1,32 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::order::{Order, SLOTS, SP, of};
-use super::values::{fields, fits, read, register_field, register_of};
+pub mod decoded;
+pub mod refusal;
+
+pub use crate::encoding::word::decoded::Decoded;
+pub use crate::encoding::word::refusal::Refusal;
 use crate::tables::operand::Class;
 use crate::tables::set::Set;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
-    Register(usize),
-    Range(usize),
-    Same(u16, u16),
+use super::order::{Order, SLOTS, SP, of};
+use super::values::{fields, fits, read, register_field, register_of};
+
+pub fn decode(set: &Set, word: u32) -> Option<Decoded> {
+    let wide = word & 3 == 3;
+    let bits = if wide { word } else { word & 0xffff };
+    let r = set.decode(bits, wide)?;
+    let order = of(set, r);
+    Some(Decoded {
+        row: r,
+        order,
+        values: values_of(set, r, &order, bits),
+    })
 }
 
-#[derive(Clone, Copy)]
-pub struct Decoded {
-    pub row: usize,
-    pub order: Order,
-    pub values: [i64; SLOTS],
-}
-
-pub fn values_of(set: &Set, r: usize, order: &Order, word: u32) -> [i64; SLOTS] {
-    let mut v = [0i64; SLOTS];
-    let mut k = 0;
-    while k < order.count {
-        let slot = order.slots[k];
-        if slot.operand == SP {
-            v[k] = 2;
-        } else {
-            let w = slot.operand as usize;
-            let op = &set.operands[w];
-            let bits = fields(set, r, w);
-            v[k] = if op.class.register() && op.class != Class::Special {
-                register_of(op, bits.get(word)) as i64
-            } else {
-                read(op, &bits, word)
-            };
-        }
-        k += 1;
-    }
-    v
+pub fn encode(set: &Set, r: usize, values: &[i64; SLOTS]) -> Result<u32, Refusal> {
+    let order = of(set, r);
+    place(set, r, &order, values)
 }
 
 pub fn place(set: &Set, r: usize, order: &Order, values: &[i64; SLOTS]) -> Result<u32, Refusal> {
@@ -109,19 +96,24 @@ pub fn place(set: &Set, r: usize, order: &Order, values: &[i64; SLOTS]) -> Resul
     Ok(word & mask)
 }
 
-pub fn encode(set: &Set, r: usize, values: &[i64; SLOTS]) -> Result<u32, Refusal> {
-    let order = of(set, r);
-    place(set, r, &order, values)
-}
-
-pub fn decode(set: &Set, word: u32) -> Option<Decoded> {
-    let wide = word & 3 == 3;
-    let bits = if wide { word } else { word & 0xffff };
-    let r = set.decode(bits, wide)?;
-    let order = of(set, r);
-    Some(Decoded {
-        row: r,
-        order,
-        values: values_of(set, r, &order, bits),
-    })
+pub fn values_of(set: &Set, r: usize, order: &Order, word: u32) -> [i64; SLOTS] {
+    let mut v = [0i64; SLOTS];
+    let mut k = 0;
+    while k < order.count {
+        let slot = order.slots[k];
+        if slot.operand == SP {
+            v[k] = 2;
+        } else {
+            let w = slot.operand as usize;
+            let op = &set.operands[w];
+            let bits = fields(set, r, w);
+            v[k] = if op.class.register() && op.class != Class::Special {
+                register_of(op, bits.get(word)) as i64
+            } else {
+                read(op, &bits, word)
+            };
+        }
+        k += 1;
+    }
+    v
 }

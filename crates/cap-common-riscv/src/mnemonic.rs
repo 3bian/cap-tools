@@ -1,17 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::encoding::order;
-use crate::tables::set::Set;
+pub mod role;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Write,
-    WriteLong,
-    Store,
-    Branch,
-    Jump,
-}
+use crate::encoding::order;
+pub use crate::mnemonic::role::Role;
+use crate::tables::set::Set;
 
 const LIST: [(&[u8], Role, &[u8]); 183] = [
     (b"add", Role::Write, b""),
@@ -199,24 +193,15 @@ const LIST: [(&[u8], Role, &[u8]); 183] = [
     (b"tail", Role::Jump, b""),
 ];
 
-pub fn role(m: &[u8]) -> Option<Role> {
+pub fn inverse_branch(m: &[u8]) -> Option<&'static [u8]> {
     let mut i = 0;
     while i < LIST.len() {
-        if LIST[i].0 == m {
-            return Some(LIST[i].1);
+        if LIST[i].0 == m && LIST[i].1 == Role::Branch {
+            return Some(LIST[i].2);
         }
         i += 1;
     }
     None
-}
-
-pub fn writes_first(m: &[u8]) -> bool {
-    let r = role(m);
-    r == Some(Role::Write) || r == Some(Role::WriteLong)
-}
-
-pub fn is_store(m: &[u8]) -> bool {
-    role(m) == Some(Role::Store)
 }
 
 pub fn is_branch(m: &[u8]) -> bool {
@@ -227,11 +212,15 @@ pub fn is_jump(m: &[u8]) -> bool {
     role(m) == Some(Role::Jump)
 }
 
-pub fn inverse_branch(m: &[u8]) -> Option<&'static [u8]> {
+pub fn is_store(m: &[u8]) -> bool {
+    role(m) == Some(Role::Store)
+}
+
+pub fn role(m: &[u8]) -> Option<Role> {
     let mut i = 0;
     while i < LIST.len() {
-        if LIST[i].0 == m && LIST[i].1 == Role::Branch {
-            return Some(LIST[i].2);
+        if LIST[i].0 == m {
+            return Some(LIST[i].1);
         }
         i += 1;
     }
@@ -245,4 +234,9 @@ pub fn row_writes_first(set: &Set, r: usize) -> bool {
     }
     let name = set.operands[o.slots[0].operand as usize].name.get();
     name != b"vs3" && order::destination(name)
+}
+
+pub fn writes_first(m: &[u8]) -> bool {
+    let r = role(m);
+    r == Some(Role::Write) || r == Some(Role::WriteLong)
 }

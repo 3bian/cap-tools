@@ -12,6 +12,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Kind::Bool => b"bool",
+            Kind::I64 => b"i64",
+            Kind::Str => b"str",
+            Kind::Sym => b"sym",
+            Kind::U32 => b"u32",
+            Kind::U64 => b"u64",
+        }
+    }
+
     pub fn parse(name: &[u8]) -> Option<Kind> {
         match name {
             b"bool" => Some(Kind::Bool),
@@ -21,17 +32,6 @@ impl Kind {
             b"u32" => Some(Kind::U32),
             b"u64" => Some(Kind::U64),
             _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static [u8] {
-        match self {
-            Kind::Bool => b"bool",
-            Kind::I64 => b"i64",
-            Kind::Str => b"str",
-            Kind::Sym => b"sym",
-            Kind::U32 => b"u32",
-            Kind::U64 => b"u64",
         }
     }
 }

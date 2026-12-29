@@ -1,53 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod bracket;
+
+pub use crate::lisp::node::bracket::Bracket;
+
 use super::kind::Kind;
 use super::position::Position;
 use super::quote::Quote;
 
 pub const NO_NODE: u32 = u32::MAX;
 pub const WIDTH: usize = 96;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Bracket {
-    Round,
-    Square,
-    Curly,
-}
-
-impl Bracket {
-    pub fn number(self) -> u8 {
-        match self {
-            Bracket::Round => 0,
-            Bracket::Square => 1,
-            Bracket::Curly => 2,
-        }
-    }
-
-    pub fn from_number(n: u8) -> Bracket {
-        match n {
-            1 => Bracket::Square,
-            2 => Bracket::Curly,
-            _ => Bracket::Round,
-        }
-    }
-
-    pub fn open(self) -> u8 {
-        match self {
-            Bracket::Round => b'(',
-            Bracket::Square => b'[',
-            Bracket::Curly => b'{',
-        }
-    }
-
-    pub fn close(self) -> u8 {
-        match self {
-            Bracket::Round => b')',
-            Bracket::Square => b']',
-            Bracket::Curly => b'}',
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Node {
@@ -67,24 +30,6 @@ pub struct Node {
     pub text: u64,
     pub text_length: u64,
     pub value: u128,
-}
-
-fn put(b: &mut [u8], at: usize, width: usize, v: u128) {
-    let mut i = 0;
-    while i < width {
-        b[at + i] = (v >> (8 * i)) as u8;
-        i += 1;
-    }
-}
-
-fn take(b: &[u8], at: usize, width: usize) -> u128 {
-    let mut v: u128 = 0;
-    let mut i = 0;
-    while i < width {
-        v |= (b[at + i] as u128) << (8 * i);
-        i += 1;
-    }
-    v
 }
 
 impl Node {
@@ -107,27 +52,6 @@ impl Node {
             text_length: 0,
             value: 0,
         }
-    }
-
-    pub fn write(&self, b: &mut [u8; WIDTH]) {
-        b[0] = self.kind.number();
-        b[1] = self.quote.number();
-        b[2] = (self.negative as u8) | ((self.synthetic as u8) << 1);
-        b[3] = self.bracket.number();
-        put(b, 4, 4, self.parent as u128);
-        put(b, 8, 4, self.first as u128);
-        put(b, 12, 4, self.last as u128);
-        put(b, 16, 4, self.next as u128);
-        put(b, 20, 4, self.children as u128);
-        put(b, 24, 4, self.start.line as u128);
-        put(b, 28, 4, self.start.column as u128);
-        put(b, 32, 8, self.id as u128);
-        put(b, 40, 8, self.start.offset as u128);
-        put(b, 48, 8, self.length as u128);
-        put(b, 56, 8, self.text as u128);
-        put(b, 64, 8, self.text_length as u128);
-        put(b, 72, 16, self.value);
-        put(b, 88, 8, 0);
     }
 
     pub fn read(b: &[u8; WIDTH]) -> Node {
@@ -154,4 +78,43 @@ impl Node {
             value: take(b, 72, 16),
         }
     }
+
+    pub fn write(&self, b: &mut [u8; WIDTH]) {
+        b[0] = self.kind.number();
+        b[1] = self.quote.number();
+        b[2] = (self.negative as u8) | ((self.synthetic as u8) << 1);
+        b[3] = self.bracket.number();
+        put(b, 4, 4, self.parent as u128);
+        put(b, 8, 4, self.first as u128);
+        put(b, 12, 4, self.last as u128);
+        put(b, 16, 4, self.next as u128);
+        put(b, 20, 4, self.children as u128);
+        put(b, 24, 4, self.start.line as u128);
+        put(b, 28, 4, self.start.column as u128);
+        put(b, 32, 8, self.id as u128);
+        put(b, 40, 8, self.start.offset as u128);
+        put(b, 48, 8, self.length as u128);
+        put(b, 56, 8, self.text as u128);
+        put(b, 64, 8, self.text_length as u128);
+        put(b, 72, 16, self.value);
+        put(b, 88, 8, 0);
+    }
+}
+
+fn put(b: &mut [u8], at: usize, width: usize, v: u128) {
+    let mut i = 0;
+    while i < width {
+        b[at + i] = (v >> (8 * i)) as u8;
+        i += 1;
+    }
+}
+
+fn take(b: &[u8], at: usize, width: usize) -> u128 {
+    let mut v: u128 = 0;
+    let mut i = 0;
+    while i < width {
+        v |= (b[at + i] as u128) << (8 * i);
+        i += 1;
+    }
+    v
 }

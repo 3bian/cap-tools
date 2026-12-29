@@ -12,22 +12,16 @@ pub struct Relations {
 }
 
 impl Relations {
-    pub fn new() -> Relations {
-        Relations {
-            relations: [None; RELATIONS],
-            count: 0,
+    pub fn add(&mut self, relation: Relation) -> bool {
+        if let Some(i) = self.find(relation.name()) {
+            return self.relations[i] == Some(relation);
         }
-    }
-
-    pub fn length(&self) -> usize {
-        self.count
-    }
-
-    pub fn get(&self, index: usize) -> Option<Relation> {
-        if index < self.count {
-            return self.relations[index];
+        if self.count == RELATIONS {
+            return false;
         }
-        None
+        self.relations[self.count] = Some(relation);
+        self.count += 1;
+        true
     }
 
     pub fn find(&self, name: &[u8]) -> Option<usize> {
@@ -43,15 +37,21 @@ impl Relations {
         None
     }
 
-    pub fn add(&mut self, relation: Relation) -> bool {
-        if let Some(i) = self.find(relation.name()) {
-            return self.relations[i] == Some(relation);
+    pub fn get(&self, index: usize) -> Option<Relation> {
+        if index < self.count {
+            return self.relations[index];
         }
-        if self.count == RELATIONS {
-            return false;
+        None
+    }
+
+    pub fn length(&self) -> usize {
+        self.count
+    }
+
+    pub fn new() -> Relations {
+        Relations {
+            relations: [None; RELATIONS],
+            count: 0,
         }
-        self.relations[self.count] = Some(relation);
-        self.count += 1;
-        true
     }
 }

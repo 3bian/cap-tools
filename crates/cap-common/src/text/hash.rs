@@ -10,12 +10,6 @@ pub struct Hash {
 }
 
 impl Hash {
-    pub fn new() -> Hash {
-        Hash {
-            state: 0xcbf2_9ce4_8422_2325,
-        }
-    }
-
     pub fn add(&mut self, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
@@ -27,6 +21,12 @@ impl Hash {
 
     pub fn finish(self) -> u64 {
         self.state
+    }
+
+    pub fn new() -> Hash {
+        Hash {
+            state: 0xcbf2_9ce4_8422_2325,
+        }
     }
 }
 

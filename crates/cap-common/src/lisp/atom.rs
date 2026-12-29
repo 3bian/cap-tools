@@ -4,6 +4,11 @@
 use super::error::Error;
 use super::kind::Kind;
 
+const TYPE_TAGS: [&[u8]; 17] = [
+    b"usize", b"isize", b"u128", b"i128", b"f128", b"bf16", b"u16", b"i16", b"f16", b"u32", b"i32",
+    b"f32", b"u64", b"i64", b"f64", b"u8", b"i8",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Atom {
     pub kind: Kind,
@@ -11,212 +16,7 @@ pub struct Atom {
     pub value: u128,
 }
 
-fn is_digit(b: u8, radix: u32) -> Option<u32> {
-    let d = if b.is_ascii_digit() {
-        (b - b'0') as u32
-    } else if b.is_ascii_lowercase() {
-        (b - b'a') as u32 + 10
-    } else if b.is_ascii_uppercase() {
-        (b - b'A') as u32 + 10
-    } else {
-        return None;
-    };
-    if d < radix { Some(d) } else { None }
-}
-
-fn lower(b: u8) -> u8 {
-    if b.is_ascii_uppercase() { b + 32 } else { b }
-}
-
-fn starts(run: &[u8], prefix: &[u8]) -> bool {
-    if run.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if lower(run[i]) != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn same(run: &[u8], word: &[u8]) -> bool {
-    run.len() == word.len() && starts(run, word)
-}
-
-fn initial(b: u8) -> bool {
-    b.is_ascii_alphabetic()
-        || b == b'!'
-        || b == b'$'
-        || b == b'%'
-        || b == b'&'
-        || b == b'*'
-        || b == b'/'
-        || b == b':'
-        || b == b'<'
-        || b == b'='
-        || b == b'>'
-        || b == b'?'
-        || b == b'^'
-        || b == b'_'
-        || b == b'~'
-}
-
-fn sign(b: u8) -> bool {
-    b == b'+' || b == b'-'
-}
-
-fn subsequent(b: u8) -> bool {
-    initial(b) || b.is_ascii_digit() || sign(b) || b == b'.' || b == b'@' || b == b'#'
-}
-
-fn sign_subsequent(b: u8) -> bool {
-    initial(b) || sign(b) || b == b'@'
-}
-
-fn dot_subsequent(b: u8) -> bool {
-    sign_subsequent(b) || b == b'.'
-}
-
-fn subsequents(run: &[u8], from: usize) -> bool {
-    let mut i = from;
-    while i < run.len() {
-        if !subsequent(run[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-const TYPE_TAGS: [&[u8]; 17] = [
-    b"usize", b"isize", b"u128", b"i128", b"f128", b"bf16", b"u16", b"i16", b"f16", b"u32", b"i32",
-    b"f32", b"u64", b"i64", b"f64", b"u8", b"i8",
-];
-
 impl Atom {
-    fn new(kind: Kind) -> Atom {
-        Atom {
-            kind,
-            negative: false,
-            value: 0,
-        }
-    }
-
-    pub fn parse(run: &[u8]) -> Result<Atom, Error> {
-        if run.len() == 1 && run[0] == b'.' {
-            return Err(Error::LoneDot);
-        }
-        if !run.is_empty() && run[0] == b'#' {
-            return Atom::hash(run);
-        }
-        if !run.is_empty() && run[0] == b'\\' {
-            return Atom::clojure_character(run);
-        }
-        if let Some(atom) = Atom::boolean(run) {
-            return Ok(atom);
-        }
-        if let Some(atom) = Atom::clojure_integer(run)? {
-            return Ok(atom);
-        }
-        if Atom::decimal(run) {
-            return Ok(Atom::new(Kind::Decimal));
-        }
-        if Atom::excluded(run) {
-            return Err(Error::BadToken);
-        }
-        if Atom::symbol(run) {
-            return Ok(Atom::new(Kind::Symbol));
-        }
-        Err(Error::BadToken)
-    }
-
-    pub fn is_type_tag(tag: &[u8]) -> bool {
-        let mut i = 0;
-        while i < TYPE_TAGS.len() {
-            if TYPE_TAGS[i] == tag {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    pub fn parse_tagged_number(tag: &[u8], num: &[u8]) -> Result<Atom, Error> {
-        match Atom::clojure_integer(num) {
-            Ok(Some(atom)) => return Ok(atom),
-            Err(e) => return Err(e),
-            Ok(None) => {}
-        }
-        if (!tag.is_empty() && tag[0] == b'f' || tag == b"bf16") && Atom::decimal(num) {
-            return Ok(Atom::new(Kind::Decimal));
-        }
-        Err(Error::BadToken)
-    }
-
-    pub fn suffix(run: &[u8]) -> Option<&[u8]> {
-        if run.len() >= 4 && run[0] == b'#' {
-            let mut sp = 1;
-            while sp < run.len() && run[sp] != b' ' {
-                sp += 1;
-            }
-            if sp > 1 && sp + 1 < run.len() {
-                let tag = &run[1..sp];
-                if Atom::is_type_tag(tag) {
-                    return Some(tag);
-                }
-            }
-            return None;
-        }
-        let mut i = 0;
-        while i < TYPE_TAGS.len() {
-            let t = TYPE_TAGS[i];
-            if run.len() > t.len()
-                && run.ends_with(t)
-                && run[run.len() - t.len() - 1].is_ascii_digit()
-            {
-                return Some(&run[run.len() - t.len()..]);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn number_part(run: &[u8]) -> &[u8] {
-        if run.len() >= 4 && run[0] == b'#' {
-            let mut sp = 1;
-            while sp < run.len() && run[sp] != b' ' {
-                sp += 1;
-            }
-            if sp > 1 && sp + 1 < run.len() && Atom::is_type_tag(&run[1..sp]) {
-                return &run[sp + 1..];
-            }
-            return run;
-        }
-        if let Some(t) = Atom::suffix(run) {
-            return &run[..run.len() - t.len()];
-        }
-        run
-    }
-
-    fn hash(run: &[u8]) -> Result<Atom, Error> {
-        if run == b"#t" || run == b"#f" || run == b"#true" || run == b"#false" {
-            return Err(Error::OldBoolean);
-        }
-        if run.len() >= 2 {
-            match run[1] {
-                b'b' | b'o' | b'd' | b'x' | b'e' | b'i' | b'B' | b'O' | b'D' | b'X' | b'E'
-                | b'I' => {
-                    return Err(Error::BadToken);
-                }
-                _ => {}
-            }
-        }
-        Err(Error::UnknownHash)
-    }
-
     pub fn boolean(run: &[u8]) -> Option<Atom> {
         let mut atom = Atom::new(Kind::Boolean);
         if run == b"true" {
@@ -358,6 +158,40 @@ impl Atom {
         }
     }
 
+    pub fn decimal(run: &[u8]) -> bool {
+        let mut i = 0;
+        if i < run.len() && sign(run[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < run.len() && run[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+        if i < run.len() && run[i] == b'.' {
+            i += 1;
+            while i < run.len() && run[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < run.len() && run[i] == b'e' {
+            i += 1;
+            if i < run.len() && sign(run[i]) {
+                i += 1;
+            }
+            let digits = i;
+            while i < run.len() && run[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == digits {
+                return false;
+            }
+        }
+        i == run.len()
+    }
+
     pub fn integer(run: &[u8], radix: u32) -> Result<Option<Atom>, Error> {
         let mut i = 0;
         let mut negative = false;
@@ -393,54 +227,100 @@ impl Atom {
         Ok(Some(atom))
     }
 
-    pub fn decimal(run: &[u8]) -> bool {
+    pub fn is_type_tag(tag: &[u8]) -> bool {
         let mut i = 0;
-        if i < run.len() && sign(run[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < run.len() && run[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-        if i < run.len() && run[i] == b'.' {
-            i += 1;
-            while i < run.len() && run[i].is_ascii_digit() {
-                i += 1;
+        while i < TYPE_TAGS.len() {
+            if TYPE_TAGS[i] == tag {
+                return true;
             }
-        }
-        if i < run.len() && run[i] == b'e' {
             i += 1;
-            if i < run.len() && sign(run[i]) {
-                i += 1;
-            }
-            let digits = i;
-            while i < run.len() && run[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i == digits {
-                return false;
-            }
-        }
-        i == run.len()
-    }
-
-    fn excluded(run: &[u8]) -> bool {
-        let mut i = 0;
-        if i < run.len() && sign(run[i]) {
-            i += 1;
-        }
-        if i + 1 < run.len() && run[i] == b'.' && run[i + 1].is_ascii_digit() {
-            return true;
-        }
-        if i == 1
-            && (starts(&run[1..], b"inf.0") || starts(&run[1..], b"nan.0") || same(&run[1..], b"i"))
-        {
-            return true;
         }
         false
+    }
+
+    pub fn number_part(run: &[u8]) -> &[u8] {
+        if run.len() >= 4 && run[0] == b'#' {
+            let mut sp = 1;
+            while sp < run.len() && run[sp] != b' ' {
+                sp += 1;
+            }
+            if sp > 1 && sp + 1 < run.len() && Atom::is_type_tag(&run[1..sp]) {
+                return &run[sp + 1..];
+            }
+            return run;
+        }
+        if let Some(t) = Atom::suffix(run) {
+            return &run[..run.len() - t.len()];
+        }
+        run
+    }
+
+    pub fn parse(run: &[u8]) -> Result<Atom, Error> {
+        if run.len() == 1 && run[0] == b'.' {
+            return Err(Error::LoneDot);
+        }
+        if !run.is_empty() && run[0] == b'#' {
+            return Atom::hash(run);
+        }
+        if !run.is_empty() && run[0] == b'\\' {
+            return Atom::clojure_character(run);
+        }
+        if let Some(atom) = Atom::boolean(run) {
+            return Ok(atom);
+        }
+        if let Some(atom) = Atom::clojure_integer(run)? {
+            return Ok(atom);
+        }
+        if Atom::decimal(run) {
+            return Ok(Atom::new(Kind::Decimal));
+        }
+        if Atom::excluded(run) {
+            return Err(Error::BadToken);
+        }
+        if Atom::symbol(run) {
+            return Ok(Atom::new(Kind::Symbol));
+        }
+        Err(Error::BadToken)
+    }
+
+    pub fn parse_tagged_number(tag: &[u8], num: &[u8]) -> Result<Atom, Error> {
+        match Atom::clojure_integer(num) {
+            Ok(Some(atom)) => return Ok(atom),
+            Err(e) => return Err(e),
+            Ok(None) => {}
+        }
+        if (!tag.is_empty() && tag[0] == b'f' || tag == b"bf16") && Atom::decimal(num) {
+            return Ok(Atom::new(Kind::Decimal));
+        }
+        Err(Error::BadToken)
+    }
+
+    pub fn suffix(run: &[u8]) -> Option<&[u8]> {
+        if run.len() >= 4 && run[0] == b'#' {
+            let mut sp = 1;
+            while sp < run.len() && run[sp] != b' ' {
+                sp += 1;
+            }
+            if sp > 1 && sp + 1 < run.len() {
+                let tag = &run[1..sp];
+                if Atom::is_type_tag(tag) {
+                    return Some(tag);
+                }
+            }
+            return None;
+        }
+        let mut i = 0;
+        while i < TYPE_TAGS.len() {
+            let t = TYPE_TAGS[i];
+            if run.len() > t.len()
+                && run.ends_with(t)
+                && run[run.len() - t.len() - 1].is_ascii_digit()
+            {
+                return Some(&run[run.len() - t.len()..]);
+            }
+            i += 1;
+        }
+        None
     }
 
     pub fn symbol(run: &[u8]) -> bool {
@@ -469,4 +349,124 @@ impl Atom {
         }
         false
     }
+
+    fn excluded(run: &[u8]) -> bool {
+        let mut i = 0;
+        if i < run.len() && sign(run[i]) {
+            i += 1;
+        }
+        if i + 1 < run.len() && run[i] == b'.' && run[i + 1].is_ascii_digit() {
+            return true;
+        }
+        if i == 1
+            && (starts(&run[1..], b"inf.0") || starts(&run[1..], b"nan.0") || same(&run[1..], b"i"))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn hash(run: &[u8]) -> Result<Atom, Error> {
+        if run == b"#t" || run == b"#f" || run == b"#true" || run == b"#false" {
+            return Err(Error::OldBoolean);
+        }
+        if run.len() >= 2 {
+            match run[1] {
+                b'b' | b'o' | b'd' | b'x' | b'e' | b'i' | b'B' | b'O' | b'D' | b'X' | b'E'
+                | b'I' => {
+                    return Err(Error::BadToken);
+                }
+                _ => {}
+            }
+        }
+        Err(Error::UnknownHash)
+    }
+
+    fn new(kind: Kind) -> Atom {
+        Atom {
+            kind,
+            negative: false,
+            value: 0,
+        }
+    }
+}
+
+fn dot_subsequent(b: u8) -> bool {
+    sign_subsequent(b) || b == b'.'
+}
+
+fn initial(b: u8) -> bool {
+    b.is_ascii_alphabetic()
+        || b == b'!'
+        || b == b'$'
+        || b == b'%'
+        || b == b'&'
+        || b == b'*'
+        || b == b'/'
+        || b == b':'
+        || b == b'<'
+        || b == b'='
+        || b == b'>'
+        || b == b'?'
+        || b == b'^'
+        || b == b'_'
+        || b == b'~'
+}
+
+fn is_digit(b: u8, radix: u32) -> Option<u32> {
+    let d = if b.is_ascii_digit() {
+        (b - b'0') as u32
+    } else if b.is_ascii_lowercase() {
+        (b - b'a') as u32 + 10
+    } else if b.is_ascii_uppercase() {
+        (b - b'A') as u32 + 10
+    } else {
+        return None;
+    };
+    if d < radix { Some(d) } else { None }
+}
+
+fn lower(b: u8) -> u8 {
+    if b.is_ascii_uppercase() { b + 32 } else { b }
+}
+
+fn same(run: &[u8], word: &[u8]) -> bool {
+    run.len() == word.len() && starts(run, word)
+}
+
+fn sign(b: u8) -> bool {
+    b == b'+' || b == b'-'
+}
+
+fn sign_subsequent(b: u8) -> bool {
+    initial(b) || sign(b) || b == b'@'
+}
+
+fn starts(run: &[u8], prefix: &[u8]) -> bool {
+    if run.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if lower(run[i]) != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn subsequent(b: u8) -> bool {
+    initial(b) || b.is_ascii_digit() || sign(b) || b == b'.' || b == b'@' || b == b'#'
+}
+
+fn subsequents(run: &[u8], from: usize) -> bool {
+    let mut i = from;
+    while i < run.len() {
+        if !subsequent(run[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }

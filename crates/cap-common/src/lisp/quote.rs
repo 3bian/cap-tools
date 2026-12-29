@@ -12,17 +12,6 @@ pub enum Quote {
 }
 
 impl Quote {
-    pub fn number(self) -> u8 {
-        match self {
-            Quote::None => 0,
-            Quote::Quasiquote => 1,
-            Quote::Quote => 2,
-            Quote::Splice => 3,
-            Quote::Unquote => 4,
-            Quote::Meta => 5,
-        }
-    }
-
     pub fn from_number(n: u8) -> Quote {
         match n {
             1 => Quote::Quasiquote,
@@ -34,14 +23,14 @@ impl Quote {
         }
     }
 
-    pub fn symbol(self) -> &'static [u8] {
+    pub fn number(self) -> u8 {
         match self {
-            Quote::None => b"",
-            Quote::Quasiquote => b"quasiquote",
-            Quote::Quote => b"quote",
-            Quote::Splice => b"unquote-splicing",
-            Quote::Unquote => b"unquote",
-            Quote::Meta => b"meta",
+            Quote::None => 0,
+            Quote::Quasiquote => 1,
+            Quote::Quote => 2,
+            Quote::Splice => 3,
+            Quote::Unquote => 4,
+            Quote::Meta => 5,
         }
     }
 
@@ -53,6 +42,17 @@ impl Quote {
             Quote::Splice => b"~@",
             Quote::Unquote => b"~",
             Quote::Meta => b"^",
+        }
+    }
+
+    pub fn symbol(self) -> &'static [u8] {
+        match self {
+            Quote::None => b"",
+            Quote::Quasiquote => b"quasiquote",
+            Quote::Quote => b"quote",
+            Quote::Splice => b"unquote-splicing",
+            Quote::Unquote => b"unquote",
+            Quote::Meta => b"meta",
         }
     }
 }

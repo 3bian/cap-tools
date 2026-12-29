@@ -14,19 +14,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn number(self) -> u8 {
-        match self {
-            Kind::Boolean => 0,
-            Kind::Bytes => 1,
-            Kind::Character => 2,
-            Kind::Decimal => 3,
-            Kind::Integer => 4,
-            Kind::List => 5,
-            Kind::Text => 6,
-            Kind::Symbol => 7,
-        }
-    }
-
     pub fn from_number(n: u8) -> Kind {
         match n {
             0 => Kind::Boolean,
@@ -50,6 +37,19 @@ impl Kind {
             Kind::List => "list",
             Kind::Text => "string",
             Kind::Symbol => "symbol",
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        match self {
+            Kind::Boolean => 0,
+            Kind::Bytes => 1,
+            Kind::Character => 2,
+            Kind::Decimal => 3,
+            Kind::Integer => 4,
+            Kind::List => 5,
+            Kind::Text => 6,
+            Kind::Symbol => 7,
         }
     }
 }

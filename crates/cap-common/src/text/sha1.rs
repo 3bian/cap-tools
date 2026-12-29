@@ -18,34 +18,7 @@ pub struct Sha1 {
     length: u64,
 }
 
-fn rotate(x: u32, n: u32) -> u32 {
-    x.rotate_left(n)
-}
-
 impl Sha1 {
-    pub fn new() -> Sha1 {
-        Sha1 {
-            state: INITIAL,
-            block: [0; 64],
-            fill: 0,
-            length: 0,
-        }
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.block[self.fill] = bytes[i];
-            self.fill += 1;
-            if self.fill == 64 {
-                self.compress();
-                self.fill = 0;
-            }
-            i += 1;
-        }
-        self.length = self.length.wrapping_add(bytes.len() as u64);
-    }
-
     pub fn finish(&mut self) -> [u8; 20] {
         let bits = self.length.wrapping_mul(8);
         self.block[self.fill] = 0x80;
@@ -76,6 +49,29 @@ impl Sha1 {
             i += 1;
         }
         output
+    }
+
+    pub fn new() -> Sha1 {
+        Sha1 {
+            state: INITIAL,
+            block: [0; 64],
+            fill: 0,
+            length: 0,
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.block[self.fill] = bytes[i];
+            self.fill += 1;
+            if self.fill == 64 {
+                self.compress();
+                self.fill = 0;
+            }
+            i += 1;
+        }
+        self.length = self.length.wrapping_add(bytes.len() as u64);
     }
 
     fn compress(&mut self) {
@@ -131,4 +127,8 @@ pub fn digest(bytes: &[u8]) -> [u8; 20] {
     let mut sha = Sha1::new();
     sha.update(bytes);
     sha.finish()
+}
+
+fn rotate(x: u32, n: u32) -> u32 {
+    x.rotate_left(n)
 }

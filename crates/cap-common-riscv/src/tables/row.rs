@@ -3,9 +3,10 @@
 
 use super::name::Name;
 
+pub const NONE: u16 = u16::MAX;
+pub const REQUIRES: usize = 2;
 pub const ROW_OPERANDS: usize = 6;
 pub const SAME: usize = 2;
-pub const REQUIRES: usize = 2;
 
 #[derive(Clone, Copy)]
 pub struct Row {
@@ -30,9 +31,11 @@ pub struct Row {
     pub decodes_as: u16,
 }
 
-pub const NONE: u16 = u16::MAX;
-
 impl Row {
+    pub fn matches(&self, word: u32) -> bool {
+        word & self.mask == self.matched
+    }
+
     pub const fn new() -> Row {
         Row {
             name: Name::empty(),
@@ -55,9 +58,5 @@ impl Row {
             replaced_by: NONE,
             decodes_as: NONE,
         }
-    }
-
-    pub fn matches(&self, word: u32) -> bool {
-        word & self.mask == self.matched
     }
 }

@@ -16,12 +16,44 @@ pub struct Fix {
 }
 
 impl Fix {
+    pub fn add_attribute(&mut self, place: Place, attribute: &[u8]) -> bool {
+        self.insert(place, attribute)
+    }
+
+    pub fn add_contract(&mut self, place: Place, contract: &[u8]) -> bool {
+        self.insert(place, contract)
+    }
+
+    pub fn delete(&mut self, place: Place) -> bool {
+        self.add(Edit::Delete(place))
+    }
+
+    pub fn insert(&mut self, place: Place, text: &[u8]) -> bool {
+        if self.count == EDITS {
+            return false;
+        }
+        match self.keep(text) {
+            Some(start) => self.add(Edit::Insert(place, start, text.len() as u32)),
+            None => false,
+        }
+    }
+
     pub fn new() -> Fix {
         Fix {
             edits: [Edit::Delete(Place::Node(0)); EDITS],
             count: 0,
             text: [0; TEXT],
             used: 0,
+        }
+    }
+
+    pub fn replace(&mut self, place: Place, text: &[u8]) -> bool {
+        if self.count == EDITS {
+            return false;
+        }
+        match self.keep(text) {
+            Some(start) => self.add(Edit::Replace(place, start, text.len() as u32)),
+            None => false,
         }
     }
 
@@ -42,37 +74,5 @@ impl Fix {
         self.text[start..start + text.len()].copy_from_slice(text);
         self.used += text.len();
         Some(start as u32)
-    }
-
-    pub fn delete(&mut self, place: Place) -> bool {
-        self.add(Edit::Delete(place))
-    }
-
-    pub fn insert(&mut self, place: Place, text: &[u8]) -> bool {
-        if self.count == EDITS {
-            return false;
-        }
-        match self.keep(text) {
-            Some(start) => self.add(Edit::Insert(place, start, text.len() as u32)),
-            None => false,
-        }
-    }
-
-    pub fn replace(&mut self, place: Place, text: &[u8]) -> bool {
-        if self.count == EDITS {
-            return false;
-        }
-        match self.keep(text) {
-            Some(start) => self.add(Edit::Replace(place, start, text.len() as u32)),
-            None => false,
-        }
-    }
-
-    pub fn add_contract(&mut self, place: Place, contract: &[u8]) -> bool {
-        self.insert(place, contract)
-    }
-
-    pub fn add_attribute(&mut self, place: Place, attribute: &[u8]) -> bool {
-        self.insert(place, attribute)
     }
 }

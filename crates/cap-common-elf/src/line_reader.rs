@@ -1,18 +1,22 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
-use crate::leb::{read_signed, read_unsigned};
-use crate::reader::Reader;
-use crate::section::Section;
-use crate::section_type::SectionType;
+pub mod row;
+
 use cap_common::system::system::System;
 use cap_common::text::path::concat;
 use cap_common::window::input::Input;
 
+use crate::error::Error;
+use crate::leb::{read_signed, read_unsigned};
+pub use crate::line_reader::row::Row;
+use crate::reader::Reader;
+use crate::section::Section;
+use crate::section_type::SectionType;
+
 pub const FILES: usize = 512;
-pub const POOL: usize = 65536;
 pub const PATH: usize = 1024;
+pub const POOL: usize = 65536;
 
 const ADVANCE_LINE: u8 = 3;
 const ADVANCE_PC: u8 = 2;
@@ -23,6 +27,7 @@ const DIRECTORY_INDEX: u64 = 0x2;
 const END_SEQUENCE: u8 = 1;
 const EXTENDED: u8 = 0;
 const FIXED_ADVANCE_PC: u8 = 9;
+const FORMATS: usize = 16;
 const FORM_BLOCK: u64 = 0x09;
 const FORM_DATA1: u64 = 0x0b;
 const FORM_DATA16: u64 = 0x1e;
@@ -38,44 +43,6 @@ const NEGATE_STATEMENT: u8 = 6;
 const PATH_CONTENT: u64 = 0x1;
 const SET_ADDRESS: u8 = 2;
 const SET_FILE: u8 = 4;
-const FORMATS: usize = 16;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Row {
-    pub address: u64,
-    pub end_sequence: bool,
-    pub file: u32,
-    pub line: u64,
-    pub statement: bool,
-}
-
-impl Row {
-    pub fn new() -> Row {
-        Row {
-            address: 0,
-            end_sequence: false,
-            file: 0,
-            line: 0,
-            statement: false,
-        }
-    }
-}
-
-struct Paths {
-    start: [u32; FILES],
-    length: [u32; FILES],
-    count: usize,
-}
-
-impl Paths {
-    fn new() -> Paths {
-        Paths {
-            start: [0; FILES],
-            length: [0; FILES],
-            count: 0,
-        }
-    }
-}
 
 pub struct LineReader {
     lines: Section,
@@ -102,7 +69,23 @@ pub struct LineReader {
     statement: bool,
 }
 
+struct Paths {
+    start: [u32; FILES],
+    length: [u32; FILES],
+    count: usize,
+}
+
 impl LineReader {
+    pub fn file(&self, index: u32) -> &[u8] {
+        let index = index as usize;
+        if index >= self.files.count {
+            return b"";
+        }
+        let start = self.files.start[index] as usize;
+        let length = self.files.length[index] as usize;
+        &self.pool[start..start + length]
+    }
+
     pub fn new(
         system: &mut System,
         input: &mut Input,
@@ -138,34 +121,6 @@ impl LineReader {
             line: 1,
             statement: true,
         }))
-    }
-
-    fn named(
-        system: &mut System,
-        input: &mut Input,
-        reader: &Reader,
-        name: &[u8],
-    ) -> Result<Option<Section>, Error> {
-        match reader.find(system, input, name)? {
-            Some(index) => {
-                let section = reader.section(system, input, index)?;
-                if section.kind == SectionType::Nobits {
-                    return Ok(None);
-                }
-                Ok(Some(section))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub fn file(&self, index: u32) -> &[u8] {
-        let index = index as usize;
-        if index >= self.files.count {
-            return b"";
-        }
-        let start = self.files.start[index] as usize;
-        let length = self.files.length[index] as usize;
-        &self.pool[start..start + length]
     }
 
     pub fn next(
@@ -261,6 +216,48 @@ impl LineReader {
         }
     }
 
+    fn add(&mut self, file: bool, path: &[u8]) -> Result<(), Error> {
+        if self.pool_length + path.len() > POOL {
+            return Err(Error::Limit);
+        }
+        let list = if file {
+            &mut self.files
+        } else {
+            &mut self.directories
+        };
+        if list.count == FILES {
+            return Err(Error::Limit);
+        }
+        list.start[list.count] = self.pool_length as u32;
+        list.length[list.count] = path.len() as u32;
+        list.count += 1;
+        self.pool[self.pool_length..self.pool_length + path.len()].copy_from_slice(path);
+        self.pool_length += path.len();
+        Ok(())
+    }
+
+    fn byte(
+        &mut self,
+        system: &mut System,
+        input: &mut Input,
+        reader: &Reader,
+    ) -> Result<u8, Error> {
+        if self.at >= self.lines.size {
+            return Err(Error::Truncated);
+        }
+        let mut b = [0u8; 1];
+        reader.bytes(system, input, self.lines.offset + self.at, &mut b)?;
+        self.at += 1;
+        Ok(b[0])
+    }
+
+    fn directory(&self, index: usize, out: &mut [u8; PATH]) -> usize {
+        let start = self.directories.start[index] as usize;
+        let length = self.directories.length[index] as usize;
+        out[..length].copy_from_slice(&self.pool[start..start + length]);
+        length
+    }
+
     fn emit(&self, row: &mut Row, end_sequence: bool) {
         row.address = self.address;
         row.end_sequence = end_sequence;
@@ -271,71 +268,6 @@ impl LineReader {
         };
         row.line = self.line;
         row.statement = self.statement;
-    }
-
-    fn reset(&mut self) {
-        self.address = 0;
-        self.file = if self.version < 5 { 1 } else { 0 };
-        self.line = 1;
-        self.statement = self.default_statement;
-    }
-
-    fn unit(
-        &mut self,
-        system: &mut System,
-        input: &mut Input,
-        reader: &Reader,
-    ) -> Result<(), Error> {
-        let mut length = self.fixed(system, input, reader, 4)?;
-        self.offset_size = 4;
-        if length == LARGE_UNIT {
-            length = self.fixed(system, input, reader, 8)?;
-            self.offset_size = 8;
-        }
-        self.unit_end = self.at.saturating_add(length);
-        if self.unit_end > self.lines.size {
-            return Err(Error::Truncated);
-        }
-        self.version = self.fixed(system, input, reader, 2)?;
-        if self.version < 2 || self.version > 5 {
-            return Err(Error::Format);
-        }
-        self.address_size = 0;
-        if self.version >= 5 {
-            self.address_size = self.fixed(system, input, reader, 1)?;
-            self.fixed(system, input, reader, 1)?;
-        }
-        let header_length = self.fixed(system, input, reader, self.offset_size)?;
-        let program = self.at.saturating_add(header_length);
-        self.minimum_length = self.fixed(system, input, reader, 1)?;
-        if self.version >= 4 {
-            self.fixed(system, input, reader, 1)?;
-        }
-        self.default_statement = self.byte(system, input, reader)? != 0;
-        self.line_base = (self.byte(system, input, reader)? as i8) as i64;
-        self.line_range = self.fixed(system, input, reader, 1)?;
-        if self.line_range == 0 {
-            self.line_range = 1;
-        }
-        self.opcode_base = self.byte(system, input, reader)?;
-        self.opcode_lengths = [0; 256];
-        let mut opcode = 1;
-        while opcode < self.opcode_base as usize {
-            self.opcode_lengths[opcode] = self.byte(system, input, reader)?;
-            opcode += 1;
-        }
-        self.pool_length = 0;
-        self.directories = Paths::new();
-        self.files = Paths::new();
-        if self.version >= 5 {
-            self.entries(system, input, reader, false)?;
-            self.entries(system, input, reader, true)?;
-        } else {
-            self.old_entries(system, input, reader)?;
-        }
-        self.at = program;
-        self.reset();
-        Ok(())
     }
 
     fn entries(
@@ -438,6 +370,43 @@ impl LineReader {
         Ok(())
     }
 
+    fn fixed(
+        &mut self,
+        system: &mut System,
+        input: &mut Input,
+        reader: &Reader,
+        size: usize,
+    ) -> Result<u64, Error> {
+        let mut value = 0u64;
+        let mut k = 0;
+        while k < size {
+            let b = self.byte(system, input, reader)? as u64;
+            if k < 8 {
+                value |= b << (8 * k);
+            }
+            k += 1;
+        }
+        Ok(value)
+    }
+
+    fn named(
+        system: &mut System,
+        input: &mut Input,
+        reader: &Reader,
+        name: &[u8],
+    ) -> Result<Option<Section>, Error> {
+        match reader.find(system, input, name)? {
+            Some(index) => {
+                let section = reader.section(system, input, index)?;
+                if section.kind == SectionType::Nobits {
+                    return Ok(None);
+                }
+                Ok(Some(section))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn old_entries(
         &mut self,
         system: &mut System,
@@ -475,81 +444,11 @@ impl LineReader {
         Ok(())
     }
 
-    fn directory(&self, index: usize, out: &mut [u8; PATH]) -> usize {
-        let start = self.directories.start[index] as usize;
-        let length = self.directories.length[index] as usize;
-        out[..length].copy_from_slice(&self.pool[start..start + length]);
-        length
-    }
-
-    fn add(&mut self, file: bool, path: &[u8]) -> Result<(), Error> {
-        if self.pool_length + path.len() > POOL {
-            return Err(Error::Limit);
-        }
-        let list = if file {
-            &mut self.files
-        } else {
-            &mut self.directories
-        };
-        if list.count == FILES {
-            return Err(Error::Limit);
-        }
-        list.start[list.count] = self.pool_length as u32;
-        list.length[list.count] = path.len() as u32;
-        list.count += 1;
-        self.pool[self.pool_length..self.pool_length + path.len()].copy_from_slice(path);
-        self.pool_length += path.len();
-        Ok(())
-    }
-
-    fn byte(
-        &mut self,
-        system: &mut System,
-        input: &mut Input,
-        reader: &Reader,
-    ) -> Result<u8, Error> {
-        if self.at >= self.lines.size {
-            return Err(Error::Truncated);
-        }
-        let mut b = [0u8; 1];
-        reader.bytes(system, input, self.lines.offset + self.at, &mut b)?;
-        self.at += 1;
-        Ok(b[0])
-    }
-
-    fn fixed(
-        &mut self,
-        system: &mut System,
-        input: &mut Input,
-        reader: &Reader,
-        size: usize,
-    ) -> Result<u64, Error> {
-        let mut value = 0u64;
-        let mut k = 0;
-        while k < size {
-            let b = self.byte(system, input, reader)? as u64;
-            if k < 8 {
-                value |= b << (8 * k);
-            }
-            k += 1;
-        }
-        Ok(value)
-    }
-
-    fn unsigned(
-        &mut self,
-        system: &mut System,
-        input: &mut Input,
-        reader: &Reader,
-    ) -> Result<u64, Error> {
-        let mut value = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let b = self.byte(system, input, reader)?;
-            if read_unsigned(&mut value, &mut shift, b) {
-                return Ok(value);
-            }
-        }
+    fn reset(&mut self) {
+        self.address = 0;
+        self.file = if self.version < 5 { 1 } else { 0 };
+        self.line = 1;
+        self.statement = self.default_statement;
     }
 
     fn signed(
@@ -614,6 +513,90 @@ impl LineReader {
             out[n] = b[0];
             n += 1;
             at += 1;
+        }
+    }
+
+    fn unit(
+        &mut self,
+        system: &mut System,
+        input: &mut Input,
+        reader: &Reader,
+    ) -> Result<(), Error> {
+        let mut length = self.fixed(system, input, reader, 4)?;
+        self.offset_size = 4;
+        if length == LARGE_UNIT {
+            length = self.fixed(system, input, reader, 8)?;
+            self.offset_size = 8;
+        }
+        self.unit_end = self.at.saturating_add(length);
+        if self.unit_end > self.lines.size {
+            return Err(Error::Truncated);
+        }
+        self.version = self.fixed(system, input, reader, 2)?;
+        if self.version < 2 || self.version > 5 {
+            return Err(Error::Format);
+        }
+        self.address_size = 0;
+        if self.version >= 5 {
+            self.address_size = self.fixed(system, input, reader, 1)?;
+            self.fixed(system, input, reader, 1)?;
+        }
+        let header_length = self.fixed(system, input, reader, self.offset_size)?;
+        let program = self.at.saturating_add(header_length);
+        self.minimum_length = self.fixed(system, input, reader, 1)?;
+        if self.version >= 4 {
+            self.fixed(system, input, reader, 1)?;
+        }
+        self.default_statement = self.byte(system, input, reader)? != 0;
+        self.line_base = (self.byte(system, input, reader)? as i8) as i64;
+        self.line_range = self.fixed(system, input, reader, 1)?;
+        if self.line_range == 0 {
+            self.line_range = 1;
+        }
+        self.opcode_base = self.byte(system, input, reader)?;
+        self.opcode_lengths = [0; 256];
+        let mut opcode = 1;
+        while opcode < self.opcode_base as usize {
+            self.opcode_lengths[opcode] = self.byte(system, input, reader)?;
+            opcode += 1;
+        }
+        self.pool_length = 0;
+        self.directories = Paths::new();
+        self.files = Paths::new();
+        if self.version >= 5 {
+            self.entries(system, input, reader, false)?;
+            self.entries(system, input, reader, true)?;
+        } else {
+            self.old_entries(system, input, reader)?;
+        }
+        self.at = program;
+        self.reset();
+        Ok(())
+    }
+
+    fn unsigned(
+        &mut self,
+        system: &mut System,
+        input: &mut Input,
+        reader: &Reader,
+    ) -> Result<u64, Error> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.byte(system, input, reader)?;
+            if read_unsigned(&mut value, &mut shift, b) {
+                return Ok(value);
+            }
+        }
+    }
+}
+
+impl Paths {
+    fn new() -> Paths {
+        Paths {
+            start: [0; FILES],
+            length: [0; FILES],
+            count: 0,
         }
     }
 }

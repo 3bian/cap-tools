@@ -1,53 +1,59 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::system::system::System;
+use crate::text::number::{decimal, decimal_wide};
+use crate::window::output::Output;
+
 use super::error::Error;
 use super::kind::Kind;
 use super::node::{NO_NODE, Node};
 use super::nodes::Nodes;
 use super::quote::Quote;
 use super::shape::FORM_META;
-use crate::system::system::System;
-use crate::text::number::{decimal, decimal_wide};
-use crate::window::output::Output;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub struct Printer {
     pub written: u64,
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 impl Printer {
-    pub fn new() -> Printer {
-        Printer { written: 0 }
-    }
-
-    fn put(&mut self, system: &mut System, out: &mut Output, bytes: &[u8]) -> Result<(), Error> {
-        self.written += bytes.len() as u64;
-        match out.write(system, bytes) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(Error::Window(e)),
-        }
-    }
-
-    pub fn source(
+    pub fn atom(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
+        node: &Node,
         out: &mut Output,
     ) -> Result<(), Error> {
-        let length = nodes.source.length();
-        let mut buffer = [0u8; 512];
-        let mut at = 0;
-        while at < length {
-            let n = match nodes.source.copy(system, at, &mut buffer) {
-                Ok(n) => n,
-                Err(e) => return Err(Error::Window(e)),
-            };
-            self.put(system, out, &buffer[..n])?;
-            at += n as u64;
+        if node.text_length > 0 {
+            let mut i = 0;
+            while i < node.text_length {
+                let b = nodes.value(system, node, i)?;
+                self.put(system, out, &[b])?;
+                i += 1;
+            }
+            return Ok(());
         }
-        Ok(())
+        match node.kind {
+            Kind::Boolean => {
+                if node.value != 0 {
+                    self.put(system, out, b"true")
+                } else {
+                    self.put(system, out, b"false")
+                }
+            }
+            Kind::Integer => {
+                let mut digits = [0u8; 39];
+                let n = decimal_wide(node.value, &mut digits);
+                if node.negative {
+                    self.put(system, out, b"-")?;
+                }
+                self.put(system, out, &digits[..n])
+            }
+            Kind::Character => self.character(system, out, node.value as u32),
+            _ => Ok(()),
+        }
     }
 
     pub fn datum(
@@ -127,89 +133,28 @@ impl Printer {
         self.put(system, out, &[node.bracket.close()])
     }
 
-    pub fn atom(
+    pub fn new() -> Printer {
+        Printer { written: 0 }
+    }
+
+    pub fn source(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        node: &Node,
         out: &mut Output,
     ) -> Result<(), Error> {
-        if node.text_length > 0 {
-            let mut i = 0;
-            while i < node.text_length {
-                let b = nodes.value(system, node, i)?;
-                self.put(system, out, &[b])?;
-                i += 1;
-            }
-            return Ok(());
+        let length = nodes.source.length();
+        let mut buffer = [0u8; 512];
+        let mut at = 0;
+        while at < length {
+            let n = match nodes.source.copy(system, at, &mut buffer) {
+                Ok(n) => n,
+                Err(e) => return Err(Error::Window(e)),
+            };
+            self.put(system, out, &buffer[..n])?;
+            at += n as u64;
         }
-        match node.kind {
-            Kind::Boolean => {
-                if node.value != 0 {
-                    self.put(system, out, b"true")
-                } else {
-                    self.put(system, out, b"false")
-                }
-            }
-            Kind::Integer => {
-                let mut digits = [0u8; 39];
-                let n = decimal_wide(node.value, &mut digits);
-                if node.negative {
-                    self.put(system, out, b"-")?;
-                }
-                self.put(system, out, &digits[..n])
-            }
-            Kind::Character => self.character(system, out, node.value as u32),
-            _ => Ok(()),
-        }
-    }
-
-    fn character(&mut self, system: &mut System, out: &mut Output, c: u32) -> Result<(), Error> {
-        self.put(system, out, b"\\")?;
-        if c == 32 {
-            return self.put(system, out, b"space");
-        }
-        if c == 10 {
-            return self.put(system, out, b"newline");
-        }
-        if c == 9 {
-            return self.put(system, out, b"tab");
-        }
-        if c == 13 {
-            return self.put(system, out, b"return");
-        }
-        if c == 12 {
-            return self.put(system, out, b"formfeed");
-        }
-        if c == 8 {
-            return self.put(system, out, b"backspace");
-        }
-        if c > 32 && c < 127 {
-            return self.put(system, out, &[c as u8]);
-        }
-        let u = [
-            b'u',
-            HEX[((c >> 12) & 0xf) as usize],
-            HEX[((c >> 8) & 0xf) as usize],
-            HEX[((c >> 4) & 0xf) as usize],
-            HEX[(c & 0xf) as usize],
-        ];
-        self.put(system, out, &u)
-    }
-
-    fn hex(&mut self, system: &mut System, out: &mut Output, v: u32) -> Result<(), Error> {
-        let mut digits = [0u8; 8];
-        let mut n = 0;
-        let mut x = v;
-        loop {
-            digits[7 - n] = HEX[(x % 16) as usize];
-            n += 1;
-            x /= 16;
-            if x == 0 {
-                break;
-            }
-        }
-        self.put(system, out, &digits[8 - n..])
+        Ok(())
     }
 
     pub fn string(
@@ -266,5 +211,61 @@ impl Printer {
             i += 1;
         }
         self.put(system, out, b"])")
+    }
+
+    fn character(&mut self, system: &mut System, out: &mut Output, c: u32) -> Result<(), Error> {
+        self.put(system, out, b"\\")?;
+        if c == 32 {
+            return self.put(system, out, b"space");
+        }
+        if c == 10 {
+            return self.put(system, out, b"newline");
+        }
+        if c == 9 {
+            return self.put(system, out, b"tab");
+        }
+        if c == 13 {
+            return self.put(system, out, b"return");
+        }
+        if c == 12 {
+            return self.put(system, out, b"formfeed");
+        }
+        if c == 8 {
+            return self.put(system, out, b"backspace");
+        }
+        if c > 32 && c < 127 {
+            return self.put(system, out, &[c as u8]);
+        }
+        let u = [
+            b'u',
+            HEX[((c >> 12) & 0xf) as usize],
+            HEX[((c >> 8) & 0xf) as usize],
+            HEX[((c >> 4) & 0xf) as usize],
+            HEX[(c & 0xf) as usize],
+        ];
+        self.put(system, out, &u)
+    }
+
+    fn hex(&mut self, system: &mut System, out: &mut Output, v: u32) -> Result<(), Error> {
+        let mut digits = [0u8; 8];
+        let mut n = 0;
+        let mut x = v;
+        loop {
+            digits[7 - n] = HEX[(x % 16) as usize];
+            n += 1;
+            x /= 16;
+            if x == 0 {
+                break;
+            }
+        }
+        self.put(system, out, &digits[8 - n..])
+    }
+
+    fn put(&mut self, system: &mut System, out: &mut Output, bytes: &[u8]) -> Result<(), Error> {
+        self.written += bytes.len() as u64;
+        match out.write(system, bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(Error::Window(e)),
+        }
     }
 }

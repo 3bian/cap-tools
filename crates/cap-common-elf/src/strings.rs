@@ -1,9 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
 use cap_common::system::system::System;
 use cap_common::text::bytes::Bytes;
+
+use crate::error::Error;
 
 pub struct Strings {
     bytes: Bytes,

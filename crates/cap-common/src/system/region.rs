@@ -3,17 +3,27 @@
 
 use std::cell::RefCell;
 
+pub const LARGEST: usize = 1 << 34;
+
 thread_local! {
     static REGIONS: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub const LARGEST: usize = 1 << 34;
+pub fn byte(region: u32, at: usize) -> u8 {
+    with(region, |bytes| bytes.get(at).copied().unwrap_or(0))
+}
 
-fn with<R>(region: u32, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    REGIONS.with_borrow_mut(|regions| match regions.get_mut(region as usize) {
-        Some(Some(bytes)) => f(bytes),
-        _ => panic!("byte region {region} used where it does not exist"),
-    })
+pub fn copy_within(region: u32, from: usize, to: usize, count: usize) {
+    with(region, |bytes| {
+        let fits = |start: usize| {
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= bytes.len())
+        };
+        if fits(from) && fits(to) {
+            bytes.copy_within(from..from + count, to);
+        }
+    });
 }
 
 pub fn create(size: usize) -> Option<u32> {
@@ -33,6 +43,16 @@ pub fn create(size: usize) -> Option<u32> {
         regions.push(Some(bytes));
         u32::try_from(regions.len() - 1).ok()
     })
+}
+
+pub fn fill(region: u32, at: usize, count: usize, value: u8) {
+    with(region, |bytes| {
+        if at >= bytes.len() {
+            return;
+        }
+        let end = at.saturating_add(count).min(bytes.len());
+        bytes[at..end].fill(value);
+    });
 }
 
 pub fn free(region: u32) {
@@ -60,65 +80,8 @@ pub fn grow(region: u32, new_size: usize) -> bool {
     })
 }
 
-pub fn size(region: u32) -> usize {
-    with(region, |bytes| bytes.len())
-}
-
-pub fn byte(region: u32, at: usize) -> u8 {
-    with(region, |bytes| bytes.get(at).copied().unwrap_or(0))
-}
-
-pub fn set_byte(region: u32, at: usize, value: u8) {
-    with(region, |bytes| {
-        if let Some(slot) = bytes.get_mut(at) {
-            *slot = value;
-        }
-    });
-}
-
-pub fn read(region: u32, at: usize, into: &mut [u8]) -> usize {
-    with(region, |bytes| {
-        if at >= bytes.len() {
-            return 0;
-        }
-        let count = into.len().min(bytes.len() - at);
-        into[..count].copy_from_slice(&bytes[at..at + count]);
-        count
-    })
-}
-
-pub fn write(region: u32, at: usize, from: &[u8]) -> usize {
-    with(region, |bytes| {
-        if at >= bytes.len() {
-            return 0;
-        }
-        let count = from.len().min(bytes.len() - at);
-        bytes[at..at + count].copy_from_slice(&from[..count]);
-        count
-    })
-}
-
-pub fn fill(region: u32, at: usize, count: usize, value: u8) {
-    with(region, |bytes| {
-        if at >= bytes.len() {
-            return;
-        }
-        let end = at.saturating_add(count).min(bytes.len());
-        bytes[at..end].fill(value);
-    });
-}
-
-pub fn copy_within(region: u32, from: usize, to: usize, count: usize) {
-    with(region, |bytes| {
-        let fits = |start: usize| {
-            start
-                .checked_add(count)
-                .is_some_and(|end| end <= bytes.len())
-        };
-        if fits(from) && fits(to) {
-            bytes.copy_within(from..from + count, to);
-        }
-    });
+pub fn live() -> usize {
+    REGIONS.with_borrow(|regions| regions.iter().filter(|slot| slot.is_some()).count())
 }
 
 pub fn load(region: u32, at: usize, width: usize) -> u64 {
@@ -137,6 +100,29 @@ pub fn load(region: u32, at: usize, width: usize) -> u64 {
     })
 }
 
+pub fn read(region: u32, at: usize, into: &mut [u8]) -> usize {
+    with(region, |bytes| {
+        if at >= bytes.len() {
+            return 0;
+        }
+        let count = into.len().min(bytes.len() - at);
+        into[..count].copy_from_slice(&bytes[at..at + count]);
+        count
+    })
+}
+
+pub fn set_byte(region: u32, at: usize, value: u8) {
+    with(region, |bytes| {
+        if let Some(slot) = bytes.get_mut(at) {
+            *slot = value;
+        }
+    });
+}
+
+pub fn size(region: u32) -> usize {
+    with(region, |bytes| bytes.len())
+}
+
 pub fn store(region: u32, at: usize, width: usize, value: u64) {
     with(region, |bytes| {
         let Some(end) = at.checked_add(width) else {
@@ -151,6 +137,20 @@ pub fn store(region: u32, at: usize, width: usize, value: u64) {
     });
 }
 
-pub fn live() -> usize {
-    REGIONS.with_borrow(|regions| regions.iter().filter(|slot| slot.is_some()).count())
+fn with<R>(region: u32, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    REGIONS.with_borrow_mut(|regions| match regions.get_mut(region as usize) {
+        Some(Some(bytes)) => f(bytes),
+        _ => panic!("byte region {region} used where it does not exist"),
+    })
+}
+
+pub fn write(region: u32, at: usize, from: &[u8]) -> usize {
+    with(region, |bytes| {
+        if at >= bytes.len() {
+            return 0;
+        }
+        let count = from.len().min(bytes.len() - at);
+        bytes[at..at + count].copy_from_slice(&from[..count]);
+        count
+    })
 }

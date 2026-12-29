@@ -1,6 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod number;
+
+pub use crate::relocation_type::number::Number;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RelocationType {
     Add16,
@@ -62,79 +66,6 @@ pub enum RelocationType {
     Vendor,
     Word32,
     Word64,
-}
-
-pub struct Number {}
-
-impl Number {
-    pub const NONE: u32 = 0;
-    pub const WORD32: u32 = 1;
-    pub const WORD64: u32 = 2;
-    pub const RELATIVE: u32 = 3;
-    pub const COPY: u32 = 4;
-    pub const JUMP_SLOT: u32 = 5;
-    pub const TLS_DTPMOD32: u32 = 6;
-    pub const TLS_DTPMOD64: u32 = 7;
-    pub const TLS_DTPREL32: u32 = 8;
-    pub const TLS_DTPREL64: u32 = 9;
-    pub const TLS_TPREL32: u32 = 10;
-    pub const TLS_TPREL64: u32 = 11;
-    pub const TLSDESC: u32 = 12;
-    pub const BRANCH: u32 = 16;
-    pub const JAL: u32 = 17;
-    pub const CALL: u32 = 18;
-    pub const CALL_PLT: u32 = 19;
-    pub const GOT_HI20: u32 = 20;
-    pub const TLS_GOT_HI20: u32 = 21;
-    pub const TLS_GD_HI20: u32 = 22;
-    pub const PCREL_HI20: u32 = 23;
-    pub const PCREL_LO12_I: u32 = 24;
-    pub const PCREL_LO12_S: u32 = 25;
-    pub const HI20: u32 = 26;
-    pub const LO12_I: u32 = 27;
-    pub const LO12_S: u32 = 28;
-    pub const TPREL_HI20: u32 = 29;
-    pub const TPREL_LO12_I: u32 = 30;
-    pub const TPREL_LO12_S: u32 = 31;
-    pub const TPREL_ADD: u32 = 32;
-    pub const ADD8: u32 = 33;
-    pub const ADD16: u32 = 34;
-    pub const ADD32: u32 = 35;
-    pub const ADD64: u32 = 36;
-    pub const SUB8: u32 = 37;
-    pub const SUB16: u32 = 38;
-    pub const SUB32: u32 = 39;
-    pub const SUB64: u32 = 40;
-    pub const GOT32_PCREL: u32 = 41;
-    pub const ALIGN: u32 = 43;
-    pub const RVC_BRANCH: u32 = 44;
-    pub const RVC_JUMP: u32 = 45;
-    pub const RELAX: u32 = 51;
-    pub const SUB6: u32 = 52;
-    pub const SET6: u32 = 53;
-    pub const SET8: u32 = 54;
-    pub const SET16: u32 = 55;
-    pub const SET32: u32 = 56;
-    pub const PCREL32: u32 = 57;
-    pub const IRELATIVE: u32 = 58;
-    pub const PLT32: u32 = 59;
-    pub const SET_ULEB128: u32 = 60;
-    pub const SUB_ULEB128: u32 = 61;
-    pub const TLSDESC_HI20: u32 = 62;
-    pub const TLSDESC_LOAD_LO12: u32 = 63;
-    pub const TLSDESC_ADD_LO12: u32 = 64;
-    pub const TLSDESC_CALL: u32 = 65;
-    pub const VENDOR: u32 = 191;
-
-    pub const CHERIOT_COMPARTMENT_CODE_HI: u32 = 220;
-    pub const CHERIOT_COMPARTMENT_LO_I: u32 = 221;
-    pub const CHERIOT_COMPARTMENT_LO_S: u32 = 222;
-    pub const CHERIOT_COMPARTMENT_SIZE: u32 = 223;
-    pub const CHERIOT_COMPARTMENT_DATA_HI: u32 = 225;
-    pub const CHERI_CAPABILITY: u32 = 67;
-    pub const CHERI_CAPABILITY_CODE: u32 = 68;
-    pub const CHERI_CAPABILITY_Y: u32 = 193;
-    pub const CAP_CAPABILITY_READ_ONLY: u32 = 250;
 }
 
 impl RelocationType {

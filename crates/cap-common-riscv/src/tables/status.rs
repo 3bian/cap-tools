@@ -11,17 +11,6 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn parse(text: &[u8]) -> Option<Status> {
-        match text {
-            b"draft" => Some(Status::Draft),
-            b"frozen" => Some(Status::Frozen),
-            b"ratified" => Some(Status::Ratified),
-            b"unratified" => Some(Status::Unratified),
-            b"vendor" => Some(Status::Vendor),
-            _ => None,
-        }
-    }
-
     pub fn gated(self) -> bool {
         self == Status::Draft || self == Status::Unratified
     }
@@ -33,6 +22,17 @@ impl Status {
             Status::Ratified => b"ratified",
             Status::Unratified => b"unratified",
             Status::Vendor => b"vendor",
+        }
+    }
+
+    pub fn parse(text: &[u8]) -> Option<Status> {
+        match text {
+            b"draft" => Some(Status::Draft),
+            b"frozen" => Some(Status::Frozen),
+            b"ratified" => Some(Status::Ratified),
+            b"unratified" => Some(Status::Unratified),
+            b"vendor" => Some(Status::Vendor),
+            _ => None,
         }
     }
 }

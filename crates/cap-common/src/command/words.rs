@@ -1,8 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub const WORDS: usize = 4096;
 pub const BYTES: usize = 262144;
+pub const WORDS: usize = 4096;
 
 pub struct Words {
     bytes: [u8; BYTES],
@@ -13,16 +13,6 @@ pub struct Words {
 }
 
 impl Words {
-    pub fn new() -> Words {
-        Words {
-            bytes: [0; BYTES],
-            used: 0,
-            starts: [0; WORDS],
-            lengths: [0; WORDS],
-            count: 0,
-        }
-    }
-
     pub fn add(&mut self, word: &[u8]) -> bool {
         if self.count == WORDS || self.used + word.len() > BYTES {
             return false;
@@ -57,6 +47,10 @@ impl Words {
         true
     }
 
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
     pub fn get(&self, index: usize) -> &[u8] {
         if index >= self.count {
             return b"";
@@ -65,8 +59,14 @@ impl Words {
         &self.bytes[s..s + self.lengths[index] as usize]
     }
 
-    pub fn count(&self) -> usize {
-        self.count
+    pub fn new() -> Words {
+        Words {
+            bytes: [0; BYTES],
+            used: 0,
+            starts: [0; WORDS],
+            lengths: [0; WORDS],
+            count: 0,
+        }
     }
 
     pub fn truncate(&mut self, count: usize) {

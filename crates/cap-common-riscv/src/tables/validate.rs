@@ -38,20 +38,43 @@ impl Checks {
     }
 }
 
-fn hex(value: u32, wide: bool, out: &mut [u8; 10]) -> usize {
-    let digits = if wide { 8 } else { 4 };
-    out[0] = b'#';
-    out[1] = b'x';
-    let mut i = 0;
-    while i < digits {
-        let d = ((value >> (4 * (digits - 1 - i))) & 15) as u8;
-        out[2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-        i += 1;
-    }
-    2 + digits
-}
-
 impl Set {
+    pub fn decode(&self, word: u32, wide: bool) -> Option<usize> {
+        let mut r = 0;
+        while r < self.row_count {
+            if self.decoding(r) && self.rows[r].wide == wide && self.rows[r].matches(word) {
+                let mut checks = Checks::new();
+                if self.gather(r, &mut checks).is_ok() && self.meets(&checks, word) {
+                    return Some(r);
+                }
+            }
+            r += 1;
+        }
+        None
+    }
+
+    pub fn example(&self, r: usize) -> Option<u32> {
+        let row = &self.rows[r];
+        let mut checks = Checks::new();
+        if self.gather(r, &mut checks).is_err() {
+            return None;
+        }
+        let free = self.searched(&checks) & !row.mask & if row.wide { u32::MAX } else { 0xffff };
+        if free.count_ones() > SEARCH {
+            return None;
+        }
+        let mut s = 0u32;
+        loop {
+            if self.meets(&checks, row.matched | s) {
+                return Some(row.matched | s);
+            }
+            s = s.wrapping_sub(free) & free;
+            if s == 0 {
+                return None;
+            }
+        }
+    }
+
     pub fn validate(&mut self) -> Result<(), Problem> {
         self.check_modified()?;
         self.resolve_aliases()?;
@@ -93,87 +116,6 @@ impl Set {
         Ok(())
     }
 
-    pub(crate) fn resolve_aliases(&mut self) -> Result<(), Problem> {
-        let mut r = 0;
-        while r < self.row_count {
-            self.rows[r].decodes_as = NONE;
-            if self.rows[r].alias {
-                let of_table = self.rows[r].of_table;
-                let of_row = self.rows[r].of_row;
-                match self.find(of_table.get(), of_row.get()) {
-                    Some(x) => {
-                        let by = self.rows[x].replaced_by;
-                        if by != NONE && by as usize != r {
-                            self.rows[r].decodes_as = by;
-                        } else if x != r && self.rows[x].usable {
-                            self.rows[r].decodes_as = x as u16;
-                        }
-                    }
-                    None => {
-                        let t = self.rows[r].table as usize;
-                        return Err(Problem::new(
-                            b"E003",
-                            &[
-                                b"alias ",
-                                self.tables[t].name.get(),
-                                b"::",
-                                self.rows[r].name.get(),
-                                b" is {:of ",
-                                of_table.get(),
-                                b"::",
-                                of_row.get(),
-                                b"}, which no table defines",
-                            ],
-                        ));
-                    }
-                }
-            }
-            r += 1;
-        }
-        Ok(())
-    }
-
-    pub fn decode(&self, word: u32, wide: bool) -> Option<usize> {
-        let mut r = 0;
-        while r < self.row_count {
-            if self.decoding(r) && self.rows[r].wide == wide && self.rows[r].matches(word) {
-                let mut checks = Checks::new();
-                if self.gather(r, &mut checks).is_ok() && self.meets(&checks, word) {
-                    return Some(r);
-                }
-            }
-            r += 1;
-        }
-        None
-    }
-
-    pub fn example(&self, r: usize) -> Option<u32> {
-        let row = &self.rows[r];
-        let mut checks = Checks::new();
-        if self.gather(r, &mut checks).is_err() {
-            return None;
-        }
-        let free = self.searched(&checks) & !row.mask & if row.wide { u32::MAX } else { 0xffff };
-        if free.count_ones() > SEARCH {
-            return None;
-        }
-        let mut s = 0u32;
-        loop {
-            if self.meets(&checks, row.matched | s) {
-                return Some(row.matched | s);
-            }
-            s = s.wrapping_sub(free) & free;
-            if s == 0 {
-                return None;
-            }
-        }
-    }
-
-    fn decoding(&self, r: usize) -> bool {
-        let row = &self.rows[r];
-        row.usable && (!row.alias || row.decodes_as == NONE)
-    }
-
     fn check_overlap(&mut self) -> Result<(), Problem> {
         self.separated = 0;
         let mut a = 0;
@@ -190,6 +132,127 @@ impl Set {
             a += 1;
         }
         Ok(())
+    }
+
+    fn decodable(&self, o: usize, v: u64, mask: u32) -> bool {
+        let op = &self.operands[o];
+        let mut i = 0;
+        while i < op.not_count {
+            if op.nots[i] as u64 == v {
+                return false;
+            }
+            i += 1;
+        }
+        if op.signed || op.scale != 1 || (op.range.is_none() && op.value_count == 0) {
+            return true;
+        }
+        let bits = mask.count_ones();
+        let top = if bits >= 63 {
+            i64::MAX
+        } else {
+            (1i64 << bits) - 1
+        };
+        let mut hi = op.limits().1;
+        if op.value_count > 0 {
+            hi = op.values[0];
+            let mut k = 1;
+            while k < op.value_count {
+                if op.values[k] > hi {
+                    hi = op.values[k];
+                }
+                k += 1;
+            }
+        }
+        if hi > top {
+            return true;
+        }
+        op.allows(v as i64)
+    }
+
+    fn decoding(&self, r: usize) -> bool {
+        let row = &self.rows[r];
+        row.usable && (!row.alias || row.decodes_as == NONE)
+    }
+
+    fn gather(&self, r: usize, checks: &mut Checks) -> Result<(), Problem> {
+        let row = &self.rows[r];
+        let first = checks.count;
+        let mut i = 0;
+        while i < row.operand_count {
+            let o = row.operands[i] as usize;
+            let part_of = self.operands[o].part_of;
+            let whole = if part_of.is_empty() {
+                o
+            } else {
+                match self.operand(part_of.get()) {
+                    Some(w) => w,
+                    None => o,
+                }
+            };
+            let mut at = first;
+            while at < checks.count && checks.list[at].operand != whole {
+                at += 1;
+            }
+            if at == checks.count {
+                if checks.count == CHECKS {
+                    return Err(Problem::new(
+                        b"E002",
+                        &[b"row ", row.name.get(), b" has too many operands to check"],
+                    ));
+                }
+                checks.list[at] = Check {
+                    operand: whole,
+                    bits: Bits::new(),
+                };
+                checks.count += 1;
+            }
+            let bits = self.operands[o].bits;
+            let mut f = 0;
+            while f < bits.count {
+                let field: Field = bits.fields[f];
+                checks.list[at].bits.add(field);
+                f += 1;
+            }
+            i += 1;
+        }
+        let mut k = 0;
+        while k < row.same_count {
+            let (p, q) = row.same[k];
+            let mut pi = first;
+            while pi < checks.count && checks.list[pi].operand != p as usize {
+                pi += 1;
+            }
+            let mut qi = first;
+            while qi < checks.count && checks.list[qi].operand != q as usize {
+                qi += 1;
+            }
+            if pi < checks.count && qi < checks.count && checks.same_count < checks.same.len() {
+                checks.same[checks.same_count] = (pi, qi);
+                checks.same_count += 1;
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn meets(&self, checks: &Checks, w: u32) -> bool {
+        let mut i = 0;
+        while i < checks.count {
+            let c = &checks.list[i];
+            if !self.decodable(c.operand, c.bits.get(w), c.bits.mask()) {
+                return false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < checks.same_count {
+            let (p, q) = checks.same[i];
+            if checks.list[p].bits.get(w) != checks.list[q].bits.get(w) {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     fn pair(&self, a: usize, b: usize) -> Result<bool, Problem> {
@@ -255,63 +318,42 @@ impl Set {
         )
     }
 
-    fn gather(&self, r: usize, checks: &mut Checks) -> Result<(), Problem> {
-        let row = &self.rows[r];
-        let first = checks.count;
-        let mut i = 0;
-        while i < row.operand_count {
-            let o = row.operands[i] as usize;
-            let part_of = self.operands[o].part_of;
-            let whole = if part_of.is_empty() {
-                o
-            } else {
-                match self.operand(part_of.get()) {
-                    Some(w) => w,
-                    None => o,
+    pub(crate) fn resolve_aliases(&mut self) -> Result<(), Problem> {
+        let mut r = 0;
+        while r < self.row_count {
+            self.rows[r].decodes_as = NONE;
+            if self.rows[r].alias {
+                let of_table = self.rows[r].of_table;
+                let of_row = self.rows[r].of_row;
+                match self.find(of_table.get(), of_row.get()) {
+                    Some(x) => {
+                        let by = self.rows[x].replaced_by;
+                        if by != NONE && by as usize != r {
+                            self.rows[r].decodes_as = by;
+                        } else if x != r && self.rows[x].usable {
+                            self.rows[r].decodes_as = x as u16;
+                        }
+                    }
+                    None => {
+                        let t = self.rows[r].table as usize;
+                        return Err(Problem::new(
+                            b"E003",
+                            &[
+                                b"alias ",
+                                self.tables[t].name.get(),
+                                b"::",
+                                self.rows[r].name.get(),
+                                b" is {:of ",
+                                of_table.get(),
+                                b"::",
+                                of_row.get(),
+                                b"}, which no table defines",
+                            ],
+                        ));
+                    }
                 }
-            };
-            let mut at = first;
-            while at < checks.count && checks.list[at].operand != whole {
-                at += 1;
             }
-            if at == checks.count {
-                if checks.count == CHECKS {
-                    return Err(Problem::new(
-                        b"E002",
-                        &[b"row ", row.name.get(), b" has too many operands to check"],
-                    ));
-                }
-                checks.list[at] = Check {
-                    operand: whole,
-                    bits: Bits::new(),
-                };
-                checks.count += 1;
-            }
-            let bits = self.operands[o].bits;
-            let mut f = 0;
-            while f < bits.count {
-                let field: Field = bits.fields[f];
-                checks.list[at].bits.add(field);
-                f += 1;
-            }
-            i += 1;
-        }
-        let mut k = 0;
-        while k < row.same_count {
-            let (p, q) = row.same[k];
-            let mut pi = first;
-            while pi < checks.count && checks.list[pi].operand != p as usize {
-                pi += 1;
-            }
-            let mut qi = first;
-            while qi < checks.count && checks.list[qi].operand != q as usize {
-                qi += 1;
-            }
-            if pi < checks.count && qi < checks.count && checks.same_count < checks.same.len() {
-                checks.same[checks.same_count] = (pi, qi);
-                checks.same_count += 1;
-            }
-            k += 1;
+            r += 1;
         }
         Ok(())
     }
@@ -334,59 +376,17 @@ impl Set {
         }
         bits
     }
+}
 
-    fn meets(&self, checks: &Checks, w: u32) -> bool {
-        let mut i = 0;
-        while i < checks.count {
-            let c = &checks.list[i];
-            if !self.decodable(c.operand, c.bits.get(w), c.bits.mask()) {
-                return false;
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < checks.same_count {
-            let (p, q) = checks.same[i];
-            if checks.list[p].bits.get(w) != checks.list[q].bits.get(w) {
-                return false;
-            }
-            i += 1;
-        }
-        true
+fn hex(value: u32, wide: bool, out: &mut [u8; 10]) -> usize {
+    let digits = if wide { 8 } else { 4 };
+    out[0] = b'#';
+    out[1] = b'x';
+    let mut i = 0;
+    while i < digits {
+        let d = ((value >> (4 * (digits - 1 - i))) & 15) as u8;
+        out[2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        i += 1;
     }
-
-    fn decodable(&self, o: usize, v: u64, mask: u32) -> bool {
-        let op = &self.operands[o];
-        let mut i = 0;
-        while i < op.not_count {
-            if op.nots[i] as u64 == v {
-                return false;
-            }
-            i += 1;
-        }
-        if op.signed || op.scale != 1 || (op.range.is_none() && op.value_count == 0) {
-            return true;
-        }
-        let bits = mask.count_ones();
-        let top = if bits >= 63 {
-            i64::MAX
-        } else {
-            (1i64 << bits) - 1
-        };
-        let mut hi = op.limits().1;
-        if op.value_count > 0 {
-            hi = op.values[0];
-            let mut k = 1;
-            while k < op.value_count {
-                if op.values[k] > hi {
-                    hi = op.values[k];
-                }
-                k += 1;
-            }
-        }
-        if hi > top {
-            return true;
-        }
-        op.allows(v as i64)
-    }
+    2 + digits
 }

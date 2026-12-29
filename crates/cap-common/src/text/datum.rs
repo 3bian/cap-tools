@@ -1,16 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub fn opener(c: u8) -> bool {
-    c == b'(' || c == b'[' || c == b'{'
-}
-
 pub fn closer(c: u8) -> bool {
     c == b')' || c == b']' || c == b'}'
 }
 
-pub fn space(c: u8) -> bool {
-    c == b' ' || c == b',' || c == b'\n'
+pub fn count(text: &[u8]) -> usize {
+    let mut k = 0;
+    while element(text, k).is_some() {
+        k += 1;
+    }
+    k
 }
 
 pub fn datum_end(text: &[u8], at: usize) -> usize {
@@ -73,14 +73,6 @@ pub fn element(text: &[u8], index: usize) -> Option<(usize, usize)> {
     None
 }
 
-pub fn count(text: &[u8]) -> usize {
-    let mut k = 0;
-    while element(text, k).is_some() {
-        k += 1;
-    }
-    k
-}
-
 pub fn head(text: &[u8]) -> (usize, usize) {
     match element(text, 0) {
         Some((a, b)) => {
@@ -92,4 +84,12 @@ pub fn head(text: &[u8]) -> (usize, usize) {
         }
         None => (0, 0),
     }
+}
+
+pub fn opener(c: u8) -> bool {
+    c == b'(' || c == b'[' || c == b'{'
+}
+
+pub fn space(c: u8) -> bool {
+    c == b' ' || c == b',' || c == b'\n'
 }

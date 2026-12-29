@@ -1,14 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::target::capabilities::Format;
+use cap_common::target::target::Target;
+
 use crate::error::Error;
 use crate::field::Field;
 use crate::section::Section;
 use crate::segment::Segment;
-use cap_common::target::capabilities::Format;
-use cap_common::target::target::Target;
 
 pub const MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+
+const ENTRY: usize = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -25,24 +28,22 @@ pub struct Header {
     pub segments: u64,
 }
 
-const ENTRY: usize = 24;
-
 impl Header {
+    pub const CAP_MODE: u32 = 0x0002_0000;
+    pub const CHERIABI: u32 = 0x0001_0000;
+    pub const CHERIOT: u32 = 0x0004_0000;
     pub const EXECUTABLE: u16 = 2;
+    pub const EXTENDED: u32 = 0xff00;
     pub const FLOAT_DOUBLE: u32 = 0x4;
     pub const FLOAT_QUAD: u32 = 0x6;
     pub const FLOAT_SINGLE: u32 = 0x2;
+    pub const PN_XNUM: u32 = 0xffff;
     pub const RELOCATABLE: u16 = 1;
     pub const RISCV: u16 = 243;
     pub const RVC: u32 = 0x1;
     pub const RVE: u32 = 0x8;
     pub const SHARED: u16 = 3;
     pub const TSO: u32 = 0x10;
-    pub const CHERIABI: u32 = 0x0001_0000;
-    pub const CAP_MODE: u32 = 0x0002_0000;
-    pub const CHERIOT: u32 = 0x0004_0000;
-    pub const EXTENDED: u32 = 0xff00;
-    pub const PN_XNUM: u32 = 0xffff;
     pub const XINDEX: u32 = 0xffff;
 
     pub fn new(bits: u32, kind: u16) -> Header {

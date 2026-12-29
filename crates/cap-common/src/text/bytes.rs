@@ -12,13 +12,6 @@ pub struct Bytes {
 }
 
 impl Bytes {
-    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Bytes, Error> {
-        Ok(Bytes {
-            store: Store::new(system, directory, SIZE, pages)?,
-            length: 0,
-        })
-    }
-
     pub fn add(&mut self, system: &mut System, bytes: &[u8]) -> Result<u64, Error> {
         let start = self.length;
         let mut i = 0;
@@ -33,9 +26,8 @@ impl Bytes {
         Ok(start)
     }
 
-    pub fn get(&mut self, system: &mut System, offset: u64) -> Result<u8, Error> {
-        let page = self.store.page(system, offset / SIZE as u64, false)?;
-        Ok(page.byte((offset % SIZE as u64) as usize))
+    pub fn clear(&mut self) {
+        self.length = 0;
     }
 
     pub fn copy(
@@ -59,21 +51,29 @@ impl Bytes {
         Ok(n)
     }
 
-    pub fn set(&mut self, system: &mut System, offset: u64, byte: u8) -> Result<(), Error> {
-        let page = self.store.page(system, offset / SIZE as u64, true)?;
-        page.set_byte((offset % SIZE as u64) as usize, byte);
-        Ok(())
+    pub fn finish(&mut self, system: &mut System) {
+        self.store.finish(system);
+    }
+
+    pub fn get(&mut self, system: &mut System, offset: u64) -> Result<u8, Error> {
+        let page = self.store.page(system, offset / SIZE as u64, false)?;
+        Ok(page.byte((offset % SIZE as u64) as usize))
     }
 
     pub fn length(&self) -> u64 {
         self.length
     }
 
-    pub fn clear(&mut self) {
-        self.length = 0;
+    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Bytes, Error> {
+        Ok(Bytes {
+            store: Store::new(system, directory, SIZE, pages)?,
+            length: 0,
+        })
     }
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.store.finish(system);
+    pub fn set(&mut self, system: &mut System, offset: u64, byte: u8) -> Result<(), Error> {
+        let page = self.store.page(system, offset / SIZE as u64, true)?;
+        page.set_byte((offset % SIZE as u64) as usize, byte);
+        Ok(())
     }
 }

@@ -1,39 +1,37 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+use cap_common::text::bytes::Bytes;
+use cap_common::window::output::Output;
+use cap_common::window::store::Store;
+
 use crate::error::Error;
 use crate::field::Field;
 use crate::leb::{MOST, write_signed, write_unsigned};
 use crate::relocation::Relocation;
 use crate::relocation_type::RelocationType;
 use crate::writer::Writer;
-use cap_common::system::system::System;
-use cap_common::text::bytes::Bytes;
-use cap_common::window::output::Output;
-use cap_common::window::store::Store;
 
+const ADVANCE_LINE: u8 = 3;
+const ADVANCE_PC: u8 = 2;
+const CONST_ADD_PC: u8 = 8;
+const DIRECTORY_INDEX: u64 = 2;
+const END: u8 = 2;
+const END_SEQUENCE: u8 = 1;
+const FORM_STRING: u64 = 0x08;
+const FORM_UDATA: u64 = 0x0f;
 const LINE_BASE: i64 = -5;
 const LINE_RANGE: u64 = 14;
 const OPCODE_BASE: u64 = 13;
 const OPCODE_LENGTHS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
-
-const ADVANCE_PC: u8 = 2;
-const ADVANCE_LINE: u8 = 3;
-const SET_FILE: u8 = 4;
-const SET_COLUMN: u8 = 5;
-const CONST_ADD_PC: u8 = 8;
-const END_SEQUENCE: u8 = 1;
-const SET_ADDRESS: u8 = 2;
-
 const PATH: u64 = 1;
-const DIRECTORY_INDEX: u64 = 2;
-const FORM_STRING: u64 = 0x08;
-const FORM_UDATA: u64 = 0x0f;
-
-const START: u8 = 0;
-const ROW: u8 = 1;
-const END: u8 = 2;
 const RECORD: usize = 32;
+const ROW: u8 = 1;
+const SET_ADDRESS: u8 = 2;
+const SET_COLUMN: u8 = 5;
+const SET_FILE: u8 = 4;
+const START: u8 = 0;
 
 pub struct LineTable {
     bits: u32,
@@ -104,20 +102,6 @@ impl LineTable {
         self.rows.finish(system);
     }
 
-    fn name(&mut self, system: &mut System, name: &[u8]) -> Result<u64, Error> {
-        let mut i = 0;
-        while i < name.len() {
-            if name[i] == 0 {
-                return Err(Error::Format);
-            }
-            i += 1;
-        }
-        self.measured = false;
-        let start = self.names.add(system, name).map_err(Error::Window)?;
-        self.names.add(system, &[0]).map_err(Error::Window)?;
-        Ok(start)
-    }
-
     pub fn new(
         system: &mut System,
         directory: &[u8],
@@ -185,80 +169,6 @@ impl LineTable {
             relocations,
             rows,
         })
-    }
-
-    fn patch(&mut self, system: &mut System, offset: u64, value: u64) -> Result<(), Error> {
-        let mut k = 0;
-        while k < 4 {
-            self.encoded
-                .set(system, offset + k, (value >> (8 * k)) as u8)
-                .map_err(Error::Window)?;
-            k += 1;
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, system: &mut System, bytes: &[u8]) -> Result<(), Error> {
-        self.encoded.add(system, bytes).map_err(Error::Window)?;
-        Ok(())
-    }
-
-    fn push_name(&mut self, system: &mut System, start: u64) -> Result<(), Error> {
-        let mut chunk = [0u8; 256];
-        let mut at = start;
-        loop {
-            let n = self
-                .names
-                .copy(system, at, &mut chunk)
-                .map_err(Error::Window)?;
-            if n == 0 {
-                return Err(Error::Format);
-            }
-            let mut k = 0;
-            while k < n && chunk[k] != 0 {
-                k += 1;
-            }
-            if k < n {
-                return self.push(system, &chunk[..k + 1]);
-            }
-            self.push(system, &chunk[..n])?;
-            at += n as u64;
-        }
-    }
-
-    fn push_signed(&mut self, system: &mut System, value: i64) -> Result<(), Error> {
-        let mut bytes = [0u8; MOST];
-        let n = write_signed(value, &mut bytes);
-        self.push(system, &bytes[..n])
-    }
-
-    fn push_unsigned(&mut self, system: &mut System, value: u64) -> Result<(), Error> {
-        let mut bytes = [0u8; MOST];
-        let n = write_unsigned(value, &mut bytes);
-        self.push(system, &bytes[..n])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        system: &mut System,
-        kind: u8,
-        address: u64,
-        file: u32,
-        line: u32,
-        column: u32,
-        symbol: u32,
-    ) -> Result<(), Error> {
-        let mut record = [0u8; RECORD];
-        record[0] = kind;
-        Field::set(&mut record, 4, 4, file as u64);
-        Field::set(&mut record, 8, 4, line as u64);
-        Field::set(&mut record, 12, 4, column as u64);
-        Field::set(&mut record, 16, 8, address);
-        Field::set(&mut record, 24, 4, symbol as u64);
-        self.rows.add(system, &record).map_err(Error::Window)?;
-        self.measured = false;
-        Ok(())
     }
 
     pub fn relocation(&mut self, system: &mut System, index: u64) -> Result<Relocation, Error> {
@@ -411,27 +321,6 @@ impl LineTable {
         self.record(system, START, address, 0, 0, 0, symbol)
     }
 
-    fn step(&mut self, system: &mut System, line: i64, advance: u64) -> Result<(), Error> {
-        let mut line = line;
-        if line < LINE_BASE || line >= LINE_BASE + LINE_RANGE as i64 {
-            self.push(system, &[ADVANCE_LINE])?;
-            self.push_signed(system, line)?;
-            line = 0;
-        }
-        let low = (line - LINE_BASE) as u64 + OPCODE_BASE;
-        let constant = (255 - OPCODE_BASE) / LINE_RANGE;
-        if advance <= (255 - low) / LINE_RANGE {
-            return self.push(system, &[(low + LINE_RANGE * advance) as u8]);
-        }
-        if advance >= constant && advance - constant <= (255 - low) / LINE_RANGE {
-            let rest = advance - constant;
-            return self.push(system, &[CONST_ADD_PC, (low + LINE_RANGE * rest) as u8]);
-        }
-        self.push(system, &[ADVANCE_PC])?;
-        self.push_unsigned(system, advance)?;
-        self.push(system, &[low as u8])
-    }
-
     pub fn write(
         &mut self,
         system: &mut System,
@@ -452,5 +341,114 @@ impl LineTable {
             at += n as u64;
         }
         Ok(())
+    }
+
+    fn name(&mut self, system: &mut System, name: &[u8]) -> Result<u64, Error> {
+        let mut i = 0;
+        while i < name.len() {
+            if name[i] == 0 {
+                return Err(Error::Format);
+            }
+            i += 1;
+        }
+        self.measured = false;
+        let start = self.names.add(system, name).map_err(Error::Window)?;
+        self.names.add(system, &[0]).map_err(Error::Window)?;
+        Ok(start)
+    }
+
+    fn patch(&mut self, system: &mut System, offset: u64, value: u64) -> Result<(), Error> {
+        let mut k = 0;
+        while k < 4 {
+            self.encoded
+                .set(system, offset + k, (value >> (8 * k)) as u8)
+                .map_err(Error::Window)?;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, system: &mut System, bytes: &[u8]) -> Result<(), Error> {
+        self.encoded.add(system, bytes).map_err(Error::Window)?;
+        Ok(())
+    }
+
+    fn push_name(&mut self, system: &mut System, start: u64) -> Result<(), Error> {
+        let mut chunk = [0u8; 256];
+        let mut at = start;
+        loop {
+            let n = self
+                .names
+                .copy(system, at, &mut chunk)
+                .map_err(Error::Window)?;
+            if n == 0 {
+                return Err(Error::Format);
+            }
+            let mut k = 0;
+            while k < n && chunk[k] != 0 {
+                k += 1;
+            }
+            if k < n {
+                return self.push(system, &chunk[..k + 1]);
+            }
+            self.push(system, &chunk[..n])?;
+            at += n as u64;
+        }
+    }
+
+    fn push_signed(&mut self, system: &mut System, value: i64) -> Result<(), Error> {
+        let mut bytes = [0u8; MOST];
+        let n = write_signed(value, &mut bytes);
+        self.push(system, &bytes[..n])
+    }
+
+    fn push_unsigned(&mut self, system: &mut System, value: u64) -> Result<(), Error> {
+        let mut bytes = [0u8; MOST];
+        let n = write_unsigned(value, &mut bytes);
+        self.push(system, &bytes[..n])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        system: &mut System,
+        kind: u8,
+        address: u64,
+        file: u32,
+        line: u32,
+        column: u32,
+        symbol: u32,
+    ) -> Result<(), Error> {
+        let mut record = [0u8; RECORD];
+        record[0] = kind;
+        Field::set(&mut record, 4, 4, file as u64);
+        Field::set(&mut record, 8, 4, line as u64);
+        Field::set(&mut record, 12, 4, column as u64);
+        Field::set(&mut record, 16, 8, address);
+        Field::set(&mut record, 24, 4, symbol as u64);
+        self.rows.add(system, &record).map_err(Error::Window)?;
+        self.measured = false;
+        Ok(())
+    }
+
+    fn step(&mut self, system: &mut System, line: i64, advance: u64) -> Result<(), Error> {
+        let mut line = line;
+        if line < LINE_BASE || line >= LINE_BASE + LINE_RANGE as i64 {
+            self.push(system, &[ADVANCE_LINE])?;
+            self.push_signed(system, line)?;
+            line = 0;
+        }
+        let low = (line - LINE_BASE) as u64 + OPCODE_BASE;
+        let constant = (255 - OPCODE_BASE) / LINE_RANGE;
+        if advance <= (255 - low) / LINE_RANGE {
+            return self.push(system, &[(low + LINE_RANGE * advance) as u8]);
+        }
+        if advance >= constant && advance - constant <= (255 - low) / LINE_RANGE {
+            let rest = advance - constant;
+            return self.push(system, &[CONST_ADD_PC, (low + LINE_RANGE * rest) as u8]);
+        }
+        self.push(system, &[ADVANCE_PC])?;
+        self.push_unsigned(system, advance)?;
+        self.push(system, &[low as u8])
     }
 }

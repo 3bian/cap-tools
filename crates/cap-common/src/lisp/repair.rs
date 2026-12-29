@@ -1,32 +1,20 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::report::fix::Fix;
+use crate::report::place::Place;
+use crate::system::system::System;
+
 use super::error::Error;
 use super::kind::Kind;
 use super::nodes::Nodes;
 use super::position::Position;
 use super::quote::Quote;
 use super::span::Span;
-use crate::report::fix::Fix;
-use crate::report::place::Place;
-use crate::system::system::System;
 
 pub struct Repair {}
 
 impl Repair {
-    pub fn open_lists(system: &mut System, nodes: &mut Nodes) -> Result<u32, Error> {
-        let mut open = 0;
-        let mut i = 0;
-        while i < nodes.length() {
-            let node = nodes.get(system, i)?;
-            if node.kind == Kind::List && node.quote == Quote::None && node.length == 0 {
-                open += 1;
-            }
-            i += 1;
-        }
-        Ok(open)
-    }
-
     pub fn fix(
         system: &mut System,
         nodes: &mut Nodes,
@@ -67,5 +55,18 @@ impl Repair {
             _ => return Ok(None),
         }
         Ok(Some(fix))
+    }
+
+    pub fn open_lists(system: &mut System, nodes: &mut Nodes) -> Result<u32, Error> {
+        let mut open = 0;
+        let mut i = 0;
+        while i < nodes.length() {
+            let node = nodes.get(system, i)?;
+            if node.kind == Kind::List && node.quote == Quote::None && node.length == 0 {
+                open += 1;
+            }
+            i += 1;
+        }
+        Ok(open)
     }
 }

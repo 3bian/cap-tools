@@ -1,16 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-//! An ISA string: `rv32`/`rv64`, a base letter, single-letter extensions in
-//! any order, then `_`-separated multi-letter extensions in any order
-//! (draft section 7.1). Capability hardware is named in it (design D23): `y`
-//! (RVY), a single letter, and `zyhybrid` and `xcheriot`.
+use crate::text::byte_stream::ByteStream;
 
 use super::extensions::Extensions;
 use super::problem::Problem;
 
-/// Single-letter extensions, in the order a canonical string lists them;
-/// `y` last.
 pub const LETTERS: &[u8] = b"mafdqlcbjtpvnhy";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,113 +15,7 @@ pub struct Isa {
     pub extensions: Extensions,
 }
 
-fn letter(b: u8) -> bool {
-    let mut i = 0;
-    while i < LETTERS.len() {
-        if LETTERS[i] == b {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn bad(text: &[u8], why: &[u8]) -> Problem {
-    Problem::new(b"C004", &[b"ISA string `", text, b"`: ", why])
-}
-
 impl Isa {
-    pub fn new(bits: u32) -> Isa {
-        Isa {
-            bits,
-            embedded: false,
-            extensions: Extensions::new(),
-        }
-    }
-
-    /// Parses an ISA string. `Ok(None)` if it does not start with `rv`, so
-    /// it may be a profile name.
-    pub fn parse(text: &[u8]) -> Result<Option<Isa>, Problem> {
-        if text.len() < 5 || text[0] != b'r' || text[1] != b'v' {
-            return Ok(None);
-        }
-        let bits = if &text[2..4] == b"32" {
-            32
-        } else if &text[2..4] == b"64" {
-            64
-        } else {
-            // Not an ISA string; perhaps a profile name.
-            return Ok(None);
-        };
-        let mut isa = Isa::new(bits);
-        match text[4] {
-            b'i' => {
-                isa.extension(b"i");
-            }
-            b'e' => {
-                isa.embedded = true;
-                isa.extension(b"e");
-            }
-            b'g' => {
-                isa.extension(b"i");
-                isa.extension(b"m");
-                isa.extension(b"a");
-                isa.extension(b"f");
-                isa.extension(b"d");
-                isa.extension(b"zicsr");
-                isa.extension(b"zifencei");
-            }
-            _ => return Err(bad(text, b"the base letter must be i, e or g")),
-        }
-        isa.extend(text, 5)?;
-        Ok(Some(isa))
-    }
-
-    /// Adds the extensions `text` names from `at` on: single letters
-    /// joined, multi-letter names (`z...`, `s...`, `x...`) ended by `_`.
-    pub fn extend(&mut self, text: &[u8], at: usize) -> Result<(), Problem> {
-        let isa = self;
-        let mut at = at;
-        while at < text.len() {
-            let b = text[at];
-            if b == b'_' {
-                at += 1;
-                continue;
-            }
-            if b == b'z' || b == b's' || b == b'x' {
-                let start = at;
-                while at < text.len() && text[at] != b'_' {
-                    let c = text[at];
-                    if !(c.is_ascii_lowercase() || c.is_ascii_digit()) {
-                        return Err(bad(
-                            text,
-                            b"extension names are lower-case letters and digits",
-                        ));
-                    }
-                    at += 1;
-                }
-                if at - start < 2 || !isa.extension(&text[start..at]) {
-                    return Err(bad(text, b"bad multi-letter extension"));
-                }
-                continue;
-            }
-            if !letter(b) {
-                return Err(bad(text, b"unknown single-letter extension"));
-            }
-            if at + 1 < text.len() && text[at + 1].is_ascii_digit() {
-                return Err(bad(text, b"extension versions are not supported"));
-            }
-            isa.extension(&text[at..at + 1]);
-            at += 1;
-        }
-        Ok(())
-    }
-
-    /// Adds an extension; false if the set is full.
-    pub fn extension(&mut self, name: &[u8]) -> bool {
-        self.extensions.add(name)
-    }
-
     pub fn base(&self) -> &'static [u8] {
         match (self.bits, self.embedded) {
             (32, true) => b"rv32e",
@@ -136,9 +25,16 @@ impl Isa {
         }
     }
 
-    /// Writes the canonical ISA string: the base, single letters in
-    /// canonical order, then `_` and the multi-letter names, `z` names
-    /// first, then `s`, then `x`, each group in alphabetical order.
+    pub fn extend(&mut self, text: &[u8], at: usize) -> Result<(), Problem> {
+        let mut stream = ByteStream::new(text);
+        let _ = stream.advance(at);
+        self.parse_extensions(text, &mut stream)
+    }
+
+    pub fn extension(&mut self, name: &[u8]) -> bool {
+        self.extensions.add(name)
+    }
+
     pub fn isa_string(&self, out: &mut [u8]) -> usize {
         let mut n = 0;
         let base = self.base();
@@ -159,7 +55,6 @@ impl Isa {
             let mut last_length = 0;
             let mut first = true;
             loop {
-                // The smallest name of this group greater than `last`.
                 let mut best: Option<usize> = None;
                 let mut k = 0;
                 while k < self.extensions.length() {
@@ -191,4 +86,162 @@ impl Isa {
         }
         n
     }
+
+    pub fn new(bits: u32) -> Isa {
+        Isa {
+            bits,
+            embedded: false,
+            extensions: Extensions::new(),
+        }
+    }
+
+    pub fn parse(text: &[u8]) -> Result<Option<Isa>, Problem> {
+        let mut stream = ByteStream::new(text);
+        Isa::parse_isa_string(text, &mut stream)
+    }
+
+    pub fn parse_isa_string(
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<Option<Isa>, Problem> {
+        let mark = *stream;
+        if stream.remaining_len() < 5 || !stream.eat(b"rv") {
+            *stream = mark;
+            return Ok(None);
+        }
+        let bits = if stream.eat(b"32") {
+            32
+        } else if stream.eat(b"64") {
+            64
+        } else {
+            *stream = mark;
+            return Ok(None);
+        };
+        let mut isa = Isa::new(bits);
+        isa.parse_base_letter(text, stream)?;
+        isa.parse_extensions(text, stream)?;
+        Ok(Some(isa))
+    }
+
+    fn parse_base_letter(
+        &mut self,
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<(), Problem> {
+        match stream.next() {
+            Some(b'i') => {
+                self.extension(b"i");
+                Ok(())
+            }
+            Some(b'e') => {
+                self.embedded = true;
+                self.extension(b"e");
+                Ok(())
+            }
+            Some(b'g') => {
+                self.extension(b"i");
+                self.extension(b"m");
+                self.extension(b"a");
+                self.extension(b"f");
+                self.extension(b"d");
+                self.extension(b"zicsr");
+                self.extension(b"zifencei");
+                Ok(())
+            }
+            _ => Err(bad(text, b"the base letter must be i, e or g")),
+        }
+    }
+
+    fn parse_extension(
+        &mut self,
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<(), Problem> {
+        match stream.peek() {
+            Some(b'z') | Some(b's') | Some(b'x') => self.parse_multi_extension(text, stream),
+            Some(_) => self.parse_single_extension(text, stream),
+            None => Ok(()),
+        }
+    }
+
+    fn parse_extensions(
+        &mut self,
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<(), Problem> {
+        while !stream.is_empty() {
+            if stream.eat_byte(b'_') {
+                continue;
+            }
+            self.parse_extension(text, stream)?;
+        }
+        Ok(())
+    }
+
+    fn parse_multi_extension(
+        &mut self,
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<(), Problem> {
+        let start = stream.offset();
+        while let Some(c) = stream.peek() {
+            if c == b'_' {
+                break;
+            }
+            if !is_lower_or_digit(c) {
+                return Err(bad(
+                    text,
+                    b"extension names are lower-case letters and digits",
+                ));
+            }
+            let _ = stream.advance(1);
+        }
+        let name = stream.slice_from(start);
+        if name.len() < 2 || !self.extension(name) {
+            return Err(bad(text, b"bad multi-letter extension"));
+        }
+        Ok(())
+    }
+
+    fn parse_single_extension(
+        &mut self,
+        text: &[u8],
+        stream: &mut ByteStream<'_>,
+    ) -> Result<(), Problem> {
+        let start = stream.offset();
+        let b = match stream.next() {
+            Some(b) => b,
+            None => return Err(bad(text, b"unknown single-letter extension")),
+        };
+        if !letter(b) {
+            return Err(bad(text, b"unknown single-letter extension"));
+        }
+        if let Some(next) = stream.peek()
+            && next.is_ascii_digit()
+        {
+            return Err(bad(text, b"extension versions are not supported"));
+        }
+        let name = stream.slice_from(start);
+        self.extension(name);
+        Ok(())
+    }
+}
+
+fn bad(text: &[u8], why: &[u8]) -> Problem {
+    Problem::new(b"C004", &[b"ISA string `", text, b"`: ", why])
+}
+
+fn is_lower_or_digit(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit()
+}
+
+fn letter(b: u8) -> bool {
+    let mut i = 0;
+    while i < LETTERS.len() {
+        if LETTERS[i] == b {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }

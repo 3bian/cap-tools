@@ -1,12 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
-use crate::field::Field;
 use cap_common::target::target::Target;
 
-pub const NAME: usize = 64;
+use crate::error::Error;
+use crate::field::Field;
+
 pub const DESCRIPTION: usize = 4096;
+pub const NAME: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Note {
@@ -15,10 +16,6 @@ pub struct Note {
     pub kind: u32,
     name: [u8; NAME],
     name_length: usize,
-}
-
-fn pad(n: usize) -> usize {
-    (n + 3) & !3
 }
 
 impl Note {
@@ -124,4 +121,8 @@ impl Note {
         out[at..at + self.description_length].copy_from_slice(self.description());
         Ok(size)
     }
+}
+
+fn pad(n: usize) -> usize {
+    (n + 3) & !3
 }

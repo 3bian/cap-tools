@@ -5,13 +5,12 @@ use super::name::Name;
 use super::status::Status;
 
 pub const MODULES: usize = 4;
-pub const VERSION: usize = 32;
-
 pub const RV32: u8 = 1;
-pub const RV64: u8 = 2;
 pub const RV32E: u8 = 4;
-pub const RV64Y: u8 = 8;
 pub const RV32Y: u8 = 16;
+pub const RV64: u8 = 2;
+pub const RV64Y: u8 = 8;
+pub const VERSION: usize = 32;
 
 #[derive(Clone, Copy)]
 pub struct Table {

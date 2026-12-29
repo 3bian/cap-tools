@@ -1,0 +1,28 @@
+(* Target specification, RISC-V ISA string, and draft-module grammar for cap-common::target.
+   Every non-lexical rule `<rule>` maps 1-to-1 to `parse_<rule>` across
+   `crates/cap-common/src/target/isa.rs` and `crates/cap-common/src/target/target/parse.rs`. *)
+
+target_spec      = isa_part , { "-" , variant } ;
+isa_part         = isa_string | PROFILE_NAME , extensions ;
+variant          = "softcaps" | "hybrid" ;
+
+isa_string       = "rv" , ( "32" | "64" ) , base_letter , extensions ;
+base_letter      = "i" | "e" | "g" ;
+extensions       = { "_" | extension } ;
+extension        = multi_extension | single_extension ;
+multi_extension  = ( "z" | "s" | "x" ) , LOWER_OR_DIGIT , { LOWER_OR_DIGIT } ;
+single_extension = SINGLE_LETTER ;
+
+allow_draft      = draft_entry , { "," , draft_entry } ;
+draft_entry      = MODULE_NAME , "=" , VERSION_TEXT ;
+
+(* Lexical rules *)
+LOWER_OR_DIGIT   = "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j"
+                 | "k" | "l" | "m" | "n" | "o" | "p" | "q" | "r" | "s" | "t"
+                 | "u" | "v" | "w" | "x" | "y" | "z"
+                 | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+SINGLE_LETTER    = "m" | "a" | "f" | "d" | "q" | "l" | "c" | "b" | "j" | "t"
+                 | "p" | "v" | "n" | "h" | "y" ;
+PROFILE_NAME     = LOWER_OR_DIGIT , { LOWER_OR_DIGIT } ;
+MODULE_NAME      = any - ( "=" | "," ) ;
+VERSION_TEXT     = any - "," ;

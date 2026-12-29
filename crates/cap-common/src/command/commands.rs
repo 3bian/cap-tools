@@ -8,6 +8,7 @@ use super::words::{BYTES, Words};
 
 pub const COMMANDS: usize = 64;
 pub const PATH: usize = 4096;
+
 const PIPE_STAGES: usize = 8;
 
 pub struct Commands {
@@ -19,16 +20,6 @@ pub struct Commands {
 }
 
 impl Commands {
-    pub fn new() -> Commands {
-        Commands {
-            words: Words::new(),
-            starts: [0; COMMANDS],
-            count: 0,
-            full: false,
-            runner: b"cap-compat",
-        }
-    }
-
     pub fn add(&mut self, program: &[u8]) {
         if self.count == COMMANDS {
             self.full = true;
@@ -51,41 +42,26 @@ impl Commands {
         }
     }
 
-    pub fn full(&self) -> bool {
-        self.full
-    }
-
     pub fn count(&self) -> usize {
         self.count
     }
 
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
+    pub fn new() -> Commands {
+        Commands {
+            words: Words::new(),
+            starts: [0; COMMANDS],
+            count: 0,
+            full: false,
+            runner: b"cap-compat",
+        }
+    }
+
     pub fn range(&self, k: usize) -> (usize, usize) {
         (self.starts[k], self.end(k))
-    }
-
-    fn end(&self, k: usize) -> usize {
-        if k + 1 < self.count {
-            self.starts[k + 1]
-        } else {
-            self.words.count()
-        }
-    }
-
-    pub fn write(&self, system: &mut System) {
-        let mut k = 0;
-        while k < self.count {
-            let mut i = self.starts[k];
-            let end = self.end(k);
-            while i < end {
-                if i > self.starts[k] {
-                    let _ = system.write(File::OUTPUT, b" ");
-                }
-                write_word(system, self.words.get(i));
-                i += 1;
-            }
-            let _ = system.write(File::OUTPUT, b"\n");
-            k += 1;
-        }
     }
 
     pub fn run(&self, system: &mut System, directory: &[u8]) -> i32 {
@@ -98,6 +74,38 @@ impl Commands {
             k += 1;
         }
         0
+    }
+
+    pub fn run_one(&self, system: &mut System, directory: &[u8], k: usize) -> i32 {
+        let start = self.starts[k];
+        let end = self.end(k);
+        let mut path = [0u8; PATH];
+        let program = self.words.get(start);
+        let n = directory.len() + 1 + program.len();
+        if n > PATH {
+            return 1;
+        }
+        path[..directory.len()].copy_from_slice(directory);
+        path[directory.len()] = b'/';
+        path[directory.len() + 1..n].copy_from_slice(program);
+        let mut arguments: [&[u8]; 4096] = [b""; 4096];
+        let mut a = 0;
+        let mut i = start + 1;
+        while i < end && a < arguments.len() {
+            arguments[a] = self.words.get(i);
+            a += 1;
+            i += 1;
+        }
+        match system.spawn(&path[..n], &arguments[..a]) {
+            Ok(status) => status,
+            Err(_) => {
+                let _ = system.write(File::ERROR, self.runner);
+                let _ = system.write(File::ERROR, b": cannot run ");
+                let _ = system.write(File::ERROR, &path[..n]);
+                let _ = system.write(File::ERROR, b"\n");
+                1
+            }
+        }
     }
 
     pub fn run_pipeline(&self, system: &mut System, directory: &[u8]) -> i32 {
@@ -162,47 +170,28 @@ impl Commands {
         }
     }
 
-    pub fn run_one(&self, system: &mut System, directory: &[u8], k: usize) -> i32 {
-        let start = self.starts[k];
-        let end = self.end(k);
-        let mut path = [0u8; PATH];
-        let program = self.words.get(start);
-        let n = directory.len() + 1 + program.len();
-        if n > PATH {
-            return 1;
-        }
-        path[..directory.len()].copy_from_slice(directory);
-        path[directory.len()] = b'/';
-        path[directory.len() + 1..n].copy_from_slice(program);
-        let mut arguments: [&[u8]; 4096] = [b""; 4096];
-        let mut a = 0;
-        let mut i = start + 1;
-        while i < end && a < arguments.len() {
-            arguments[a] = self.words.get(i);
-            a += 1;
-            i += 1;
-        }
-        match system.spawn(&path[..n], &arguments[..a]) {
-            Ok(status) => status,
-            Err(_) => {
-                let _ = system.write(File::ERROR, self.runner);
-                let _ = system.write(File::ERROR, b": cannot run ");
-                let _ = system.write(File::ERROR, &path[..n]);
-                let _ = system.write(File::ERROR, b"\n");
-                1
+    pub fn write(&self, system: &mut System) {
+        let mut k = 0;
+        while k < self.count {
+            let mut i = self.starts[k];
+            let end = self.end(k);
+            while i < end {
+                if i > self.starts[k] {
+                    let _ = system.write(File::OUTPUT, b" ");
+                }
+                write_word(system, self.words.get(i));
+                i += 1;
             }
+            let _ = system.write(File::OUTPUT, b"\n");
+            k += 1;
         }
     }
-}
 
-fn write_word(system: &mut System, word: &[u8]) {
-    let mut out = [0u8; 4 * BYTES + 2];
-    match quote(word, &mut out) {
-        Some(n) => {
-            let _ = system.write(File::OUTPUT, &out[..n]);
-        }
-        None => {
-            let _ = system.write(File::OUTPUT, word);
+    fn end(&self, k: usize) -> usize {
+        if k + 1 < self.count {
+            self.starts[k + 1]
+        } else {
+            self.words.count()
         }
     }
 }
@@ -249,4 +238,16 @@ pub fn quote(word: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     out[n] = b'\'';
     Some(n + 1)
+}
+
+fn write_word(system: &mut System, word: &[u8]) {
+    let mut out = [0u8; 4 * BYTES + 2];
+    match quote(word, &mut out) {
+        Some(n) => {
+            let _ = system.write(File::OUTPUT, &out[..n]);
+        }
+        None => {
+            let _ = system.write(File::OUTPUT, word);
+        }
+    }
 }

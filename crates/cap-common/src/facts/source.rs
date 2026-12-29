@@ -17,6 +17,10 @@ pub enum Source {
 }
 
 impl Source {
+    pub fn ends(self) -> bool {
+        self == Source::Span || self == Source::Synthetic
+    }
+
     pub fn name(self) -> &'static [u8] {
         match self {
             Source::CMacro => b"c-macro",
@@ -31,9 +35,5 @@ impl Source {
             Source::Synthetic => b"synthetic",
             Source::Template => b"template",
         }
-    }
-
-    pub fn ends(self) -> bool {
-        self == Source::Span || self == Source::Synthetic
     }
 }

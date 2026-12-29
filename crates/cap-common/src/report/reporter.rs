@@ -1,6 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use crate::lisp::span::Span;
+use crate::system::file::File;
+use crate::system::system::System;
+use crate::text::number::decimal;
+
 use super::codes::Codes;
 use super::color::Color;
 use super::diagnostic::Diagnostic;
@@ -9,12 +14,14 @@ use super::fix::Fix;
 use super::format::Format;
 use super::place::Place;
 use super::severity::Severity;
-use crate::lisp::span::Span;
-use crate::system::file::File;
-use crate::system::system::System;
-use crate::text::number::decimal;
 
+const BLUE: &[u8] = b"\x1b[1;34m";
+const BOLD: &[u8] = b"\x1b[1m";
+const CYAN: &[u8] = b"\x1b[1;36m";
 const LINE: usize = 8192;
+const RED: &[u8] = b"\x1b[1;31m";
+const RESET: &[u8] = b"\x1b[0m";
+const YELLOW: &[u8] = b"\x1b[1;33m";
 
 pub struct Reporter {
     pub file: File,
@@ -27,72 +34,7 @@ pub struct Reporter {
     used: usize,
 }
 
-const RED: &[u8] = b"\x1b[1;31m";
-const YELLOW: &[u8] = b"\x1b[1;33m";
-const CYAN: &[u8] = b"\x1b[1;36m";
-const BLUE: &[u8] = b"\x1b[1;34m";
-const BOLD: &[u8] = b"\x1b[1m";
-const RESET: &[u8] = b"\x1b[0m";
-
 impl Reporter {
-    pub fn new(system: &mut System, file: File, format: Format, color: Color) -> Reporter {
-        let colored = match color {
-            Color::Always => true,
-            Color::Never => false,
-            Color::Automatic => system.is_terminal(file),
-        };
-        Reporter {
-            file,
-            format,
-            colored: colored && format == Format::Human,
-            errors: 0,
-            warnings: 0,
-            notes: 0,
-            line: [0; LINE],
-            used: 0,
-        }
-    }
-
-    fn put(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while i < bytes.len() && self.used < LINE {
-            self.line[self.used] = bytes[i];
-            self.used += 1;
-            i += 1;
-        }
-    }
-
-    fn number(&mut self, v: u64) {
-        let mut digits = [0u8; 20];
-        let n = decimal(v, &mut digits);
-        self.put(&digits[..n]);
-    }
-
-    fn paint(&mut self, color: &[u8]) {
-        if self.colored {
-            self.put(color);
-        }
-    }
-
-    fn flush(&mut self, system: &mut System) {
-        let n = self.used;
-        self.used = 0;
-        let _ = system.write(self.file, &self.line[..n]);
-    }
-
-    pub fn report(&mut self, system: &mut System, d: &Diagnostic, source: &[u8]) {
-        match d.severity {
-            Severity::Error => self.errors += 1,
-            Severity::Warning => self.warnings += 1,
-            Severity::Note => self.notes += 1,
-        }
-        match self.format {
-            Format::Human => self.human(d, source),
-            Format::Lisp => self.lisp(d),
-        }
-        self.flush(system);
-    }
-
     pub fn bare(&mut self, system: &mut System, codes: &Codes, code: &[u8], detail: &[u8]) {
         if let Some(mut d) = Diagnostic::bare(codes, Severity::Error, code) {
             d.detail(detail);
@@ -185,106 +127,6 @@ impl Reporter {
         self.put(b"\n");
     }
 
-    fn gutter(&mut self, width: u32) {
-        let mut i = 0;
-        while i < width {
-            self.put(b" ");
-            i += 1;
-        }
-    }
-
-    fn bar(&mut self, width: u32) {
-        self.gutter(width);
-        self.paint(BLUE);
-        self.put(b" |");
-        self.paint(RESET);
-    }
-
-    fn string(&mut self, text: &[u8]) {
-        self.put(b"\"");
-        let mut i = 0;
-        while i < text.len() {
-            let b = text[i];
-            if b == b'"' {
-                self.put(b"\\\"");
-            } else if b == b'\\' {
-                self.put(b"\\\\");
-            } else if b == b'\n' {
-                self.put(b"\\n");
-            } else if b == b'\t' {
-                self.put(b"\\t");
-            } else if b == b'\r' {
-                self.put(b"\\r");
-            } else if b < 32 || b == 127 {
-                self.put(b"\\x");
-                let hex = b"0123456789abcdef";
-                if b >= 16 {
-                    self.put(&[hex[(b >> 4) as usize]]);
-                }
-                self.put(&[hex[(b & 15) as usize]]);
-                self.put(b";");
-            } else {
-                self.put(&[b]);
-            }
-            i += 1;
-        }
-        self.put(b"\"");
-    }
-
-    fn span(&mut self, file: &[u8], span: Span) {
-        self.put(b":file ");
-        self.string(file);
-        self.put(b", :row ");
-        self.number(span.start.line as u64);
-        self.put(b", :col ");
-        self.number(span.start.column as u64);
-        self.put(b", :length ");
-        self.number(span.length);
-    }
-
-    fn place(&mut self, file: &[u8], place: Place) {
-        self.put(b"{");
-        match place {
-            Place::Span(s) => self.span(file, s),
-            Place::Node(id) => {
-                self.put(b":node ");
-                self.number(id);
-            }
-        }
-        self.put(b"}");
-    }
-
-    fn fix(&mut self, file: &[u8], fix: &Fix) {
-        self.put(b", :fix [");
-        let mut i = 0;
-        while i < fix.count {
-            if i > 0 {
-                self.put(b" ");
-            }
-            match fix.edits[i] {
-                Edit::Delete(p) => {
-                    self.put(b"[:delete ");
-                    self.place(file, p);
-                }
-                Edit::Insert(p, start, length) => {
-                    self.put(b"[:insert ");
-                    self.place(file, p);
-                    self.put(b" ");
-                    self.string(&fix.text[start as usize..(start + length) as usize]);
-                }
-                Edit::Replace(p, start, length) => {
-                    self.put(b"[:replace ");
-                    self.place(file, p);
-                    self.put(b" ");
-                    self.string(&fix.text[start as usize..(start + length) as usize]);
-                }
-            }
-            self.put(b"]");
-            i += 1;
-        }
-        self.put(b"]");
-    }
-
     pub fn lisp(&mut self, d: &Diagnostic) {
         self.put(b"(diagnostic {:level :");
         self.put(d.severity.name());
@@ -320,6 +162,37 @@ impl Reporter {
         self.put(b"})\n");
     }
 
+    pub fn new(system: &mut System, file: File, format: Format, color: Color) -> Reporter {
+        let colored = match color {
+            Color::Always => true,
+            Color::Never => false,
+            Color::Automatic => system.is_terminal(file),
+        };
+        Reporter {
+            file,
+            format,
+            colored: colored && format == Format::Human,
+            errors: 0,
+            warnings: 0,
+            notes: 0,
+            line: [0; LINE],
+            used: 0,
+        }
+    }
+
+    pub fn report(&mut self, system: &mut System, d: &Diagnostic, source: &[u8]) {
+        match d.severity {
+            Severity::Error => self.errors += 1,
+            Severity::Warning => self.warnings += 1,
+            Severity::Note => self.notes += 1,
+        }
+        match self.format {
+            Format::Human => self.human(d, source),
+            Format::Lisp => self.lisp(d),
+        }
+        self.flush(system);
+    }
+
     pub fn status(&self) -> i32 {
         if self.errors > 0 { 1 } else { 0 }
     }
@@ -345,5 +218,132 @@ impl Reporter {
             self.put(b" warnings\n");
         }
         self.flush(system);
+    }
+
+    fn bar(&mut self, width: u32) {
+        self.gutter(width);
+        self.paint(BLUE);
+        self.put(b" |");
+        self.paint(RESET);
+    }
+
+    fn fix(&mut self, file: &[u8], fix: &Fix) {
+        self.put(b", :fix [");
+        let mut i = 0;
+        while i < fix.count {
+            if i > 0 {
+                self.put(b" ");
+            }
+            match fix.edits[i] {
+                Edit::Delete(p) => {
+                    self.put(b"[:delete ");
+                    self.place(file, p);
+                }
+                Edit::Insert(p, start, length) => {
+                    self.put(b"[:insert ");
+                    self.place(file, p);
+                    self.put(b" ");
+                    self.string(&fix.text[start as usize..(start + length) as usize]);
+                }
+                Edit::Replace(p, start, length) => {
+                    self.put(b"[:replace ");
+                    self.place(file, p);
+                    self.put(b" ");
+                    self.string(&fix.text[start as usize..(start + length) as usize]);
+                }
+            }
+            self.put(b"]");
+            i += 1;
+        }
+        self.put(b"]");
+    }
+
+    fn flush(&mut self, system: &mut System) {
+        let n = self.used;
+        self.used = 0;
+        let _ = system.write(self.file, &self.line[..n]);
+    }
+
+    fn gutter(&mut self, width: u32) {
+        let mut i = 0;
+        while i < width {
+            self.put(b" ");
+            i += 1;
+        }
+    }
+
+    fn number(&mut self, v: u64) {
+        let mut digits = [0u8; 20];
+        let n = decimal(v, &mut digits);
+        self.put(&digits[..n]);
+    }
+
+    fn paint(&mut self, color: &[u8]) {
+        if self.colored {
+            self.put(color);
+        }
+    }
+
+    fn place(&mut self, file: &[u8], place: Place) {
+        self.put(b"{");
+        match place {
+            Place::Span(s) => self.span(file, s),
+            Place::Node(id) => {
+                self.put(b":node ");
+                self.number(id);
+            }
+        }
+        self.put(b"}");
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() && self.used < LINE {
+            self.line[self.used] = bytes[i];
+            self.used += 1;
+            i += 1;
+        }
+    }
+
+    fn span(&mut self, file: &[u8], span: Span) {
+        self.put(b":file ");
+        self.string(file);
+        self.put(b", :row ");
+        self.number(span.start.line as u64);
+        self.put(b", :col ");
+        self.number(span.start.column as u64);
+        self.put(b", :length ");
+        self.number(span.length);
+    }
+
+    fn string(&mut self, text: &[u8]) {
+        self.put(b"\"");
+        let mut i = 0;
+        while i < text.len() {
+            let b = text[i];
+            if b == b'"' {
+                self.put(b"\\\"");
+            } else if b == b'\\' {
+                self.put(b"\\\\");
+            } else if b == b'\n' {
+                self.put(b"\\n");
+            } else if b == b'\t' {
+                self.put(b"\\t");
+            } else if b == b'\r' {
+                self.put(b"\\r");
+            } else if b < 32 || b == 127 {
+                self.put(b"\\x");
+                let hex = b"0123456789abcdef";
+                if b >= 16 {
+                    self.put(&[hex[(b >> 4) as usize]]);
+                }
+                self.put(&[hex[(b & 15) as usize]]);
+                self.put(b";");
+            } else {
+                self.put(&[b]);
+            }
+            i += 1;
+        }
+        self.put(b"\"");
     }
 }

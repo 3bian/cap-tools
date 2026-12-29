@@ -1,10 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::error::Error;
 use crate::system::system::System;
 use crate::text::number::signed_wide;
 use crate::window::output::Output;
+
+use super::error::Error;
 
 pub const DEPTH: usize = 64;
 
@@ -15,54 +16,16 @@ pub struct Emitter {
     closers: [u8; DEPTH],
 }
 
-fn window(e: crate::window::error::Error) -> Error {
-    Error::Window(e)
-}
-
 impl Emitter {
-    pub fn new() -> Emitter {
-        Emitter {
-            depth: 0,
-            spaced: false,
-            marked: 0,
-            closers: [b')'; DEPTH],
-        }
-    }
-
-    fn space(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
-        if self.spaced {
-            out.write(system, b" ").map_err(window)?;
-        }
-        Ok(())
-    }
-
-    pub fn open(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
-        self.open_with(system, out, b'(', b')')
-    }
-
-    pub fn open_vector(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
-        self.open_with(system, out, b'[', b']')
-    }
-
-    pub fn open_map(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
-        self.open_with(system, out, b'{', b'}')
-    }
-
-    fn open_with(
+    pub fn atom(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        open: u8,
-        close: u8,
+        text: &[u8],
     ) -> Result<(), Error> {
-        if self.depth == DEPTH {
-            return Err(Error::BadToken);
-        }
         self.space(system, out)?;
-        out.write(system, &[open]).map_err(window)?;
-        self.closers[self.depth] = close;
-        self.depth += 1;
-        self.spaced = false;
+        out.write(system, text).map_err(window)?;
+        self.spaced = true;
         Ok(())
     }
 
@@ -81,16 +44,45 @@ impl Emitter {
         Ok(())
     }
 
-    pub fn atom(
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn finish(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        while self.depth > self.marked {
+            self.close(system, out)?;
+        }
+        Ok(())
+    }
+
+    pub fn loc(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        text: &[u8],
+        file: &[u8],
+        line: u64,
+        column: u64,
     ) -> Result<(), Error> {
-        self.space(system, out)?;
-        out.write(system, text).map_err(window)?;
-        self.spaced = true;
-        Ok(())
+        self.open(system, out)?;
+        self.atom(system, out, b"loc")?;
+        self.text(system, out, file)?;
+        self.number(system, out, line as i128)?;
+        self.number(system, out, column as i128)?;
+        self.close(system, out)
+    }
+
+    pub fn mark(&mut self) -> usize {
+        self.marked = self.depth;
+        self.depth
+    }
+
+    pub fn new() -> Emitter {
+        Emitter {
+            depth: 0,
+            spaced: false,
+            marked: 0,
+            closers: [b')'; DEPTH],
+        }
     }
 
     pub fn number(
@@ -102,6 +94,18 @@ impl Emitter {
         let mut digits = [0u8; 40];
         let n = signed_wide(value, &mut digits);
         self.atom(system, out, &digits[..n])
+    }
+
+    pub fn open(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        self.open_with(system, out, b'(', b')')
+    }
+
+    pub fn open_map(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        self.open_with(system, out, b'{', b'}')
+    }
+
+    pub fn open_vector(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        self.open_with(system, out, b'[', b']')
     }
 
     pub fn text(
@@ -134,35 +138,32 @@ impl Emitter {
         self.atom(system, out, bytes)
     }
 
-    pub fn loc(
+    fn open_with(
         &mut self,
         system: &mut System,
         out: &mut Output,
-        file: &[u8],
-        line: u64,
-        column: u64,
+        open: u8,
+        close: u8,
     ) -> Result<(), Error> {
-        self.open(system, out)?;
-        self.atom(system, out, b"loc")?;
-        self.text(system, out, file)?;
-        self.number(system, out, line as i128)?;
-        self.number(system, out, column as i128)?;
-        self.close(system, out)
-    }
-
-    pub fn mark(&mut self) -> usize {
-        self.marked = self.depth;
-        self.depth
-    }
-
-    pub fn finish(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
-        while self.depth > self.marked {
-            self.close(system, out)?;
+        if self.depth == DEPTH {
+            return Err(Error::BadToken);
         }
+        self.space(system, out)?;
+        out.write(system, &[open]).map_err(window)?;
+        self.closers[self.depth] = close;
+        self.depth += 1;
+        self.spaced = false;
         Ok(())
     }
 
-    pub fn depth(&self) -> usize {
-        self.depth
+    fn space(&mut self, system: &mut System, out: &mut Output) -> Result<(), Error> {
+        if self.spaced {
+            out.write(system, b" ").map_err(window)?;
+        }
+        Ok(())
     }
+}
+
+fn window(e: crate::window::error::Error) -> Error {
+    Error::Window(e)
 }

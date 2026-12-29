@@ -12,15 +12,12 @@ pub mod validate;
 
 use cap_common::system::system::System;
 use cap_common::target::problem::Problem;
-
-use crate::flavour::Flavour;
 use set::Set;
 
-pub const OPERANDS: &[u8] = include_bytes!("../../../tables/operands.lisp");
-pub const SUMMARY: &[u8] = include_bytes!("../../../tables/summary.lisp");
-pub const CHERIOT: &[u8] = include_bytes!("../../../tables/cheriot.lisp");
-pub const RVY: &[u8] = include_bytes!("../../../tables/rvy.lisp");
+use crate::flavour::Flavour;
 
+pub const CHERIOT: &[u8] = include_bytes!("../../../tables/cheriot.lisp");
+pub const OPERANDS: &[u8] = include_bytes!("../../../tables/operands.lisp");
 pub const RISCV: [(&[u8], &[u8]); 143] = [
     (
         b"rv32_c",
@@ -559,6 +556,8 @@ pub const RISCV: [(&[u8], &[u8]); 143] = [
         include_bytes!("../../../tables/riscv/rv_zvzip.lisp"),
     ),
 ];
+pub const RVY: &[u8] = include_bytes!("../../../tables/rvy.lisp");
+pub const SUMMARY: &[u8] = include_bytes!("../../../tables/summary.lisp");
 
 pub struct Tables {}
 

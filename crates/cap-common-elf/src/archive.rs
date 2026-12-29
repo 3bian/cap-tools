@@ -1,22 +1,20 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
-use crate::field::Field;
-use crate::member::Member;
-use crate::reader::Reader;
 use cap_common::system::system::System;
 use cap_common::text::number::decimal;
 use cap_common::window::input::Input;
 use cap_common::window::output::Output;
 
+use crate::error::Error;
+use crate::field::Field;
+use crate::member::Member;
+use crate::reader::Reader;
+
+pub const HEADER: u64 = 60;
 pub const MAGIC: &[u8] = b"!<arch>\n";
 pub const THIN: &[u8] = b"!<thin>\n";
 
-pub fn is_archive(magic: &[u8]) -> bool {
-    magic == MAGIC || magic == THIN
-}
-pub const HEADER: u64 = 60;
 const LARGEST: u64 = 9_999_999_999;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,66 +27,6 @@ pub struct Archive {
     pub symbols: u64,
     width: u64,
     pub thin: bool,
-}
-
-fn window(result: Result<(), cap_common::window::error::Error>) -> Result<(), Error> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(Error::Window(e)),
-    }
-}
-
-fn put_text(field: &mut [u8], text: &[u8]) {
-    let mut i = 0;
-    while i < field.len() {
-        field[i] = if i < text.len() { text[i] } else { b' ' };
-        i += 1;
-    }
-}
-
-fn put_number(field: &mut [u8], value: u64) {
-    let mut text = [0u8; 20];
-    let n = decimal(value, &mut text);
-    put_text(field, &text[..n]);
-}
-
-fn number(field: &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    let mut i = 0;
-    while i < field.len() && field[i] != b' ' {
-        if !field[i].is_ascii_digit() {
-            return None;
-        }
-        value = value
-            .checked_mul(10)?
-            .checked_add((field[i] - b'0') as u64)?;
-        i += 1;
-    }
-    if i == 0 { None } else { Some(value) }
-}
-
-fn header(
-    system: &mut System,
-    output: &mut Output,
-    name: &[u8],
-    mode: &[u8],
-    size: u64,
-) -> Result<(), Error> {
-    if size > LARGEST {
-        return Err(Error::Limit);
-    }
-    let mut bytes = [b' '; HEADER as usize];
-    put_text(&mut bytes[0..16], name);
-    if name != b"//" {
-        put_number(&mut bytes[16..28], 0);
-        put_number(&mut bytes[28..34], 0);
-        put_number(&mut bytes[34..40], 0);
-    }
-    put_text(&mut bytes[40..48], mode);
-    put_number(&mut bytes[48..58], size);
-    bytes[58] = b'`';
-    bytes[59] = b'\n';
-    window(output.write(system, &bytes))
 }
 
 impl Archive {
@@ -277,17 +215,6 @@ impl Archive {
         Ok(())
     }
 
-    pub fn write_index_end(
-        system: &mut System,
-        output: &mut Output,
-        size: u64,
-    ) -> Result<(), Error> {
-        if size & 1 == 1 {
-            window(output.write(system, &[0]))?;
-        }
-        Ok(())
-    }
-
     pub fn write_index(
         system: &mut System,
         output: &mut Output,
@@ -307,6 +234,17 @@ impl Archive {
         let mut bytes = [0u8; 4];
         Field::set_big(&mut bytes, 0, 4, count);
         window(output.write(system, &bytes))
+    }
+
+    pub fn write_index_end(
+        system: &mut System,
+        output: &mut Output,
+        size: u64,
+    ) -> Result<(), Error> {
+        if size & 1 == 1 {
+            window(output.write(system, &[0]))?;
+        }
+        Ok(())
     }
 
     pub fn write_long(system: &mut System, output: &mut Output, name: &[u8]) -> Result<(), Error> {
@@ -373,5 +311,69 @@ impl Archive {
         let mut bytes = [0u8; 4];
         Field::set_big(&mut bytes, 0, 4, offset);
         window(output.write(system, &bytes))
+    }
+}
+
+pub fn is_archive(magic: &[u8]) -> bool {
+    magic == MAGIC || magic == THIN
+}
+
+fn header(
+    system: &mut System,
+    output: &mut Output,
+    name: &[u8],
+    mode: &[u8],
+    size: u64,
+) -> Result<(), Error> {
+    if size > LARGEST {
+        return Err(Error::Limit);
+    }
+    let mut bytes = [b' '; HEADER as usize];
+    put_text(&mut bytes[0..16], name);
+    if name != b"//" {
+        put_number(&mut bytes[16..28], 0);
+        put_number(&mut bytes[28..34], 0);
+        put_number(&mut bytes[34..40], 0);
+    }
+    put_text(&mut bytes[40..48], mode);
+    put_number(&mut bytes[48..58], size);
+    bytes[58] = b'`';
+    bytes[59] = b'\n';
+    window(output.write(system, &bytes))
+}
+
+fn number(field: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    let mut i = 0;
+    while i < field.len() && field[i] != b' ' {
+        if !field[i].is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add((field[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i == 0 { None } else { Some(value) }
+}
+
+fn put_number(field: &mut [u8], value: u64) {
+    let mut text = [0u8; 20];
+    let n = decimal(value, &mut text);
+    put_text(field, &text[..n]);
+}
+
+fn put_text(field: &mut [u8], text: &[u8]) {
+    let mut i = 0;
+    while i < field.len() {
+        field[i] = if i < text.len() { text[i] } else { b' ' };
+        i += 1;
+    }
+}
+
+fn window(result: Result<(), cap_common::window::error::Error>) -> Result<(), Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Error::Window(e)),
     }
 }

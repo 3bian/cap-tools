@@ -1,30 +1,32 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod hdr_entry;
+
+pub use crate::eh_frame::hdr_entry::HdrEntry;
 use crate::field::Field;
 use crate::leb;
 
-pub const PE_ABS_PTR: u8 = 0x00;
-pub const PE_UDATA4: u8 = 0x03;
-pub const PE_SDATA4: u8 = 0x0b;
-pub const PE_PCREL: u8 = 0x10;
-pub const PE_DATAREL: u8 = 0x30;
-pub const PE_OMIT: u8 = 0xff;
-pub const PE_PCREL_SDATA4: u8 = PE_PCREL | PE_SDATA4;
-pub const PE_DATAREL_SDATA4: u8 = PE_DATAREL | PE_SDATA4;
-
-pub const CFA_NOP: u8 = 0x00;
 pub const CFA_ADVANCE_LOC: u8 = 0x40;
-pub const CFA_OFFSET: u8 = 0x80;
-pub const CFA_RESTORE: u8 = 0xc0;
 pub const CFA_ADVANCE_LOC1: u8 = 0x02;
 pub const CFA_ADVANCE_LOC2: u8 = 0x03;
 pub const CFA_ADVANCE_LOC4: u8 = 0x04;
-pub const CFA_OFFSET_EXTENDED: u8 = 0x05;
-pub const CFA_RESTORE_EXTENDED: u8 = 0x06;
 pub const CFA_DEF_CFA: u8 = 0x0c;
-pub const CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 pub const CFA_DEF_CFA_OFFSET: u8 = 0x0e;
+pub const CFA_DEF_CFA_REGISTER: u8 = 0x0d;
+pub const CFA_NOP: u8 = 0x00;
+pub const CFA_OFFSET: u8 = 0x80;
+pub const CFA_OFFSET_EXTENDED: u8 = 0x05;
+pub const CFA_RESTORE: u8 = 0xc0;
+pub const CFA_RESTORE_EXTENDED: u8 = 0x06;
+pub const PE_ABS_PTR: u8 = 0x00;
+pub const PE_DATAREL: u8 = 0x30;
+pub const PE_DATAREL_SDATA4: u8 = PE_DATAREL | PE_SDATA4;
+pub const PE_OMIT: u8 = 0xff;
+pub const PE_PCREL: u8 = 0x10;
+pub const PE_PCREL_SDATA4: u8 = PE_PCREL | PE_SDATA4;
+pub const PE_SDATA4: u8 = 0x0b;
+pub const PE_UDATA4: u8 = 0x03;
 
 pub fn encode_advance(delta: u64, out: &mut [u8]) -> usize {
     if delta == 0 || out.len() < 5 {
@@ -47,26 +49,6 @@ pub fn encode_advance(delta: u64, out: &mut [u8]) -> usize {
         Field::put32(out, 1, delta as u32);
         5
     }
-}
-
-fn put_uleb(value: u64, out: &mut [u8]) -> usize {
-    let mut buf = [0u8; leb::MOST];
-    let n = leb::write_unsigned(value, &mut buf);
-    if n > out.len() {
-        return 0;
-    }
-    out[..n].copy_from_slice(&buf[..n]);
-    n
-}
-
-fn put_sleb(value: i64, out: &mut [u8]) -> usize {
-    let mut buf = [0u8; leb::MOST];
-    let n = leb::write_signed(value, &mut buf);
-    if n > out.len() {
-        return 0;
-    }
-    out[..n].copy_from_slice(&buf[..n]);
-    n
 }
 
 pub fn encode_def_cfa(reg: u64, offset: u64, out: &mut [u8]) -> usize {
@@ -121,6 +103,44 @@ pub fn encode_restore(reg: u64, out: &mut [u8]) -> usize {
         out[0] = CFA_RESTORE_EXTENDED;
         1 + put_uleb(reg, &mut out[1..])
     }
+}
+
+pub fn scan_fdes(eh_frame: &[u8], eh_frame_vaddr: u64, out: &mut [HdrEntry]) -> usize {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos + 8 <= eh_frame.len() {
+        let len = Field::get32(eh_frame, pos) as usize;
+        if len == 0 {
+            break;
+        }
+        let next = pos + 4 + len;
+        if next > eh_frame.len() {
+            break;
+        }
+        let cie_ptr = Field::get32(eh_frame, pos + 4);
+        if cie_ptr != 0 && pos + 12 <= next && count < out.len() {
+            let pc_rel = Field::get32(eh_frame, pos + 8) as i32 as i64;
+            let pc_loc = (eh_frame_vaddr + pos as u64 + 8).wrapping_add(pc_rel as u64);
+            out[count] = HdrEntry {
+                initial_loc: pc_loc,
+                fde_address: eh_frame_vaddr + pos as u64,
+            };
+            count += 1;
+        }
+        pos = next;
+    }
+    let mut i = 1;
+    while i < count {
+        let key = out[i];
+        let mut j = i;
+        while j > 0 && out[j - 1].initial_loc > key.initial_loc {
+            out[j] = out[j - 1];
+            j -= 1;
+        }
+        out[j] = key;
+        i += 1;
+    }
+    count
 }
 
 pub fn write_cie(
@@ -183,50 +203,6 @@ pub fn write_cie(
     n
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct HdrEntry {
-    pub initial_loc: u64,
-    pub fde_address: u64,
-}
-
-pub fn scan_fdes(eh_frame: &[u8], eh_frame_vaddr: u64, out: &mut [HdrEntry]) -> usize {
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos + 8 <= eh_frame.len() {
-        let len = Field::get32(eh_frame, pos) as usize;
-        if len == 0 {
-            break;
-        }
-        let next = pos + 4 + len;
-        if next > eh_frame.len() {
-            break;
-        }
-        let cie_ptr = Field::get32(eh_frame, pos + 4);
-        if cie_ptr != 0 && pos + 12 <= next && count < out.len() {
-            let pc_rel = Field::get32(eh_frame, pos + 8) as i32 as i64;
-            let pc_loc = (eh_frame_vaddr + pos as u64 + 8).wrapping_add(pc_rel as u64);
-            out[count] = HdrEntry {
-                initial_loc: pc_loc,
-                fde_address: eh_frame_vaddr + pos as u64,
-            };
-            count += 1;
-        }
-        pos = next;
-    }
-    let mut i = 1;
-    while i < count {
-        let key = out[i];
-        let mut j = i;
-        while j > 0 && out[j - 1].initial_loc > key.initial_loc {
-            out[j] = out[j - 1];
-            j -= 1;
-        }
-        out[j] = key;
-        i += 1;
-    }
-    count
-}
-
 pub fn write_eh_frame_hdr(
     hdr_vaddr: u64,
     eh_frame_vaddr: u64,
@@ -253,4 +229,24 @@ pub fn write_eh_frame_hdr(
         i += 1;
     }
     total
+}
+
+fn put_sleb(value: i64, out: &mut [u8]) -> usize {
+    let mut buf = [0u8; leb::MOST];
+    let n = leb::write_signed(value, &mut buf);
+    if n > out.len() {
+        return 0;
+    }
+    out[..n].copy_from_slice(&buf[..n]);
+    n
+}
+
+fn put_uleb(value: u64, out: &mut [u8]) -> usize {
+    let mut buf = [0u8; leb::MOST];
+    let n = leb::write_unsigned(value, &mut buf);
+    if n > out.len() {
+        return 0;
+    }
+    out[..n].copy_from_slice(&buf[..n]);
+    n
 }

@@ -6,9 +6,9 @@ use crate::encoding::word::{place, values_of};
 use crate::tables::name::Name;
 use crate::tables::set::Set;
 
-pub const SP: u8 = u8::MAX;
 pub const N: u8 = u8::MAX - 1;
 pub const PARTS: usize = 3;
+pub const SP: u8 = u8::MAX;
 
 #[derive(Clone, Copy)]
 pub struct Compress {
@@ -29,21 +29,6 @@ impl Compress {
             fixed: [(N, 0); PARTS],
         }
     }
-}
-
-pub fn is_operand(index: u8) -> bool {
-    index != N && index != SP
-}
-
-pub fn usable_row(set: &Set, name: &[u8], from: usize) -> Option<usize> {
-    let mut r = from;
-    while r < set.row_count {
-        if set.rows[r].usable && set.rows[r].name.get() == name {
-            return Some(r);
-        }
-        r += 1;
-    }
-    None
 }
 
 pub fn compress(set: &Set, word: u32) -> Option<u32> {
@@ -161,6 +146,21 @@ pub fn expand(set: &Set, halfword: u16) -> Option<u32> {
             }
             candidate = usable_row(set, c.long.get(), rl + 1);
         }
+    }
+    None
+}
+
+pub fn is_operand(index: u8) -> bool {
+    index != N && index != SP
+}
+
+pub fn usable_row(set: &Set, name: &[u8], from: usize) -> Option<usize> {
+    let mut r = from;
+    while r < set.row_count {
+        if set.rows[r].usable && set.rows[r].name.get() == name {
+            return Some(r);
+        }
+        r += 1;
     }
     None
 }
