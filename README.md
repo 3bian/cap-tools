@@ -15,7 +15,7 @@ Requires **Rust 1.85+** (edition 2024).
 mkdir -p ~/git
 git clone https://github.com/3bian/cap-tools.git ~/git/cap-tools
 cd ~/git/cap-tools
-CARGO_BUILD_JOBS=2 cargo build --workspace --release
+cargo build --workspace --release --jobs 2
 mkdir -p ~/cap-tools
 ./target/release/cap install ~/cap-tools
 ```
@@ -89,7 +89,7 @@ Builds and runs CHERI-Zephyr samples, RV64Y purecap self-tests, and VirtIO-net D
 ```sh
 git clone --depth 1 --branch collab-cheri-v0.5.0 \
   https://github.com/CHERI-Alliance/CHERI-zephyr.git ~/git/cheri-zephyr
-git -C ~/git/cheri-zephyr apply "$PWD/examples/zephyr/rvy-0.9.10.patch"
+patch -d ~/git/cheri-zephyr -p1 < examples/zephyr/rvy-0.9.10.patch
 
 ~/cap-tools/cap make run --sdk ~/git/cheri-zephyr --jobs 2 \
   examples/zephyr/samples/hello-world/project.lisp
@@ -111,13 +111,12 @@ Builds an RV64Y purecap CheriABI userspace binary and S-mode CheriBSD kernel aga
 git clone --depth 1 --branch cheri-rv64y-0910 \
   https://github.com/CTSRD-CHERI/cheribsd.git ~/git/cheribsd
 
-# Build the standalone CheriABI userspace binary, then the S-mode kernel
 ~/cap-tools/cap make build --sdk ~/git/cheribsd --jobs 2 \
   examples/cheribsd/project.lisp
 ~/cap-tools/cap make build --sdk ~/git/cheribsd --build-dir /tmp/cap-cheribsd-build --jobs 2 \
   examples/cheribsd/kernel/project.lisp
 
-(cd examples/cheribsd/rootfs && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0) \
+(cd examples/cheribsd/rootfs && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0) \
   > /tmp/cap-cheribsd-rootfs.cpio
 
 ~/cap-tools/cap-riscv --sbi --target rv64imacy_zicsr_zifencei --memory 256MiB \
@@ -149,37 +148,38 @@ curl -fsSL --retry 2 https://distfiles.alpinelinux.org/distfiles/v3.24/busybox-1
   | tar -xj -C ~/git
 patch -d ~/git/busybox-1.37.0 -p1 < examples/cheri-linux/busybox-1.37.0.patch
 
-examples/cheri-linux/build-busybox.sh \
-  --linux ~/git/linux --musl ~/git/musl-1.2.6 --busybox ~/git/busybox-1.37.0 \
-  --tools ~/cap-tools --jobs 2 /tmp/cap-os-build/cheri-linux/busybox
+mkdir -p /tmp/cap-linux/headers /tmp/cap-linux/musl /tmp/cap-linux/busybox /tmp/cap-linux/build /tmp/cap-linux/sysroot/usr/include
+make -C ~/git/linux O=/tmp/cap-linux/headers ARCH=riscv headers
+cp -a /tmp/cap-linux/headers/usr/include/. /tmp/cap-linux/sysroot/usr/include/
 
-examples/cheri-linux/make-rootfs.sh \
-  /tmp/cap-os-build/cheri-linux/busybox /tmp/cap-os-build/cheri-linux/initramfs.cpio
+(cd /tmp/cap-linux/musl && ~/git/musl-1.2.6/configure \
+  --target=riscv64-linux-musl --prefix=/tmp/cap-linux/sysroot/usr \
+  --disable-shared --disable-wrapper --with-malloc=oldmalloc \
+  CROSS_COMPILE=~/cap-tools/cap-compat- \
+  CFLAGS="--target=riscv64-unknown-linux-musl -march=rv64imafdcy_zicsr_zifencei -mabi=l64pc128d -mcmodel=medany --ignore-temporal --ignore-spatial")
+make -C /tmp/cap-linux/musl -j2 install
 
-mkdir -p /tmp/cap-os-build/cheri-linux/build
+make -C ~/git/busybox-1.37.0 O=/tmp/cap-linux/busybox allnoconfig
+cat examples/cheri-linux/busybox.config >> /tmp/cap-linux/busybox/.config
+make -C ~/git/busybox-1.37.0 O=/tmp/cap-linux/busybox olddefconfig
+make -C /tmp/cap-linux/busybox -j2 ARCH=riscv CROSS_COMPILE=~/cap-tools/cap-compat- HOSTCC=gcc \
+  CONFIG_PREFIX=/tmp/cap-linux/rootfs \
+  CONFIG_EXTRA_CFLAGS="--sysroot=/tmp/cap-linux/sysroot --target=riscv64-unknown-linux-musl -march=rv64imafdcy_zicsr_zifencei -mabi=l64pc128d -mcmodel=medany --ignore-temporal --ignore-spatial -std=gnu11 -ffreestanding" \
+  install
+cp -a examples/cheri-linux/rootfs/. /tmp/cap-linux/rootfs/
+(cd /tmp/cap-linux/rootfs && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0) > /tmp/cap-linux/initramfs.cpio
 
-make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
-  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
-  CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  tinyconfig
-
-cat examples/cheri-linux/linux.config >> /tmp/cap-os-build/cheri-linux/build/.config
-
-make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build \
-  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
-  CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  olddefconfig
-
-make -C ~/git/linux O=/tmp/cap-os-build/cheri-linux/build -j2 \
-  ARCH=riscv CROSS_COMPILE="$HOME/cap-tools/cap-compat-" \
-  CC="$HOME/cap-tools/cap-compat-gcc --ignore-temporal --ignore-spatial" \
-  Image
+make -C ~/git/linux O=/tmp/cap-linux/build ARCH=riscv CROSS_COMPILE=~/cap-tools/cap-compat- tinyconfig
+cat examples/cheri-linux/linux.config >> /tmp/cap-linux/build/.config
+make -C ~/git/linux O=/tmp/cap-linux/build ARCH=riscv CROSS_COMPILE=~/cap-tools/cap-compat- olddefconfig
+make -C ~/git/linux O=/tmp/cap-linux/build -j2 ARCH=riscv CROSS_COMPILE=~/cap-tools/cap-compat- \
+  KCFLAGS="--ignore-temporal --ignore-spatial" Image
 
 ~/cap-tools/cap-riscv --sbi --target rv64imafdcy_zyhybrid_zicsr_zifencei --memory 256MiB \
   --cmdline "earlycon=sbi console=ttyS0 pty.legacy_count=0" \
-  --initrd /tmp/cap-os-build/cheri-linux/initramfs.cpio \
+  --initrd /tmp/cap-linux/initramfs.cpio \
   --device "ethernet,at=0x10001000,interrupt=2,io=program:python3 examples/cap-riscv/net-bridge.py" \
-  /tmp/cap-os-build/cheri-linux/build/arch/riscv/boot/Image
+  /tmp/cap-linux/build/arch/riscv/boot/Image
 ```
 
 Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test instead of entering the interactive BusyBox `ash` console.
@@ -212,7 +212,7 @@ Add `cap.selftest=1` to `--cmdline` to exit automatically after the self-test in
 
 ## Common Commands
 
-### Build, Check, and Convert (`cap`)
+### Build, Check and Convert (`cap`)
 
 ```sh
 ~/cap-tools/cap build --release main.c util.rs --target rv64imac --abi lp64 -o prog
