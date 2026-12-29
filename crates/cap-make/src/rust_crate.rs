@@ -3,26 +3,24 @@
 
 use cap_common::command::commands::Commands;
 use cap_common::command::words::Words;
+use cap_common::language::{Converter, Language};
 use cap_common::runtime;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::target::environment::Environment;
-use cap_common::text::path::{basename, dirname};
-
 use cap_common::text::number::decimal;
 use cap_common::text::path::concat;
-
+use cap_common::text::path::{basename, dirname};
 use crate::cache::{Cache, file_contains};
 use crate::driver::{Options, PATH, Tool, format_clojure_in_place, problem, report, run_all};
 use crate::driver_build::{
     converter, full, keep, link_rust_objects, remove_all, status, step, words,
 };
-use cap_common::language::{Converter, Language};
 
+const CONTRACTS: usize = 1024;
+const LIST: usize = 65536;
 const MODULES: usize = 256;
 const TESTS: usize = 512;
-const LIST: usize = 65536;
-const CONTRACTS: usize = 1024;
 
 struct Crate {
     names: Words,
@@ -33,57 +31,104 @@ struct Crate {
     marks: Words,
 }
 
-fn unit(
-    temp: &[u8],
-    base: &[u8],
-    kind: &[u8],
-    n: usize,
-    suffix: &[u8],
-    out: &mut [u8; PATH],
-) -> usize {
-    let mut number = [0u8; 20];
-    let d = decimal(n as u64, &mut number);
-    concat(&[temp, b"/", base, b".", kind, &number[..d], suffix], out).unwrap_or(0)
-}
-
-fn exists(system: &mut System, path: &[u8]) -> bool {
-    system.size(path).is_ok()
-}
-
-fn read_all(system: &mut System, path: &[u8], out: &mut [u8]) -> Option<usize> {
-    let f = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let mut n = 0;
-    let mut ok = true;
-    loop {
-        if n == out.len() {
-            ok = false;
-            break;
+fn add_all(to: &mut Words, from: &Words, skip: usize) -> bool {
+    let mut i = 0;
+    while i < from.count() {
+        if i != skip && !to.add(from.get(i)) {
+            return false;
         }
-        match system.read(f, &mut out[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(_) => {
-                ok = false;
-                break;
+        i += 1;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_module(
+    system: &mut System,
+    o: &Options,
+    k: &mut Crate,
+    parent: &[u8],
+    file: &[u8],
+    folder: &[u8],
+    child: &[u8],
+    given: &[u8],
+) -> i32 {
+    if k.names.count() == MODULES {
+        report(
+            system,
+            &o.common,
+            b"C002",
+            b"more than 256 module files in one crate",
+        );
+        return 2;
+    }
+    let mut slashed = [0u8; 256];
+    let cn = if child.len() > 256 { 256 } else { child.len() };
+    let mut i = 0;
+    while i < cn {
+        slashed[i] = if child[i] == b'.' { b'/' } else { child[i] };
+        i += 1;
+    }
+    let s = &slashed[..cn];
+    let mut path = [0u8; PATH];
+    let mut sub = [0u8; PATH];
+    let mut pn = 0;
+    let mut sn = 0;
+    if !given.is_empty() {
+        pn = concat(&[dirname(file), b"/", given], &mut path).unwrap_or(0);
+        let d = dirname(&path[..pn]);
+        let dl = d.len();
+        let mut copy_of = [0u8; PATH];
+        copy_of[..dl].copy_from_slice(d);
+        sn = concat(&[&copy_of[..dl]], &mut sub).unwrap_or(0);
+    } else {
+        let one = concat(&[folder, b"/", s, b".rs"], &mut path).unwrap_or(0);
+        if one > 0 && exists(system, &path[..one]) {
+            pn = one;
+        } else {
+            let two = concat(&[folder, b"/", s, b"/mod.rs"], &mut path).unwrap_or(0);
+            if two > 0 && exists(system, &path[..two]) {
+                pn = two;
             }
         }
-    }
-    system.close(f);
-    if ok { Some(n) } else { None }
-}
-
-fn write_all(system: &mut System, path: &[u8], bytes: &[u8]) -> bool {
-    match system.open(path, Access::Write) {
-        Ok(f) => {
-            let w = system.write(f, bytes).is_ok();
-            system.close(f);
-            w
+        if pn > 0 {
+            sn = concat(&[folder, b"/", s], &mut sub).unwrap_or(0);
         }
-        Err(_) => false,
     }
+    if pn == 0 || !exists(system, &path[..pn]) {
+        problem(
+            system,
+            &o.common,
+            b"C006",
+            &[
+                b"no file for module `",
+                child,
+                b"` of `",
+                parent,
+                b"` (",
+                folder,
+                b"/",
+                s,
+                b".rs or ",
+                s,
+                b"/mod.rs)",
+            ],
+        );
+        return 1;
+    }
+    let mut nb = [0u8; PATH];
+    let nl = concat(&[parent, b".", child], &mut nb).unwrap_or(0);
+    if nl == 0 || !k.names.add(&nb[..nl]) || !k.files.add(&path[..pn]) || !k.folders.add(&sub[..sn])
+    {
+        report(
+            system,
+            &o.common,
+            b"C002",
+            b"the crate's module list is too long",
+        );
+        return 2;
+    }
+    0
 }
 
 fn copy(system: &mut System, from: &[u8], to: &[u8]) -> bool {
@@ -140,19 +185,45 @@ fn crate_name(o: &Options, root: &[u8], out: &mut [u8; 256]) -> usize {
     n
 }
 
-fn importer(
-    o: &Options,
-    c: &mut Commands,
-    v: &Converter,
-    pass: &[u8],
-    temp: &[u8],
-    flags: &Words,
-    module: &[u8],
-) {
-    converter(o, c, v, pass, temp);
-    words(c, flags);
-    c.arg(b"--module");
-    c.arg(module);
+fn dep_info(system: &mut System, o: &Options, output: &[u8], k: &Crate) -> i32 {
+    let mut text = [0u8; LIST];
+    let mut n = 0;
+    let mut ok = output.len() < LIST;
+    if ok {
+        text[..output.len()].copy_from_slice(output);
+        n = output.len();
+        text[n] = b':';
+        n += 1;
+    }
+    let mut m = 0;
+    while ok && m < k.files.count() {
+        let f = k.files.get(m);
+        if n + f.len() + 2 > LIST {
+            ok = false;
+        } else {
+            text[n] = b' ';
+            text[n + 1..n + 1 + f.len()].copy_from_slice(f);
+            n += f.len() + 1;
+        }
+        m += 1;
+    }
+    if !ok {
+        report(
+            system,
+            &o.common,
+            b"C002",
+            b"the crate's file list is too long for --dep-info",
+        );
+        return 2;
+    }
+    text[n] = b'\n';
+    n += 1;
+    let path = &o.dep_info[..o.dep_info_length];
+    if !write_all(system, path, &text[..n]) {
+        report(system, &o.common, b"C006", path);
+        return 1;
+    }
+    0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,93 +342,233 @@ fn discover(
     0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_module(
-    system: &mut System,
-    o: &Options,
-    k: &mut Crate,
-    parent: &[u8],
-    file: &[u8],
-    folder: &[u8],
-    child: &[u8],
-    given: &[u8],
-) -> i32 {
-    if k.names.count() == MODULES {
-        report(
-            system,
-            &o.common,
-            b"C002",
-            b"more than 256 module files in one crate",
-        );
-        return 2;
-    }
-    let mut slashed = [0u8; 256];
-    let cn = if child.len() > 256 { 256 } else { child.len() };
+fn display(module: &[u8], test: &[u8], out: &mut [u8; 1024]) -> usize {
+    let mut n = 0;
     let mut i = 0;
-    while i < cn {
-        slashed[i] = if child[i] == b'.' { b'/' } else { child[i] };
+    while i < module.len() && module[i] != b'.' {
         i += 1;
     }
-    let s = &slashed[..cn];
-    let mut path = [0u8; PATH];
-    let mut sub = [0u8; PATH];
-    let mut pn = 0;
-    let mut sn = 0;
-    if !given.is_empty() {
-        pn = concat(&[dirname(file), b"/", given], &mut path).unwrap_or(0);
-        let d = dirname(&path[..pn]);
-        let dl = d.len();
-        let mut copy_of = [0u8; PATH];
-        copy_of[..dl].copy_from_slice(d);
-        sn = concat(&[&copy_of[..dl]], &mut sub).unwrap_or(0);
-    } else {
-        let one = concat(&[folder, b"/", s, b".rs"], &mut path).unwrap_or(0);
-        if one > 0 && exists(system, &path[..one]) {
-            pn = one;
+    let parts: [&[u8]; 2] = [
+        if i < module.len() {
+            &module[i + 1..]
         } else {
-            let two = concat(&[folder, b"/", s, b"/mod.rs"], &mut path).unwrap_or(0);
-            if two > 0 && exists(system, &path[..two]) {
-                pn = two;
+            b""
+        },
+        test,
+    ];
+    let mut p = 0;
+    while p < 2 {
+        let part = parts[p];
+        if !part.is_empty() {
+            if n > 0 && n + 2 < out.len() {
+                out[n] = b':';
+                out[n + 1] = b':';
+                n += 2;
+            }
+            let mut j = 0;
+            while j < part.len() && n + 2 < out.len() {
+                if part[j] == b'.' {
+                    out[n] = b':';
+                    out[n + 1] = b':';
+                    n += 2;
+                } else {
+                    out[n] = part[j];
+                    n += 1;
+                }
+                j += 1;
             }
         }
-        if pn > 0 {
-            sn = concat(&[folder, b"/", s], &mut sub).unwrap_or(0);
+        p += 1;
+    }
+    n
+}
+
+fn exists(system: &mut System, path: &[u8]) -> bool {
+    system.size(path).is_ok()
+}
+
+fn externs(system: &mut System, o: &Options, faces: &mut Words, libraries: &mut Words) -> i32 {
+    let mut e = 0;
+    while e < o.externs.count() {
+        let given = o.externs.get(e);
+        e += 1;
+        let mut eq = 0;
+        while eq < given.len() && given[eq] != b'=' {
+            eq += 1;
+        }
+        if eq == 0 || eq + 1 >= given.len() {
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"--extern takes NAME=PATH, not `", given, b"`"],
+            );
+            return 2;
+        }
+        let path = &given[eq + 1..];
+        if !libraries.add(path) {
+            report(system, &o.common, b"C002", b"too many --extern crates");
+            return 2;
+        }
+        let mut lb = [0u8; PATH];
+        let ln = concat(&[path, b".cap/modules"], &mut lb).unwrap_or(0);
+        let mut text = [0u8; LIST];
+        let n = match read_all(system, &lb[..ln], &mut text) {
+            Some(n) => n,
+            None => {
+                problem(
+                    system,
+                    &o.common,
+                    b"C006",
+                    &[
+                        b"no interfaces for --extern `",
+                        given,
+                        b"`: ",
+                        &lb[..ln],
+                        b" cannot be read (was it built by cap?)",
+                    ],
+                );
+                return 1;
+            }
+        };
+        let mut start = 0;
+        while start < n {
+            let mut end = start;
+            while end < n && text[end] != b'\n' {
+                end += 1;
+            }
+            if end > start {
+                let mut fb = [0u8; PATH];
+                let fln = concat(&[path, b".cap/", &text[start..end]], &mut fb).unwrap_or(0);
+                if fln == 0 || !faces.add(&fb[..fln]) {
+                    report(system, &o.common, b"C002", b"too many --extern interfaces");
+                    return 2;
+                }
+            }
+            start = end + 1;
         }
     }
-    if pn == 0 || !exists(system, &path[..pn]) {
-        problem(
-            system,
-            &o.common,
-            b"C006",
-            &[
-                b"no file for module `",
-                child,
-                b"` of `",
-                parent,
-                b"` (",
-                folder,
-                b"/",
-                s,
-                b".rs or ",
-                s,
-                b"/mod.rs)",
-            ],
-        );
-        return 1;
-    }
-    let mut nb = [0u8; PATH];
-    let nl = concat(&[parent, b".", child], &mut nb).unwrap_or(0);
-    if nl == 0 || !k.names.add(&nb[..nl]) || !k.files.add(&path[..pn]) || !k.folders.add(&sub[..sn])
-    {
-        report(
-            system,
-            &o.common,
-            b"C002",
-            b"the crate's module list is too long",
-        );
-        return 2;
-    }
     0
+}
+
+fn importer(
+    o: &Options,
+    c: &mut Commands,
+    v: &Converter,
+    pass: &[u8],
+    temp: &[u8],
+    flags: &Words,
+    module: &[u8],
+) {
+    converter(o, c, v, pass, temp);
+    words(c, flags);
+    c.arg(b"--module");
+    c.arg(module);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interfaces_for(
+    system: &mut System,
+    temp: &[u8],
+    base: &[u8],
+    count: usize,
+    m: usize,
+    first: bool,
+    externs: &Words,
+    out: &mut Words,
+) -> bool {
+    let mut j = 0;
+    while j < count {
+        if j != m {
+            let mut b = [0u8; PATH];
+            let n = unit(
+                temp,
+                base,
+                b"m",
+                j,
+                if first { b".i1" } else { b".cpi" },
+                &mut b,
+            );
+            if n > 0 && exists(system, &b[..n]) && !out.add(&b[..n]) {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    j = 0;
+    while j < externs.count() {
+        if !out.add(externs.get(j)) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+pub fn list_files(system: &mut System, o: &Options, tool: &Tool, out: &mut Words) {
+    if o.inputs.count() != 1 {
+        return;
+    }
+    let root = o.inputs.get(0);
+    let v = match Language::Rust.converter() {
+        Some(v) => v,
+        None => {
+            let _ = out.add(root);
+            return;
+        }
+    };
+    let mut nb = [0u8; 256];
+    let nl = crate_name(o, root, &mut nb);
+    let edition: &[u8] = if o.edition_length > 0 {
+        &o.edition[..o.edition_length]
+    } else {
+        b"2024"
+    };
+    let mut flags = Words::new();
+    let _ = flags.add(b"--edition") && flags.add(edition);
+    let mut i = 0;
+    while i < o.cfg.count() {
+        let _ = flags.add(b"--cfg") && flags.add(o.cfg.get(i));
+        i += 1;
+    }
+    if o.test {
+        let _ = flags.add(b"--test") && flags.add(b"--cfg") && flags.add(b"test");
+    }
+    let mut k = Crate {
+        names: Words::new(),
+        files: Words::new(),
+        folders: Words::new(),
+        tests: Words::new(),
+        test_modules: [0; TESTS],
+        marks: Words::new(),
+    };
+    if !k.names.add(&nb[..nl]) || !k.files.add(root) || !k.folders.add(dirname(root)) {
+        let _ = out.add(root);
+        return;
+    }
+    let temp = o.common.temp_dir(dirname(root));
+    let mut made = Words::new();
+    let rc = discover(
+        system,
+        o,
+        tool,
+        temp,
+        b"cap-watch",
+        v,
+        &flags,
+        &mut k,
+        &mut made,
+    );
+    remove_all(system, &made);
+    if rc != 0 {
+        let _ = out.add(root);
+        return;
+    }
+    let mut m = 0;
+    while m < k.files.count() {
+        let _ = out.add(k.files.get(m));
+        m += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,6 +655,9 @@ fn lower(
             c.arg(o.only());
         }
     }
+    if o.defer_cross_tu_warnings {
+        c.arg(b"--defer-cross-tu-warnings");
+    }
     i = 0;
     while i < interfaces.count() {
         c.arg(b"--interface");
@@ -486,200 +700,29 @@ fn lower(
     0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn interfaces_for(
-    system: &mut System,
-    temp: &[u8],
-    base: &[u8],
-    count: usize,
-    m: usize,
-    first: bool,
-    externs: &Words,
-    out: &mut Words,
-) -> bool {
-    let mut j = 0;
-    while j < count {
-        if j != m {
-            let mut b = [0u8; PATH];
-            let n = unit(
-                temp,
-                base,
-                b"m",
-                j,
-                if first { b".i1" } else { b".cpi" },
-                &mut b,
-            );
-            if n > 0 && exists(system, &b[..n]) && !out.add(&b[..n]) {
-                return false;
-            }
-        }
-        j += 1;
-    }
-    j = 0;
-    while j < externs.count() {
-        if !out.add(externs.get(j)) {
-            return false;
-        }
-        j += 1;
-    }
-    true
-}
-
-fn externs(system: &mut System, o: &Options, faces: &mut Words, libraries: &mut Words) -> i32 {
-    let mut e = 0;
-    while e < o.externs.count() {
-        let given = o.externs.get(e);
-        e += 1;
-        let mut eq = 0;
-        while eq < given.len() && given[eq] != b'=' {
-            eq += 1;
-        }
-        if eq == 0 || eq + 1 >= given.len() {
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"--extern takes NAME=PATH, not `", given, b"`"],
-            );
-            return 2;
-        }
-        let path = &given[eq + 1..];
-        if !libraries.add(path) {
-            report(system, &o.common, b"C002", b"too many --extern crates");
-            return 2;
-        }
-        let mut lb = [0u8; PATH];
-        let ln = concat(&[path, b".cap/modules"], &mut lb).unwrap_or(0);
-        let mut text = [0u8; LIST];
-        let n = match read_all(system, &lb[..ln], &mut text) {
-            Some(n) => n,
-            None => {
-                problem(
-                    system,
-                    &o.common,
-                    b"C006",
-                    &[
-                        b"no interfaces for --extern `",
-                        given,
-                        b"`: ",
-                        &lb[..ln],
-                        b" cannot be read (was it built by cap?)",
-                    ],
-                );
-                return 1;
-            }
-        };
-        let mut start = 0;
-        while start < n {
-            let mut end = start;
-            while end < n && text[end] != b'\n' {
-                end += 1;
-            }
-            if end > start {
-                let mut fb = [0u8; PATH];
-                let fln = concat(&[path, b".cap/", &text[start..end]], &mut fb).unwrap_or(0);
-                if fln == 0 || !faces.add(&fb[..fln]) {
-                    report(system, &o.common, b"C002", b"too many --extern interfaces");
-                    return 2;
-                }
-            }
-            start = end + 1;
-        }
-    }
-    0
-}
-
-fn write_interfaces(
-    system: &mut System,
-    o: &Options,
-    output: &[u8],
-    temp: &[u8],
-    base: &[u8],
-    k: &Crate,
-) -> i32 {
-    let mut db = [0u8; PATH];
-    let dn = match concat(&[output, b".cap"], &mut db) {
-        Some(n) => n,
-        None => return 2,
+fn read_all(system: &mut System, path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let f = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return None,
     };
-    let dir = &db[..dn];
-    let _ = system.make_directory(dir);
-    let mut list = [0u8; LIST];
     let mut n = 0;
-    let mut m = 0;
-    while m < k.names.count() {
-        let mut from = [0u8; PATH];
-        let fln = unit(temp, base, b"m", m, b".cpi", &mut from);
-        let mut to = [0u8; PATH];
-        let tn = concat(&[dir, b"/", k.names.get(m), b".cpi"], &mut to).unwrap_or(0);
-        if fln == 0 || tn == 0 || !copy(system, &from[..fln], &to[..tn]) {
-            report(system, &o.common, b"C006", &to[..tn]);
-            return 1;
+    let mut ok = true;
+    loop {
+        if n == out.len() {
+            ok = false;
+            break;
         }
-        let entry = k.names.get(m);
-        if n + entry.len() + 5 > LIST {
-            report(
-                system,
-                &o.common,
-                b"C002",
-                b"the interface list is too long",
-            );
-            return 2;
-        }
-        list[n..n + entry.len()].copy_from_slice(entry);
-        n += entry.len();
-        list[n..n + 5].copy_from_slice(b".cpi\n");
-        n += 5;
-        m += 1;
-    }
-    let mut lb = [0u8; PATH];
-    let ln = concat(&[dir, b"/modules"], &mut lb).unwrap_or(0);
-    if ln == 0 || !write_all(system, &lb[..ln], &list[..n]) {
-        report(system, &o.common, b"C006", &lb[..ln]);
-        return 1;
-    }
-    0
-}
-
-fn display(module: &[u8], test: &[u8], out: &mut [u8; 1024]) -> usize {
-    let mut n = 0;
-    let mut i = 0;
-    while i < module.len() && module[i] != b'.' {
-        i += 1;
-    }
-    let parts: [&[u8]; 2] = [
-        if i < module.len() {
-            &module[i + 1..]
-        } else {
-            b""
-        },
-        test,
-    ];
-    let mut p = 0;
-    while p < 2 {
-        let part = parts[p];
-        if !part.is_empty() {
-            if n > 0 && n + 2 < out.len() {
-                out[n] = b':';
-                out[n + 1] = b':';
-                n += 2;
-            }
-            let mut j = 0;
-            while j < part.len() && n + 2 < out.len() {
-                if part[j] == b'.' {
-                    out[n] = b':';
-                    out[n + 1] = b':';
-                    n += 2;
-                } else {
-                    out[n] = part[j];
-                    n += 1;
-                }
-                j += 1;
+        match system.read(f, &mut out[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => {
+                ok = false;
+                break;
             }
         }
-        p += 1;
     }
-    n
+    system.close(f);
+    if ok { Some(n) } else { None }
 }
 
 pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
@@ -1047,17 +1090,6 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     0
 }
 
-fn add_all(to: &mut Words, from: &Words, skip: usize) -> bool {
-    let mut i = 0;
-    while i < from.count() {
-        if i != skip && !to.add(from.get(i)) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 fn tests(
     system: &mut System,
@@ -1194,111 +1226,80 @@ fn tests(
     0
 }
 
-fn dep_info(system: &mut System, o: &Options, output: &[u8], k: &Crate) -> i32 {
-    let mut text = [0u8; LIST];
-    let mut n = 0;
-    let mut ok = output.len() < LIST;
-    if ok {
-        text[..output.len()].copy_from_slice(output);
-        n = output.len();
-        text[n] = b':';
-        n += 1;
-    }
-    let mut m = 0;
-    while ok && m < k.files.count() {
-        let f = k.files.get(m);
-        if n + f.len() + 2 > LIST {
-            ok = false;
-        } else {
-            text[n] = b' ';
-            text[n + 1..n + 1 + f.len()].copy_from_slice(f);
-            n += f.len() + 1;
+fn unit(
+    temp: &[u8],
+    base: &[u8],
+    kind: &[u8],
+    n: usize,
+    suffix: &[u8],
+    out: &mut [u8; PATH],
+) -> usize {
+    let mut number = [0u8; 20];
+    let d = decimal(n as u64, &mut number);
+    concat(&[temp, b"/", base, b".", kind, &number[..d], suffix], out).unwrap_or(0)
+}
+
+fn write_all(system: &mut System, path: &[u8], bytes: &[u8]) -> bool {
+    match system.open(path, Access::Write) {
+        Ok(f) => {
+            let w = system.write(f, bytes).is_ok();
+            system.close(f);
+            w
         }
+        Err(_) => false,
+    }
+}
+
+fn write_interfaces(
+    system: &mut System,
+    o: &Options,
+    output: &[u8],
+    temp: &[u8],
+    base: &[u8],
+    k: &Crate,
+) -> i32 {
+    let mut db = [0u8; PATH];
+    let dn = match concat(&[output, b".cap"], &mut db) {
+        Some(n) => n,
+        None => return 2,
+    };
+    let dir = &db[..dn];
+    let _ = system.make_directory(dir);
+    let mut list = [0u8; LIST];
+    let mut n = 0;
+    let mut m = 0;
+    while m < k.names.count() {
+        let mut from = [0u8; PATH];
+        let fln = unit(temp, base, b"m", m, b".cpi", &mut from);
+        let mut to = [0u8; PATH];
+        let tn = concat(&[dir, b"/", k.names.get(m), b".cpi"], &mut to).unwrap_or(0);
+        if fln == 0 || tn == 0 || !copy(system, &from[..fln], &to[..tn]) {
+            report(system, &o.common, b"C006", &to[..tn]);
+            return 1;
+        }
+        let entry = k.names.get(m);
+        if n + entry.len() + 5 > LIST {
+            report(
+                system,
+                &o.common,
+                b"C002",
+                b"the interface list is too long",
+            );
+            return 2;
+        }
+        list[n..n + entry.len()].copy_from_slice(entry);
+        n += entry.len();
+        list[n..n + 5].copy_from_slice(b".cpi\n");
+        n += 5;
         m += 1;
     }
-    if !ok {
-        report(
-            system,
-            &o.common,
-            b"C002",
-            b"the crate's file list is too long for --dep-info",
-        );
-        return 2;
-    }
-    text[n] = b'\n';
-    n += 1;
-    let path = &o.dep_info[..o.dep_info_length];
-    if !write_all(system, path, &text[..n]) {
-        report(system, &o.common, b"C006", path);
+    let mut lb = [0u8; PATH];
+    let ln = concat(&[dir, b"/modules"], &mut lb).unwrap_or(0);
+    if ln == 0 || !write_all(system, &lb[..ln], &list[..n]) {
+        report(system, &o.common, b"C006", &lb[..ln]);
         return 1;
     }
     0
-}
-
-pub fn list_files(system: &mut System, o: &Options, tool: &Tool, out: &mut Words) {
-    if o.inputs.count() != 1 {
-        return;
-    }
-    let root = o.inputs.get(0);
-    let v = match Language::Rust.converter() {
-        Some(v) => v,
-        None => {
-            let _ = out.add(root);
-            return;
-        }
-    };
-    let mut nb = [0u8; 256];
-    let nl = crate_name(o, root, &mut nb);
-    let edition: &[u8] = if o.edition_length > 0 {
-        &o.edition[..o.edition_length]
-    } else {
-        b"2024"
-    };
-    let mut flags = Words::new();
-    let _ = flags.add(b"--edition") && flags.add(edition);
-    let mut i = 0;
-    while i < o.cfg.count() {
-        let _ = flags.add(b"--cfg") && flags.add(o.cfg.get(i));
-        i += 1;
-    }
-    if o.test {
-        let _ = flags.add(b"--test") && flags.add(b"--cfg") && flags.add(b"test");
-    }
-    let mut k = Crate {
-        names: Words::new(),
-        files: Words::new(),
-        folders: Words::new(),
-        tests: Words::new(),
-        test_modules: [0; TESTS],
-        marks: Words::new(),
-    };
-    if !k.names.add(&nb[..nl]) || !k.files.add(root) || !k.folders.add(dirname(root)) {
-        let _ = out.add(root);
-        return;
-    }
-    let temp = o.common.temp_dir(dirname(root));
-    let mut made = Words::new();
-    let rc = discover(
-        system,
-        o,
-        tool,
-        temp,
-        b"cap-watch",
-        v,
-        &flags,
-        &mut k,
-        &mut made,
-    );
-    remove_all(system, &made);
-    if rc != 0 {
-        let _ = out.add(root);
-        return;
-    }
-    let mut m = 0;
-    while m < k.files.count() {
-        let _ = out.add(k.files.get(m));
-        m += 1;
-    }
 }
 
 fn write_shim_interface(

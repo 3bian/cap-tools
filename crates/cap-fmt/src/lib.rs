@@ -5,3 +5,4 @@ pub mod error;
 pub mod options;
 pub mod print;
 pub mod program;
+pub mod usage;

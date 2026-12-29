@@ -1,11 +1,15 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod usage;
+
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::system::system::System;
+
+pub use crate::options::usage::Usage;
 
 pub static FLAGS: [Flag; 1] = [Flag::new(
     b"--stdio",
@@ -13,39 +17,6 @@ pub static FLAGS: [Flag; 1] = [Flag::new(
     b"",
     b"serve JSON-RPC Language Server Protocol over stdio (default)",
 )];
-
-pub struct Usage {
-    pub code: &'static [u8],
-    pub detail: [u8; 256],
-    pub length: usize,
-}
-
-impl Usage {
-    pub fn new(code: &'static [u8], parts: &[&[u8]]) -> Usage {
-        let mut detail = [0u8; 256];
-        let mut n = 0;
-        let mut k = 0;
-        while k < parts.len() {
-            let p = parts[k];
-            let mut i = 0;
-            while i < p.len() && n < detail.len() {
-                detail[n] = p[i];
-                n += 1;
-                i += 1;
-            }
-            k += 1;
-        }
-        Usage {
-            code,
-            detail,
-            length: n,
-        }
-    }
-
-    pub fn text(&self) -> &[u8] {
-        &self.detail[..self.length]
-    }
-}
 
 pub struct Options {
     pub common: Common,

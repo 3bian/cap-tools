@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 cap-common = { path = "../cap-common" }
 cap-common-elf = { path = "../cap-common-elf" }
+cap-obj = { path = "../cap-obj" }
 
 [lib]
 path = "src/lib.rs"

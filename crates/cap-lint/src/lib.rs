@@ -3,6 +3,7 @@
 
 pub mod contracts;
 pub mod error;
+pub mod layout;
 pub mod lint;
 pub mod options;
 pub mod program;

@@ -11,84 +11,19 @@ use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::number::{decimal, hex};
-use cap_common::text::path::{concat, dirname};
+use cap_common::text::path::concat;
 use cap_common::window::input::Input;
-use cap_common_elf::archive::{Archive, is_archive};
-use cap_common_elf::header::{Header, MAGIC as ELF_MAGIC};
-use cap_common_elf::note::Note;
-use cap_common_elf::reader::Reader as ElfReader;
-use cap_common_elf::section_type::SectionType;
+use cap_common_elf::archive::is_archive;
+use cap_common_elf::binding::Binding;
+use cap_common_elf::header::MAGIC as ELF_MAGIC;
 use cap_common_elf::symbol::Symbol;
-
+use cap_obj::archive_summary::ArchiveSummary;
+use cap_obj::elf_inspector::ElfInspector;
+use cap_obj::elf_summary::ElfSummary;
 use crate::error::{problem, report};
 use crate::options::Options;
 
 const PATH: usize = 4096;
-
-fn write_styled(system: &mut System, colored: bool, style: &[u8], text: &[u8]) {
-    if colored && !style.is_empty() {
-        let _ = system.write(File::OUTPUT, style);
-    }
-    let _ = system.write(File::OUTPUT, text);
-    if colored && !style.is_empty() {
-        let _ = system.write(File::OUTPUT, RESET);
-    }
-}
-
-fn write_kv(system: &mut System, colored: bool, key: &[u8], val: &[u8]) {
-    write_styled(system, colored, GREEN, key);
-    let _ = system.write(File::OUTPUT, b": ");
-    let _ = system.write(File::OUTPUT, val);
-    let _ = system.write(File::OUTPUT, b"\n");
-}
-
-fn write_kv_u64(system: &mut System, colored: bool, key: &[u8], val: u64) {
-    let mut buf = [0u8; 24];
-    let n = decimal(val, &mut buf);
-    write_kv(system, colored, key, &buf[..n]);
-}
-
-fn write_kv_hex(system: &mut System, colored: bool, key: &[u8], val: u64) {
-    let mut buf = [0u8; 24];
-    let n = hex(val, b"0x", &mut buf);
-    write_kv(system, colored, key, &buf[..n]);
-}
-
-fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
-    haystack.len() >= suffix.len() && &haystack[haystack.len() - suffix.len()..] == suffix
-}
-
-fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len() && &haystack[..prefix.len()] == prefix
-}
-
-fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < bytes.len()
-        && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n')
-    {
-        i += 1;
-    }
-    &bytes[i..]
-}
-
-fn elf_type_name(kind: u16) -> &'static [u8] {
-    match kind {
-        Header::RELOCATABLE => b"relocatable (ET_REL)",
-        Header::EXECUTABLE => b"executable (ET_EXEC)",
-        Header::SHARED => b"shared (ET_DYN)",
-        4 => b"core (ET_CORE)",
-        _ => b"unknown",
-    }
-}
-
-fn elf_machine_name(machine: u16) -> &'static [u8] {
-    if machine == Header::RISCV {
-        b"RISC-V (EM_RISCV)"
-    } else {
-        b"other"
-    }
-}
 
 fn append_flag(buf: &mut [u8], pos: &mut usize, name: &[u8]) {
     if *pos > 0 && *pos < buf.len() {
@@ -103,426 +38,8 @@ fn append_flag(buf: &mut [u8], pos: &mut usize, name: &[u8]) {
     }
 }
 
-fn inspect_elf(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => {
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let mut input = match Input::new(system, file, None, 4) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let reader = match ElfReader::new(system, &mut input, 0) {
-        Ok(r) => r,
-        Err(_) => {
-            system.close(file);
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"invalid or truncated ELF file `", path, b"`"],
-            );
-            return 2;
-        }
-    };
-    let header = reader.header();
-    let mut shstrtab = None;
-    if header.section_count > 0 {
-        match reader.section(system, &mut input, header.names) {
-            Ok(s) => shstrtab = Some(s),
-            Err(_) => {
-                system.close(file);
-                problem(
-                    system,
-                    &o.common,
-                    b"C002",
-                    &[b"corrupt ELF section name table in `", path, b"`"],
-                );
-                return 2;
-            }
-        }
-    }
-    let mut cap_lisp_size: Option<u64> = None;
-    let mut sym_count: u64 = 0;
-    let mut cheriot_sections: u64 = 0;
-    let mut idx = 1u32;
-    while idx < header.section_count {
-        let sec = match reader.section(system, &mut input, idx) {
-            Ok(s) => s,
-            Err(_) => {
-                system.close(file);
-                problem(
-                    system,
-                    &o.common,
-                    b"C002",
-                    &[b"truncated or corrupt ELF section header in `", path, b"`"],
-                );
-                return 2;
-            }
-        };
-        if let Some(names) = shstrtab {
-            let mut nbuf = [0u8; 256];
-            if let Ok(n) = reader.name(system, &mut input, &names, sec.name, &mut nbuf) {
-                let sname = &nbuf[..n];
-                if sname == b".cap.lisp" {
-                    cap_lisp_size = Some(sec.size);
-                }
-                if sname == b".compartment_export_table"
-                    || sname == b".compartment_imports"
-                    || sname == b".cheri_sealed"
-                    || sname == b"__cap_relocs"
-                    || sname == b".cap_relocs"
-                {
-                    cheriot_sections += 1;
-                }
-            }
-        }
-        if (sec.kind == SectionType::Symtab || sec.kind == SectionType::Dynsym)
-            && sec.entry_size > 0
-        {
-            sym_count += sec.size / sec.entry_size;
-        }
-        idx += 1;
-    }
-
-    write_kv(system, colored, b"file", path);
-    write_kv(
-        system,
-        colored,
-        b"format",
-        if header.bits == 64 {
-            b"ELF64"
-        } else {
-            b"ELF32"
-        },
-    );
-    write_kv(system, colored, b"type", elf_type_name(header.kind));
-    write_kv(
-        system,
-        colored,
-        b"machine",
-        elf_machine_name(header.machine),
-    );
-    write_kv_hex(system, colored, b"entry", header.entry);
-
-    let mut fbuf = [0u8; 160];
-    let mut fn_len = hex(header.flags as u64, b"0x", &mut fbuf);
-    let mut desc = [0u8; 128];
-    let mut dlen = 0;
-    if header.flags & Header::RVC != 0 {
-        append_flag(&mut desc, &mut dlen, b"RVC");
-    }
-    if header.flags & Header::RVE != 0 {
-        append_flag(&mut desc, &mut dlen, b"RVE");
-    }
-    if header.flags & Header::CHERIABI != 0 {
-        append_flag(&mut desc, &mut dlen, b"CHERIABI");
-    }
-    if header.flags & Header::CAP_MODE != 0 {
-        append_flag(&mut desc, &mut dlen, b"CAP_MODE");
-    }
-    if header.flags & Header::CHERIOT != 0 {
-        append_flag(&mut desc, &mut dlen, b"CHERIOT");
-    }
-    if dlen > 0 && fn_len + dlen + 3 <= fbuf.len() {
-        fbuf[fn_len] = b' ';
-        fbuf[fn_len + 1] = b'(';
-        fbuf[fn_len + 2..fn_len + 2 + dlen].copy_from_slice(&desc[..dlen]);
-        fbuf[fn_len + 2 + dlen] = b')';
-        fn_len += dlen + 3;
-    }
-    write_kv(system, colored, b"flags", &fbuf[..fn_len]);
-
-    if let Ok(Some(note_idx)) = reader.find(system, &mut input, Note::SECTION)
-        && let Ok(sec) = reader.section(system, &mut input, note_idx)
-        && let Ok(note) = reader.note(system, &mut input, &sec, 0)
-        && note.is_target()
-    {
-        write_kv(system, colored, b"target-note", note.description());
-    }
-
-    match cap_lisp_size {
-        Some(sz) => {
-            let mut sb = [0u8; 64];
-            let mut nb = [0u8; 20];
-            let nn = decimal(sz, &mut nb);
-            if let Some(sn) = concat(&[b"present (", &nb[..nn], b" bytes)"], &mut sb) {
-                write_kv(system, colored, b"cap-lisp", &sb[..sn]);
-            }
-        }
-        None => write_kv(system, colored, b"cap-lisp", b"none"),
-    }
-    if cheriot_sections > 0 {
-        write_kv_u64(system, colored, b"capability-sections", cheriot_sections);
-    }
-    write_kv_u64(system, colored, b"sections", header.section_count as u64);
-    write_kv_u64(system, colored, b"symbols", sym_count);
-
-    if let Some(names) = shstrtab {
-        idx = 1;
-        while idx < header.section_count {
-            if let Ok(sec) = reader.section(system, &mut input, idx) {
-                let mut nbuf = [0u8; 256];
-                if let Ok(n) = reader.name(system, &mut input, &names, sec.name, &mut nbuf) {
-                    let sname = &nbuf[..n];
-                    let mut szbuf = [0u8; 20];
-                    let szn = decimal(sec.size, &mut szbuf);
-                    let _ = system.write(File::OUTPUT, b"  section ");
-                    write_styled(system, colored, CYAN, sname);
-                    let _ = system.write(File::OUTPUT, b" size=");
-                    let _ = system.write(File::OUTPUT, &szbuf[..szn]);
-                    let _ = system.write(File::OUTPUT, b"\n");
-                }
-            }
-            idx += 1;
-        }
-    }
-
-    let mut shown_syms = 0u32;
-    idx = 1;
-    while idx < header.section_count && shown_syms < 32 {
-        if let Ok(sec) = reader.section(system, &mut input, idx)
-            && (sec.kind == SectionType::Symtab || sec.kind == SectionType::Dynsym)
-            && sec.link < header.section_count
-            && let Ok(strtab) = reader.section(system, &mut input, sec.link)
-        {
-            let mut batch = [Symbol::new(
-                0,
-                cap_common_elf::binding::Binding::Local,
-                0,
-                0,
-                0,
-            ); 16];
-            let mut first = 0u64;
-            while shown_syms < 32 {
-                let got = match reader.symbols(system, &mut input, &sec, first, &mut batch) {
-                    Ok(0) | Err(_) => break,
-                    Ok(g) => g,
-                };
-                let mut k = 0;
-                while k < got && shown_syms < 32 {
-                    let sym = batch[k];
-                    if sym.name != 0
-                        && sym.section != Symbol::UNDEFINED
-                        && (sym.kind == Symbol::FUNCTION || sym.kind == Symbol::OBJECT)
-                    {
-                        let mut nbuf = [0u8; 256];
-                        if let Ok(n) =
-                            reader.name(system, &mut input, &strtab, sym.name, &mut nbuf)
-                            && n > 0
-                        {
-                            let mut vbuf = [0u8; 20];
-                            let vn = hex(sym.value, b"0x", &mut vbuf);
-                            let _ = system.write(File::OUTPUT, b"  symbol ");
-                            write_styled(system, colored, BOLD, &nbuf[..n]);
-                            let _ = system.write(File::OUTPUT, b" ");
-                            let _ = system.write(File::OUTPUT, &vbuf[..vn]);
-                            let _ = system.write(File::OUTPUT, b"\n");
-                            shown_syms += 1;
-                        }
-                    }
-                    k += 1;
-                }
-                first += got as u64;
-            }
-        }
-        idx += 1;
-    }
-
-    system.close(file);
-    0
-}
-
-fn probe_external_elf_cap_lisp(system: &mut System, path: &[u8]) -> Option<Option<u64>> {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let mut input = match Input::new(system, file, None, 2) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            return None;
-        }
-    };
-    let result = match ElfReader::new(system, &mut input, 0) {
-        Ok(r) => match r.find(system, &mut input, b".cap.lisp") {
-            Ok(Some(idx)) => match r.section(system, &mut input, idx) {
-                Ok(sec) => Some(Some(sec.size)),
-                Err(_) => Some(None),
-            },
-            _ => Some(None),
-        },
-        Err(_) => None,
-    };
-    system.close(file);
-    result
-}
-
-fn inspect_archive(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => {
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let mut input = match Input::new(system, file, None, 4) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let archive = match Archive::read(system, &mut input) {
-        Ok(a) => a,
-        Err(_) => {
-            system.close(file);
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"invalid or truncated archive `", path, b"`"],
-            );
-            return 2;
-        }
-    };
-
-    // Validate all member headers before printing so corrupt archives fail cleanly.
-    let mut offset = archive.first;
-    let mut member_count = 0u64;
-    loop {
-        match archive.member(system, &mut input, offset) {
-            Ok(None) => break,
-            Ok(Some(m)) => {
-                if !m.special() {
-                    member_count += 1;
-                }
-                if m.next <= offset {
-                    system.close(file);
-                    problem(
-                        system,
-                        &o.common,
-                        b"C002",
-                        &[b"corrupt archive layout in `", path, b"`"],
-                    );
-                    return 2;
-                }
-                offset = m.next;
-            }
-            Err(_) => {
-                system.close(file);
-                problem(
-                    system,
-                    &o.common,
-                    b"C002",
-                    &[b"corrupt archive member header in `", path, b"`"],
-                );
-                return 2;
-            }
-        }
-    }
-
-    write_kv(system, colored, b"file", path);
-    write_kv(
-        system,
-        colored,
-        b"format",
-        if archive.thin {
-            b"thin archive (!<thin>)"
-        } else {
-            b"regular archive (!<arch>)"
-        },
-    );
-    write_kv_u64(system, colored, b"symbols", archive.symbols);
-    write_kv_u64(system, colored, b"members", member_count);
-
-    let base_dir = dirname(path);
-    let mut cap_lisp_members = 0u64;
-    offset = archive.first;
-    while let Ok(Some(m)) = archive.member(system, &mut input, offset) {
-        if !m.special() {
-            let mname = m.name();
-            let mut cap_sz: Option<u64> = None;
-            let mut is_elf = false;
-            if archive.thin {
-                let mut resolved = [0u8; PATH];
-                let rn = if (!mname.is_empty() && mname[0] == b'/')
-                    || base_dir.is_empty()
-                    || base_dir == b"."
-                {
-                    concat(&[mname], &mut resolved).unwrap_or(0)
-                } else {
-                    concat(&[base_dir, b"/", mname], &mut resolved).unwrap_or(0)
-                };
-                if rn > 0
-                    && let Some(found) = probe_external_elf_cap_lisp(system, &resolved[..rn])
-                {
-                    is_elf = true;
-                    cap_sz = found;
-                }
-            } else if let Ok(r) = ElfReader::new(system, &mut input, m.data) {
-                is_elf = true;
-                if let Ok(Some(cidx)) = r.find(system, &mut input, b".cap.lisp")
-                    && let Ok(sec) = r.section(system, &mut input, cidx)
-                {
-                    cap_sz = Some(sec.size);
-                }
-            }
-            if cap_sz.is_some() {
-                cap_lisp_members += 1;
-            }
-            let mut szbuf = [0u8; 20];
-            let szn = decimal(m.size, &mut szbuf);
-            let _ = system.write(File::OUTPUT, b"  member ");
-            write_styled(system, colored, CYAN, mname);
-            let _ = system.write(File::OUTPUT, b" size=");
-            let _ = system.write(File::OUTPUT, &szbuf[..szn]);
-            if is_elf {
-                let _ = system.write(File::OUTPUT, b" elf");
-            }
-            match cap_sz {
-                Some(csz) => {
-                    let mut cb = [0u8; 20];
-                    let cn = decimal(csz, &mut cb);
-                    let _ = system.write(File::OUTPUT, b" cap-lisp=");
-                    let _ = system.write(File::OUTPUT, &cb[..cn]);
-                }
-                None => {
-                    let _ = system.write(File::OUTPUT, b" cap-lisp=none");
-                }
-            }
-            let _ = system.write(File::OUTPUT, b"\n");
-        }
-        if m.next <= offset {
-            break;
-        }
-        offset = m.next;
-    }
-    write_kv_u64(system, colored, b"cap-lisp-members", cap_lisp_members);
-    system.close(file);
-    0
-}
-
-fn node_text(system: &mut System, nodes: &mut Nodes, node: &Node, out: &mut [u8]) -> usize {
-    match nodes.text(system, node, out) {
-        Ok(n) => {
-            if n > out.len() {
-                out.len()
-            } else {
-                n
-            }
-        }
-        Err(_) => 0,
-    }
+fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack.len() >= suffix.len() && &haystack[haystack.len() - suffix.len()..] == suffix
 }
 
 fn format_atom(system: &mut System, nodes: &mut Nodes, node: &Node, out: &mut [u8]) -> usize {
@@ -555,6 +72,91 @@ fn format_atom(system: &mut System, nodes: &mut Nodes, node: &Node, out: &mut [u
         }
         _ => node_text(system, nodes, node, out),
     }
+}
+
+fn inspect_archive(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let mut input = match Input::new(system, file, None, 4) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(file);
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let (archive, summary) = match ArchiveSummary::validate(system, &mut input) {
+        Ok(pair) => pair,
+        Err(_) => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"invalid or truncated archive `", path, b"`"],
+            );
+            return 2;
+        }
+    };
+
+    write_kv(system, colored, b"file", path);
+    write_kv(
+        system,
+        colored,
+        b"format",
+        if summary.thin {
+            b"thin archive (!<thin>)"
+        } else {
+            b"regular archive (!<arch>)"
+        },
+    );
+    write_kv_u64(system, colored, b"symbols", summary.symbols);
+    write_kv_u64(system, colored, b"members", summary.members);
+
+    let mut cap_lisp_members = 0u64;
+    let mut offset = archive.first;
+    while let Ok(Some(m)) = archive.member(system, &mut input, offset) {
+        if !m.special() {
+            let (is_elf, cap_sz) =
+                ArchiveSummary::probe_member(system, &mut input, path, archive.thin, &m);
+            if cap_sz.is_some() {
+                cap_lisp_members += 1;
+            }
+            let mut szbuf = [0u8; 20];
+            let szn = decimal(m.size, &mut szbuf);
+            let _ = system.write(File::OUTPUT, b"  member ");
+            write_styled(system, colored, CYAN, m.name());
+            let _ = system.write(File::OUTPUT, b" size=");
+            let _ = system.write(File::OUTPUT, &szbuf[..szn]);
+            if is_elf {
+                let _ = system.write(File::OUTPUT, b" elf");
+            }
+            match cap_sz {
+                Some(csz) => {
+                    let mut cb = [0u8; 20];
+                    let cn = decimal(csz, &mut cb);
+                    let _ = system.write(File::OUTPUT, b" cap-lisp=");
+                    let _ = system.write(File::OUTPUT, &cb[..cn]);
+                }
+                None => {
+                    let _ = system.write(File::OUTPUT, b" cap-lisp=none");
+                }
+            }
+            let _ = system.write(File::OUTPUT, b"\n");
+        }
+        if m.next <= offset {
+            break;
+        }
+        offset = m.next;
+    }
+    write_kv_u64(system, colored, b"cap-lisp-members", cap_lisp_members);
+    system.close(file);
+    0
 }
 
 fn inspect_build_manifest(
@@ -760,6 +362,364 @@ fn inspect_build_manifest(
         }
     }
     0
+}
+
+fn inspect_elf(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let mut input = match Input::new(system, file, None, 4) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(file);
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let elf = match ElfInspector::open(system, &mut input, 0) {
+        Ok(r) => r,
+        Err(_) => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"invalid or truncated ELF file `", path, b"`"],
+            );
+            return 2;
+        }
+    };
+    let summary = match elf.summarize(system, &mut input) {
+        Ok(s) => s,
+        Err(_) => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"truncated or corrupt ELF section header in `", path, b"`"],
+            );
+            return 2;
+        }
+    };
+    let header = summary.header;
+
+    write_kv(system, colored, b"file", path);
+    write_kv(
+        system,
+        colored,
+        b"format",
+        if header.bits == 64 {
+            b"ELF64"
+        } else {
+            b"ELF32"
+        },
+    );
+    write_kv(system, colored, b"type", ElfSummary::type_name(header.kind));
+    write_kv(
+        system,
+        colored,
+        b"machine",
+        ElfSummary::machine_name(header.machine),
+    );
+    write_kv_hex(system, colored, b"entry", header.entry);
+
+    let mut fbuf = [0u8; 160];
+    let fn_len = ElfSummary::format_flags(header.flags, &mut fbuf);
+    write_kv(system, colored, b"flags", &fbuf[..fn_len]);
+
+    if !summary.target_note.is_empty() {
+        write_kv(system, colored, b"target-note", summary.target_note.as_slice());
+    }
+
+    match summary.cap_lisp_size {
+        Some(sz) => {
+            let mut sb = [0u8; 64];
+            let mut nb = [0u8; 20];
+            let nn = decimal(sz, &mut nb);
+            if let Some(sn) = concat(&[b"present (", &nb[..nn], b" bytes)"], &mut sb) {
+                write_kv(system, colored, b"cap-lisp", &sb[..sn]);
+            }
+        }
+        None => write_kv(system, colored, b"cap-lisp", b"none"),
+    }
+    if summary.capability_sections > 0 {
+        write_kv_u64(
+            system,
+            colored,
+            b"capability-sections",
+            summary.capability_sections,
+        );
+    }
+    write_kv_u64(system, colored, b"sections", header.section_count as u64);
+    write_kv_u64(system, colored, b"symbols", summary.symbol_count);
+
+    if elf.shstrtab().is_some() {
+        let mut idx = 1u32;
+        while idx < header.section_count {
+            if let Ok(sec) = elf.section(system, &mut input, idx) {
+                let mut nbuf = [0u8; 256];
+                if let Ok(n) = elf.section_name(system, &mut input, &sec, &mut nbuf) {
+                    let sname = &nbuf[..n];
+                    let mut szbuf = [0u8; 20];
+                    let szn = decimal(sec.size, &mut szbuf);
+                    let _ = system.write(File::OUTPUT, b"  section ");
+                    write_styled(system, colored, CYAN, sname);
+                    let _ = system.write(File::OUTPUT, b" size=");
+                    let _ = system.write(File::OUTPUT, &szbuf[..szn]);
+                    let _ = system.write(File::OUTPUT, b"\n");
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    let mut shown_syms = 0u32;
+    let mut idx = 1u32;
+    while idx < header.section_count && shown_syms < 32 {
+        if let Ok(Some((sec, strtab, _))) = elf.symbol_table(system, &mut input, idx) {
+            let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 16];
+            let mut first = 0u64;
+            while shown_syms < 32 {
+                let got = match elf.symbols(system, &mut input, &sec, first, &mut batch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(g) => g,
+                };
+                let mut k = 0;
+                while k < got && shown_syms < 32 {
+                    let sym = batch[k];
+                    if sym.name != 0
+                        && sym.section != Symbol::UNDEFINED
+                        && (sym.kind == Symbol::FUNCTION || sym.kind == Symbol::OBJECT)
+                    {
+                        let mut nbuf = [0u8; 256];
+                        if let Ok(n) =
+                            elf.name(system, &mut input, &strtab, sym.name, &mut nbuf)
+                            && n > 0
+                        {
+                            let mut vbuf = [0u8; 20];
+                            let vn = hex(sym.value, b"0x", &mut vbuf);
+                            let _ = system.write(File::OUTPUT, b"  symbol ");
+                            write_styled(system, colored, BOLD, &nbuf[..n]);
+                            let _ = system.write(File::OUTPUT, b" ");
+                            let _ = system.write(File::OUTPUT, &vbuf[..vn]);
+                            let _ = system.write(File::OUTPUT, b"\n");
+                            shown_syms += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                first += got as u64;
+            }
+        }
+        idx += 1;
+    }
+
+    system.close(file);
+    0
+}
+
+fn inspect_lisp_manifest(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let input = match Input::new(system, file, None, 4) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(file);
+            report(system, &o.common, b"C006", path);
+            return 1;
+        }
+    };
+    let temp = o.common.temp_dir(b".");
+    let mut nodes = match Nodes::new(system, temp, 4) {
+        Ok(n) => n,
+        Err(_) => {
+            system.close(file);
+            report(system, &o.common, b"C006", temp);
+            return 1;
+        }
+    };
+    let mut reader = LispReader::new(input, 0, Limits::new());
+    let first_ok = match reader.run(system, &mut nodes) {
+        Ok(true) => true,
+        Ok(false) => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"empty LISP manifest `", path, b"`"],
+            );
+            return 2;
+        }
+        Err(_) => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"malformed LISP manifest `", path, b"`"],
+            );
+            return 2;
+        }
+    };
+    let _ = first_ok;
+    let head_id = match nodes.child(system, 0, 0) {
+        Ok(Some(id)) => id,
+        _ => {
+            system.close(file);
+            problem(
+                system,
+                &o.common,
+                b"C002",
+                &[b"malformed manifest form in `", path, b"`"],
+            );
+            return 2;
+        }
+    };
+    let head_node = match nodes.get(system, head_id) {
+        Ok(n) => n,
+        Err(_) => {
+            system.close(file);
+            return 2;
+        }
+    };
+    let mut head = [0u8; 128];
+    let hn = node_text(system, &mut nodes, &head_node, &mut head);
+    let head_name = &head[..hn];
+
+    if head_name == b"build-manifest" {
+        let rc = inspect_build_manifest(system, o, path, &mut nodes, colored);
+        system.close(file);
+        return rc;
+    }
+
+    if head_name == b"sbom" {
+        let rc = inspect_sbom_manifest(system, o, path, &mut nodes, colored);
+        system.close(file);
+        return rc;
+    }
+
+    if head_name == b"verdict"
+        || head_name == b"proof-verdict"
+        || head_name == b"axioms"
+        || head_name == b"axiom"
+    {
+        write_kv(system, colored, b"file", path);
+        write_kv(system, colored, b"format", b"verdict-axioms");
+        let mut axiom_forms = 0u64;
+        let mut reported_axioms: Option<u64> = None;
+        let mut has_form = true;
+        while has_form {
+            if let Ok(Some(fid)) = nodes.child(system, 0, 0)
+                && let Ok(fnode) = nodes.get(system, fid)
+            {
+                let mut fhead = [0u8; 128];
+                let fhn = node_text(system, &mut nodes, &fnode, &mut fhead);
+                let fname = &fhead[..fhn];
+                if fname == b"axiom" {
+                    axiom_forms += 1;
+                    if let Ok(Some(aid)) = nodes.child(system, 0, 1)
+                        && let Ok(anode) = nodes.get(system, aid)
+                    {
+                        let mut abuf = [0u8; 256];
+                        let an = format_atom(system, &mut nodes, &anode, &mut abuf);
+                        let _ = system.write(File::OUTPUT, b"  axiom ");
+                        write_styled(system, colored, CYAN, &abuf[..an]);
+                        let _ = system.write(File::OUTPUT, b"\n");
+                    }
+                } else if let Ok(Some(mid)) = nodes.child(system, 0, 1)
+                    && let Ok(mnode) = nodes.get(system, mid)
+                    && mnode.kind == Kind::List
+                    && mnode.bracket == Bracket::Curly
+                {
+                    let mut cur = mnode.first;
+                    while cur != NO_NODE {
+                        let knode = match nodes.get(system, cur) {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        let vid = knode.next;
+                        if vid == NO_NODE {
+                            break;
+                        }
+                        let vnode = match nodes.get(system, vid) {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        let mut kbuf = [0u8; 64];
+                        let kn = node_text(system, &mut nodes, &knode, &mut kbuf);
+                        let key = &kbuf[..kn];
+                        let clean_key = if !key.is_empty() && key[0] == b':' {
+                            &key[1..]
+                        } else {
+                            key
+                        };
+                        if key == b":axioms" && vnode.kind == Kind::Integer {
+                            reported_axioms = Some(vnode.value as u64);
+                        }
+                        if vnode.kind != Kind::List {
+                            let mut vbuf = [0u8; 512];
+                            let vn = format_atom(system, &mut nodes, &vnode, &mut vbuf);
+                            write_kv(system, colored, clean_key, &vbuf[..vn]);
+                        } else if key == b":axioms" && vnode.bracket == Bracket::Square {
+                            let mut ac = vnode.first;
+                            while ac != NO_NODE {
+                                if let Ok(an) = nodes.get(system, ac) {
+                                    let mut abuf = [0u8; 256];
+                                    let al = format_atom(system, &mut nodes, &an, &mut abuf);
+                                    let _ = system.write(File::OUTPUT, b"  axiom ");
+                                    write_styled(system, colored, CYAN, &abuf[..al]);
+                                    let _ = system.write(File::OUTPUT, b"\n");
+                                    axiom_forms += 1;
+                                    ac = an.next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        cur = vnode.next;
+                    }
+                }
+            }
+            match reader.run(system, &mut nodes) {
+                Ok(more) => has_form = more,
+                Err(_) => {
+                    system.close(file);
+                    problem(
+                        system,
+                        &o.common,
+                        b"C002",
+                        &[b"malformed verdict-axioms manifest `", path, b"`"],
+                    );
+                    return 2;
+                }
+            }
+        }
+        if reported_axioms.is_none() {
+            write_kv_u64(system, colored, b"axioms", axiom_forms);
+        }
+        system.close(file);
+        return 0;
+    }
+
+    system.close(file);
+    problem(
+        system,
+        &o.common,
+        b"C002",
+        &[b"unrecognized manifest form `", head_name, b"` in `", path, b"`"],
+    );
+    2
 }
 
 fn inspect_sbom_manifest(
@@ -992,203 +952,17 @@ fn inspect_sbom_manifest(
     0
 }
 
-fn inspect_lisp_manifest(system: &mut System, o: &Options, path: &[u8], colored: bool) -> i32 {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => {
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let input = match Input::new(system, file, None, 4) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            report(system, &o.common, b"C006", path);
-            return 1;
-        }
-    };
-    let temp = o.common.temp_dir(b".");
-    let mut nodes = match Nodes::new(system, temp, 4) {
-        Ok(n) => n,
-        Err(_) => {
-            system.close(file);
-            report(system, &o.common, b"C006", temp);
-            return 1;
-        }
-    };
-    let mut reader = LispReader::new(input, 0, Limits::new());
-    let first_ok = match reader.run(system, &mut nodes) {
-        Ok(true) => true,
-        Ok(false) => {
-            system.close(file);
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"empty LISP manifest `", path, b"`"],
-            );
-            return 2;
-        }
-        Err(_) => {
-            system.close(file);
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"malformed LISP manifest `", path, b"`"],
-            );
-            return 2;
-        }
-    };
-    let _ = first_ok;
-    let head_id = match nodes.child(system, 0, 0) {
-        Ok(Some(id)) => id,
-        _ => {
-            system.close(file);
-            problem(
-                system,
-                &o.common,
-                b"C002",
-                &[b"malformed manifest form in `", path, b"`"],
-            );
-            return 2;
-        }
-    };
-    let head_node = match nodes.get(system, head_id) {
-        Ok(n) => n,
-        Err(_) => {
-            system.close(file);
-            return 2;
-        }
-    };
-    let mut head = [0u8; 128];
-    let hn = node_text(system, &mut nodes, &head_node, &mut head);
-    let head_name = &head[..hn];
-
-    if head_name == b"build-manifest" {
-        let rc = inspect_build_manifest(system, o, path, &mut nodes, colored);
-        system.close(file);
-        return rc;
-    }
-
-    if head_name == b"sbom" {
-        let rc = inspect_sbom_manifest(system, o, path, &mut nodes, colored);
-        system.close(file);
-        return rc;
-    }
-
-    if head_name == b"verdict"
-        || head_name == b"proof-verdict"
-        || head_name == b"axioms"
-        || head_name == b"axiom"
-    {
-        write_kv(system, colored, b"file", path);
-        write_kv(system, colored, b"format", b"verdict-axioms");
-        let mut axiom_forms = 0u64;
-        let mut reported_axioms: Option<u64> = None;
-        let mut has_form = true;
-        while has_form {
-            if let Ok(Some(fid)) = nodes.child(system, 0, 0)
-                && let Ok(fnode) = nodes.get(system, fid)
-            {
-                let mut fhead = [0u8; 128];
-                let fhn = node_text(system, &mut nodes, &fnode, &mut fhead);
-                let fname = &fhead[..fhn];
-                if fname == b"axiom" {
-                    axiom_forms += 1;
-                    if let Ok(Some(aid)) = nodes.child(system, 0, 1)
-                        && let Ok(anode) = nodes.get(system, aid)
-                    {
-                        let mut abuf = [0u8; 256];
-                        let an = format_atom(system, &mut nodes, &anode, &mut abuf);
-                        let _ = system.write(File::OUTPUT, b"  axiom ");
-                        write_styled(system, colored, CYAN, &abuf[..an]);
-                        let _ = system.write(File::OUTPUT, b"\n");
-                    }
-                } else if let Ok(Some(mid)) = nodes.child(system, 0, 1)
-                    && let Ok(mnode) = nodes.get(system, mid)
-                    && mnode.kind == Kind::List
-                    && mnode.bracket == Bracket::Curly
-                {
-                    let mut cur = mnode.first;
-                    while cur != NO_NODE {
-                        let knode = match nodes.get(system, cur) {
-                            Ok(n) => n,
-                            Err(_) => break,
-                        };
-                        let vid = knode.next;
-                        if vid == NO_NODE {
-                            break;
-                        }
-                        let vnode = match nodes.get(system, vid) {
-                            Ok(n) => n,
-                            Err(_) => break,
-                        };
-                        let mut kbuf = [0u8; 64];
-                        let kn = node_text(system, &mut nodes, &knode, &mut kbuf);
-                        let key = &kbuf[..kn];
-                        let clean_key = if !key.is_empty() && key[0] == b':' {
-                            &key[1..]
-                        } else {
-                            key
-                        };
-                        if key == b":axioms" && vnode.kind == Kind::Integer {
-                            reported_axioms = Some(vnode.value as u64);
-                        }
-                        if vnode.kind != Kind::List {
-                            let mut vbuf = [0u8; 512];
-                            let vn = format_atom(system, &mut nodes, &vnode, &mut vbuf);
-                            write_kv(system, colored, clean_key, &vbuf[..vn]);
-                        } else if key == b":axioms" && vnode.bracket == Bracket::Square {
-                            let mut ac = vnode.first;
-                            while ac != NO_NODE {
-                                if let Ok(an) = nodes.get(system, ac) {
-                                    let mut abuf = [0u8; 256];
-                                    let al = format_atom(system, &mut nodes, &an, &mut abuf);
-                                    let _ = system.write(File::OUTPUT, b"  axiom ");
-                                    write_styled(system, colored, CYAN, &abuf[..al]);
-                                    let _ = system.write(File::OUTPUT, b"\n");
-                                    axiom_forms += 1;
-                                    ac = an.next;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        cur = vnode.next;
-                    }
-                }
-            }
-            match reader.run(system, &mut nodes) {
-                Ok(more) => has_form = more,
-                Err(_) => {
-                    system.close(file);
-                    problem(
-                        system,
-                        &o.common,
-                        b"C002",
-                        &[b"malformed verdict-axioms manifest `", path, b"`"],
-                    );
-                    return 2;
-                }
+fn node_text(system: &mut System, nodes: &mut Nodes, node: &Node, out: &mut [u8]) -> usize {
+    match nodes.text(system, node, out) {
+        Ok(n) => {
+            if n > out.len() {
+                out.len()
+            } else {
+                n
             }
         }
-        if reported_axioms.is_none() {
-            write_kv_u64(system, colored, b"axioms", axiom_forms);
-        }
-        system.close(file);
-        return 0;
+        Err(_) => 0,
     }
-
-    system.close(file);
-    problem(
-        system,
-        &o.common,
-        b"C002",
-        &[b"unrecognized manifest form `", head_name, b"` in `", path, b"`"],
-    );
-    2
 }
 
 pub fn run(system: &mut System, o: &Options) -> i32 {
@@ -1250,4 +1024,47 @@ pub fn run(system: &mut System, o: &Options) -> i32 {
         &[b"unrecognized or malformed file `", path, b"`"],
     );
     2
+}
+
+fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && &haystack[..prefix.len()] == prefix
+}
+
+fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len()
+        && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n')
+    {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+fn write_kv(system: &mut System, colored: bool, key: &[u8], val: &[u8]) {
+    write_styled(system, colored, GREEN, key);
+    let _ = system.write(File::OUTPUT, b": ");
+    let _ = system.write(File::OUTPUT, val);
+    let _ = system.write(File::OUTPUT, b"\n");
+}
+
+fn write_kv_hex(system: &mut System, colored: bool, key: &[u8], val: u64) {
+    let mut buf = [0u8; 24];
+    let n = hex(val, b"0x", &mut buf);
+    write_kv(system, colored, key, &buf[..n]);
+}
+
+fn write_kv_u64(system: &mut System, colored: bool, key: &[u8], val: u64) {
+    let mut buf = [0u8; 24];
+    let n = decimal(val, &mut buf);
+    write_kv(system, colored, key, &buf[..n]);
+}
+
+fn write_styled(system: &mut System, colored: bool, style: &[u8], text: &[u8]) {
+    if colored && !style.is_empty() {
+        let _ = system.write(File::OUTPUT, style);
+    }
+    let _ = system.write(File::OUTPUT, text);
+    if colored && !style.is_empty() {
+        let _ = system.write(File::OUTPUT, RESET);
+    }
 }

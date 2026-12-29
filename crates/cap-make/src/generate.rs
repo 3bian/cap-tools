@@ -1,14 +1,63 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::access::Access;
+use cap_common::system::system::System;
+use cap_common::text::path::basename;
 use crate::plan::Operation;
 use crate::print::Out;
 use crate::problem::Problems;
 use crate::resolve::Resolved;
 use crate::value::{NONE, Stop, Store};
-use cap_common::system::access::Access;
-use cap_common::system::system::System;
-use cap_common::text::path::basename;
+
+fn board(system: &mut System, store: &Store, resolved: &Resolved, out: &mut Out) {
+    header(system, out, b"board", b"the board's interrupt names");
+    let list = if resolved.board == NONE {
+        NONE
+    } else {
+        let body = Resolved::body(store, resolved.board);
+        store.lookup(body, b":interrupts")
+    };
+    out.put(system, b"(enum InterruptName {:cpp/fixed true} u16 [");
+    let mut e = if list == NONE {
+        NONE
+    } else {
+        store.first(list)
+    };
+    let mut first = true;
+    while e != NONE {
+        let name = store.lookup(e, b":name");
+        let number = store.lookup(e, b":number");
+        if name != NONE && number != NONE {
+            if !first {
+                out.put(system, b", ");
+            }
+            first = false;
+            out.put(system, store.text(name));
+            out.put(system, b" (the i32 ");
+            out.value(system, store, number);
+            out.put(system, b")");
+        }
+        e = store.next(e);
+    }
+    out.put(system, b"])\n");
+}
+
+fn flag(store: &Store, e: u32, key: &[u8]) -> bool {
+    let v = store.lookup(e, key);
+    v != NONE && store.shape(v) == crate::value::Shape::Boolean && store.get(v).value == 1
+}
+
+fn header(system: &mut System, out: &mut Out, unit: &[u8], what: &[u8]) {
+    out.put(
+        system,
+        b";; Written by cap-make from the resolved project: ",
+    );
+    out.put(system, what);
+    out.put(system, b".\n(ns ");
+    out.put(system, unit);
+    out.put(system, b" {:language :c})\n");
+}
 
 pub fn run(
     system: &mut System,
@@ -83,50 +132,6 @@ pub fn run(
         );
     }
     Ok(!failed)
-}
-
-fn header(system: &mut System, out: &mut Out, unit: &[u8], what: &[u8]) {
-    out.put(
-        system,
-        b";; Written by cap-make from the resolved project: ",
-    );
-    out.put(system, what);
-    out.put(system, b".\n(ns ");
-    out.put(system, unit);
-    out.put(system, b" {:language :c})\n");
-}
-
-fn board(system: &mut System, store: &Store, resolved: &Resolved, out: &mut Out) {
-    header(system, out, b"board", b"the board's interrupt names");
-    let list = if resolved.board == NONE {
-        NONE
-    } else {
-        let body = Resolved::body(store, resolved.board);
-        store.lookup(body, b":interrupts")
-    };
-    out.put(system, b"(enum InterruptName {:cpp/fixed true} u16 [");
-    let mut e = if list == NONE {
-        NONE
-    } else {
-        store.first(list)
-    };
-    let mut first = true;
-    while e != NONE {
-        let name = store.lookup(e, b":name");
-        let number = store.lookup(e, b":number");
-        if name != NONE && number != NONE {
-            if !first {
-                out.put(system, b", ");
-            }
-            first = false;
-            out.put(system, store.text(name));
-            out.put(system, b" (the i32 ");
-            out.value(system, store, number);
-            out.put(system, b")");
-        }
-        e = store.next(e);
-    }
-    out.put(system, b"])\n");
 }
 
 fn tests(system: &mut System, store: &Store, resolved: &Resolved, out: &mut Out) {
@@ -204,17 +209,6 @@ fn tests(system: &mut System, store: &Store, resolved: &Resolved, out: &mut Out)
     out.put(system, b")\n");
 }
 
-fn flag(store: &Store, e: u32, key: &[u8]) -> bool {
-    let v = store.lookup(e, key);
-    v != NONE && store.shape(v) == crate::value::Shape::Boolean && store.get(v).value == 1
-}
-
-fn title_name(n: usize, out: &mut [u8; 24]) -> usize {
-    let mut k = cap_common::text::words::copy(out, b"str.");
-    k += cap_common::text::number::decimal(n as u64, &mut out[k..]);
-    k
-}
-
 fn title(system: &mut System, store: &Store, e: u32, name: u32, n: usize, out: &mut Out) {
     let t = store.lookup(e, b":title");
     let text = if t != NONE {
@@ -238,4 +232,10 @@ fn title(system: &mut System, store: &Store, e: u32, name: u32, n: usize, out: &
         i += 1;
     }
     out.put(system, b" 0))\n");
+}
+
+fn title_name(n: usize, out: &mut [u8; 24]) -> usize {
+    let mut k = cap_common::text::words::copy(out, b"str.");
+    k += cap_common::text::number::decimal(n as u64, &mut out[k..]);
+    k
 }

@@ -5,6 +5,7 @@
 
 pub mod build;
 pub mod cache;
+pub mod cargo;
 pub mod commands;
 pub mod convert;
 pub mod driver;
@@ -25,6 +26,7 @@ pub mod resolve;
 pub mod rust_crate;
 pub mod sbom;
 pub mod schema;
+pub mod stage;
 pub mod value;
 pub mod watch;
 pub mod zephyr;

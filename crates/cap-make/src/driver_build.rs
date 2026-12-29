@@ -12,58 +12,10 @@ use cap_common::system::system::System;
 use cap_common::target::environment::Environment;
 use cap_common::text::number::decimal;
 use cap_common::text::path::{basename, concat, dirname};
-
 use crate::cache::{Cache, file_contains};
 use crate::driver::{Options, PATH, Tool, format_clojure_in_place, problem, report, run_all};
 use crate::driver_record;
-
-pub fn status(system: &mut System, o: &Options, verb: &[u8], rest: &[&[u8]]) {
-    if o.common.quiet {
-        return;
-    }
-    let colored = o.common.color.enabled(system, File::ERROR);
-    let mut line = [0u8; 1024];
-    let mut n = 0;
-    if colored {
-        line[n..n + GREEN.len()].copy_from_slice(GREEN);
-        n += GREEN.len();
-    }
-    let mut pad = 0;
-    while pad + verb.len() < 12 {
-        line[n] = b' ';
-        n += 1;
-        pad += 1;
-    }
-    line[n..n + verb.len()].copy_from_slice(verb);
-    n += verb.len();
-    if colored {
-        line[n..n + RESET.len()].copy_from_slice(RESET);
-        n += RESET.len();
-    }
-    line[n] = b' ';
-    n += 1;
-    let mut k = 0;
-    while k < rest.len() {
-        let p = rest[k];
-        let mut i = 0;
-        while i < p.len() && n < line.len() - 1 {
-            line[n] = p[i];
-            n += 1;
-            i += 1;
-        }
-        k += 1;
-    }
-    line[n] = b'\n';
-    let _ = system.write(File::ERROR, &line[..n + 1]);
-}
-
-pub fn words(c: &mut Commands, w: &Words) {
-    let mut i = 0;
-    while i < w.count() {
-        c.arg(w.get(i));
-        i += 1;
-    }
-}
+use crate::stage::unit_plan::UnitPlan;
 
 pub fn converter(o: &Options, c: &mut Commands, v: &Converter, pass: &[u8], temp: &[u8]) {
     c.add(v.program);
@@ -105,22 +57,6 @@ pub fn converter(o: &Options, c: &mut Commands, v: &Converter, pass: &[u8], temp
     }
 }
 
-pub fn step(o: &Options, c: &mut Commands, program: &[u8], temp: &[u8]) {
-    c.add(program);
-    c.arg(b"--temp-dir");
-    c.arg(temp);
-    words(c, &o.target_flags);
-    words(c, &o.common_flags);
-}
-
-pub fn remove_all(system: &mut System, files: &Words) {
-    let mut i = 0;
-    while i < files.count() {
-        let _ = system.remove(files.get(i));
-        i += 1;
-    }
-}
-
 pub fn full(system: &mut System, o: &Options, files: &Words) -> i32 {
     report(
         system,
@@ -134,6 +70,231 @@ pub fn full(system: &mut System, o: &Options, files: &Words) -> i32 {
 
 pub fn keep(files: &mut Words, word: &[u8]) -> bool {
     files.add(word)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn link_objects(
+    system: &mut System,
+    o: &Options,
+    tool: &Tool,
+    temp: &[u8],
+    base: &[u8],
+    output: &[u8],
+    objects: &Words,
+    made: &mut Words,
+) -> i32 {
+    let no_cache = Cache::inactive();
+    link_objects_with_runtime(
+        system, o, tool, &no_cache, temp, base, output, objects, false, made,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_objects_with_runtime(
+    system: &mut System,
+    o: &Options,
+    tool: &Tool,
+    cache: &Cache,
+    temp: &[u8],
+    base: &[u8],
+    output: &[u8],
+    objects: &Words,
+    rust_runtime: bool,
+    made: &mut Words,
+) -> i32 {
+    let hosted = o.target.environment == Environment::Hosted;
+    let mut c = Commands::new();
+    c.runner = b"cap";
+    let mut first = Words::new();
+    let mut rest = Words::new();
+    if hosted {
+        let parts = runtime::parts_for_target(&o.target);
+        let mut j = 0;
+        while j < parts.len() {
+            let mut tb = [0u8; PATH];
+            let mut ob = [0u8; PATH];
+            let (tn, on) = match (
+                concat(
+                    &[temp, b"/", base, b".rt.", parts[j].name, b".lisp"],
+                    &mut tb,
+                ),
+                concat(&[temp, b"/", base, b".rt.", parts[j].name, b".o"], &mut ob),
+            ) {
+                (Some(t), Some(b)) => (t, b),
+                _ => return full(system, o, made),
+            };
+            if !keep(made, &tb[..tn]) || !keep(made, &ob[..on]) {
+                return full(system, o, made);
+            }
+            let _ = system.keep_in_memory(&tb[..tn]);
+            let _ = system.keep_in_memory(&ob[..on]);
+            let written = match system.open(&tb[..tn], Access::Write) {
+                Ok(f) => {
+                    let w = system.write(f, parts[j].text).is_ok();
+                    system.close(f);
+                    w
+                }
+                Err(_) => false,
+            };
+            if !written {
+                report(system, &o.common, b"C006", &tb[..tn]);
+                remove_all(system, made);
+                return 1;
+            }
+            step(o, &mut c, b"cap-as", temp);
+            c.arg(b"-o");
+            c.arg(&ob[..on]);
+            c.arg(&tb[..tn]);
+            let added = if j == 0 {
+                first.add(&ob[..on])
+            } else {
+                rest.add(&ob[..on])
+            };
+            if !added {
+                return full(system, o, made);
+            }
+            j += 1;
+        }
+        if rust_runtime {
+            let rparts = runtime::rust_parts_for_target(&o.target);
+            if !rparts.is_empty() {
+                let mut rust_objs = Words::new();
+                let mut rj = 0;
+                while rj < rparts.len() {
+                    let mut lb = [0u8; PATH];
+                    let mut sb = [0u8; PATH];
+                    let mut ob = [0u8; PATH];
+                    let (ln, sn, on) = match (
+                        concat(
+                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".cap.lisp"],
+                            &mut lb,
+                        ),
+                        concat(
+                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".s"],
+                            &mut sb,
+                        ),
+                        concat(
+                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".o"],
+                            &mut ob,
+                        ),
+                    ) {
+                        (Some(l), Some(s), Some(b)) => (l, s, b),
+                        _ => return full(system, o, made),
+                    };
+                    if !keep(made, &lb[..ln]) || !keep(made, &sb[..sn]) || !keep(made, &ob[..on]) {
+                        return full(system, o, made);
+                    }
+                    let mut rkey = cache.key(b"rust-rt");
+                    rkey.add_words(b"target", &o.target_flags);
+                    rkey.add_bytes(b"name", rparts[rj].name);
+                    rkey.add_bytes(b"src", rparts[rj].text);
+                    if !(cache.active
+                        && cache.has(system, &rkey, b".o")
+                        && cache.fetch(system, &rkey, b".o", &ob[..on]))
+                    {
+                        let written = match system.open(&lb[..ln], Access::Write) {
+                            Ok(f) => {
+                                let w = system.write(f, rparts[rj].text).is_ok();
+                                system.close(f);
+                                w
+                            }
+                            Err(_) => false,
+                        };
+                        if !written {
+                            report(system, &o.common, b"C006", &lb[..ln]);
+                            remove_all(system, made);
+                            return 1;
+                        }
+                        let mut rc = Commands::new();
+                        rc.runner = b"cap";
+                        step(o, &mut rc, b"cap-lisp", temp);
+                        rc.arg(b"-o");
+                        rc.arg(&sb[..sn]);
+                        rc.arg(&lb[..ln]);
+                        step(o, &mut rc, b"cap-as", temp);
+                        rc.arg(b"-o");
+                        rc.arg(&ob[..on]);
+                        rc.arg(&sb[..sn]);
+                        if rc.full() {
+                            return full(system, o, made);
+                        }
+                        if run_all(system, tool, &rc) != 0 {
+                            remove_all(system, made);
+                            return 1;
+                        }
+                        if cache.active {
+                            let _ = cache.store(system, &rkey, b".o", &ob[..on]);
+                        }
+                    }
+                    if !rust_objs.add(&ob[..on]) {
+                        return full(system, o, made);
+                    }
+                    rj += 1;
+                }
+                let mut ab = [0u8; PATH];
+                let an = match concat(&[temp, b"/", base, b".rt.rust.a"], &mut ab) {
+                    Some(n) => n,
+                    None => return full(system, o, made),
+                };
+                if !keep(made, &ab[..an]) {
+                    return full(system, o, made);
+                }
+                let _ = system.remove(&ab[..an]);
+                c.add(b"cap-compat");
+                c.arg(b"ar");
+                c.arg(b"rcs");
+                c.arg(&ab[..an]);
+                words(&mut c, &rust_objs);
+                if !rest.add(&ab[..an]) {
+                    return full(system, o, made);
+                }
+            }
+        }
+    }
+    c.add(b"cap-ld");
+    c.arg(b"--no-lisp");
+    c.arg(b"--temp-dir");
+    c.arg(temp);
+    words(&mut c, &o.common_flags);
+    c.arg(b"-o");
+    c.arg(output);
+    words(&mut c, &first);
+    words(&mut c, objects);
+    words(&mut c, &rest);
+    if c.full() {
+        return full(system, o, made);
+    }
+    status(system, o, b"Linking", &[output]);
+    if run_all(system, tool, &c) != 0 {
+        remove_all(system, made);
+        return 1;
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn link_rust_objects(
+    system: &mut System,
+    o: &Options,
+    tool: &Tool,
+    cache: &Cache,
+    temp: &[u8],
+    base: &[u8],
+    output: &[u8],
+    objects: &Words,
+    made: &mut Words,
+) -> i32 {
+    link_objects_with_runtime(
+        system, o, tool, cache, temp, base, output, objects, true, made,
+    )
+}
+
+pub fn remove_all(system: &mut System, files: &Words) {
+    let mut i = 0;
+    while i < files.count() {
+        let _ = system.remove(files.get(i));
+        i += 1;
+    }
 }
 
 pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
@@ -404,65 +565,43 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
         if !announced {
             status(system, o, verb, &[input, b" (", label, b")"]);
         }
-        if !language.is_assembly() {
-            if o.release {
-                step(o, &mut c, b"cap-opt", temp);
-                let mut e = 0;
-                while e < earlier.count() && e < 16 {
-                    c.arg(b"--inline-from");
-                    c.arg(earlier.get(e));
-                    e += 1;
-                }
-                c.arg(b"-o");
-                c.arg(optimised);
-                c.arg(source);
-                source = optimised;
-            }
-            step(o, &mut c, b"cap-lisp", temp);
-            if !link {
-                c.arg(b"check");
-                if o.only_length > 0 {
-                    c.arg(b"--only");
-                    c.arg(o.only());
-                }
-            }
-            if o.facts_length > 0 {
-                c.arg(b"--facts");
-                c.arg(unit_facts);
-                c.arg(b"--unit");
-                c.arg(unit);
-                if !keep(&mut facts, unit_facts) || !keep(&mut made, unit_facts) {
-                    return full(system, o, &made);
-                }
-            }
-            c.arg(b"-o");
-            c.arg(lowered);
-            c.arg(source);
-            assembly = lowered;
+        if !language.is_assembly()
+            && o.facts_length > 0
+            && (!keep(&mut facts, unit_facts) || !keep(&mut made, unit_facts))
+        {
+            return full(system, o, &made);
         }
-        if link {
-            if language.is_gnu() {
-                step(o, &mut c, b"cap-lang-asm", temp);
-                c.arg(b"import");
-                c.arg(b"-o");
-                c.arg(lowered);
-                c.arg(assembly);
-                assembly = lowered;
-            }
-            if o.release && !language.is_gnu() {
-                step(o, &mut c, b"cap-opt", temp);
-                c.arg(b"-o");
-                c.arg(lowered_optimised);
-                c.arg(assembly);
-                assembly = lowered_optimised;
-            }
-            step(o, &mut c, b"cap-as", temp);
-            c.arg(b"-o");
-            c.arg(object);
-            c.arg(assembly);
-            if !keep(&mut objects, object) || !keep(&mut made, object) {
-                return full(system, o, &made);
-            }
+        let mut plan = UnitPlan::new(temp);
+        plan.check_only = !link;
+        plan.defer_cross_tu_warnings = o.defer_cross_tu_warnings;
+        plan.optimise = o.release;
+        let stage_input = if language.is_assembly() {
+            assembly
+        } else {
+            source
+        };
+        let stage_facts = if !language.is_assembly() && o.facts_length > 0 {
+            Some((unit_facts, unit))
+        } else {
+            None
+        };
+        plan.append_driver_lower_and_assemble(
+            &mut c,
+            stage_input,
+            optimised,
+            lowered,
+            lowered_optimised,
+            object,
+            language.is_assembly(),
+            language.is_gnu(),
+            &o.target_flags,
+            &o.common_flags,
+            &earlier,
+            o.only(),
+            stage_facts,
+        );
+        if link && (!keep(&mut objects, object) || !keep(&mut made, object)) {
+            return full(system, o, &made);
         }
         if c.full() {
             return full(system, o, &made);
@@ -516,219 +655,58 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     0
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn link_objects(
-    system: &mut System,
-    o: &Options,
-    tool: &Tool,
-    temp: &[u8],
-    base: &[u8],
-    output: &[u8],
-    objects: &Words,
-    made: &mut Words,
-) -> i32 {
-    let no_cache = Cache::inactive();
-    link_objects_with_runtime(
-        system, o, tool, &no_cache, temp, base, output, objects, false, made,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn link_rust_objects(
-    system: &mut System,
-    o: &Options,
-    tool: &Tool,
-    cache: &Cache,
-    temp: &[u8],
-    base: &[u8],
-    output: &[u8],
-    objects: &Words,
-    made: &mut Words,
-) -> i32 {
-    link_objects_with_runtime(
-        system, o, tool, cache, temp, base, output, objects, true, made,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn link_objects_with_runtime(
-    system: &mut System,
-    o: &Options,
-    tool: &Tool,
-    cache: &Cache,
-    temp: &[u8],
-    base: &[u8],
-    output: &[u8],
-    objects: &Words,
-    rust_runtime: bool,
-    made: &mut Words,
-) -> i32 {
-    let hosted = o.target.environment == Environment::Hosted;
-    let mut c = Commands::new();
-    c.runner = b"cap";
-    let mut first = Words::new();
-    let mut rest = Words::new();
-    if hosted {
-        let parts = runtime::parts_for_target(&o.target);
-        let mut j = 0;
-        while j < parts.len() {
-            let mut tb = [0u8; PATH];
-            let mut ob = [0u8; PATH];
-            let (tn, on) = match (
-                concat(
-                    &[temp, b"/", base, b".rt.", parts[j].name, b".lisp"],
-                    &mut tb,
-                ),
-                concat(&[temp, b"/", base, b".rt.", parts[j].name, b".o"], &mut ob),
-            ) {
-                (Some(t), Some(b)) => (t, b),
-                _ => return full(system, o, made),
-            };
-            if !keep(made, &tb[..tn]) || !keep(made, &ob[..on]) {
-                return full(system, o, made);
-            }
-            let _ = system.keep_in_memory(&tb[..tn]);
-            let _ = system.keep_in_memory(&ob[..on]);
-            let written = match system.open(&tb[..tn], Access::Write) {
-                Ok(f) => {
-                    let w = system.write(f, parts[j].text).is_ok();
-                    system.close(f);
-                    w
-                }
-                Err(_) => false,
-            };
-            if !written {
-                report(system, &o.common, b"C006", &tb[..tn]);
-                remove_all(system, made);
-                return 1;
-            }
-            step(o, &mut c, b"cap-as", temp);
-            c.arg(b"-o");
-            c.arg(&ob[..on]);
-            c.arg(&tb[..tn]);
-            let added = if j == 0 {
-                first.add(&ob[..on])
-            } else {
-                rest.add(&ob[..on])
-            };
-            if !added {
-                return full(system, o, made);
-            }
-            j += 1;
-        }
-        if rust_runtime {
-            let rparts = runtime::rust_parts_for_target(&o.target);
-            if !rparts.is_empty() {
-                let mut rust_objs = Words::new();
-                let mut rj = 0;
-                while rj < rparts.len() {
-                    let mut lb = [0u8; PATH];
-                    let mut sb = [0u8; PATH];
-                    let mut ob = [0u8; PATH];
-                    let (ln, sn, on) = match (
-                        concat(
-                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".cap.lisp"],
-                            &mut lb,
-                        ),
-                        concat(
-                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".s"],
-                            &mut sb,
-                        ),
-                        concat(
-                            &[temp, b"/", base, b".rt.", rparts[rj].name, b".o"],
-                            &mut ob,
-                        ),
-                    ) {
-                        (Some(l), Some(s), Some(b)) => (l, s, b),
-                        _ => return full(system, o, made),
-                    };
-                    if !keep(made, &lb[..ln]) || !keep(made, &sb[..sn]) || !keep(made, &ob[..on]) {
-                        return full(system, o, made);
-                    }
-                    let mut rkey = cache.key(b"rust-rt");
-                    rkey.add_words(b"target", &o.target_flags);
-                    rkey.add_bytes(b"name", rparts[rj].name);
-                    rkey.add_bytes(b"src", rparts[rj].text);
-                    if !(cache.active
-                        && cache.has(system, &rkey, b".o")
-                        && cache.fetch(system, &rkey, b".o", &ob[..on]))
-                    {
-                        let written = match system.open(&lb[..ln], Access::Write) {
-                            Ok(f) => {
-                                let w = system.write(f, rparts[rj].text).is_ok();
-                                system.close(f);
-                                w
-                            }
-                            Err(_) => false,
-                        };
-                        if !written {
-                            report(system, &o.common, b"C006", &lb[..ln]);
-                            remove_all(system, made);
-                            return 1;
-                        }
-                        let mut rc = Commands::new();
-                        rc.runner = b"cap";
-                        step(o, &mut rc, b"cap-lisp", temp);
-                        rc.arg(b"-o");
-                        rc.arg(&sb[..sn]);
-                        rc.arg(&lb[..ln]);
-                        step(o, &mut rc, b"cap-as", temp);
-                        rc.arg(b"-o");
-                        rc.arg(&ob[..on]);
-                        rc.arg(&sb[..sn]);
-                        if rc.full() {
-                            return full(system, o, made);
-                        }
-                        if run_all(system, tool, &rc) != 0 {
-                            remove_all(system, made);
-                            return 1;
-                        }
-                        if cache.active {
-                            let _ = cache.store(system, &rkey, b".o", &ob[..on]);
-                        }
-                    }
-                    if !rust_objs.add(&ob[..on]) {
-                        return full(system, o, made);
-                    }
-                    rj += 1;
-                }
-                let mut ab = [0u8; PATH];
-                let an = match concat(&[temp, b"/", base, b".rt.rust.a"], &mut ab) {
-                    Some(n) => n,
-                    None => return full(system, o, made),
-                };
-                if !keep(made, &ab[..an]) {
-                    return full(system, o, made);
-                }
-                let _ = system.remove(&ab[..an]);
-                c.add(b"cap-compat");
-                c.arg(b"ar");
-                c.arg(b"rcs");
-                c.arg(&ab[..an]);
-                words(&mut c, &rust_objs);
-                if !rest.add(&ab[..an]) {
-                    return full(system, o, made);
-                }
-            }
-        }
+pub fn status(system: &mut System, o: &Options, verb: &[u8], rest: &[&[u8]]) {
+    if o.common.quiet {
+        return;
     }
-    c.add(b"cap-ld");
-    c.arg(b"--no-lisp");
+    let colored = o.common.color.enabled(system, File::ERROR);
+    let mut line = [0u8; 1024];
+    let mut n = 0;
+    if colored {
+        line[n..n + GREEN.len()].copy_from_slice(GREEN);
+        n += GREEN.len();
+    }
+    let mut pad = 0;
+    while pad + verb.len() < 12 {
+        line[n] = b' ';
+        n += 1;
+        pad += 1;
+    }
+    line[n..n + verb.len()].copy_from_slice(verb);
+    n += verb.len();
+    if colored {
+        line[n..n + RESET.len()].copy_from_slice(RESET);
+        n += RESET.len();
+    }
+    line[n] = b' ';
+    n += 1;
+    let mut k = 0;
+    while k < rest.len() {
+        let p = rest[k];
+        let mut i = 0;
+        while i < p.len() && n < line.len() - 1 {
+            line[n] = p[i];
+            n += 1;
+            i += 1;
+        }
+        k += 1;
+    }
+    line[n] = b'\n';
+    let _ = system.write(File::ERROR, &line[..n + 1]);
+}
+
+pub fn step(o: &Options, c: &mut Commands, program: &[u8], temp: &[u8]) {
+    c.add(program);
     c.arg(b"--temp-dir");
     c.arg(temp);
-    words(&mut c, &o.common_flags);
-    c.arg(b"-o");
-    c.arg(output);
-    words(&mut c, &first);
-    words(&mut c, objects);
-    words(&mut c, &rest);
-    if c.full() {
-        return full(system, o, made);
+    words(c, &o.target_flags);
+    words(c, &o.common_flags);
+}
+
+pub fn words(c: &mut Commands, w: &Words) {
+    let mut i = 0;
+    while i < w.count() {
+        c.arg(w.get(i));
+        i += 1;
     }
-    status(system, o, b"Linking", &[output]);
-    if run_all(system, tool, &c) != 0 {
-        remove_all(system, made);
-        return 1;
-    }
-    0
 }

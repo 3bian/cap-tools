@@ -41,6 +41,12 @@ pub fn merge(store: &mut Store, base: u32, over: u32) -> Result<u32, Stop> {
     Ok(result)
 }
 
+pub fn set_body(store: &mut Store, form: u32, body: u32) {
+    let name = store.child(form, 1);
+    store.splice_after(name, body);
+    store.relink(form);
+}
+
 pub fn without(store: &mut Store, map: u32, key: &[u8]) -> Result<u32, Stop> {
     let result = store.sequence(Shape::Map, store.origin(map))?;
     let mut k = store.first(map);
@@ -58,10 +64,4 @@ pub fn without(store: &mut Store, map: u32, key: &[u8]) -> Result<u32, Stop> {
         k = store.next(v);
     }
     Ok(result)
-}
-
-pub fn set_body(store: &mut Store, form: u32, body: u32) {
-    let name = store.child(form, 1);
-    store.splice_after(name, body);
-    store.relink(form);
 }

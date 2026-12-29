@@ -1,72 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::report::severity::Severity;
+pub mod level;
+pub mod rule;
+
 use cap_common::text::number::parse_decimal;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    Off,
-    Info,
-    Warning,
-    Error,
-}
-
-impl Level {
-    pub fn parse(word: &[u8]) -> Option<Level> {
-        let w = if !word.is_empty() && word[0] == b':' {
-            &word[1..]
-        } else {
-            word
-        };
-        match w {
-            b"off" => Some(Level::Off),
-            b"info" => Some(Level::Info),
-            b"warning" => Some(Level::Warning),
-            b"error" => Some(Level::Error),
-            _ => None,
-        }
-    }
-
-    pub fn severity(self) -> Severity {
-        match self {
-            Level::Error => Severity::Error,
-            Level::Warning => Severity::Warning,
-            _ => Severity::Note,
-        }
-    }
-}
+pub use crate::rules::level::Level;
+pub use crate::rules::rule::Rule;
 
 pub const NAME: usize = 32;
-
-#[derive(Clone, Copy)]
-pub struct Rule {
-    pub name: [u8; NAME],
-    pub name_length: usize,
-    pub code: [u8; 4],
-    pub level: Level,
-    pub keep: u64,
-    pub has_keep: bool,
-    pub fix: bool,
-    pub check: bool,
-    pub rust: bool,
-    pub checked: bool,
-    pub table: &'static [u8],
-    pub body: usize,
-}
-
-impl Rule {
-    pub fn name(&self) -> &[u8] {
-        &self.name[..self.name_length]
-    }
-
-    pub fn statements(&self) -> &'static [u8] {
-        &self.table[self.body..]
-    }
-}
-
 pub const RULES: usize = 16;
-
 pub static TABLES: [&[u8]; RULES] = [
     include_bytes!("../../../tables/lint/unused-binding.lisp"),
     include_bytes!("../../../tables/lint/unused-private-var.lisp"),
@@ -86,28 +30,34 @@ pub static TABLES: [&[u8]; RULES] = [
     include_bytes!("../../../tables/lint/base-rust.lisp"),
 ];
 
-fn space(c: u8) -> bool {
-    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
-}
-
-fn word<'a>(line: &'a [u8], i: &mut usize) -> &'a [u8] {
-    while *i < line.len() && space(line[*i]) {
-        *i += 1;
-    }
-    let start = *i;
-    while *i < line.len()
-        && !space(line[*i])
-        && line[*i] != b'{'
-        && line[*i] != b'}'
-        && line[*i] != b'('
-        && line[*i] != b')'
-    {
-        *i += 1;
-    }
-    &line[start..*i]
-}
-
 const MOST_DIGITS: u64 = 999_999_999_999_999_999;
+
+pub fn all() -> Option<[Rule; RULES]> {
+    let first = parse(TABLES[0])?;
+    let mut rules = [first; RULES];
+    let mut k = 1;
+    while k < RULES {
+        rules[k] = parse(TABLES[k])?;
+        k += 1;
+    }
+    Some(rules)
+}
+
+pub fn find(rules: &[Rule; RULES], name: &[u8]) -> Option<usize> {
+    let n = if !name.is_empty() && name[0] == b':' {
+        &name[1..]
+    } else {
+        name
+    };
+    let mut k = 0;
+    while k < RULES {
+        if rules[k].name() == n {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
 
 pub fn parse(table: &'static [u8]) -> Option<Rule> {
     let mut r = Rule {
@@ -192,29 +142,23 @@ pub fn parse(table: &'static [u8]) -> Option<Rule> {
     Some(r)
 }
 
-pub fn find(rules: &[Rule; RULES], name: &[u8]) -> Option<usize> {
-    let n = if !name.is_empty() && name[0] == b':' {
-        &name[1..]
-    } else {
-        name
-    };
-    let mut k = 0;
-    while k < RULES {
-        if rules[k].name() == n {
-            return Some(k);
-        }
-        k += 1;
-    }
-    None
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
 }
 
-pub fn all() -> Option<[Rule; RULES]> {
-    let first = parse(TABLES[0])?;
-    let mut rules = [first; RULES];
-    let mut k = 1;
-    while k < RULES {
-        rules[k] = parse(TABLES[k])?;
-        k += 1;
+fn word<'a>(line: &'a [u8], i: &mut usize) -> &'a [u8] {
+    while *i < line.len() && space(line[*i]) {
+        *i += 1;
     }
-    Some(rules)
+    let start = *i;
+    while *i < line.len()
+        && !space(line[*i])
+        && line[*i] != b'{'
+        && line[*i] != b'}'
+        && line[*i] != b'('
+        && line[*i] != b')'
+    {
+        *i += 1;
+    }
+    &line[start..*i]
 }

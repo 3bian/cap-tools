@@ -4,6 +4,7 @@
 pub mod command;
 pub mod error;
 pub mod help;
-pub mod tool;
+
+pub use cap_common::command::tool;
 
 pub const VERSION: &[u8] = b"0.1.0";

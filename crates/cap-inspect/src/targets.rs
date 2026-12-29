@@ -6,7 +6,6 @@ use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::target::capabilities::Format;
 use cap_common::target::target::Target;
-
 use crate::error::report;
 use crate::options::Options;
 
@@ -50,40 +49,6 @@ pub fn emulator(t: &Target) -> &'static [u8] {
     } else {
         b"qemu-riscv64 (-cpu from ISA)"
     }
-}
-
-fn write_header(system: &mut System, colored: bool) {
-    let hdr = if colored { GREEN } else { b"" };
-    column(system, b"TARGET", 26, hdr);
-    column(system, b"FORMAT", 8, hdr);
-    column(system, b"CHECKED", 9, hdr);
-    column(system, b"POINTERS", 9, hdr);
-    if colored {
-        let _ = system.write(File::OUTPUT, GREEN);
-    }
-    let _ = system.write(File::OUTPUT, b"EMULATOR");
-    if colored {
-        let _ = system.write(File::OUTPUT, RESET);
-    }
-    let _ = system.write(File::OUTPUT, b"\n");
-}
-
-fn write_row(system: &mut System, row: &[u8], t: &Target, colored: bool) {
-    let tgt = if colored { CYAN } else { b"" };
-    let c = t.capabilities;
-    let pointers: &[u8] = if c.format == Format::None {
-        b"plain"
-    } else if c.hybrid {
-        b"hybrid"
-    } else {
-        b"purecap"
-    };
-    column(system, row, 26, tgt);
-    column(system, c.format.name(), 8, b"");
-    column(system, c.checked.name(), 9, b"");
-    column(system, pointers, 9, b"");
-    let _ = system.write(File::OUTPUT, emulator(t));
-    let _ = system.write(File::OUTPUT, b"\n");
 }
 
 pub fn run(system: &mut System, o: &Options) -> i32 {
@@ -137,4 +102,38 @@ CHERIoT's on RV32); -hybrid keeps integer pointers beside capabilities.\n\
 RVY needs --allow-draft y=0.9.10.\n",
     );
     0
+}
+
+fn write_header(system: &mut System, colored: bool) {
+    let hdr = if colored { GREEN } else { b"" };
+    column(system, b"TARGET", 26, hdr);
+    column(system, b"FORMAT", 8, hdr);
+    column(system, b"CHECKED", 9, hdr);
+    column(system, b"POINTERS", 9, hdr);
+    if colored {
+        let _ = system.write(File::OUTPUT, GREEN);
+    }
+    let _ = system.write(File::OUTPUT, b"EMULATOR");
+    if colored {
+        let _ = system.write(File::OUTPUT, RESET);
+    }
+    let _ = system.write(File::OUTPUT, b"\n");
+}
+
+fn write_row(system: &mut System, row: &[u8], t: &Target, colored: bool) {
+    let tgt = if colored { CYAN } else { b"" };
+    let c = t.capabilities;
+    let pointers: &[u8] = if c.format == Format::None {
+        b"plain"
+    } else if c.hybrid {
+        b"hybrid"
+    } else {
+        b"purecap"
+    };
+    column(system, row, 26, tgt);
+    column(system, c.format.name(), 8, b"");
+    column(system, c.checked.name(), 9, b"");
+    column(system, pointers, 9, b"");
+    let _ = system.write(File::OUTPUT, emulator(t));
+    let _ = system.write(File::OUTPUT, b"\n");
 }

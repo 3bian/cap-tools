@@ -7,24 +7,37 @@
 use cap_common::lisp::form_index::{FormEntry, FormIndex, FormKind};
 use cap_common::lisp::limits::Limits;
 use cap_common::lisp::nodes::Nodes;
-use cap_common::lisp::reader::Reader;
+use cap_common::lisp::reader::Reader as LispReader;
 use cap_common::options::common::VERSION;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::window::input::Input;
 use cap_common::window::line_index::LineIndex;
+use cap_common_json::emitter::Emitter;
+use cap_common_json::frame::{MAX_FRAME, read_frame, write_frame};
+use cap_common_json::frame_status::FrameStatus;
+use cap_common_json::reader::Reader as JsonReader;
 
-use crate::json::{
-    FrameStatus, JsonBuf, MAX_FRAME, decode_string, decode_u64, find_field, first_array_elem,
-    read_frame, write_frame,
-};
 use crate::options::Options;
 
+const MAX_DIAGS: usize = 32;
 const MAX_DOCS: usize = 8;
 const MAX_URI: usize = 512;
-const MAX_DIAGS: usize = 32;
 const PAGES: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct DiagItem {
+    start_line: u32,
+    start_col: u32,
+    end_line: u32,
+    end_col: u32,
+    severity: u8,
+    code: [u8; 8],
+    code_len: usize,
+    msg: [u8; 160],
+    msg_len: usize,
+}
 
 struct OpenDoc {
     active: bool,
@@ -36,23 +49,35 @@ struct OpenDoc {
     byte_len: usize,
 }
 
-impl OpenDoc {
-    fn empty() -> OpenDoc {
-        OpenDoc {
-            active: false,
-            uri: [0u8; MAX_URI],
-            uri_len: 0,
-            file: File::INPUT,
-            line_index: None,
-            form_index: None,
-            byte_len: 0,
+impl DiagItem {
+    fn empty() -> DiagItem {
+        DiagItem {
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 1,
+            severity: 1,
+            code: [0u8; 8],
+            code_len: 0,
+            msg: [0u8; 160],
+            msg_len: 0,
         }
     }
 
-    fn uri_slice(&self) -> &[u8] {
-        &self.uri[..self.uri_len]
+    fn set_code(&mut self, c: &[u8]) {
+        let n = if c.len() > 8 { 8 } else { c.len() };
+        self.code[..n].copy_from_slice(&c[..n]);
+        self.code_len = n;
     }
 
+    fn set_msg(&mut self, m: &[u8]) {
+        let n = if m.len() > 160 { 160 } else { m.len() };
+        self.msg[..n].copy_from_slice(&m[..n]);
+        self.msg_len = n;
+    }
+}
+
+impl OpenDoc {
     fn close(&mut self, system: &mut System) {
         if let Some(mut li) = self.line_index.take() {
             li.finish(system);
@@ -65,6 +90,18 @@ impl OpenDoc {
             self.active = false;
             self.uri_len = 0;
             self.byte_len = 0;
+        }
+    }
+
+    fn empty() -> OpenDoc {
+        OpenDoc {
+            active: false,
+            uri: [0u8; MAX_URI],
+            uri_len: 0,
+            file: File::INPUT,
+            line_index: None,
+            form_index: None,
+            byte_len: 0,
         }
     }
 
@@ -111,61 +148,321 @@ impl OpenDoc {
         self.active = true;
         true
     }
+
+    fn uri_slice(&self) -> &[u8] {
+        &self.uri[..self.uri_len]
+    }
 }
 
-#[derive(Clone, Copy)]
-struct DiagItem {
-    start_line: u32,
-    start_col: u32,
-    end_line: u32,
-    end_col: u32,
-    severity: u8, // 1=Error, 2=Warning
-    code: [u8; 8],
-    code_len: usize,
-    msg: [u8; 160],
-    msg_len: usize,
-}
+/// Run the stdio JSON-RPC Language Server event loop (`LSP-001`-`LSP-004`).
+pub fn serve(system: &mut System, o: &Options) -> i32 {
+    let mut temp_buf = [0u8; 512];
+    let td = o.common.temp_dir(b"/tmp");
+    let td_len = if td.len() > 512 { 512 } else { td.len() };
+    temp_buf[..td_len].copy_from_slice(&td[..td_len]);
+    let temp_dir = &temp_buf[..td_len];
 
-impl DiagItem {
-    fn empty() -> DiagItem {
-        DiagItem {
-            start_line: 0,
-            start_col: 0,
-            end_line: 0,
-            end_col: 1,
-            severity: 1,
-            code: [0u8; 8],
-            code_len: 0,
-            msg: [0u8; 160],
-            msg_len: 0,
+    let mut docs: [OpenDoc; MAX_DOCS] = [
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+        OpenDoc::empty(),
+    ];
+
+    let mut frame_buf = [0u8; MAX_FRAME];
+    let mut out_buf = [0u8; MAX_FRAME];
+    let mut text_buf = [0u8; MAX_FRAME];
+    let mut uri_buf = [0u8; MAX_URI];
+    let mut method_buf = [0u8; 128];
+    let mut diags = [DiagItem::empty(); MAX_DIAGS];
+    let mut shutdown_seen = false;
+    let mut exit_code = 0i32;
+
+    loop {
+        let flen = match read_frame(system, File::INPUT, &mut frame_buf) {
+            FrameStatus::Ok(n) => n,
+            FrameStatus::Eof => break,
+            FrameStatus::Malformed => {
+                exit_code = 1;
+                break;
+            }
+        };
+        let msg = &frame_buf[..flen];
+        let reader = JsonReader::new(msg);
+        let id_span = reader.find_member(0, b"id");
+        let method_len = match reader.find_member(0, b"method") {
+            Some(span) => reader
+                .decode_string(span.start, &mut method_buf)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let method = &method_buf[..method_len];
+
+        if method == b"initialize" {
+            let mut em = Emitter::new(&mut out_buf);
+            em.begin_object();
+            em.string_member(b"jsonrpc", b"2.0");
+            if let Some(span) = id_span {
+                em.raw_member(b"id", span.slice(msg));
+            } else {
+                em.null_member(b"id");
+            }
+            em.key(b"result");
+            em.begin_object();
+            em.key(b"capabilities");
+            em.begin_object();
+            em.u64_member(b"textDocumentSync", 1);
+            em.bool_member(b"hoverProvider", true);
+            em.bool_member(b"definitionProvider", true);
+            em.end_object();
+            em.key(b"serverInfo");
+            em.begin_object();
+            em.string_member(b"name", b"cap-lsp");
+            em.string_member(b"version", VERSION);
+            em.end_object();
+            em.end_object();
+            em.end_object();
+            let _ = write_frame(system, File::OUTPUT, em.as_slice());
+        } else if method == b"initialized" {
+            // Notification; no response.
+        } else if method == b"shutdown" {
+            shutdown_seen = true;
+            let mut em = Emitter::new(&mut out_buf);
+            em.begin_object();
+            em.string_member(b"jsonrpc", b"2.0");
+            if let Some(span) = id_span {
+                em.raw_member(b"id", span.slice(msg));
+            } else {
+                em.null_member(b"id");
+            }
+            em.null_member(b"result");
+            em.end_object();
+            let _ = write_frame(system, File::OUTPUT, em.as_slice());
+        } else if method == b"exit" {
+            exit_code = if shutdown_seen { 0 } else { 1 };
+            break;
+        } else if method == b"textDocument/didOpen" {
+            if let Some(td_span) = reader.find_path(0, &[b"params", b"textDocument"])
+                && let Some(us) = reader.find_member(td_span.start, b"uri")
+                && let Some(txs) = reader.find_member(td_span.start, b"text")
+                && let Some(ulen) = reader.decode_string(us.start, &mut uri_buf)
+                && let Some(tlen) = reader.decode_string(txs.start, &mut text_buf)
+            {
+                let slot = alloc_doc_slot(&docs, &uri_buf[..ulen]);
+                if docs[slot].load_text(system, temp_dir, &uri_buf[..ulen], &text_buf[..tlen]) {
+                    let dcount = collect_diagnostics(
+                        system,
+                        temp_dir,
+                        &mut docs[slot],
+                        &text_buf[..tlen],
+                        &mut diags,
+                    );
+                    publish_diagnostics(system, &mut out_buf, &uri_buf[..ulen], &diags, dcount);
+                }
+            }
+        } else if method == b"textDocument/didChange" {
+            if let Some(ps) = reader.find_member(0, b"params")
+                && let Some(us) = reader.find_path(ps.start, &[b"textDocument", b"uri"])
+                && let Some(cs) = reader.find_member(ps.start, b"contentChanges")
+                && let Some(ulen) = reader.decode_string(us.start, &mut uri_buf)
+                && let Some(first) = reader.array_first(cs.start)
+                && let Some(txs) = reader.find_member(first.start, b"text")
+                && let Some(tlen) = reader.decode_string(txs.start, &mut text_buf)
+            {
+                let slot = alloc_doc_slot(&docs, &uri_buf[..ulen]);
+                if docs[slot].load_text(system, temp_dir, &uri_buf[..ulen], &text_buf[..tlen]) {
+                    let dcount = collect_diagnostics(
+                        system,
+                        temp_dir,
+                        &mut docs[slot],
+                        &text_buf[..tlen],
+                        &mut diags,
+                    );
+                    publish_diagnostics(system, &mut out_buf, &uri_buf[..ulen], &diags, dcount);
+                }
+            }
+        } else if method == b"textDocument/didClose" {
+            if let Some(us) = reader.find_path(0, &[b"params", b"textDocument", b"uri"])
+                && let Some(ulen) = reader.decode_string(us.start, &mut uri_buf)
+            {
+                if let Some(slot) = find_doc(&docs, &uri_buf[..ulen]) {
+                    docs[slot].close(system);
+                }
+                publish_diagnostics(system, &mut out_buf, &uri_buf[..ulen], &diags, 0);
+            }
+        } else if method == b"textDocument/hover" || method == b"textDocument/definition" {
+            let is_hover = method == b"textDocument/hover";
+            let mut em = Emitter::new(&mut out_buf);
+            em.begin_object();
+            em.string_member(b"jsonrpc", b"2.0");
+            if let Some(span) = id_span {
+                em.raw_member(b"id", span.slice(msg));
+            } else {
+                em.null_member(b"id");
+            }
+
+            let mut handled = false;
+            if let Some(ps) = reader.find_member(0, b"params")
+                && let Some(us) = reader.find_path(ps.start, &[b"textDocument", b"uri"])
+                && let Some(pos_span) = reader.find_member(ps.start, b"position")
+                && let Some(ulen) = reader.decode_string(us.start, &mut uri_buf)
+                && let Some(ls) = reader.find_member(pos_span.start, b"line")
+                && let Some(cs) = reader.find_member(pos_span.start, b"character")
+                && let Some(line) = reader.decode_u64(ls.start)
+                && let Some(col) = reader.decode_u64(cs.start)
+                && let Some(slot) = find_doc(&docs, &uri_buf[..ulen])
+            {
+                let off_opt = match &mut docs[slot].line_index {
+                    Some(li) => li
+                        .offset_of_zero(system, line as u32, col as u32)
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                if let Some(off) = off_opt {
+                    let mut sym_buf = [0u8; 128];
+                    let slen = word_at_offset(system, &docs[slot], off, &mut sym_buf);
+                    if slen > 0
+                        && let Some((target_slot, entry)) =
+                            lookup_across_docs(system, &mut docs, slot, &sym_buf[..slen])
+                    {
+                        if is_hover {
+                            let mut form_preview = [0u8; 512];
+                            let mut plen = 0usize;
+                            if let Ok(mut inp) =
+                                Input::new(system, docs[target_slot].file, None, PAGES)
+                            {
+                                let want = if (entry.byte_len as usize) < form_preview.len() {
+                                    entry.byte_len as usize
+                                } else {
+                                    form_preview.len()
+                                };
+                                if let Ok(got) = FormIndex::read_form_bytes(
+                                    system,
+                                    &mut inp,
+                                    &entry,
+                                    &mut form_preview[..want],
+                                ) {
+                                    plen = got;
+                                }
+                                inp.finish();
+                            }
+                            let mut md = [0u8; 768];
+                            let mut mp = 0usize;
+                            let prefix = b"```lisp\n; ";
+                            md[mp..mp + prefix.len()].copy_from_slice(prefix);
+                            mp += prefix.len();
+                            let kl = form_kind_label(entry.kind);
+                            md[mp..mp + kl.len()].copy_from_slice(kl);
+                            mp += kl.len();
+                            md[mp] = b' ';
+                            mp += 1;
+                            md[mp..mp + slen].copy_from_slice(&sym_buf[..slen]);
+                            mp += slen;
+                            md[mp] = b'\n';
+                            mp += 1;
+                            let take = if plen > md.len() - mp - 6 {
+                                md.len() - mp - 6
+                            } else {
+                                plen
+                            };
+                            md[mp..mp + take].copy_from_slice(&form_preview[..take]);
+                            mp += take;
+                            let suffix = b"\n```";
+                            md[mp..mp + suffix.len()].copy_from_slice(suffix);
+                            mp += suffix.len();
+
+                            em.key(b"result");
+                            em.begin_object();
+                            em.key(b"contents");
+                            em.begin_object();
+                            em.string_member(b"kind", b"markdown");
+                            em.string_member(b"value", &md[..mp]);
+                            em.end_object();
+                            em.end_object();
+                            handled = true;
+                        } else {
+                            let (sl, sc) = match &mut docs[target_slot].line_index {
+                                Some(li) => li
+                                    .line_col_zero(system, entry.byte_offset)
+                                    .unwrap_or((0, 0)),
+                                None => (0, 0),
+                            };
+                            let (el, ec) = match &mut docs[target_slot].line_index {
+                                Some(li) => li
+                                    .line_col_zero(
+                                        system,
+                                        entry.byte_offset + entry.byte_len as u64,
+                                    )
+                                    .unwrap_or((sl, sc + 1)),
+                                None => (sl, sc + 1),
+                            };
+                            em.key(b"result");
+                            em.begin_object();
+                            em.string_member(b"uri", docs[target_slot].uri_slice());
+                            em.key(b"range");
+                            em.begin_object();
+                            em.key(b"start");
+                            em.begin_object();
+                            em.u64_member(b"line", sl as u64);
+                            em.u64_member(b"character", sc as u64);
+                            em.end_object();
+                            em.key(b"end");
+                            em.begin_object();
+                            em.u64_member(b"line", el as u64);
+                            em.u64_member(b"character", ec as u64);
+                            em.end_object();
+                            em.end_object();
+                            em.end_object();
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                em.null_member(b"result");
+            }
+            em.end_object();
+            let _ = write_frame(system, File::OUTPUT, em.as_slice());
+        } else if let Some(span) = id_span {
+            let mut em = Emitter::new(&mut out_buf);
+            em.begin_object();
+            em.string_member(b"jsonrpc", b"2.0");
+            em.raw_member(b"id", span.slice(msg));
+            em.key(b"error");
+            em.begin_object();
+            em.i64_member(b"code", -32601);
+            em.string_member(b"message", b"method not found");
+            em.end_object();
+            em.end_object();
+            let _ = write_frame(system, File::OUTPUT, em.as_slice());
         }
     }
 
-    fn set_code(&mut self, c: &[u8]) {
-        let n = if c.len() > 8 { 8 } else { c.len() };
-        self.code[..n].copy_from_slice(&c[..n]);
-        self.code_len = n;
+    let mut i = 0;
+    while i < MAX_DOCS {
+        docs[i].close(system);
+        i += 1;
     }
-
-    fn set_msg(&mut self, m: &[u8]) {
-        let n = if m.len() > 160 { 160 } else { m.len() };
-        self.msg[..n].copy_from_slice(&m[..n]);
-        self.msg_len = n;
-    }
+    exit_code
 }
 
-fn find_substr(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > hay.len() {
-        return None;
+fn alloc_doc_slot(docs: &[OpenDoc; MAX_DOCS], uri: &[u8]) -> usize {
+    if let Some(idx) = find_doc(docs, uri) {
+        return idx;
     }
-    let mut i = from;
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return Some(i);
+    let mut i = 0;
+    while i < MAX_DOCS {
+        if !docs[i].active {
+            return i;
         }
         i += 1;
     }
-    None
+    0
 }
 
 fn collect_diagnostics(
@@ -177,9 +474,8 @@ fn collect_diagnostics(
 ) -> usize {
     let mut count = 0usize;
 
-    // 1. Parse all forms via canonical `cap_common::lisp::Reader` to catch exact syntax errors.
     if let Ok(input) = Input::new(system, doc.file, None, PAGES) {
-        let mut reader = Reader::new(input, 0, Limits::new());
+        let mut reader = LispReader::new(input, 0, Limits::new());
         if let Ok(mut nodes) = Nodes::new(system, temp_dir, PAGES) {
             loop {
                 match reader.run(system, &mut nodes) {
@@ -212,8 +508,6 @@ fn collect_diagnostics(
         reader.input.finish();
     }
 
-    // 2. Scan for live inference/proof/policy diagnostic sites (`:unproven`, `(axiom ...)`,
-    //    `(unsafe {:ignore ...})`, `(:pre [false])`).
     struct Marker {
         pat: &'static [u8],
         sev: u8,
@@ -285,36 +579,43 @@ fn collect_diagnostics(
     count
 }
 
-fn publish_diagnostics(system: &mut System, uri: &[u8], diags: &[DiagItem], count: usize) {
-    let mut jb = JsonBuf::new();
-    jb.put(b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
-    jb.put_escaped(uri);
-    jb.put(b",\"diagnostics\":[");
+fn find_doc(docs: &[OpenDoc; MAX_DOCS], uri: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while i < count {
-        if i > 0 {
-            jb.put(b",");
+    while i < MAX_DOCS {
+        if docs[i].active && docs[i].uri_slice() == uri {
+            return Some(i);
         }
-        let d = &diags[i];
-        jb.put(b"{\"range\":{\"start\":{\"line\":");
-        jb.put_u64(d.start_line as u64);
-        jb.put(b",\"character\":");
-        jb.put_u64(d.start_col as u64);
-        jb.put(b"},\"end\":{\"line\":");
-        jb.put_u64(d.end_line as u64);
-        jb.put(b",\"character\":");
-        jb.put_u64(d.end_col as u64);
-        jb.put(b"}},\"severity\":");
-        jb.put_u64(d.severity as u64);
-        jb.put(b",\"code\":");
-        jb.put_escaped(&d.code[..d.code_len]);
-        jb.put(b",\"source\":\"cap-lsp\",\"message\":");
-        jb.put_escaped(&d.msg[..d.msg_len]);
-        jb.put(b"}");
         i += 1;
     }
-    jb.put(b"]}}");
-    write_frame(system, jb.slice());
+    None
+}
+
+fn find_substr(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn form_kind_label(kind: FormKind) -> &'static [u8] {
+    match kind {
+        FormKind::Defn => b"defn",
+        FormKind::Declare => b"declare",
+        FormKind::Define => b"define",
+        FormKind::Def => b"def",
+        FormKind::Struct => b"struct",
+        FormKind::Record => b"record",
+        FormKind::Extern => b"extern",
+        FormKind::CombineRule => b"combine-rule",
+        _ => b"form",
+    }
 }
 
 fn is_sym_char(b: u8) -> bool {
@@ -331,49 +632,6 @@ fn is_sym_char(b: u8) -> bool {
         || b == b';'
         || b == b'"'
         || b == b',')
-}
-
-/// Extract the symbol under byte `offset` from an open document's paged file.
-fn word_at_offset(system: &mut System, doc: &OpenDoc, offset: u64, out: &mut [u8; 128]) -> usize {
-    let mut input = match Input::new(system, doc.file, None, PAGES) {
-        Ok(i) => i,
-        Err(_) => return 0,
-    };
-    let mut start = offset;
-    while start > 0 {
-        match input.byte(system, start - 1) {
-            Ok(Some(b)) if is_sym_char(b) => start -= 1,
-            _ => break,
-        }
-    }
-    let mut len = 0usize;
-    let mut cur = start;
-    while len < out.len() {
-        match input.byte(system, cur) {
-            Ok(Some(b)) if is_sym_char(b) => {
-                out[len] = b;
-                len += 1;
-                cur += 1;
-            }
-            _ => break,
-        }
-    }
-    input.finish();
-    len
-}
-
-fn form_kind_label(kind: FormKind) -> &'static [u8] {
-    match kind {
-        FormKind::Defn => b"defn",
-        FormKind::Declare => b"declare",
-        FormKind::Define => b"define",
-        FormKind::Def => b"def",
-        FormKind::Struct => b"struct",
-        FormKind::Record => b"record",
-        FormKind::Extern => b"extern",
-        FormKind::CombineRule => b"combine-rule",
-        _ => b"form",
-    }
 }
 
 fn lookup_across_docs(
@@ -403,298 +661,76 @@ fn lookup_across_docs(
     None
 }
 
-fn find_doc(docs: &[OpenDoc; MAX_DOCS], uri: &[u8]) -> Option<usize> {
+fn publish_diagnostics(
+    system: &mut System,
+    out_buf: &mut [u8; MAX_FRAME],
+    uri: &[u8],
+    diags: &[DiagItem],
+    count: usize,
+) {
+    let mut em = Emitter::new(out_buf);
+    em.begin_object();
+    em.string_member(b"jsonrpc", b"2.0");
+    em.string_member(b"method", b"textDocument/publishDiagnostics");
+    em.key(b"params");
+    em.begin_object();
+    em.string_member(b"uri", uri);
+    em.key(b"diagnostics");
+    em.begin_array();
     let mut i = 0;
-    while i < MAX_DOCS {
-        if docs[i].active && docs[i].uri_slice() == uri {
-            return Some(i);
-        }
+    while i < count {
+        let d = &diags[i];
+        em.begin_object();
+        em.key(b"range");
+        em.begin_object();
+        em.key(b"start");
+        em.begin_object();
+        em.u64_member(b"line", d.start_line as u64);
+        em.u64_member(b"character", d.start_col as u64);
+        em.end_object();
+        em.key(b"end");
+        em.begin_object();
+        em.u64_member(b"line", d.end_line as u64);
+        em.u64_member(b"character", d.end_col as u64);
+        em.end_object();
+        em.end_object();
+        em.u64_member(b"severity", d.severity as u64);
+        em.string_member(b"code", &d.code[..d.code_len]);
+        em.string_member(b"source", b"cap-lsp");
+        em.string_member(b"message", &d.msg[..d.msg_len]);
+        em.end_object();
         i += 1;
     }
-    None
+    em.end_array();
+    em.end_object();
+    em.end_object();
+    let _ = write_frame(system, File::OUTPUT, em.as_slice());
 }
 
-fn alloc_doc_slot(docs: &[OpenDoc; MAX_DOCS], uri: &[u8]) -> usize {
-    if let Some(idx) = find_doc(docs, uri) {
-        return idx;
-    }
-    let mut i = 0;
-    while i < MAX_DOCS {
-        if !docs[i].active {
-            return i;
-        }
-        i += 1;
-    }
-    0
-}
-
-/// Run the stdio JSON-RPC Language Server event loop (`LSP-001`-`LSP-003`).
-pub fn serve(system: &mut System, o: &Options) -> i32 {
-    let mut temp_buf = [0u8; 512];
-    let td = o.common.temp_dir(b"/tmp");
-    let td_len = if td.len() > 512 { 512 } else { td.len() };
-    temp_buf[..td_len].copy_from_slice(&td[..td_len]);
-    let temp_dir = &temp_buf[..td_len];
-
-    let mut docs: [OpenDoc; MAX_DOCS] = [
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-        OpenDoc::empty(),
-    ];
-
-    let mut frame_buf = [0u8; MAX_FRAME];
-    let mut text_buf = [0u8; MAX_FRAME];
-    let mut uri_buf = [0u8; MAX_URI];
-    let mut method_buf = [0u8; 128];
-    let mut diags = [DiagItem::empty(); MAX_DIAGS];
-    let mut shutdown_seen = false;
-    let mut exit_code = 0i32;
-
-    loop {
-        let flen = match read_frame(system, &mut frame_buf) {
-            FrameStatus::Ok(n) => n,
-            FrameStatus::Eof => break,
-            FrameStatus::Malformed => {
-                exit_code = 1;
-                break;
-            }
-        };
-        let msg = &frame_buf[..flen];
-        let id_span = find_field(msg, b"id");
-        let method_len = match find_field(msg, b"method") {
-            Some((ms, me)) => decode_string(&msg[ms..me], &mut method_buf).unwrap_or(0),
-            None => 0,
-        };
-        let method = &method_buf[..method_len];
-
-        if method == b"initialize" {
-            let mut jb = JsonBuf::new();
-            jb.put(b"{\"jsonrpc\":\"2.0\",\"id\":");
-            if let Some((is, ie)) = id_span {
-                jb.put(&msg[is..ie]);
-            } else {
-                jb.put(b"null");
-            }
-            jb.put(b",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true},\"serverInfo\":{\"name\":\"cap-lsp\",\"version\":");
-            jb.put_escaped(VERSION);
-            jb.put(b"}}}");
-            write_frame(system, jb.slice());
-        } else if method == b"initialized" {
-            // Notification; no response.
-        } else if method == b"shutdown" {
-            shutdown_seen = true;
-            let mut jb = JsonBuf::new();
-            jb.put(b"{\"jsonrpc\":\"2.0\",\"id\":");
-            if let Some((is, ie)) = id_span {
-                jb.put(&msg[is..ie]);
-            } else {
-                jb.put(b"null");
-            }
-            jb.put(b",\"result\":null}");
-            write_frame(system, jb.slice());
-        } else if method == b"exit" {
-            exit_code = if shutdown_seen { 0 } else { 1 };
-            break;
-        } else if method == b"textDocument/didOpen" {
-            if let Some((ps, pe)) = find_field(msg, b"params")
-                && let Some((tds, tde)) = find_field(&msg[ps..pe], b"textDocument")
-            {
-                let td_obj = &msg[ps + tds..ps + tde];
-                if let Some((us, ue)) = find_field(td_obj, b"uri")
-                    && let Some((txs, txe)) = find_field(td_obj, b"text")
-                    && let Some(ulen) = decode_string(&td_obj[us..ue], &mut uri_buf)
-                    && let Some(tlen) = decode_string(&td_obj[txs..txe], &mut text_buf)
-                {
-                    let slot = alloc_doc_slot(&docs, &uri_buf[..ulen]);
-                    if docs[slot].load_text(system, temp_dir, &uri_buf[..ulen], &text_buf[..tlen]) {
-                        let dcount = collect_diagnostics(
-                            system,
-                            temp_dir,
-                            &mut docs[slot],
-                            &text_buf[..tlen],
-                            &mut diags,
-                        );
-                        publish_diagnostics(system, &uri_buf[..ulen], &diags, dcount);
-                    }
-                }
-            }
-        } else if method == b"textDocument/didChange" {
-            if let Some((ps, pe)) = find_field(msg, b"params") {
-                let params = &msg[ps..pe];
-                if let Some((tds, tde)) = find_field(params, b"textDocument")
-                    && let Some((cs, ce)) = find_field(params, b"contentChanges")
-                    && let Some((us, ue)) = find_field(&params[tds..tde], b"uri")
-                    && let Some(ulen) = decode_string(&params[tds + us..tds + ue], &mut uri_buf)
-                    && let Some((es, ee)) = first_array_elem(&params[cs..ce])
-                    && let Some((txs, txe)) = find_field(&params[cs + es..cs + ee], b"text")
-                    && let Some(tlen) =
-                        decode_string(&params[cs + es + txs..cs + es + txe], &mut text_buf)
-                {
-                    let slot = alloc_doc_slot(&docs, &uri_buf[..ulen]);
-                    if docs[slot].load_text(system, temp_dir, &uri_buf[..ulen], &text_buf[..tlen]) {
-                        let dcount = collect_diagnostics(
-                            system,
-                            temp_dir,
-                            &mut docs[slot],
-                            &text_buf[..tlen],
-                            &mut diags,
-                        );
-                        publish_diagnostics(system, &uri_buf[..ulen], &diags, dcount);
-                    }
-                }
-            }
-        } else if method == b"textDocument/didClose" {
-            if let Some((ps, pe)) = find_field(msg, b"params")
-                && let Some((tds, tde)) = find_field(&msg[ps..pe], b"textDocument")
-                && let Some((us, ue)) = find_field(&msg[ps + tds..ps + tde], b"uri")
-                && let Some(ulen) = decode_string(&msg[ps + tds + us..ps + tds + ue], &mut uri_buf)
-            {
-                if let Some(slot) = find_doc(&docs, &uri_buf[..ulen]) {
-                    docs[slot].close(system);
-                }
-                publish_diagnostics(system, &uri_buf[..ulen], &diags, 0);
-            }
-        } else if method == b"textDocument/hover" || method == b"textDocument/definition" {
-            let is_hover = method == b"textDocument/hover";
-            let mut jb = JsonBuf::new();
-            jb.put(b"{\"jsonrpc\":\"2.0\",\"id\":");
-            if let Some((is, ie)) = id_span {
-                jb.put(&msg[is..ie]);
-            } else {
-                jb.put(b"null");
-            }
-
-            let mut handled = false;
-            if let Some((ps, pe)) = find_field(msg, b"params") {
-                let params = &msg[ps..pe];
-                if let Some((tds, tde)) = find_field(params, b"textDocument")
-                    && let Some((pos_s, pos_e)) = find_field(params, b"position")
-                    && let Some((us, ue)) = find_field(&params[tds..tde], b"uri")
-                    && let Some(ulen) = decode_string(&params[tds + us..tds + ue], &mut uri_buf)
-                    && let Some((ls, le)) = find_field(&params[pos_s..pos_e], b"line")
-                    && let Some((cs, ce)) = find_field(&params[pos_s..pos_e], b"character")
-                    && let Some(line) = decode_u64(&params[pos_s + ls..pos_s + le])
-                    && let Some(col) = decode_u64(&params[pos_s + cs..pos_s + ce])
-                    && let Some(slot) = find_doc(&docs, &uri_buf[..ulen])
-                {
-                    let off_opt = match &mut docs[slot].line_index {
-                        Some(li) => li.offset_of_zero(system, line as u32, col as u32).ok().flatten(),
-                        None => None,
-                    };
-                    if let Some(off) = off_opt {
-                        let mut sym_buf = [0u8; 128];
-                        let slen = word_at_offset(system, &docs[slot], off, &mut sym_buf);
-                        if slen > 0
-                            && let Some((target_slot, entry)) =
-                                lookup_across_docs(system, &mut docs, slot, &sym_buf[..slen])
-                        {
-                            if is_hover {
-                                // Seek directly to the definition form in O(1) pages via FormIndex!
-                                let mut form_preview = [0u8; 512];
-                                let mut plen = 0usize;
-                                if let Ok(mut inp) =
-                                    Input::new(system, docs[target_slot].file, None, PAGES)
-                                {
-                                    let want = if (entry.byte_len as usize) < form_preview.len() {
-                                        entry.byte_len as usize
-                                    } else {
-                                        form_preview.len()
-                                    };
-                                    if let Ok(got) = FormIndex::read_form_bytes(
-                                        system,
-                                        &mut inp,
-                                        &entry,
-                                        &mut form_preview[..want],
-                                    ) {
-                                        plen = got;
-                                    }
-                                    inp.finish();
-                                }
-                                let mut md = [0u8; 768];
-                                let mut mp = 0usize;
-                                let prefix = b"```lisp\n; ";
-                                md[mp..mp + prefix.len()].copy_from_slice(prefix);
-                                mp += prefix.len();
-                                let kl = form_kind_label(entry.kind);
-                                md[mp..mp + kl.len()].copy_from_slice(kl);
-                                mp += kl.len();
-                                md[mp] = b' ';
-                                mp += 1;
-                                md[mp..mp + slen].copy_from_slice(&sym_buf[..slen]);
-                                mp += slen;
-                                md[mp] = b'\n';
-                                mp += 1;
-                                let take = if plen > md.len() - mp - 6 {
-                                    md.len() - mp - 6
-                                } else {
-                                    plen
-                                };
-                                md[mp..mp + take].copy_from_slice(&form_preview[..take]);
-                                mp += take;
-                                let suffix = b"\n```";
-                                md[mp..mp + suffix.len()].copy_from_slice(suffix);
-                                mp += suffix.len();
-
-                                jb.put(b",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":");
-                                jb.put_escaped(&md[..mp]);
-                                jb.put(b"}}}");
-                                handled = true;
-                            } else {
-                                let (sl, sc) = match &mut docs[target_slot].line_index {
-                                    Some(li) => li
-                                        .line_col_zero(system, entry.byte_offset)
-                                        .unwrap_or((0, 0)),
-                                    None => (0, 0),
-                                };
-                                let (el, ec) = match &mut docs[target_slot].line_index {
-                                    Some(li) => li
-                                        .line_col_zero(
-                                            system,
-                                            entry.byte_offset + entry.byte_len as u64,
-                                        )
-                                        .unwrap_or((sl, sc + 1)),
-                                    None => (sl, sc + 1),
-                                };
-                                jb.put(b",\"result\":{\"uri\":");
-                                jb.put_escaped(docs[target_slot].uri_slice());
-                                jb.put(b",\"range\":{\"start\":{\"line\":");
-                                jb.put_u64(sl as u64);
-                                jb.put(b",\"character\":");
-                                jb.put_u64(sc as u64);
-                                jb.put(b"},\"end\":{\"line\":");
-                                jb.put_u64(el as u64);
-                                jb.put(b",\"character\":");
-                                jb.put_u64(ec as u64);
-                                jb.put(b"}}}}");
-                                handled = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !handled {
-                jb.put(b",\"result\":null}");
-            }
-            write_frame(system, jb.slice());
-        } else if let Some((is, ie)) = id_span {
-            // Unknown request with an `id`: reply cleanly with JSON-RPC MethodNotFound (-32601).
-            let mut jb = JsonBuf::new();
-            jb.put(b"{\"jsonrpc\":\"2.0\",\"id\":");
-            jb.put(&msg[is..ie]);
-            jb.put(b",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}");
-            write_frame(system, jb.slice());
+fn word_at_offset(system: &mut System, doc: &OpenDoc, offset: u64, out: &mut [u8; 128]) -> usize {
+    let mut input = match Input::new(system, doc.file, None, PAGES) {
+        Ok(i) => i,
+        Err(_) => return 0,
+    };
+    let mut start = offset;
+    while start > 0 {
+        match input.byte(system, start - 1) {
+            Ok(Some(b)) if is_sym_char(b) => start -= 1,
+            _ => break,
         }
     }
-
-    let mut i = 0;
-    while i < MAX_DOCS {
-        docs[i].close(system);
-        i += 1;
+    let mut len = 0usize;
+    let mut cur = start;
+    while len < out.len() {
+        match input.byte(system, cur) {
+            Ok(Some(b)) if is_sym_char(b) => {
+                out[len] = b;
+                len += 1;
+                cur += 1;
+            }
+            _ => break,
+        }
     }
-    exit_code
+    input.finish();
+    len
 }

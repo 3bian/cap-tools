@@ -1,14 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::build::{self, EmitLispStage, JOBS, Settings};
-use crate::commands;
-use crate::plan::{Places, Plan};
-use crate::print::Out;
-use crate::problem::Problems;
-use crate::record::Record;
-use crate::resolve::{Choice, OVERLAYS, resolve, workspace};
-use crate::value::{PATH, Stop, Store};
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
 use cap_common::options::flag::Flag;
@@ -22,19 +14,25 @@ use cap_common::system::system::System;
 use cap_common::text::number::parse_decimal;
 use cap_common::text::path::{dirname, join};
 use cap_common::text::words::{copy, one_of};
-
-const STACK: usize = 64 << 20;
+use crate::build::{self, EmitLispStage, JOBS, Settings};
+use crate::commands;
+use crate::plan::{Places, Plan};
+use crate::print::Out;
+use crate::problem::Problems;
+use crate::record::Record;
+use crate::resolve::{Choice, OVERLAYS, resolve, workspace};
+use crate::value::{PATH, Stop, Store};
 
 const COMMANDS: [&[u8]; 9] = [
-    b"check",
-    b"configuration",
-    b"plan",
-    b"explain",
-    b"build",
-    b"run",
     b"audit",
-    b"size",
+    b"build",
+    b"check",
     b"clean",
+    b"configuration",
+    b"explain",
+    b"plan",
+    b"run",
+    b"size",
 ];
 
 static FLAGS: [Flag; 22] = [
@@ -51,95 +49,10 @@ static FLAGS: [Flag; 22] = [
         b"the board, by name or .lisp file",
     ),
     Flag::new(
-        b"--sdk",
-        Takes::Value,
-        b"DIR",
-        b"override the SDK checkout path",
-    ),
-    Flag::new(
-        b"--firmware",
-        Takes::Value,
-        b"NAME",
-        b"the firmware, when the project has several",
-    ),
-    Flag::new(
-        b"--mode",
-        Takes::Value,
-        b"debug|release",
-        b"the build mode (default: the project's, else release)",
-    ),
-    Flag::new(
-        b"--overlay",
-        Takes::Value,
-        b"FILE",
-        b"apply FILE's forms over the project (repeatable, up to 16)",
-    ),
-    Flag::new(
         b"--build-dir",
         Takes::Value,
         b"DIR",
         b"where intermediate files go (default: build/FIRMWARE)",
-    ),
-    Flag::new(
-        b"--output-dir",
-        Takes::Value,
-        b"DIR",
-        b"where the firmware image goes (default: build dir)",
-    ),
-    Flag::new(
-        b"--jobs",
-        Takes::Value,
-        b"N",
-        b"run up to N tools at once (default 1, at most 16)",
-    ),
-    Flag::new(
-        b"--compartment",
-        Takes::Value,
-        b"NAME",
-        b"size: one compartment instead of the image",
-    ),
-    Flag::new(
-        b"--output",
-        Takes::Value,
-        b"FILE",
-        b"write configuration, plan, explain or size to FILE",
-    ),
-    Flag::new(
-        b"--dry-run",
-        Takes::Nothing,
-        b"",
-        b"show what build would run and change nothing",
-    ),
-    Flag::new(
-        b"--verbose",
-        Takes::Nothing,
-        b"",
-        b"show each command and why it runs",
-    ),
-    Flag::new(b"--quiet", Takes::Nothing, b"", b"print nothing on success"),
-    Flag::new(
-        b"--help-forms",
-        Takes::Nothing,
-        b"",
-        b"print the project forms table",
-    ),
-    Flag::new(
-        b"--emit-lisp",
-        Takes::Nothing,
-        b"",
-        b"stop after emitting CAP LISP without assembling or linking",
-    ),
-    Flag::new(
-        b"--emit-lisp-stage",
-        Takes::Value,
-        b"source|opt|lowered|asm-opt|all",
-        b"LISP stage for --emit-lisp/--emit-lisp-dir (default: all)",
-    ),
-    Flag::new(
-        b"--emit-lisp-dir",
-        Takes::Value,
-        b"DIR",
-        b"mirror emitted .lisp/.s.lisp files into DIR matching build layout",
     ),
     Flag::new(
         b"--cache-dir",
@@ -148,10 +61,95 @@ static FLAGS: [Flag; 22] = [
         b"opt-in content-addressed build cache directory (stateless when omitted)",
     ),
     Flag::new(
+        b"--compartment",
+        Takes::Value,
+        b"NAME",
+        b"size: one compartment instead of the image",
+    ),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Takes::Nothing,
+        b"",
+        b"defer Stage 1 external-callee warnings to Stage 5 (auto in audit)",
+    ),
+    Flag::new(
+        b"--dry-run",
+        Takes::Nothing,
+        b"",
+        b"show what build would run and change nothing",
+    ),
+    Flag::new(
+        b"--emit-lisp",
+        Takes::Nothing,
+        b"",
+        b"stop after emitting CAP LISP without assembling or linking",
+    ),
+    Flag::new(
+        b"--emit-lisp-dir",
+        Takes::Value,
+        b"DIR",
+        b"mirror emitted .lisp/.s.lisp files into DIR matching build layout",
+    ),
+    Flag::new(
+        b"--emit-lisp-stage",
+        Takes::Value,
+        b"source|opt|lowered|asm-opt|all",
+        b"LISP stage for --emit-lisp/--emit-lisp-dir (default: all)",
+    ),
+    Flag::new(
+        b"--firmware",
+        Takes::Value,
+        b"NAME",
+        b"the firmware, when the project has several",
+    ),
+    Flag::new(
+        b"--help-forms",
+        Takes::Nothing,
+        b"",
+        b"print the project forms table",
+    ),
+    Flag::new(
+        b"--jobs",
+        Takes::Value,
+        b"N",
+        b"run up to N tools at once (default 1, at most 16)",
+    ),
+    Flag::new(
+        b"--mode",
+        Takes::Value,
+        b"debug|release",
+        b"the build mode (default: the project's, else release)",
+    ),
+    Flag::new(
         b"--no-cache",
         Takes::Nothing,
         b"",
         b"bypass --cache-dir and incremental record, forcing a full rebuild",
+    ),
+    Flag::new(
+        b"--output",
+        Takes::Value,
+        b"FILE",
+        b"write configuration, plan, explain or size to FILE",
+    ),
+    Flag::new(
+        b"--output-dir",
+        Takes::Value,
+        b"DIR",
+        b"where the firmware image goes (default: build dir)",
+    ),
+    Flag::new(
+        b"--overlay",
+        Takes::Value,
+        b"FILE",
+        b"apply FILE's forms over the project (repeatable, up to 16)",
+    ),
+    Flag::new(b"--quiet", Takes::Nothing, b"", b"print nothing on success"),
+    Flag::new(
+        b"--sdk",
+        Takes::Value,
+        b"DIR",
+        b"override the SDK checkout path",
     ),
     Flag::new(
         b"--strict",
@@ -160,12 +158,14 @@ static FLAGS: [Flag; 22] = [
         b"audit: pass --strict to Stage 5 cap-policy --manifest",
     ),
     Flag::new(
-        b"--defer-cross-tu-warnings",
+        b"--verbose",
         Takes::Nothing,
         b"",
-        b"defer Stage 1 external-callee warnings to Stage 5 (auto in audit)",
+        b"show each command and why it runs",
     ),
 ];
+
+const STACK: usize = 64 << 20;
 
 struct Options {
     command: [u8; 16],
@@ -210,7 +210,16 @@ struct Options {
     color: Color,
 }
 
+struct Output {
+    file: File,
+    owned: bool,
+}
+
 impl Options {
+    fn command(&self) -> &[u8] {
+        &self.command[..self.command_length]
+    }
+
     const fn new() -> Options {
         Options {
             command: [0; 16],
@@ -254,10 +263,6 @@ impl Options {
             defer_cross_tu_warnings: false,
             color: Color::Automatic,
         }
-    }
-
-    fn command(&self) -> &[u8] {
-        &self.command[..self.command_length]
     }
 
     fn take(&mut self, arguments: &Arguments) -> Result<(), &'static [u8]> {
@@ -344,8 +349,47 @@ impl Options {
     }
 }
 
-pub fn run(system: &mut System) -> i32 {
-    system.run_with_stack(STACK, main)
+impl Output {
+    fn finish(&self, system: &mut System, out: &mut Out) -> Result<i32, Stop> {
+        out.flush(system);
+        if self.owned {
+            system.close(self.file);
+        }
+        Ok(if out.failed { 1 } else { 0 })
+    }
+
+    fn open(
+        system: &mut System,
+        problems: &mut Problems,
+        store: &Store,
+        path: &[u8],
+    ) -> Result<Output, Stop> {
+        if path.is_empty() {
+            return Ok(Output {
+                file: File::OUTPUT,
+                owned: false,
+            });
+        }
+        match system.open(path, Access::Write) {
+            Ok(file) => Ok(Output { file, owned: true }),
+            Err(_) => {
+                problems.parts(
+                    system,
+                    store,
+                    crate::value::NONE,
+                    b"B001",
+                    &[path, b" cannot be written"],
+                );
+                Err(Stop::Usage)
+            }
+        }
+    }
+}
+
+fn copy_of(from: &[u8]) -> ([u8; PATH], usize) {
+    let mut b = [0u8; PATH];
+    let n = copy(&mut b, from);
+    (b, n)
 }
 
 fn main(system: &mut System) -> i32 {
@@ -457,10 +501,8 @@ fn main(system: &mut System) -> i32 {
     }
 }
 
-fn copy_of(from: &[u8]) -> ([u8; PATH], usize) {
-    let mut b = [0u8; PATH];
-    let n = copy(&mut b, from);
-    (b, n)
+pub fn run(system: &mut System) -> i32 {
+    system.run_with_stack(STACK, main)
 }
 
 fn work(
@@ -718,46 +760,4 @@ fn work_with_plan(
         resolved,
         plan.image(),
     ))
-}
-
-struct Output {
-    file: File,
-    owned: bool,
-}
-
-impl Output {
-    fn open(
-        system: &mut System,
-        problems: &mut Problems,
-        store: &Store,
-        path: &[u8],
-    ) -> Result<Output, Stop> {
-        if path.is_empty() {
-            return Ok(Output {
-                file: File::OUTPUT,
-                owned: false,
-            });
-        }
-        match system.open(path, Access::Write) {
-            Ok(file) => Ok(Output { file, owned: true }),
-            Err(_) => {
-                problems.parts(
-                    system,
-                    store,
-                    crate::value::NONE,
-                    b"B001",
-                    &[path, b" cannot be written"],
-                );
-                Err(Stop::Usage)
-            }
-        }
-    }
-
-    fn finish(&self, system: &mut System, out: &mut Out) -> Result<i32, Stop> {
-        out.flush(system);
-        if self.owned {
-            system.close(self.file);
-        }
-        Ok(if out.failed { 1 } else { 0 })
-    }
 }

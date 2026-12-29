@@ -5,7 +5,6 @@ use cap_common::command::words::Words;
 use cap_common::system::system::System;
 use cap_common::text::hash::of_file;
 use cap_common::text::number::decimal;
-
 use crate::cache::Key;
 use crate::driver::{Options, Tool, report};
 use crate::driver_build::status;
@@ -68,14 +67,6 @@ fn parse_hex64(bytes: &[u8]) -> u64 {
     v
 }
 
-fn run_once(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
-    if o.crate_type_length > 0 {
-        crate::rust_crate::run(system, o, tool, link)
-    } else {
-        crate::driver_build::run(system, o, tool, link)
-    }
-}
-
 pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     if link && o.only_length > 0 {
         report(
@@ -108,5 +99,13 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
             collect_files(system, o, tool, &mut files);
             prev = fingerprint(system, &files);
         }
+    }
+}
+
+fn run_once(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
+    if o.crate_type_length > 0 {
+        crate::rust_crate::run(system, o, tool, link)
+    } else {
+        crate::driver_build::run(system, o, tool, link)
     }
 }

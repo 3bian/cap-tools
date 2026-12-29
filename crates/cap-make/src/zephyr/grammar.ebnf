@@ -1,0 +1,30 @@
+(* Zephyr C header extraction grammar for errno.h and __syscall prototypes. *)
+(* Every non-lexical rule <name> corresponds 1-to-1 to parse_<name> in parser.rs. *)
+
+errno-line        = "#define" , ErrnoName , ErrnoNumber , [ errno-comment ] ;
+errno-comment     = "/*" , CommentText , "*/" ;
+
+syscall-header    = { syscall-item } ;
+syscall-item      = syscall-decl | SkippedToken ;
+syscall-decl      = syscall-marker , syscall-prefix , syscall-signature , ";" ;
+syscall-marker    = "__syscall_always_inline" | "__syscall" ;
+syscall-prefix    = { syscall-attr } ;
+syscall-attr      = "FUNC_NORETURN"
+                  | "__deprecated"
+                  | "__attribute__" , balanced-parens
+                  | "__printf_like" , balanced-parens ;
+syscall-signature = ReturnType , Identifier , "(" , syscall-params , ")" ,
+                    [ "__attribute__" , balanced-parens ] ;
+syscall-params    = [ syscall-param , { "," , syscall-param } ] ;
+syscall-param     = ParamDecl ;
+balanced-parens   = "(" , { balanced-parens | NonParen } , ")" ;
+
+(* Lexical productions *)
+ErrnoName         = "E" , Upper , { AlphaNum | "_" } ;
+ErrnoNumber       = Digit , { Digit } ;
+CommentText       = { AnyChar - "*" } ;
+SkippedToken      = LineComment | BlockComment | StringLiteral | PreprocLine | AnyChar ;
+ReturnType        = { AnyChar - "(" } ;
+ParamDecl         = { AnyChar - "," } ;
+NonParen          = AnyChar - ")" ;
+Identifier        = IdentStart , { AlphaNum | "_" } ;

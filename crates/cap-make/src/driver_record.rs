@@ -29,6 +29,10 @@ pub fn command_line(system: &System, out: &mut [u8; LINE]) -> Option<usize> {
     Some(n)
 }
 
+fn source_id(unit: u64) -> u64 {
+    cap_common::facts::stage::file(unit, cap_common::facts::stage::SOURCE)
+}
+
 pub fn steps_line(c: &Commands, out: &mut [u8; LINE]) -> usize {
     let mut n = 0;
     let mut k = 0;
@@ -59,10 +63,6 @@ pub fn steps_line(c: &Commands, out: &mut [u8; LINE]) -> usize {
         k += 1;
     }
     n
-}
-
-fn source_id(unit: u64) -> u64 {
-    cap_common::facts::stage::file(unit, cap_common::facts::stage::SOURCE)
 }
 
 pub fn write(

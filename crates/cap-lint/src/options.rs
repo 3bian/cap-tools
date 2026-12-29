@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod usage;
+
 use cap_common::command::words::Words;
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::Common;
@@ -8,14 +10,14 @@ use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::system::system::System;
 
-pub const PATH: usize = 4096;
+pub use crate::options::usage::Usage;
 
-pub static FLAGS: [Flag; 3] = [
+pub static FLAGS: [Flag; 4] = [
     Flag::new(
-        b"FILES",
-        Takes::Position,
+        b"--layout",
+        Takes::Nothing,
         b"",
-        b"Cap LISP files (.lisp, .cap); Rust files with --rust",
+        b"enforce 7-band layout, one public type per file, and alphabetical ordering with --rust",
     ),
     Flag::new(
         b"--lint",
@@ -29,45 +31,20 @@ pub static FLAGS: [Flag; 3] = [
         b"",
         b"apply the base-rust rule to Rust sources instead",
     ),
+    Flag::new(
+        b"FILES",
+        Takes::Position,
+        b"",
+        b"Cap LISP files (.lisp, .cap); Rust files with --rust",
+    ),
 ];
-
-pub struct Usage {
-    pub code: &'static [u8],
-    pub detail: [u8; 256],
-    pub length: usize,
-}
-
-impl Usage {
-    pub fn new(code: &'static [u8], parts: &[&[u8]]) -> Usage {
-        let mut detail = [0u8; 256];
-        let mut n = 0;
-        let mut k = 0;
-        while k < parts.len() {
-            let p = parts[k];
-            let mut i = 0;
-            while i < p.len() && n < detail.len() {
-                detail[n] = p[i];
-                n += 1;
-                i += 1;
-            }
-            k += 1;
-        }
-        Usage {
-            code,
-            detail,
-            length: n,
-        }
-    }
-
-    pub fn text(&self) -> &[u8] {
-        &self.detail[..self.length]
-    }
-}
+pub const PATH: usize = 4096;
 
 pub struct Options {
     pub common: Common,
     pub common_flags: Words,
     pub inputs: Words,
+    pub layout: bool,
     pub lint: Words,
     pub rust: bool,
 }
@@ -78,6 +55,7 @@ impl Options {
             common: Common::new(),
             common_flags: Words::new(),
             inputs: Words::new(),
+            layout: false,
             lint: Words::new(),
             rust: false,
         }
@@ -118,6 +96,9 @@ impl Options {
             let v = arguments.value();
             let ok = if flag.is_empty() {
                 self.inputs.add(v)
+            } else if flag == b"--layout" {
+                self.layout = true;
+                true
             } else if flag == b"--lint" {
                 self.lint.add(v)
             } else if flag == b"--rust" {

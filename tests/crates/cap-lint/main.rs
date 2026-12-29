@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod layout;
 mod lint;
 mod wave4;
 
@@ -23,6 +24,8 @@ fn tools() {
         c.args([
             "build",
             "-q",
+            "-p",
+            "cap-inspect",
             "-p",
             "cap-lisp",
             "-p",

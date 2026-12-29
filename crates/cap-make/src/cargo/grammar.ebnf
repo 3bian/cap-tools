@@ -1,0 +1,19 @@
+(* CAP Cargo.toml and .cargo/config.toml TOML subset grammar. *)
+
+manifest     = { table_header | pair } ;
+table_header = "[" , [ "[" ] , table_name , "]" , [ "]" ] ;
+table_name   = key , { "." , key } ;
+pair         = key , "=" , value ;
+key          = BARE_KEY | string ;
+value        = string | array | inline_table | BARE_VALUE ;
+array        = "[" , [ value , { "," , value } , [ "," ] ] , "]" ;
+inline_table = "{" , [ pair , { "," , pair } , [ "," ] ] , "}" ;
+string       = BASIC_STRING | LITERAL_STRING ;
+
+BARE_KEY       = KEY_CHAR , { KEY_CHAR } ;
+BARE_VALUE     = { ANY - ( "," | "]" | "}" | "\n" | "#" | " " | "\t" | "\r" ) } ;
+BASIC_STRING   = '"' , { ANY - ( '"' | "\n" ) } , '"' ;
+LITERAL_STRING = "'" , { ANY - ( "'" | "\n" ) } , "'" ;
+KEY_CHAR       = letter | digit | "_" | "-" ;
+COMMENT        = "#" , { ANY - "\n" } ;
+WS             = { " " | "\t" | "\r" | "\n" | COMMENT } ;

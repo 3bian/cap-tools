@@ -4,7 +4,6 @@
 use cap_common::options::arguments::Arguments;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
 use crate::error::report;
 use crate::options::{Command, Options, TOP_FLAGS, table};
 

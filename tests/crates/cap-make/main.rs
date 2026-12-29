@@ -1,8 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod cargo;
 mod examples;
 mod project;
+mod stage;
 mod wave6;
 
 use std::path::{Path, PathBuf};

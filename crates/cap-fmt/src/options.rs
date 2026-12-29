@@ -8,22 +8,10 @@ use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::system::system::System;
 
-pub const PATH: usize = 4096;
+pub use crate::usage::Usage;
 
 pub static FLAGS: [Flag; 5] = [
     Flag::new(b"FILE", Takes::Position, b"", b"the LISP file to lay out"),
-    Flag::new(
-        b"-o",
-        Takes::Value,
-        b"FILE",
-        b"write to FILE (default standard output)",
-    ),
-    Flag::new(
-        b"--pretty",
-        Takes::Nothing,
-        b"",
-        b"flatten lets, simplify begins and duplicate locs",
-    ),
     Flag::new(
         b"--clojure",
         Takes::Nothing,
@@ -36,40 +24,20 @@ pub static FLAGS: [Flag; 5] = [
         b"",
         b"rewrite FILE in place when formatting changes it",
     ),
+    Flag::new(
+        b"--pretty",
+        Takes::Nothing,
+        b"",
+        b"flatten lets, simplify begins and duplicate locs",
+    ),
+    Flag::new(
+        b"-o",
+        Takes::Value,
+        b"FILE",
+        b"write to FILE (default standard output)",
+    ),
 ];
-
-pub struct Usage {
-    pub code: &'static [u8],
-    pub detail: [u8; 256],
-    pub length: usize,
-}
-
-impl Usage {
-    pub fn new(code: &'static [u8], parts: &[&[u8]]) -> Usage {
-        let mut detail = [0u8; 256];
-        let mut n = 0;
-        let mut k = 0;
-        while k < parts.len() {
-            let p = parts[k];
-            let mut i = 0;
-            while i < p.len() && n < detail.len() {
-                detail[n] = p[i];
-                n += 1;
-                i += 1;
-            }
-            k += 1;
-        }
-        Usage {
-            code,
-            detail,
-            length: n,
-        }
-    }
-
-    pub fn text(&self) -> &[u8] {
-        &self.detail[..self.length]
-    }
-}
+pub const PATH: usize = 4096;
 
 pub struct Options {
     pub common: Common,
@@ -79,14 +47,6 @@ pub struct Options {
     pub pretty: bool,
     pub clojure: bool,
     pub in_place: bool,
-}
-
-fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
-    if from.is_empty() || from.len() > PATH {
-        return None;
-    }
-    to[..from.len()].copy_from_slice(from);
-    Some(from.len())
 }
 
 impl Options {
@@ -154,4 +114,12 @@ impl Options {
             }
         }
     }
+}
+
+fn keep(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
+    if from.is_empty() || from.len() > PATH {
+        return None;
+    }
+    to[..from.len()].copy_from_slice(from);
+    Some(from.len())
 }

@@ -5,7 +5,6 @@ use cap_common::report::codes::Codes;
 use cap_common::report::color::{BOLD, CYAN, RESET};
 use cap_common::system::file::File;
 use cap_common::system::system::System;
-
 use crate::error::{problem, report};
 use crate::options::Options;
 

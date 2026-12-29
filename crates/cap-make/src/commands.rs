@@ -1,23 +1,246 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::plan::{Operation, Plan, TARGET, Tool};
-use crate::print::Out;
-use crate::problem::Problems;
-use crate::resolve::Resolved;
-use crate::value::{NONE, PATH, Shape, Store};
+use cap_common::command::tool::Tool as Runner;
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_common::text::number::hex;
-use cap_common::text::path::{dirname, join};
+use cap_common::text::path::join;
 use cap_common::text::words::{append, copy};
 use cap_common::window::input::Input;
 use cap_common_elf::binding::Binding;
 use cap_common_elf::reader::Reader;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
+use crate::plan::{Operation, Plan, TARGET, Tool};
+use crate::print::Out;
+use crate::problem::Problems;
+use crate::resolve::Resolved;
+use crate::value::{NONE, PATH, Shape, Store};
 
 pub const MAX_GUARDS: usize = 32;
+
+pub fn audit(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    image: &[u8],
+    strict: bool,
+    color: cap_common::report::color::Color,
+) -> i32 {
+    let mut manifest = [0u8; PATH];
+    let mn = match cap_common::text::path::concat(&[image, b".build.lisp"], &mut manifest) {
+        Some(n) => n,
+        None => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B001",
+                &[image, b".build.lisp path too long"],
+            );
+            return 1;
+        }
+    };
+    let manifest_slice = &manifest[..mn];
+    let runner = match Runner::find_as(system, b"cap-make") {
+        Some(r) => r,
+        None => match Runner::from_directory(b".", b"cap-make") {
+            Some(r) => r,
+            None => return 1,
+        },
+    };
+    let color_val: &[u8] = match color {
+        cap_common::report::color::Color::Automatic => b"auto",
+        cap_common::report::color::Color::Always => b"always",
+        cap_common::report::color::Color::Never => b"never",
+    };
+
+    let mut infer_bin = [0u8; PATH];
+    let in_len = runner.path(b"cap-infer", &mut infer_bin).unwrap_or(0);
+    let infer_args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
+    let infer_rc = match runner.spawn(system, b"cap-infer", &infer_args) {
+        Ok(rc) => rc,
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[b"cap-infer cannot be started from ", &infer_bin[..in_len]],
+            );
+            return 1;
+        }
+    };
+    if infer_rc != 0 {
+        return infer_rc;
+    }
+
+    let mut policy_bin = [0u8; PATH];
+    let pn_len = runner.path(b"cap-policy", &mut policy_bin).unwrap_or(0);
+    let policy_res = if strict {
+        let args: [&[u8]; 5] = [
+            b"--color",
+            color_val,
+            b"--strict",
+            b"--manifest",
+            manifest_slice,
+        ];
+        runner.spawn(system, b"cap-policy", &args)
+    } else {
+        let args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
+        runner.spawn(system, b"cap-policy", &args)
+    };
+    match policy_res {
+        Ok(rc) => rc,
+        Err(_) => {
+            problems.parts(
+                system,
+                store,
+                NONE,
+                b"B011",
+                &[b"cap-policy cannot be started from ", &policy_bin[..pn_len]],
+            );
+            1
+        }
+    }
+}
+
+pub fn clean(
+    system: &mut System,
+    plan: &Plan,
+    build: &[u8],
+    quiet: bool,
+    color: cap_common::report::color::Color,
+) -> i32 {
+    let colored = color.enabled(system, cap_common::system::file::File::ERROR);
+    let mut i = 0;
+    while i < plan.count() {
+        let op = plan.get(i);
+        let mut k = 0;
+        while k < op.outputs.count() {
+            let path = op.outputs.get(k);
+            if system.remove(path).is_ok() && !quiet {
+                if colored {
+                    let _ = system.write(
+                        cap_common::system::file::File::ERROR,
+                        cap_common::report::color::GREEN,
+                    );
+                }
+                let _ = system.write(cap_common::system::file::File::ERROR, b"    Removing");
+                if colored {
+                    let _ = system.write(
+                        cap_common::system::file::File::ERROR,
+                        cap_common::report::color::RESET,
+                    );
+                }
+                let _ = system.write(cap_common::system::file::File::ERROR, b" ");
+                let _ = system.write(cap_common::system::file::File::ERROR, path);
+                let _ = system.write(cap_common::system::file::File::ERROR, b"\n");
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    let mut p = [0u8; PATH];
+    let n = join(build, b"record.lisp", &mut p).unwrap_or(0);
+    let _ = system.remove(&p[..n]);
+    let n = join(build, b"resolved.lisp", &mut p).unwrap_or(0);
+    let _ = system.remove(&p[..n]);
+    0
+}
+
+pub fn elf_guard_regions(
+    system: &mut System,
+    path: &[u8],
+    out: &mut [(u64, u64); MAX_GUARDS],
+) -> usize {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return 0,
+    };
+    let mut input = match Input::new(system, file, None, 2) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(file);
+            return 0;
+        }
+    };
+    let count = read_elf_guards(system, &mut input, out);
+    input.finish();
+    system.close(file);
+    count
+}
+
+pub fn explain(
+    system: &mut System,
+    store: &Store,
+    problems: &mut Problems,
+    plan: &Plan,
+    id: &[u8],
+    out: &mut Out,
+) -> i32 {
+    let index = match plan.find(id) {
+        Some(i) => i,
+        None => {
+            problems.parts(system, store, NONE, b"B014", &[id]);
+            return 2;
+        }
+    };
+    let op = plan.get(index);
+    operation(system, store, &op, out);
+    let mut k = 0;
+    while k < op.inputs.count() {
+        let input = op.inputs.get(k);
+        out.put(system, b"(input ");
+        out.string(system, input);
+        match plan.producer(input) {
+            Some(p) => {
+                let prod = plan.get(p);
+                out.put(system, b" {:made-by ");
+                out.string(system, prod.id());
+                out.put(system, b"})\n");
+            }
+            None => out.put(system, b" {:source true})\n"),
+        }
+        k += 1;
+    }
+    0
+}
+
+pub fn firmware_uses_guard_pages(store: &Store, resolved: &Resolved) -> bool {
+    let fw = Resolved::body(store, resolved.firmware);
+    if is_true(store, store.lookup(fw, b":guard-pages")) {
+        return true;
+    }
+    let threads = store.lookup(fw, b":threads");
+    if threads == NONE {
+        return false;
+    }
+    let mut t = store.first(threads);
+    while t != NONE {
+        if is_true(store, store.lookup(t, b":guard-page")) {
+            return true;
+        }
+        t = store.next(t);
+    }
+    false
+}
+
+pub fn format_guard_spec(address: u64, size: u64, out: &mut [u8]) -> usize {
+    let mut a = [0u8; 24];
+    let an = hex(address, b"0x", &mut a);
+    let mut s = [0u8; 24];
+    let sn = hex(size, b"0x", &mut s);
+    let n = append(out, 0, &a[..an]);
+    let n = append(out, n, b",");
+    let n = append(out, n, &s[..sn]);
+    append(out, n, b",perm=none")
+}
+
+fn is_true(store: &Store, node: u32) -> bool {
+    node != NONE && store.shape(node) == Shape::Boolean && store.get(node).value != 0
+}
 
 fn operation(system: &mut System, store: &Store, op: &Operation, out: &mut Out) {
     out.put(system, b"(operation ");
@@ -74,227 +297,6 @@ pub fn plan(system: &mut System, store: &Store, plan: &Plan, out: &mut Out) {
         operation(system, store, &op, out);
         i += 1;
     }
-}
-
-pub fn explain(
-    system: &mut System,
-    store: &Store,
-    problems: &mut Problems,
-    plan: &Plan,
-    id: &[u8],
-    out: &mut Out,
-) -> i32 {
-    let index = match plan.find(id) {
-        Some(i) => i,
-        None => {
-            problems.parts(system, store, NONE, b"B014", &[id]);
-            return 2;
-        }
-    };
-    let op = plan.get(index);
-    operation(system, store, &op, out);
-    let mut k = 0;
-    while k < op.inputs.count() {
-        let input = op.inputs.get(k);
-        out.put(system, b"(input ");
-        out.string(system, input);
-        match plan.producer(input) {
-            Some(p) => {
-                let prod = plan.get(p);
-                out.put(system, b" {:made-by ");
-                out.string(system, prod.id());
-                out.put(system, b"})\n");
-            }
-            None => out.put(system, b" {:source true})\n"),
-        }
-        k += 1;
-    }
-    0
-}
-
-pub fn clean(
-    system: &mut System,
-    plan: &Plan,
-    build: &[u8],
-    quiet: bool,
-    color: cap_common::report::color::Color,
-) -> i32 {
-    let colored = color.enabled(system, cap_common::system::file::File::ERROR);
-    let mut i = 0;
-    while i < plan.count() {
-        let op = plan.get(i);
-        let mut k = 0;
-        while k < op.outputs.count() {
-            let path = op.outputs.get(k);
-            if system.remove(path).is_ok() && !quiet {
-                if colored {
-                    let _ = system.write(
-                        cap_common::system::file::File::ERROR,
-                        cap_common::report::color::GREEN,
-                    );
-                }
-                let _ = system.write(cap_common::system::file::File::ERROR, b"    Removing");
-                if colored {
-                    let _ = system.write(
-                        cap_common::system::file::File::ERROR,
-                        cap_common::report::color::RESET,
-                    );
-                }
-                let _ = system.write(cap_common::system::file::File::ERROR, b" ");
-                let _ = system.write(cap_common::system::file::File::ERROR, path);
-                let _ = system.write(cap_common::system::file::File::ERROR, b"\n");
-            }
-            k += 1;
-        }
-        i += 1;
-    }
-    let mut p = [0u8; PATH];
-    let n = join(build, b"record.lisp", &mut p).unwrap_or(0);
-    let _ = system.remove(&p[..n]);
-    let n = join(build, b"resolved.lisp", &mut p).unwrap_or(0);
-    let _ = system.remove(&p[..n]);
-    0
-}
-
-pub fn size(
-    system: &mut System,
-    store: &Store,
-    problems: &mut Problems,
-    path: &[u8],
-    out: &mut Out,
-) -> i32 {
-    let file = match system.open(path, cap_common::system::access::Access::Read) {
-        Ok(f) => f,
-        Err(_) => {
-            problems.parts(
-                system,
-                store,
-                NONE,
-                b"B001",
-                &[path, b" cannot be opened; build it first"],
-            );
-            return 1;
-        }
-    };
-    let mut input = match Input::new(system, file, None, 2) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            return 1;
-        }
-    };
-    let status = sections(system, &mut input, path, out);
-    input.finish();
-    system.close(file);
-    if status != 0 {
-        problems.parts(
-            system,
-            store,
-            NONE,
-            b"B001",
-            &[path, b" is not an ELF file cap-make can read"],
-        );
-    }
-    status
-}
-
-fn sections(system: &mut System, input: &mut Input, path: &[u8], out: &mut Out) -> i32 {
-    let reader = match Reader::new(system, input, 0) {
-        Ok(r) => r,
-        Err(_) => return 1,
-    };
-    let header = reader.header();
-    let names = match reader.section(system, input, header.names) {
-        Ok(s) => s,
-        Err(_) => return 1,
-    };
-    out.put(system, b"(sizes ");
-    out.string(system, path);
-    out.put(system, b"\n  {");
-    let mut total = 0u64;
-    let mut first = true;
-    let mut i = 1;
-    while i < header.section_count {
-        let section = match reader.section(system, input, i) {
-            Ok(s) => s,
-            Err(_) => return 1,
-        };
-        if section.flags.has(cap_common_elf::flags::Flags::ALLOC) && section.size > 0 {
-            let mut name = [0u8; 256];
-            let n = reader
-                .name(system, input, &names, section.name, &mut name)
-                .unwrap_or(0);
-            if !first {
-                out.put(system, b"\n   ");
-            }
-            first = false;
-            out.string(system, &name[..n]);
-            out.put(system, b" ");
-            out.number(system, section.size);
-            total += section.size;
-        }
-        i += 1;
-    }
-    out.put(system, b"}\n  :total ");
-    out.number(system, total);
-    out.put(system, b")\n");
-    0
-}
-
-fn is_true(store: &Store, node: u32) -> bool {
-    node != NONE && store.shape(node) == Shape::Boolean && store.get(node).value != 0
-}
-
-pub fn firmware_uses_guard_pages(store: &Store, resolved: &Resolved) -> bool {
-    let fw = Resolved::body(store, resolved.firmware);
-    if is_true(store, store.lookup(fw, b":guard-pages")) {
-        return true;
-    }
-    let threads = store.lookup(fw, b":threads");
-    if threads == NONE {
-        return false;
-    }
-    let mut t = store.first(threads);
-    while t != NONE {
-        if is_true(store, store.lookup(t, b":guard-page")) {
-            return true;
-        }
-        t = store.next(t);
-    }
-    false
-}
-
-pub fn format_guard_spec(address: u64, size: u64, out: &mut [u8]) -> usize {
-    let mut a = [0u8; 24];
-    let an = hex(address, b"0x", &mut a);
-    let mut s = [0u8; 24];
-    let sn = hex(size, b"0x", &mut s);
-    let n = append(out, 0, &a[..an]);
-    let n = append(out, n, b",");
-    let n = append(out, n, &s[..sn]);
-    append(out, n, b",perm=none")
-}
-
-pub fn elf_guard_regions(
-    system: &mut System,
-    path: &[u8],
-    out: &mut [(u64, u64); MAX_GUARDS],
-) -> usize {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => return 0,
-    };
-    let mut input = match Input::new(system, file, None, 2) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(file);
-            return 0;
-        }
-    };
-    let count = read_elf_guards(system, &mut input, out);
-    input.finish();
-    system.close(file);
-    count
 }
 
 fn read_elf_guards(
@@ -452,16 +454,15 @@ pub fn run(
             if pt != NONE { store.text(pt) } else { TARGET }
         }
     };
-    let mut own = [0u8; PATH];
-    let on = system.program(&mut own).unwrap_or(0);
-    let folder = dirname(&own[..on]);
+    let runner = match Runner::find_as(system, b"cap-make") {
+        Some(r) => r,
+        None => match Runner::from_directory(b".", b"cap-make") {
+            Some(r) => r,
+            None => return 1,
+        },
+    };
     let mut program = [0u8; PATH];
-    let pn = join(
-        if folder.is_empty() { b"." } else { folder },
-        b"cap-riscv",
-        &mut program,
-    )
-    .unwrap_or(0);
+    let pn = runner.path(b"cap-riscv", &mut program).unwrap_or(0);
     let mut words = [[0u8; PATH]; 128];
     let mut lengths = [0usize; 128];
     let mut n = 0;
@@ -519,85 +520,87 @@ pub fn run(
     }
 }
 
-pub fn audit(
+fn sections(system: &mut System, input: &mut Input, path: &[u8], out: &mut Out) -> i32 {
+    let reader = match Reader::new(system, input, 0) {
+        Ok(r) => r,
+        Err(_) => return 1,
+    };
+    let header = reader.header();
+    let names = match reader.section(system, input, header.names) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    out.put(system, b"(sizes ");
+    out.string(system, path);
+    out.put(system, b"\n  {");
+    let mut total = 0u64;
+    let mut first = true;
+    let mut i = 1;
+    while i < header.section_count {
+        let section = match reader.section(system, input, i) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        if section.flags.has(cap_common_elf::flags::Flags::ALLOC) && section.size > 0 {
+            let mut name = [0u8; 256];
+            let n = reader
+                .name(system, input, &names, section.name, &mut name)
+                .unwrap_or(0);
+            if !first {
+                out.put(system, b"\n   ");
+            }
+            first = false;
+            out.string(system, &name[..n]);
+            out.put(system, b" ");
+            out.number(system, section.size);
+            total += section.size;
+        }
+        i += 1;
+    }
+    out.put(system, b"}\n  :total ");
+    out.number(system, total);
+    out.put(system, b")\n");
+    0
+}
+
+pub fn size(
     system: &mut System,
     store: &Store,
     problems: &mut Problems,
-    image: &[u8],
-    strict: bool,
-    color: cap_common::report::color::Color,
+    path: &[u8],
+    out: &mut Out,
 ) -> i32 {
-    let mut manifest = [0u8; PATH];
-    let mn = match cap_common::text::path::concat(&[image, b".build.lisp"], &mut manifest) {
-        Some(n) => n,
-        None => {
+    let file = match system.open(path, cap_common::system::access::Access::Read) {
+        Ok(f) => f,
+        Err(_) => {
             problems.parts(
                 system,
                 store,
                 NONE,
                 b"B001",
-                &[image, b".build.lisp path too long"],
+                &[path, b" cannot be opened; build it first"],
             );
             return 1;
         }
     };
-    let manifest_slice = &manifest[..mn];
-    let mut own = [0u8; PATH];
-    let on = system.program(&mut own).unwrap_or(0);
-    let folder = dirname(&own[..on]);
-    let dir: &[u8] = if folder.is_empty() { b"." } else { folder };
-    let color_val: &[u8] = match color {
-        cap_common::report::color::Color::Automatic => b"auto",
-        cap_common::report::color::Color::Always => b"always",
-        cap_common::report::color::Color::Never => b"never",
-    };
-
-    let mut infer_bin = [0u8; PATH];
-    let in_len = join(dir, b"cap-infer", &mut infer_bin).unwrap_or(0);
-    let infer_args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
-    let infer_rc = match system.spawn(&infer_bin[..in_len], &infer_args) {
-        Ok(rc) => rc,
+    let mut input = match Input::new(system, file, None, 2) {
+        Ok(i) => i,
         Err(_) => {
-            problems.parts(
-                system,
-                store,
-                NONE,
-                b"B011",
-                &[b"cap-infer cannot be started from ", &infer_bin[..in_len]],
-            );
+            system.close(file);
             return 1;
         }
     };
-    if infer_rc != 0 {
-        return infer_rc;
+    let status = sections(system, &mut input, path, out);
+    input.finish();
+    system.close(file);
+    if status != 0 {
+        problems.parts(
+            system,
+            store,
+            NONE,
+            b"B001",
+            &[path, b" is not an ELF file cap-make can read"],
+        );
     }
-
-    let mut policy_bin = [0u8; PATH];
-    let pn_len = join(dir, b"cap-policy", &mut policy_bin).unwrap_or(0);
-    let policy_res = if strict {
-        let args: [&[u8]; 5] = [
-            b"--color",
-            color_val,
-            b"--strict",
-            b"--manifest",
-            manifest_slice,
-        ];
-        system.spawn(&policy_bin[..pn_len], &args)
-    } else {
-        let args: [&[u8]; 4] = [b"--color", color_val, b"--manifest", manifest_slice];
-        system.spawn(&policy_bin[..pn_len], &args)
-    };
-    match policy_res {
-        Ok(rc) => rc,
-        Err(_) => {
-            problems.parts(
-                system,
-                store,
-                NONE,
-                b"B011",
-                &[b"cap-policy cannot be started from ", &policy_bin[..pn_len]],
-            );
-            1
-        }
-    }
+    status
 }

@@ -1,14 +1,14 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::access::Access;
+use cap_common::system::system::System;
+use cap_common::text::sha1::Sha1;
 use crate::load;
 use crate::plan::Operation;
 use crate::print::Out;
 use crate::problem::Problems;
 use crate::value::{NONE, Origin, Shape, Stop, Store};
-use cap_common::system::access::Access;
-use cap_common::system::system::System;
-use cap_common::text::sha1::Sha1;
 
 pub const ENTRIES: usize = 2048;
 const ID: usize = 128;
@@ -26,6 +26,17 @@ pub struct Record {
 }
 
 impl Record {
+    pub fn get(&self, id: &[u8]) -> Option<[u8; 20]> {
+        let mut i = 0;
+        while i < self.count {
+            if &self.entries[i].id[..self.entries[i].id_length] == id {
+                return Some(self.entries[i].digest);
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub const fn new() -> Record {
         Record {
             entries: [Entry {
@@ -69,17 +80,6 @@ impl Record {
             f = store.next(f);
         }
         Ok(())
-    }
-
-    pub fn get(&self, id: &[u8]) -> Option<[u8; 20]> {
-        let mut i = 0;
-        while i < self.count {
-            if &self.entries[i].id[..self.entries[i].id_length] == id {
-                return Some(self.entries[i].digest);
-            }
-            i += 1;
-        }
-        None
     }
 
     pub fn set(&mut self, id: &[u8], digest: [u8; 20]) {

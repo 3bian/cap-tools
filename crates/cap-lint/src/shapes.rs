@@ -1,51 +1,105 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub const TEXT: usize = 1024;
+pub mod items;
+pub mod text;
+
+pub use crate::shapes::items::Items;
+pub use crate::shapes::text::Text;
+
 pub const ITEMS: usize = 64;
+pub const TEXT: usize = 1024;
 
-pub struct Text {
-    pub bytes: [u8; TEXT],
-    pub length: usize,
-    full: bool,
-}
-
-impl Text {
-    pub fn new() -> Text {
-        Text {
-            bytes: [0; TEXT],
-            length: 0,
-            full: false,
-        }
+pub fn attributes(s: &[u8]) -> Option<Text> {
+    let it = items(s)?;
+    let mut out = Text::new();
+    if it.count == 0 {
+        return Some(out);
     }
-
-    pub fn put(&mut self, b: &[u8]) {
-        if self.length + b.len() > TEXT {
-            self.full = true;
-            return;
-        }
-        self.bytes[self.length..self.length + b.len()].copy_from_slice(b);
-        self.length += b.len();
-    }
-
-    pub fn get(&self) -> Option<&[u8]> {
-        if self.full {
+    out.put(b"{");
+    let mut k = 0;
+    while k < it.count {
+        let a = &s[it.starts[k]..it.ends[k]];
+        separator(&mut out, s, &it, k);
+        if a[0] == b':' {
+            out.put(a);
+            out.put(b" true");
+        } else if a[0] == b'(' {
+            let inner = items(a)?;
+            if inner.count == 0 || a[inner.starts[0]] != b':' {
+                return None;
+            }
+            out.put(&a[inner.starts[0]..inner.ends[0]]);
+            out.put(b" ");
+            if inner.count == 1 {
+                out.put(b"true");
+            } else if inner.count == 2 {
+                value(&mut out, &a[inner.starts[1]..inner.ends[1]]);
+            } else {
+                out.put(b"[");
+                let mut j = 1;
+                while j < inner.count {
+                    if j > 1 {
+                        out.put(b" ");
+                    }
+                    out.put(&a[inner.starts[j]..inner.ends[j]]);
+                    j += 1;
+                }
+                out.put(b"]");
+            }
+        } else {
             return None;
         }
-        Some(&self.bytes[..self.length])
+        k += 1;
     }
+    out.put(b"}");
+    out.get()?;
+    Some(out)
 }
 
-fn space(c: u8) -> bool {
-    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
+pub fn bindings(s: &[u8]) -> Option<Text> {
+    let it = items(s)?;
+    let mut out = Text::new();
+    out.put(b"[");
+    let mut k = 0;
+    while k < it.count {
+        let b = &s[it.starts[k]..it.ends[k]];
+        separator(&mut out, s, &it, k);
+        if b[0] != b'(' {
+            return None;
+        }
+        let inner = items(b)?;
+        if inner.count == 2 {
+            out.put(&b[inner.starts[0]..inner.ends[0]]);
+            out.put(b" ");
+            out.put(&b[inner.starts[1]..inner.ends[1]]);
+        } else if inner.count == 3 {
+            out.put(&b[inner.starts[0]..inner.ends[0]]);
+            out.put(b" (the ");
+            out.put(&b[inner.starts[1]..inner.ends[1]]);
+            out.put(b" ");
+            out.put(&b[inner.starts[2]..inner.ends[2]]);
+            out.put(b")");
+        } else {
+            return None;
+        }
+        k += 1;
+    }
+    out.put(b"]");
+    out.get()?;
+    Some(out)
 }
 
-fn open(c: u8) -> bool {
-    c == b'(' || c == b'[' || c == b'{'
-}
-
-fn close(c: u8) -> bool {
-    c == b')' || c == b']' || c == b'}'
+pub fn bracket(s: &[u8]) -> Option<Text> {
+    if s.len() < 2 || s[0] != b'(' || s[s.len() - 1] != b')' {
+        return None;
+    }
+    let mut out = Text::new();
+    out.put(b"[");
+    out.put(&s[1..s.len() - 1]);
+    out.put(b"]");
+    out.get()?;
+    Some(out)
 }
 
 pub fn datum_end(s: &[u8], i: usize) -> usize {
@@ -99,13 +153,6 @@ pub fn datum_end(s: &[u8], i: usize) -> usize {
     j
 }
 
-pub struct Items {
-    pub starts: [usize; ITEMS],
-    pub ends: [usize; ITEMS],
-    pub broken: [bool; ITEMS],
-    pub count: usize,
-}
-
 pub fn items(s: &[u8]) -> Option<Items> {
     let mut it = Items {
         starts: [0; ITEMS],
@@ -145,20 +192,15 @@ pub fn items(s: &[u8]) -> Option<Items> {
     Some(it)
 }
 
-fn separator(out: &mut Text, s: &[u8], it: &Items, k: usize) {
-    if k == 0 {
-        return;
+pub fn old_list(s: &[u8]) -> bool {
+    if s.is_empty() || s[0] != b'(' {
+        return false;
     }
-    if it.broken[k] {
-        let mut j = it.starts[k];
-        while j > it.ends[k - 1] && s[j - 1] != b'\n' {
-            j -= 1;
-        }
-        out.put(b"\n");
-        out.put(&s[j..it.starts[k]]);
-    } else {
-        out.put(b", ");
+    let mut i = 1;
+    while i < s.len() && space(s[i]) {
+        i += 1;
     }
+    i < s.len() && (s[i] == b'(' || s[i] == b':' || s[i] == b')')
 }
 
 pub fn parameters(s: &[u8]) -> Option<Text> {
@@ -188,49 +230,12 @@ pub fn parameters(s: &[u8]) -> Option<Text> {
     Some(out)
 }
 
-pub fn bindings(s: &[u8]) -> Option<Text> {
-    let it = items(s)?;
-    let mut out = Text::new();
-    out.put(b"[");
-    let mut k = 0;
-    while k < it.count {
-        let b = &s[it.starts[k]..it.ends[k]];
-        separator(&mut out, s, &it, k);
-        if b[0] != b'(' {
-            return None;
-        }
-        let inner = items(b)?;
-        if inner.count == 2 {
-            out.put(&b[inner.starts[0]..inner.ends[0]]);
-            out.put(b" ");
-            out.put(&b[inner.starts[1]..inner.ends[1]]);
-        } else if inner.count == 3 {
-            out.put(&b[inner.starts[0]..inner.ends[0]]);
-            out.put(b" (the ");
-            out.put(&b[inner.starts[1]..inner.ends[1]]);
-            out.put(b" ");
-            out.put(&b[inner.starts[2]..inner.ends[2]]);
-            out.put(b")");
-        } else {
-            return None;
-        }
-        k += 1;
-    }
-    out.put(b"]");
-    out.get()?;
-    Some(out)
+fn close(c: u8) -> bool {
+    c == b')' || c == b']' || c == b'}'
 }
 
-pub fn bracket(s: &[u8]) -> Option<Text> {
-    if s.len() < 2 || s[0] != b'(' || s[s.len() - 1] != b')' {
-        return None;
-    }
-    let mut out = Text::new();
-    out.put(b"[");
-    out.put(&s[1..s.len() - 1]);
-    out.put(b"]");
-    out.get()?;
-    Some(out)
+fn open(c: u8) -> bool {
+    c == b'(' || c == b'[' || c == b'{'
 }
 
 fn plain_symbol(v: &[u8]) -> bool {
@@ -264,67 +269,29 @@ fn plain_symbol(v: &[u8]) -> bool {
     true
 }
 
+fn separator(out: &mut Text, s: &[u8], it: &Items, k: usize) {
+    if k == 0 {
+        return;
+    }
+    if it.broken[k] {
+        let mut j = it.starts[k];
+        while j > it.ends[k - 1] && s[j - 1] != b'\n' {
+            j -= 1;
+        }
+        out.put(b"\n");
+        out.put(&s[j..it.starts[k]]);
+    } else {
+        out.put(b", ");
+    }
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
+}
+
 fn value(out: &mut Text, v: &[u8]) {
     if plain_symbol(v) {
         out.put(b":");
     }
     out.put(v);
-}
-
-pub fn attributes(s: &[u8]) -> Option<Text> {
-    let it = items(s)?;
-    let mut out = Text::new();
-    if it.count == 0 {
-        return Some(out);
-    }
-    out.put(b"{");
-    let mut k = 0;
-    while k < it.count {
-        let a = &s[it.starts[k]..it.ends[k]];
-        separator(&mut out, s, &it, k);
-        if a[0] == b':' {
-            out.put(a);
-            out.put(b" true");
-        } else if a[0] == b'(' {
-            let inner = items(a)?;
-            if inner.count == 0 || a[inner.starts[0]] != b':' {
-                return None;
-            }
-            out.put(&a[inner.starts[0]..inner.ends[0]]);
-            out.put(b" ");
-            if inner.count == 1 {
-                out.put(b"true");
-            } else if inner.count == 2 {
-                value(&mut out, &a[inner.starts[1]..inner.ends[1]]);
-            } else {
-                out.put(b"[");
-                let mut j = 1;
-                while j < inner.count {
-                    if j > 1 {
-                        out.put(b" ");
-                    }
-                    out.put(&a[inner.starts[j]..inner.ends[j]]);
-                    j += 1;
-                }
-                out.put(b"]");
-            }
-        } else {
-            return None;
-        }
-        k += 1;
-    }
-    out.put(b"}");
-    out.get()?;
-    Some(out)
-}
-
-pub fn old_list(s: &[u8]) -> bool {
-    if s.is_empty() || s[0] != b'(' {
-        return false;
-    }
-    let mut i = 1;
-    while i < s.len() && space(s[i]) {
-        i += 1;
-    }
-    i < s.len() && (s[i] == b'(' || s[i] == b':' || s[i] == b')')
 }

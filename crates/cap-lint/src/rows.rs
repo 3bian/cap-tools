@@ -5,8 +5,8 @@ use cap_common::system::system::System;
 use cap_common::window::input::Input;
 
 pub const COLUMNS: usize = 8;
-pub const WORD: usize = 64;
 pub const TEXT: usize = 256;
+pub const WORD: usize = 64;
 
 pub struct Rows {
     pub names: [[u8; WORD]; COLUMNS],
@@ -20,55 +20,16 @@ pub struct Rows {
     inside: bool,
 }
 
-fn space(c: u8) -> bool {
-    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
-}
-
 impl Rows {
-    pub fn new() -> Rows {
-        Rows {
-            names: [[0; WORD]; COLUMNS],
-            name_lengths: [0; COLUMNS],
-            count: 0,
-            numbers: [0; COLUMNS],
-            texts: [[0; TEXT]; COLUMNS],
-            text_lengths: [0; COLUMNS],
-            results: 0,
-            at: 0,
-            inside: false,
+    pub fn aggregate(&self) -> bool {
+        if self.count == 0 {
+            return false;
         }
-    }
-
-    fn byte(&mut self, system: &mut System, input: &mut Input) -> Option<u8> {
-        match input.byte(system, self.at) {
-            Ok(Some(b)) => Some(b),
-            _ => None,
-        }
-    }
-
-    fn skip(&mut self, system: &mut System, input: &mut Input) -> Option<u8> {
-        loop {
-            let b = self.byte(system, input)?;
-            if !space(b) {
-                return Some(b);
-            }
-            self.at += 1;
-        }
-    }
-
-    fn word(&mut self, system: &mut System, input: &mut Input, out: &mut [u8]) -> usize {
-        let mut n = 0;
-        while let Some(b) = self.byte(system, input) {
-            if space(b) || b == b'[' || b == b']' || b == b'(' || b == b')' {
-                break;
-            }
-            if n < out.len() {
-                out[n] = b;
-                n += 1;
-            }
-            self.at += 1;
-        }
-        n
+        let n = &self.names[self.count - 1][..self.name_lengths[self.count - 1]];
+        n.starts_with(b"count-")
+            || n.starts_with(b"sum-")
+            || n.starts_with(b"min-")
+            || n.starts_with(b"max-")
     }
 
     pub fn column(&self, name: &[u8]) -> Option<usize> {
@@ -82,19 +43,18 @@ impl Rows {
         None
     }
 
-    pub fn aggregate(&self) -> bool {
-        if self.count == 0 {
-            return false;
+    pub fn new() -> Rows {
+        Rows {
+            names: [[0; WORD]; COLUMNS],
+            name_lengths: [0; COLUMNS],
+            count: 0,
+            numbers: [0; COLUMNS],
+            texts: [[0; TEXT]; COLUMNS],
+            text_lengths: [0; COLUMNS],
+            results: 0,
+            at: 0,
+            inside: false,
         }
-        let n = &self.names[self.count - 1][..self.name_lengths[self.count - 1]];
-        n.starts_with(b"count-")
-            || n.starts_with(b"sum-")
-            || n.starts_with(b"min-")
-            || n.starts_with(b"max-")
-    }
-
-    pub fn text(&self, k: usize) -> &[u8] {
-        &self.texts[k][..self.text_lengths[k]]
     }
 
     pub fn next(&mut self, system: &mut System, input: &mut Input) -> Option<bool> {
@@ -161,6 +121,17 @@ impl Rows {
         }
     }
 
+    pub fn text(&self, k: usize) -> &[u8] {
+        &self.texts[k][..self.text_lengths[k]]
+    }
+
+    fn byte(&mut self, system: &mut System, input: &mut Input) -> Option<u8> {
+        match input.byte(system, self.at) {
+            Ok(Some(b)) => Some(b),
+            _ => None,
+        }
+    }
+
     fn row(&mut self, system: &mut System, input: &mut Input) -> Option<()> {
         let mut k = 0;
         loop {
@@ -220,4 +191,33 @@ impl Rows {
             k += 1;
         }
     }
+
+    fn skip(&mut self, system: &mut System, input: &mut Input) -> Option<u8> {
+        loop {
+            let b = self.byte(system, input)?;
+            if !space(b) {
+                return Some(b);
+            }
+            self.at += 1;
+        }
+    }
+
+    fn word(&mut self, system: &mut System, input: &mut Input, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while let Some(b) = self.byte(system, input) {
+            if space(b) || b == b'[' || b == b']' || b == b'(' || b == b')' {
+                break;
+            }
+            if n < out.len() {
+                out[n] = b;
+                n += 1;
+            }
+            self.at += 1;
+        }
+        n
+    }
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b','
 }
