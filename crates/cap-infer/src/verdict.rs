@@ -13,13 +13,11 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub fn name(self) -> &'static [u8] {
-        match self {
-            Verdict::Proven => b"proven",
-            Verdict::Capability => b"capability",
-            Verdict::SoftCapability => b"soft-capability",
-            Verdict::Unproven => b"unproven",
-            Verdict::Violation => b"violation",
+    pub fn checked(check: KindCheck) -> Verdict {
+        match check {
+            KindCheck::Hardware => Verdict::Capability,
+            KindCheck::Software => Verdict::SoftCapability,
+            KindCheck::None => Verdict::Unproven,
         }
     }
 
@@ -43,11 +41,13 @@ impl Verdict {
         }
     }
 
-    pub fn checked(check: KindCheck) -> Verdict {
-        match check {
-            KindCheck::Hardware => Verdict::Capability,
-            KindCheck::Software => Verdict::SoftCapability,
-            KindCheck::None => Verdict::Unproven,
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Verdict::Proven => b"proven",
+            Verdict::Capability => b"capability",
+            Verdict::SoftCapability => b"soft-capability",
+            Verdict::Unproven => b"unproven",
+            Verdict::Violation => b"violation",
         }
     }
 

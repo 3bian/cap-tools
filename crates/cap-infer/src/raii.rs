@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod res_kind;
+
 use cap_common::lisp::kind::Kind as NodeKind;
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
@@ -9,63 +11,83 @@ use cap_common::lisp::span::Span;
 use cap_common::system::system::System;
 use cap_common::window::arena::Arena;
 
-use crate::codec::{NAME_WIDTH, put_name, take_name};
-use crate::contract::{Contract, PARAMS, RETURNS_OWNED};
+use crate::codec::NAME_WIDTH;
+use crate::codec::put_name;
+use crate::codec::take_name;
+use crate::contract::Contract;
+use crate::contract::PARAMS;
+use crate::contract::RETURNS_OWNED;
 use crate::error::Error;
-use crate::finding::{Finding, add_entry, replace, wrap};
+use crate::finding::Finding;
+use crate::finding::add_entry;
+use crate::finding::replace;
+use crate::finding::wrap;
 use crate::function::Function;
-use crate::leasing::{EDIT_TEXT, Edits};
+use crate::leasing::EDIT_TEXT;
+use crate::leasing::Edits;
 use crate::module::Module;
 use crate::ownership::action;
-use crate::place::{Insert, NOWHERE};
+use crate::place::Insert;
+use crate::place::NOWHERE;
+pub use crate::raii::res_kind::ResKind;
 use crate::reason::Reason;
 use crate::safety::Safety;
-use crate::source::{
-    binding_name, child, end, get, head, headed, is_map, is_vector, lookup, next, span, symbol,
-};
-use crate::text::{Name, ShortName, Text};
+use crate::source::binding_name;
+use crate::source::child;
+use crate::source::end;
+use crate::source::get;
+use crate::source::head;
+use crate::source::headed;
+use crate::source::is_map;
+use crate::source::is_vector;
+use crate::source::lookup;
+use crate::source::next;
+use crate::source::span;
+use crate::source::symbol;
+use crate::text::Name;
+use crate::text::ShortName;
+use crate::text::Text;
 
 pub const RESOURCES: usize = 32;
-const TAGS: usize = 64;
-const TRIES: usize = 8;
-const DEFERS: usize = 16;
-const NESTING: u32 = 128;
-const ROUNDS: u32 = 32;
 
 const ABSENT: u8 = 0;
-const OWNED: u8 = 1;
-const RELEASED: u8 = 2;
-const MOVED: u8 = 3;
-const MAYBE: u8 = 4;
+const DEFERS: usize = 16;
 const ESCAPED: u8 = 5;
-
-const RECORD_DTOR_WIDTH: usize = NAME_WIDTH * 2;
 const INITIAL_DTORS: usize = 64;
+const MAYBE: u8 = 4;
+const MOVED: u8 = 3;
+const NESTING: u32 = 128;
+const OWNED: u8 = 1;
+const RECORD_DTOR_WIDTH: usize = NAME_WIDTH * 2;
+const RELEASED: u8 = 2;
+const ROUNDS: u32 = 32;
+const TAGS: usize = 64;
+const TRIES: usize = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ResKind {
-    pub tag: ShortName,
+pub struct Raii {
+    record_dtors: Option<Arena>,
+    explicit_dtors: Option<Arena>,
+    resources: [Resource; RESOURCES],
+    count: usize,
+    exit: RaiiState,
+    tags: [Name; TAGS],
+    tag_states: [RaiiState; TAGS],
+    tag_count: usize,
+    try_catches: [RaiiState; TRIES],
+    try_count: usize,
+    defers: [u32; DEFERS],
+    defer_count: usize,
+    quiet: u32,
+    nesting: u32,
+    pub had_finding: bool,
+    leak_span: [Option<Span>; RESOURCES],
+    leak_node: [u32; RESOURCES],
 }
 
-impl ResKind {
-    pub fn unknown() -> ResKind {
-        ResKind {
-            tag: ShortName::new(),
-        }
-    }
-
-    pub fn from(bytes: &[u8]) -> ResKind {
-        ResKind {
-            tag: match ShortName::from(bytes) {
-                Some(s) => s,
-                None => ShortName::new(),
-            },
-        }
-    }
-
-    pub fn is_unknown(&self) -> bool {
-        self.tag.is_empty()
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RaiiState {
+    dead: bool,
+    status: [u8; RESOURCES],
 }
 
 #[derive(Clone, Copy)]
@@ -88,337 +110,24 @@ struct Resource {
     let_bound: bool,
 }
 
-impl Resource {
-    fn empty() -> Resource {
-        Resource {
-            var: Name::new(),
-            kind: ResKind::unknown(),
-            destructor: Name::new(),
-            acquire_span: Span::new(0, Position::new(), 0),
-            acquire_node: NO_NODE,
-            type_node: NO_NODE,
-            pointee: ShortName::new(),
-            indexed: false,
-            written: false,
-            aliased: false,
-            flagged: false,
-            release_nodes: [NO_NODE; 8],
-            release_count: 0,
-            transfer_nodes: [NO_NODE; 8],
-            transfer_count: 0,
-            let_bound: false,
-        }
-    }
-
-    fn add_release(&mut self, node: u32) {
-        let mut i = 0;
-        while i < self.release_count {
-            if self.release_nodes[i] == node {
-                return;
-            }
-            i += 1;
-        }
-        if self.release_count < 8 {
-            self.release_nodes[self.release_count] = node;
-            self.release_count += 1;
-        }
-    }
-
-    fn add_transfer(&mut self, node: u32) {
-        let mut i = 0;
-        while i < self.transfer_count {
-            if self.transfer_nodes[i] == node {
-                return;
-            }
-            i += 1;
-        }
-        if self.transfer_count < 8 {
-            self.transfer_nodes[self.transfer_count] = node;
-            self.transfer_count += 1;
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RaiiState {
-    dead: bool,
-    status: [u8; RESOURCES],
-}
-
-impl RaiiState {
-    fn new() -> RaiiState {
-        RaiiState {
-            dead: false,
-            status: [ABSENT; RESOURCES],
-        }
-    }
-
-    fn dead() -> RaiiState {
-        let mut s = RaiiState::new();
-        s.dead = true;
-        s
-    }
-
-    fn join(&self, other: &RaiiState) -> RaiiState {
-        if self.dead {
-            return *other;
-        }
-        if other.dead {
-            return *self;
-        }
-        let mut out = *self;
-        let mut i = 0;
-        while i < RESOURCES {
-            let a = self.status[i];
-            let b = other.status[i];
-            out.status[i] = if a == b {
-                a
-            } else if a == ABSENT {
-                b
-            } else if b == ABSENT {
-                a
-            } else if a == ESCAPED || b == ESCAPED {
-                ESCAPED
-            } else if (a == RELEASED || a == MOVED) && (b == RELEASED || b == MOVED) {
-                RELEASED
-            } else {
-                MAYBE
-            };
-            i += 1;
-        }
-        out
-    }
-}
-
-pub struct Raii {
-    record_dtors: Option<Arena>,
-    explicit_dtors: Option<Arena>,
-    resources: [Resource; RESOURCES],
-    count: usize,
-    exit: RaiiState,
-    tags: [Name; TAGS],
-    tag_states: [RaiiState; TAGS],
-    tag_count: usize,
-    try_catches: [RaiiState; TRIES],
-    try_count: usize,
-    defers: [u32; DEFERS],
-    defer_count: usize,
-    quiet: u32,
-    nesting: u32,
-    pub had_finding: bool,
-    leak_span: [Option<Span>; RESOURCES],
-    leak_node: [u32; RESOURCES],
-}
-
 impl Raii {
-    pub fn new() -> Raii {
-        Raii {
-            record_dtors: Arena::new(RECORD_DTOR_WIDTH, INITIAL_DTORS),
-            explicit_dtors: Arena::new(NAME_WIDTH, INITIAL_DTORS),
-            resources: [Resource::empty(); RESOURCES],
-            count: 0,
-            exit: RaiiState::dead(),
-            tags: [Name::new(); TAGS],
-            tag_states: [RaiiState::dead(); TAGS],
-            tag_count: 0,
-            try_catches: [RaiiState::dead(); TRIES],
-            try_count: 0,
-            defers: [NO_NODE; DEFERS],
-            defer_count: 0,
-            quiet: 0,
-            nesting: 0,
-            had_finding: false,
-            leak_span: [None; RESOURCES],
-            leak_node: [NO_NODE; RESOURCES],
-        }
-    }
-
-    pub fn finish(&mut self) {
-        if let Some(a) = &mut self.record_dtors {
-            a.free();
-        }
-        self.record_dtors = None;
-        if let Some(a) = &mut self.explicit_dtors {
-            a.free();
-        }
-        self.explicit_dtors = None;
-    }
-
-    pub fn clear_module(&mut self) {
-        if let Some(a) = &mut self.record_dtors {
-            a.clear();
-        }
-        if let Some(a) = &mut self.explicit_dtors {
-            a.clear();
-        }
-    }
-
-    fn reset_function(&mut self) {
-        self.count = 0;
-        self.exit = RaiiState::dead();
-        self.tag_count = 0;
-        self.try_count = 0;
-        self.defer_count = 0;
-        self.quiet = 0;
-        self.nesting = 0;
-        self.had_finding = false;
+    fn add_resource(&mut self, res: Resource) -> Option<usize> {
         let mut i = 0;
-        while i < RESOURCES {
-            self.leak_span[i] = None;
-            self.leak_node[i] = NO_NODE;
-            i += 1;
-        }
-    }
-
-    pub fn note_top_form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
-        let h = match head(system, nodes, 0)? {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        if h.is(b"record") {
-            let n = child(system, nodes, 0, 1)?;
-            let owner = match symbol(system, nodes, n)? {
-                Some(o) => o,
-                None => return Ok(()),
-            };
-            let attr = next(system, nodes, n)?;
-            if is_map(system, nodes, attr)? {
-                let d = lookup(system, nodes, attr, b":destructor")?;
-                if d != NO_NODE
-                    && let Some(dtor) = symbol(system, nodes, d)?
-                {
-                    self.mark_explicit_dtor(&owner);
-                    self.set_record_dtor(&owner, &dtor);
-                }
-            }
-            return Ok(());
-        }
-        if h.is(b"defn") || h.is(b"declare") || h.is(b"extern") {
-            let name_node = child(system, nodes, 0, 1)?;
-            let fname = match symbol(system, nodes, name_node)? {
-                Some(s) => s,
-                None => return Ok(()),
-            };
-            let mut at = next(system, nodes, name_node)?;
-            if is_map(system, nodes, at)? {
-                at = next(system, nodes, at)?;
-            }
-            if !is_vector(system, nodes, at)? {
-                return Ok(());
-            }
-            let first_p = get(system, nodes, at)?.first;
-            if first_p == NO_NODE {
-                return Ok(());
-            }
-            let p_type = next(system, nodes, first_p)?;
-            if let Some(rec) = pointed_record(system, nodes, p_type)?
-                && is_destructor_name(fname.get(), rec.get())
+        while i < self.count {
+            if self.resources[i].acquire_node == res.acquire_node
+                && self.resources[i].var == res.var
             {
-                self.set_record_dtor(&rec, &fname);
-            }
-        }
-        Ok(())
-    }
-
-    fn mark_explicit_dtor(&mut self, record: &Name) {
-        if let Some(a) = &mut self.explicit_dtors {
-            let mut b = [0u8; NAME_WIDTH];
-            put_name(&mut b, 0, record);
-            let _ = a.push(&b);
-        }
-    }
-
-    fn has_explicit_dtor(&self, record: &Name) -> bool {
-        let a = match &self.explicit_dtors {
-            Some(a) => a,
-            None => return false,
-        };
-        let n = a.length();
-        let mut b = [0u8; NAME_WIDTH];
-        let mut i = 0;
-        while i < n {
-            if a.get(i, &mut b) && take_name(&b, 0) == *record {
-                return true;
+                return Some(i);
             }
             i += 1;
         }
-        false
-    }
-
-    fn set_record_dtor(&mut self, record: &Name, dtor: &Name) {
-        let a = match &mut self.record_dtors {
-            Some(a) => a,
-            None => return,
-        };
-        let n = a.length();
-        let mut b = [0u8; RECORD_DTOR_WIDTH];
-        let mut i = 0;
-        while i < n {
-            if a.get(i, &mut b) && take_name(&b, 0) == *record {
-                return;
-            }
-            i += 1;
+        if self.count == RESOURCES {
+            return None;
         }
-        put_name(&mut b, 0, record);
-        put_name(&mut b, NAME_WIDTH, dtor);
-        let _ = a.push(&b);
-    }
-
-    pub fn record_dtor(&self, record: &Name) -> Option<Name> {
-        let a = &self.record_dtors?;
-        let n = a.length();
-        let mut b = [0u8; RECORD_DTOR_WIDTH];
-        let mut i = 0;
-        while i < n {
-            if a.get(i, &mut b) && take_name(&b, 0) == *record {
-                return Some(take_name(&b, NAME_WIDTH));
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn record_edits(
-        &self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        edits: &mut Edits,
-    ) -> Result<(), Error> {
-        if !headed(system, nodes, 0, b"record")? {
-            return Ok(());
-        }
-        let n = child(system, nodes, 0, 1)?;
-        let owner = match symbol(system, nodes, n)? {
-            Some(o) => o,
-            None => return Ok(()),
-        };
-        if self.has_explicit_dtor(&owner) {
-            return Ok(());
-        }
-        let dtor = match self.record_dtor(&owner) {
-            Some(d) => d,
-            None => return Ok(()),
-        };
-        let after = next(system, nodes, n)?;
-        let map = if is_map(system, nodes, after)? {
-            after
-        } else {
-            NO_NODE
-        };
-        let insert = Insert::at(system, nodes, map, n)?;
-        if insert.kind == NOWHERE {
-            return Ok(());
-        }
-        let mut entry = Text::new();
-        entry.put(b":destructor ");
-        entry.put(dtor.get());
-        let mut text = Text::new();
-        insert.text(entry.get(), &mut text);
-        if !text.full && text.length <= EDIT_TEXT {
-            let at = insert.position.offset.saturating_sub(nodes.origin);
-            edits.push(at, at, text.get());
-        }
-        Ok(())
+        let idx = self.count;
+        self.resources[idx] = res;
+        self.count += 1;
+        Some(idx)
     }
 
     pub fn analyse_function(
@@ -483,6 +192,265 @@ impl Raii {
             i += 1;
         }
         Ok(())
+    }
+
+    pub fn clear_module(&mut self) {
+        if let Some(a) = &mut self.record_dtors {
+            a.clear();
+        }
+        if let Some(a) = &mut self.explicit_dtors {
+            a.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_allocator_mismatch(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        function: &mut Function,
+        res: &Resource,
+        callee: &Name,
+        at_span: Span,
+        call_node: u32,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(Safety::Raii, Reason::AllocatorMismatch, at_span, res.var);
+        let mut d = Text::new();
+        d.put(b"`");
+        d.put(res.var.get());
+        d.put(b"` (resource ");
+        d.put(res.kind.tag.get());
+        d.put(b") is released by `");
+        d.put(callee.get());
+        d.put(b"`, expected `");
+        d.put(res.destructor.get());
+        d.put(b"`");
+        f.detail(d.get());
+        let head_node = child(system, nodes, call_node, 0)?;
+        let head_span = span(system, nodes, head_node)?;
+        let mut extra = Text::new();
+        extra.string(res.destructor.get());
+        f.fix(
+            action(b":match-release", res.var.get(), extra.get()).get(),
+            replace(head_span, res.destructor.get()),
+        );
+        function.report(f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_conditional_leak(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        function: &mut Function,
+        res: &Resource,
+        at_span: Span,
+        at_node: u32,
+        conditional: bool,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(Safety::Raii, Reason::ConditionalLeak, at_span, res.var);
+        let mut d = Text::new();
+        d.put(b"`");
+        d.put(res.var.get());
+        if conditional {
+            d.put(b"` may leak on one or more exit paths without calling `");
+        } else {
+            d.put(b"` is acquired here and never released via `");
+        }
+        if !res.destructor.is_empty() {
+            d.put(res.destructor.get());
+        } else {
+            d.put(b"drop");
+        }
+        d.put(b"`");
+        f.detail(d.get());
+        let stmt = if at_node != NO_NODE {
+            function.statement(system, nodes, at_node)?
+        } else {
+            NO_NODE
+        };
+        if stmt != NO_NODE {
+            let s = span(system, nodes, stmt)?;
+            let e = end(system, nodes, stmt)?;
+            let mut before = Text::new();
+            before.put(b"(begin ");
+            if !res.destructor.is_empty() {
+                before.put(b"(");
+                before.put(res.destructor.get());
+                before.put(b" ");
+                before.put(res.var.get());
+                before.put(b") ");
+            } else {
+                before.put(b"(drop ");
+                before.put(res.var.get());
+                before.put(b") ");
+            }
+            f.fix(
+                action(b":add-drop", res.var.get(), b"").get(),
+                wrap(s, e, before.get(), b")"),
+            );
+        }
+        function.report(f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_escaping_owner(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        res: &Resource,
+        at_span: Span,
+        at_node: u32,
+        member: Option<(Name, Name)>,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(Safety::Raii, Reason::EscapingOwner, at_span, res.var);
+        let mut d = Text::new();
+        d.put(b"acquired resource `");
+        d.put(res.var.get());
+        d.put(b"` escapes into an untracked container, global, or closure");
+        f.detail(d.get());
+        if let Some((owner, field)) = member
+            && let Some(m) = module.member(system, &owner, &field)?
+            && m.insert.kind != NOWHERE
+        {
+            let mut what = Text::new();
+            if !owner.is_empty() {
+                what.put(owner.get());
+                what.put(b".");
+            }
+            what.put(field.get());
+            f.fix(
+                action(b":add-attribute", what.get(), b"{:owned true}").get(),
+                add_entry(&m.insert, b":owned true"),
+            );
+            return function.report(f);
+        }
+        function.unsafe_fix(system, nodes, &mut f, at_node)?;
+        function.report(f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_escaping_owner_call(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        res: &Resource,
+        callee: &Name,
+        at_span: Span,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(Safety::Raii, Reason::EscapingOwner, at_span, res.var);
+        let mut d = Text::new();
+        d.put(b"acquired resource `");
+        d.put(res.var.get());
+        d.put(b"` is passed to `");
+        d.put(callee.get());
+        d.put(b"` which has no ownership contract");
+        f.detail(d.get());
+        function.contract_fix(system, nodes, module, &mut f, callee, b":retains :none")?;
+        function.report(f)
+    }
+
+    fn emit_longjmp_bypass(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        function: &mut Function,
+        res: &Resource,
+        at_span: Span,
+        call_node: u32,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(Safety::Raii, Reason::LongjmpBypass, at_span, res.var);
+        let mut d = Text::new();
+        d.put(b"non-local `longjmp` may bypass deterministic cleanup of `");
+        d.put(res.var.get());
+        d.put(b"`");
+        f.detail(d.get());
+        function.unsafe_fix(system, nodes, &mut f, call_node)?;
+        function.report(f)
+    }
+
+    fn emit_unknown_destructor(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        res: &Resource,
+    ) -> Result<(), Error> {
+        self.had_finding = true;
+        let mut f = Finding::unproven(
+            Safety::Raii,
+            Reason::UnknownDestructor,
+            res.acquire_span,
+            res.var,
+        );
+        let mut d = Text::new();
+        d.put(b"acquired resource `");
+        d.put(res.var.get());
+        d.put(b"` has no known deterministic destructor or release contract");
+        f.detail(d.get());
+        if let Some(callee) = head(system, nodes, res.acquire_node)? {
+            function.contract_fix(
+                system,
+                nodes,
+                module,
+                &mut f,
+                &callee,
+                b":destructor c/free",
+            )?;
+        } else {
+            function.unsafe_fix(system, nodes, &mut f, res.acquire_node)?;
+        }
+        function.report(f)
+    }
+
+    fn find_releaser_for(
+        &self,
+        system: &mut System,
+        module: &mut Module,
+        tag: &ShortName,
+    ) -> Result<Name, Error> {
+        let len = module.contracts.length();
+        let mut i = 0;
+        while i < len {
+            let c: Contract = module.contracts.get(system, i)?;
+            if c.releases == *tag {
+                return Ok(c.name);
+            }
+            i += 1;
+        }
+        Ok(Name::new())
+    }
+
+    fn find_resource(&self, name: &Name) -> Option<usize> {
+        let mut i = self.count;
+        while i > 0 {
+            i -= 1;
+            if self.resources[i].var == *name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn finish(&mut self) {
+        if let Some(a) = &mut self.record_dtors {
+            a.free();
+        }
+        self.record_dtors = None;
+        if let Some(a) = &mut self.explicit_dtors {
+            a.free();
+        }
+        self.explicit_dtors = None;
     }
 
     pub fn function_edits(
@@ -575,6 +543,262 @@ impl Raii {
         Ok(())
     }
 
+    fn go_tag(&mut self, state: &RaiiState, tag: &Name) {
+        let mut i = self.tag_count;
+        while i > 0 {
+            i -= 1;
+            if self.tags[i] == *tag {
+                self.tag_states[i] = self.tag_states[i].join(state);
+                return;
+            }
+        }
+    }
+
+    fn has_explicit_dtor(&self, record: &Name) -> bool {
+        let a = match &self.explicit_dtors {
+            Some(a) => a,
+            None => return false,
+        };
+        let n = a.length();
+        let mut b = [0u8; NAME_WIDTH];
+        let mut i = 0;
+        while i < n {
+            if a.get(i, &mut b) && take_name(&b, 0) == *record {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_acquire(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        node: u32,
+    ) -> Result<Option<(ResKind, Name)>, Error> {
+        let h = match head(system, nodes, node)? {
+            Some(h) => h,
+            None => return Ok(None),
+        };
+        let raw = h.get();
+        let b = strip_prefix(raw);
+        if b == b"cap-alloc" {
+            return Ok(Some((ResKind::from(b":cap"), name_of(b"cap-free"))));
+        }
+        if b == b"malloc"
+            || b == b"calloc"
+            || b == b"realloc"
+            || b == b"strdup"
+            || b == b"aligned_alloc"
+        {
+            let dtor = if raw.starts_with(b"c/") {
+                name_of(b"c/free")
+            } else {
+                name_of(b"free")
+            };
+            return Ok(Some((ResKind::from(b":heap"), dtor)));
+        }
+        if b == b"fopen" || b == b"fdopen" || b == b"freopen" || b == b"tmpfile" {
+            let dtor = if raw.starts_with(b"c/") {
+                name_of(b"c/fclose")
+            } else {
+                name_of(b"fclose")
+            };
+            return Ok(Some((ResKind::from(b":file"), dtor)));
+        }
+        if b == b"popen" {
+            let dtor = if raw.starts_with(b"c/") {
+                name_of(b"c/pclose")
+            } else {
+                name_of(b"pclose")
+            };
+            return Ok(Some((ResKind::from(b":pipe"), dtor)));
+        }
+        if b == b"_Znwj" || b == b"_Znwm" || b == b"operator-new" {
+            let dtor = if b == b"operator-new" {
+                name_of(b"cxx/operator-delete")
+            } else {
+                name_of(b"cxx/_ZdlPv")
+            };
+            return Ok(Some((ResKind::from(b":cxx-new"), dtor)));
+        }
+        if b == b"_Znaj" || b == b"_Znam" || b == b"operator-new-array" || b == b"operator-new[]" {
+            let dtor = if b == b"operator-new-array" || b == b"operator-new[]" {
+                name_of(b"cxx/operator-delete-array")
+            } else {
+                name_of(b"cxx/_ZdaPv")
+            };
+            return Ok(Some((ResKind::from(b":cxx-new-array"), dtor)));
+        }
+        if let Some((_, c)) = module.contracts.find(system, &h)? {
+            if !c.acquires.is_empty() {
+                let kind = ResKind { tag: c.acquires };
+                let dtor = if !c.destructor.is_empty() {
+                    c.destructor.name()
+                } else {
+                    self.find_releaser_for(system, module, &c.acquires)?
+                };
+                return Ok(Some((kind, dtor)));
+            }
+            if c.allocates {
+                let dtor = if !c.destructor.is_empty() {
+                    c.destructor.name()
+                } else {
+                    name_of(b"c/free")
+                };
+                return Ok(Some((ResKind::from(b":heap"), dtor)));
+            }
+            if c.returns == RETURNS_OWNED {
+                let dtor = if !c.destructor.is_empty() {
+                    c.destructor.name()
+                } else {
+                    Name::new()
+                };
+                return Ok(Some((ResKind::unknown(), dtor)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn mark_explicit_dtor(&mut self, record: &Name) {
+        if let Some(a) = &mut self.explicit_dtors {
+            let mut b = [0u8; NAME_WIDTH];
+            put_name(&mut b, 0, record);
+            let _ = a.push(&b);
+        }
+    }
+
+    pub fn new() -> Raii {
+        Raii {
+            record_dtors: Arena::new(RECORD_DTOR_WIDTH, INITIAL_DTORS),
+            explicit_dtors: Arena::new(NAME_WIDTH, INITIAL_DTORS),
+            resources: [Resource::empty(); RESOURCES],
+            count: 0,
+            exit: RaiiState::dead(),
+            tags: [Name::new(); TAGS],
+            tag_states: [RaiiState::dead(); TAGS],
+            tag_count: 0,
+            try_catches: [RaiiState::dead(); TRIES],
+            try_count: 0,
+            defers: [NO_NODE; DEFERS],
+            defer_count: 0,
+            quiet: 0,
+            nesting: 0,
+            had_finding: false,
+            leak_span: [None; RESOURCES],
+            leak_node: [NO_NODE; RESOURCES],
+        }
+    }
+
+    pub fn note_top_form(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
+        let h = match head(system, nodes, 0)? {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+        if h.is(b"record") {
+            let n = child(system, nodes, 0, 1)?;
+            let owner = match symbol(system, nodes, n)? {
+                Some(o) => o,
+                None => return Ok(()),
+            };
+            let attr = next(system, nodes, n)?;
+            if is_map(system, nodes, attr)? {
+                let d = lookup(system, nodes, attr, b":destructor")?;
+                if d != NO_NODE
+                    && let Some(dtor) = symbol(system, nodes, d)?
+                {
+                    self.mark_explicit_dtor(&owner);
+                    self.set_record_dtor(&owner, &dtor);
+                }
+            }
+            return Ok(());
+        }
+        if h.is(b"defn") || h.is(b"declare") || h.is(b"extern") {
+            let name_node = child(system, nodes, 0, 1)?;
+            let fname = match symbol(system, nodes, name_node)? {
+                Some(s) => s,
+                None => return Ok(()),
+            };
+            let mut at = next(system, nodes, name_node)?;
+            if is_map(system, nodes, at)? {
+                at = next(system, nodes, at)?;
+            }
+            if !is_vector(system, nodes, at)? {
+                return Ok(());
+            }
+            let first_p = get(system, nodes, at)?.first;
+            if first_p == NO_NODE {
+                return Ok(());
+            }
+            let p_type = next(system, nodes, first_p)?;
+            if let Some(rec) = pointed_record(system, nodes, p_type)?
+                && is_destructor_name(fname.get(), rec.get())
+            {
+                self.set_record_dtor(&rec, &fname);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_dtor(&self, record: &Name) -> Option<Name> {
+        let a = &self.record_dtors?;
+        let n = a.length();
+        let mut b = [0u8; RECORD_DTOR_WIDTH];
+        let mut i = 0;
+        while i < n {
+            if a.get(i, &mut b) && take_name(&b, 0) == *record {
+                return Some(take_name(&b, NAME_WIDTH));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn record_edits(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        edits: &mut Edits,
+    ) -> Result<(), Error> {
+        if !headed(system, nodes, 0, b"record")? {
+            return Ok(());
+        }
+        let n = child(system, nodes, 0, 1)?;
+        let owner = match symbol(system, nodes, n)? {
+            Some(o) => o,
+            None => return Ok(()),
+        };
+        if self.has_explicit_dtor(&owner) {
+            return Ok(());
+        }
+        let dtor = match self.record_dtor(&owner) {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let after = next(system, nodes, n)?;
+        let map = if is_map(system, nodes, after)? {
+            after
+        } else {
+            NO_NODE
+        };
+        let insert = Insert::at(system, nodes, map, n)?;
+        if insert.kind == NOWHERE {
+            return Ok(());
+        }
+        let mut entry = Text::new();
+        entry.put(b":destructor ");
+        entry.put(dtor.get());
+        let mut text = Text::new();
+        insert.text(entry.get(), &mut text);
+        if !text.full && text.length <= EDIT_TEXT {
+            let at = insert.position.offset.saturating_sub(nodes.origin);
+            edits.push(at, at, text.get());
+        }
+        Ok(())
+    }
+
     fn record_leaks_on_exit(
         &mut self,
         state: &RaiiState,
@@ -597,6 +821,65 @@ impl Raii {
         Ok(())
     }
 
+    fn release_info(
+        &self,
+        system: &mut System,
+        module: &mut Module,
+        callee: &Name,
+    ) -> Result<(ResKind, u32, bool), Error> {
+        let b = strip_prefix(callee.get());
+        if b == b"cap-free" {
+            return Ok((ResKind::from(b":cap"), 1, true));
+        }
+        if b == b"free" {
+            return Ok((ResKind::from(b":heap"), 1, true));
+        }
+        if b == b"fclose" {
+            return Ok((ResKind::from(b":file"), 1, true));
+        }
+        if b == b"pclose" {
+            return Ok((ResKind::from(b":pipe"), 1, true));
+        }
+        if b == b"_ZdlPv" || b == b"_ZdlPvj" || b == b"_ZdlPvm" || b == b"operator-delete" {
+            return Ok((ResKind::from(b":cxx-new"), 1, true));
+        }
+        if b == b"_ZdaPv"
+            || b == b"_ZdaPvj"
+            || b == b"_ZdaPvm"
+            || b == b"operator-delete-array"
+            || b == b"operator-delete[]"
+        {
+            return Ok((ResKind::from(b":cxx-new-array"), 1, true));
+        }
+        if let Some((_, c)) = module.contracts.find(system, callee)? {
+            if !c.releases.is_empty() {
+                let mask = if c.frees != 0 { c.frees } else { 1 };
+                return Ok((ResKind { tag: c.releases }, mask, true));
+            }
+            if c.frees != 0 {
+                return Ok((ResKind::unknown(), c.frees, false));
+            }
+        }
+        Ok((ResKind::unknown(), 0, false))
+    }
+
+    fn reset_function(&mut self) {
+        self.count = 0;
+        self.exit = RaiiState::dead();
+        self.tag_count = 0;
+        self.try_count = 0;
+        self.defer_count = 0;
+        self.quiet = 0;
+        self.nesting = 0;
+        self.had_finding = false;
+        let mut i = 0;
+        while i < RESOURCES {
+            self.leak_span[i] = None;
+            self.leak_node[i] = NO_NODE;
+            i += 1;
+        }
+    }
+
     fn run_defers(
         &mut self,
         system: &mut System,
@@ -614,51 +897,163 @@ impl Raii {
         Ok(())
     }
 
-    fn find_resource(&self, name: &Name) -> Option<usize> {
-        let mut i = self.count;
-        while i > 0 {
-            i -= 1;
-            if self.resources[i].var == *name {
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    fn add_resource(&mut self, res: Resource) -> Option<usize> {
+    fn set_record_dtor(&mut self, record: &Name, dtor: &Name) {
+        let a = match &mut self.record_dtors {
+            Some(a) => a,
+            None => return,
+        };
+        let n = a.length();
+        let mut b = [0u8; RECORD_DTOR_WIDTH];
         let mut i = 0;
-        while i < self.count {
-            if self.resources[i].acquire_node == res.acquire_node
-                && self.resources[i].var == res.var
-            {
-                return Some(i);
+        while i < n {
+            if a.get(i, &mut b) && take_name(&b, 0) == *record {
+                return;
             }
             i += 1;
         }
-        if self.count == RESOURCES {
-            return None;
-        }
-        let idx = self.count;
-        self.resources[idx] = res;
-        self.count += 1;
-        Some(idx)
+        put_name(&mut b, 0, record);
+        put_name(&mut b, NAME_WIDTH, dtor);
+        let _ = a.push(&b);
     }
 
-    fn walk_seq(
+    fn walk_acquire_args(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
         module: &mut Module,
         function: &mut Function,
         state: &mut RaiiState,
-        mut at: u32,
-    ) -> Result<Option<usize>, Error> {
-        let mut last = None;
-        while at != NO_NODE && !state.dead {
-            last = self.walk_expr(system, nodes, module, function, state, at)?;
+        acquire_node: u32,
+    ) -> Result<(), Error> {
+        let h = match head(system, nodes, acquire_node)? {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+        let b = strip_prefix(h.get());
+        if b == b"cap-alloc" {
+            let count_arg = child(system, nodes, acquire_node, 2)?;
+            self.walk_expr(system, nodes, module, function, state, count_arg)?;
+            return Ok(());
+        }
+        if b == b"realloc" || b == b"freopen" {
+            let old_arg = if b == b"realloc" {
+                child(system, nodes, acquire_node, 1)?
+            } else {
+                child(system, nodes, acquire_node, 3)?
+            };
+            if let Some(idx) = self.walk_expr(system, nodes, module, function, state, old_arg)? {
+                state.status[idx] = RELEASED;
+            }
+            return Ok(());
+        }
+        let mut at = child(system, nodes, acquire_node, 1)?;
+        while at != NO_NODE {
+            self.walk_expr(system, nodes, module, function, state, at)?;
             at = next(system, nodes, at)?;
         }
-        Ok(last)
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_call(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        state: &mut RaiiState,
+        node: u32,
+        callee: &Name,
+    ) -> Result<Option<usize>, Error> {
+        let mut arg_nodes = [NO_NODE; PARAMS];
+        let mut arg_res: [Option<usize>; PARAMS] = [None; PARAMS];
+        let mut argc = 0usize;
+        let mut at = child(system, nodes, node, 1)?;
+        while at != NO_NODE {
+            let r = self.walk_expr(system, nodes, module, function, state, at)?;
+            if argc < PARAMS {
+                arg_nodes[argc] = at;
+                arg_res[argc] = r;
+                argc += 1;
+            }
+            at = next(system, nodes, at)?;
+        }
+        let (rel_kind, rel_mask, is_direct_release) = self.release_info(system, module, callee)?;
+        if rel_mask != 0 {
+            let mut i = 0;
+            while i < argc {
+                if rel_mask & (1 << i) != 0
+                    && let Some(idx) = arg_res[i]
+                {
+                    let res = self.resources[idx];
+                    if !res.kind.is_unknown() && !rel_kind.is_unknown() && res.kind != rel_kind {
+                        if self.quiet == 0 && !self.resources[idx].flagged {
+                            self.resources[idx].flagged = true;
+                            let at_span = span(system, nodes, node)?;
+                            self.emit_allocator_mismatch(
+                                system, nodes, function, &res, callee, at_span, node,
+                            )?;
+                        }
+                        state.status[idx] = RELEASED;
+                    } else {
+                        state.status[idx] = if is_direct_release { RELEASED } else { MOVED };
+                        if is_direct_release {
+                            self.resources[idx].add_release(node);
+                        } else {
+                            self.resources[idx].add_transfer(arg_nodes[i]);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            return Ok(None);
+        }
+        let found = module.contracts.find(system, callee)?;
+        let contract = match found {
+            Some((_, c)) if c.has_contract => Some(c),
+            _ => None,
+        };
+        let mut i = 0;
+        while i < argc {
+            if let Some(idx) = arg_res[i]
+                && state.status[idx] == OWNED
+            {
+                match contract {
+                    Some(c) => {
+                        if c.retains & (1 << i) != 0 {
+                            state.status[idx] = ESCAPED;
+                            if self.quiet == 0 && !self.resources[idx].flagged {
+                                self.resources[idx].flagged = true;
+                                let res = self.resources[idx];
+                                let at_span = span(system, nodes, arg_nodes[i])?;
+                                self.emit_escaping_owner(
+                                    system, nodes, module, function, &res, at_span, node, None,
+                                )?;
+                            }
+                        }
+                    }
+                    None => {
+                        if !is_builtin_safe_call(callee.get()) {
+                            state.status[idx] = ESCAPED;
+                            if self.quiet == 0 && !self.resources[idx].flagged {
+                                self.resources[idx].flagged = true;
+                                let res = self.resources[idx];
+                                let at_span = span(system, nodes, arg_nodes[i])?;
+                                self.emit_escaping_owner_call(
+                                    system, nodes, module, function, &res, callee, at_span,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if self.try_count > 0 && !is_builtin_safe_call(callee.get()) {
+            let top = self.try_count - 1;
+            self.try_catches[top] = self.try_catches[top].join(state);
+        }
+        Ok(None)
     }
 
     fn walk_expr(
@@ -961,6 +1356,65 @@ impl Raii {
         Ok(ret)
     }
 
+    fn walk_loop(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        state: &mut RaiiState,
+        first: u32,
+        has_cond: bool,
+    ) -> Result<Option<usize>, Error> {
+        let cond = if has_cond { first } else { NO_NODE };
+        let body = if has_cond {
+            next(system, nodes, first)?
+        } else {
+            first
+        };
+        let mut head_st = *state;
+        let mut rounds = 0;
+        self.quiet += 1;
+        while rounds < ROUNDS {
+            let mut s = head_st;
+            if cond != NO_NODE {
+                self.walk_expr(system, nodes, module, function, &mut s, cond)?;
+            }
+            self.walk_seq(system, nodes, module, function, &mut s, body)?;
+            let next_st = head_st.join(&s);
+            if next_st == head_st {
+                break;
+            }
+            head_st = next_st;
+            rounds += 1;
+        }
+        self.quiet -= 1;
+        let mut s = head_st;
+        if cond != NO_NODE {
+            self.walk_expr(system, nodes, module, function, &mut s, cond)?;
+        }
+        self.walk_seq(system, nodes, module, function, &mut s, body)?;
+        *state = head_st.join(&s);
+        Ok(None)
+    }
+
+    fn walk_seq(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        module: &mut Module,
+        function: &mut Function,
+        state: &mut RaiiState,
+        mut at: u32,
+    ) -> Result<Option<usize>, Error> {
+        let mut last = None;
+        while at != NO_NODE && !state.dead {
+            last = self.walk_expr(system, nodes, module, function, state, at)?;
+            at = next(system, nodes, at)?;
+        }
+        Ok(last)
+    }
+
     fn walk_set(
         &mut self,
         system: &mut System,
@@ -1081,48 +1535,6 @@ impl Raii {
                 }
             }
         }
-        Ok(None)
-    }
-
-    fn walk_loop(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        state: &mut RaiiState,
-        first: u32,
-        has_cond: bool,
-    ) -> Result<Option<usize>, Error> {
-        let cond = if has_cond { first } else { NO_NODE };
-        let body = if has_cond {
-            next(system, nodes, first)?
-        } else {
-            first
-        };
-        let mut head_st = *state;
-        let mut rounds = 0;
-        self.quiet += 1;
-        while rounds < ROUNDS {
-            let mut s = head_st;
-            if cond != NO_NODE {
-                self.walk_expr(system, nodes, module, function, &mut s, cond)?;
-            }
-            self.walk_seq(system, nodes, module, function, &mut s, body)?;
-            let next_st = head_st.join(&s);
-            if next_st == head_st {
-                break;
-            }
-            head_st = next_st;
-            rounds += 1;
-        }
-        self.quiet -= 1;
-        let mut s = head_st;
-        if cond != NO_NODE {
-            self.walk_expr(system, nodes, module, function, &mut s, cond)?;
-        }
-        self.walk_seq(system, nodes, module, function, &mut s, body)?;
-        *state = head_st.join(&s);
         Ok(None)
     }
 
@@ -1261,17 +1673,6 @@ impl Raii {
         Ok(())
     }
 
-    fn go_tag(&mut self, state: &RaiiState, tag: &Name) {
-        let mut i = self.tag_count;
-        while i > 0 {
-            i -= 1;
-            if self.tags[i] == *tag {
-                self.tag_states[i] = self.tag_states[i].join(state);
-                return;
-            }
-        }
-    }
-
     fn walk_try(
         &mut self,
         system: &mut System,
@@ -1330,524 +1731,138 @@ impl Raii {
         *state = out;
         Ok(None)
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_call(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        state: &mut RaiiState,
-        node: u32,
-        callee: &Name,
-    ) -> Result<Option<usize>, Error> {
-        let mut arg_nodes = [NO_NODE; PARAMS];
-        let mut arg_res: [Option<usize>; PARAMS] = [None; PARAMS];
-        let mut argc = 0usize;
-        let mut at = child(system, nodes, node, 1)?;
-        while at != NO_NODE {
-            let r = self.walk_expr(system, nodes, module, function, state, at)?;
-            if argc < PARAMS {
-                arg_nodes[argc] = at;
-                arg_res[argc] = r;
-                argc += 1;
-            }
-            at = next(system, nodes, at)?;
+impl RaiiState {
+    fn dead() -> RaiiState {
+        let mut s = RaiiState::new();
+        s.dead = true;
+        s
+    }
+
+    fn join(&self, other: &RaiiState) -> RaiiState {
+        if self.dead {
+            return *other;
         }
-        let (rel_kind, rel_mask, is_direct_release) = self.release_info(system, module, callee)?;
-        if rel_mask != 0 {
-            let mut i = 0;
-            while i < argc {
-                if rel_mask & (1 << i) != 0
-                    && let Some(idx) = arg_res[i]
-                {
-                    let res = self.resources[idx];
-                    if !res.kind.is_unknown() && !rel_kind.is_unknown() && res.kind != rel_kind {
-                        if self.quiet == 0 && !self.resources[idx].flagged {
-                            self.resources[idx].flagged = true;
-                            let at_span = span(system, nodes, node)?;
-                            self.emit_allocator_mismatch(
-                                system, nodes, function, &res, callee, at_span, node,
-                            )?;
-                        }
-                        state.status[idx] = RELEASED;
-                    } else {
-                        state.status[idx] = if is_direct_release { RELEASED } else { MOVED };
-                        if is_direct_release {
-                            self.resources[idx].add_release(node);
-                        } else {
-                            self.resources[idx].add_transfer(arg_nodes[i]);
-                        }
-                    }
-                }
-                i += 1;
-            }
-            return Ok(None);
+        if other.dead {
+            return *self;
         }
-        let found = module.contracts.find(system, callee)?;
-        let contract = match found {
-            Some((_, c)) if c.has_contract => Some(c),
-            _ => None,
-        };
+        let mut out = *self;
         let mut i = 0;
-        while i < argc {
-            if let Some(idx) = arg_res[i]
-                && state.status[idx] == OWNED
-            {
-                match contract {
-                    Some(c) => {
-                        if c.retains & (1 << i) != 0 {
-                            state.status[idx] = ESCAPED;
-                            if self.quiet == 0 && !self.resources[idx].flagged {
-                                self.resources[idx].flagged = true;
-                                let res = self.resources[idx];
-                                let at_span = span(system, nodes, arg_nodes[i])?;
-                                self.emit_escaping_owner(
-                                    system, nodes, module, function, &res, at_span, node, None,
-                                )?;
-                            }
-                        }
-                    }
-                    None => {
-                        if !is_builtin_safe_call(callee.get()) {
-                            state.status[idx] = ESCAPED;
-                            if self.quiet == 0 && !self.resources[idx].flagged {
-                                self.resources[idx].flagged = true;
-                                let res = self.resources[idx];
-                                let at_span = span(system, nodes, arg_nodes[i])?;
-                                self.emit_escaping_owner_call(
-                                    system, nodes, module, function, &res, callee, at_span,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
+        while i < RESOURCES {
+            let a = self.status[i];
+            let b = other.status[i];
+            out.status[i] = if a == b {
+                a
+            } else if a == ABSENT {
+                b
+            } else if b == ABSENT {
+                a
+            } else if a == ESCAPED || b == ESCAPED {
+                ESCAPED
+            } else if (a == RELEASED || a == MOVED) && (b == RELEASED || b == MOVED) {
+                RELEASED
+            } else {
+                MAYBE
+            };
             i += 1;
         }
-        if self.try_count > 0 && !is_builtin_safe_call(callee.get()) {
-            let top = self.try_count - 1;
-            self.try_catches[top] = self.try_catches[top].join(state);
-        }
-        Ok(None)
+        out
     }
 
-    fn walk_acquire_args(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        state: &mut RaiiState,
-        acquire_node: u32,
-    ) -> Result<(), Error> {
-        let h = match head(system, nodes, acquire_node)? {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let b = strip_prefix(h.get());
-        if b == b"cap-alloc" {
-            let count_arg = child(system, nodes, acquire_node, 2)?;
-            self.walk_expr(system, nodes, module, function, state, count_arg)?;
-            return Ok(());
+    fn new() -> RaiiState {
+        RaiiState {
+            dead: false,
+            status: [ABSENT; RESOURCES],
         }
-        if b == b"realloc" || b == b"freopen" {
-            let old_arg = if b == b"realloc" {
-                child(system, nodes, acquire_node, 1)?
-            } else {
-                child(system, nodes, acquire_node, 3)?
-            };
-            if let Some(idx) = self.walk_expr(system, nodes, module, function, state, old_arg)? {
-                state.status[idx] = RELEASED;
-            }
-            return Ok(());
-        }
-        let mut at = child(system, nodes, acquire_node, 1)?;
-        while at != NO_NODE {
-            self.walk_expr(system, nodes, module, function, state, at)?;
-            at = next(system, nodes, at)?;
-        }
-        Ok(())
-    }
-
-    fn is_acquire(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        node: u32,
-    ) -> Result<Option<(ResKind, Name)>, Error> {
-        let h = match head(system, nodes, node)? {
-            Some(h) => h,
-            None => return Ok(None),
-        };
-        let raw = h.get();
-        let b = strip_prefix(raw);
-        if b == b"cap-alloc" {
-            return Ok(Some((ResKind::from(b":cap"), name_of(b"cap-free"))));
-        }
-        if b == b"malloc"
-            || b == b"calloc"
-            || b == b"realloc"
-            || b == b"strdup"
-            || b == b"aligned_alloc"
-        {
-            let dtor = if raw.starts_with(b"c/") {
-                name_of(b"c/free")
-            } else {
-                name_of(b"free")
-            };
-            return Ok(Some((ResKind::from(b":heap"), dtor)));
-        }
-        if b == b"fopen" || b == b"fdopen" || b == b"freopen" || b == b"tmpfile" {
-            let dtor = if raw.starts_with(b"c/") {
-                name_of(b"c/fclose")
-            } else {
-                name_of(b"fclose")
-            };
-            return Ok(Some((ResKind::from(b":file"), dtor)));
-        }
-        if b == b"popen" {
-            let dtor = if raw.starts_with(b"c/") {
-                name_of(b"c/pclose")
-            } else {
-                name_of(b"pclose")
-            };
-            return Ok(Some((ResKind::from(b":pipe"), dtor)));
-        }
-        if b == b"_Znwj" || b == b"_Znwm" || b == b"operator-new" {
-            let dtor = if b == b"operator-new" {
-                name_of(b"cxx/operator-delete")
-            } else {
-                name_of(b"cxx/_ZdlPv")
-            };
-            return Ok(Some((ResKind::from(b":cxx-new"), dtor)));
-        }
-        if b == b"_Znaj" || b == b"_Znam" || b == b"operator-new-array" || b == b"operator-new[]" {
-            let dtor = if b == b"operator-new-array" || b == b"operator-new[]" {
-                name_of(b"cxx/operator-delete-array")
-            } else {
-                name_of(b"cxx/_ZdaPv")
-            };
-            return Ok(Some((ResKind::from(b":cxx-new-array"), dtor)));
-        }
-        if let Some((_, c)) = module.contracts.find(system, &h)? {
-            if !c.acquires.is_empty() {
-                let kind = ResKind { tag: c.acquires };
-                let dtor = if !c.destructor.is_empty() {
-                    c.destructor.name()
-                } else {
-                    self.find_releaser_for(system, module, &c.acquires)?
-                };
-                return Ok(Some((kind, dtor)));
-            }
-            if c.allocates {
-                let dtor = if !c.destructor.is_empty() {
-                    c.destructor.name()
-                } else {
-                    name_of(b"c/free")
-                };
-                return Ok(Some((ResKind::from(b":heap"), dtor)));
-            }
-            if c.returns == RETURNS_OWNED {
-                let dtor = if !c.destructor.is_empty() {
-                    c.destructor.name()
-                } else {
-                    Name::new()
-                };
-                return Ok(Some((ResKind::unknown(), dtor)));
-            }
-        }
-        Ok(None)
-    }
-
-    fn find_releaser_for(
-        &self,
-        system: &mut System,
-        module: &mut Module,
-        tag: &ShortName,
-    ) -> Result<Name, Error> {
-        let len = module.contracts.length();
-        let mut i = 0;
-        while i < len {
-            let c: Contract = module.contracts.get(system, i)?;
-            if c.releases == *tag {
-                return Ok(c.name);
-            }
-            i += 1;
-        }
-        Ok(Name::new())
-    }
-
-    fn release_info(
-        &self,
-        system: &mut System,
-        module: &mut Module,
-        callee: &Name,
-    ) -> Result<(ResKind, u32, bool), Error> {
-        let b = strip_prefix(callee.get());
-        if b == b"cap-free" {
-            return Ok((ResKind::from(b":cap"), 1, true));
-        }
-        if b == b"free" {
-            return Ok((ResKind::from(b":heap"), 1, true));
-        }
-        if b == b"fclose" {
-            return Ok((ResKind::from(b":file"), 1, true));
-        }
-        if b == b"pclose" {
-            return Ok((ResKind::from(b":pipe"), 1, true));
-        }
-        if b == b"_ZdlPv" || b == b"_ZdlPvj" || b == b"_ZdlPvm" || b == b"operator-delete" {
-            return Ok((ResKind::from(b":cxx-new"), 1, true));
-        }
-        if b == b"_ZdaPv"
-            || b == b"_ZdaPvj"
-            || b == b"_ZdaPvm"
-            || b == b"operator-delete-array"
-            || b == b"operator-delete[]"
-        {
-            return Ok((ResKind::from(b":cxx-new-array"), 1, true));
-        }
-        if let Some((_, c)) = module.contracts.find(system, callee)? {
-            if !c.releases.is_empty() {
-                let mask = if c.frees != 0 { c.frees } else { 1 };
-                return Ok((ResKind { tag: c.releases }, mask, true));
-            }
-            if c.frees != 0 {
-                return Ok((ResKind::unknown(), c.frees, false));
-            }
-        }
-        Ok((ResKind::unknown(), 0, false))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_conditional_leak(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        function: &mut Function,
-        res: &Resource,
-        at_span: Span,
-        at_node: u32,
-        conditional: bool,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(Safety::Raii, Reason::ConditionalLeak, at_span, res.var);
-        let mut d = Text::new();
-        d.put(b"`");
-        d.put(res.var.get());
-        if conditional {
-            d.put(b"` may leak on one or more exit paths without calling `");
-        } else {
-            d.put(b"` is acquired here and never released via `");
-        }
-        if !res.destructor.is_empty() {
-            d.put(res.destructor.get());
-        } else {
-            d.put(b"drop");
-        }
-        d.put(b"`");
-        f.detail(d.get());
-        let stmt = if at_node != NO_NODE {
-            function.statement(system, nodes, at_node)?
-        } else {
-            NO_NODE
-        };
-        if stmt != NO_NODE {
-            let s = span(system, nodes, stmt)?;
-            let e = end(system, nodes, stmt)?;
-            let mut before = Text::new();
-            before.put(b"(begin ");
-            if !res.destructor.is_empty() {
-                before.put(b"(");
-                before.put(res.destructor.get());
-                before.put(b" ");
-                before.put(res.var.get());
-                before.put(b") ");
-            } else {
-                before.put(b"(drop ");
-                before.put(res.var.get());
-                before.put(b") ");
-            }
-            f.fix(
-                action(b":add-drop", res.var.get(), b"").get(),
-                wrap(s, e, before.get(), b")"),
-            );
-        }
-        function.report(f)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_escaping_owner(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        res: &Resource,
-        at_span: Span,
-        at_node: u32,
-        member: Option<(Name, Name)>,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(Safety::Raii, Reason::EscapingOwner, at_span, res.var);
-        let mut d = Text::new();
-        d.put(b"acquired resource `");
-        d.put(res.var.get());
-        d.put(b"` escapes into an untracked container, global, or closure");
-        f.detail(d.get());
-        if let Some((owner, field)) = member
-            && let Some(m) = module.member(system, &owner, &field)?
-            && m.insert.kind != NOWHERE
-        {
-            let mut what = Text::new();
-            if !owner.is_empty() {
-                what.put(owner.get());
-                what.put(b".");
-            }
-            what.put(field.get());
-            f.fix(
-                action(b":add-attribute", what.get(), b"{:owned true}").get(),
-                add_entry(&m.insert, b":owned true"),
-            );
-            return function.report(f);
-        }
-        function.unsafe_fix(system, nodes, &mut f, at_node)?;
-        function.report(f)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_escaping_owner_call(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        res: &Resource,
-        callee: &Name,
-        at_span: Span,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(Safety::Raii, Reason::EscapingOwner, at_span, res.var);
-        let mut d = Text::new();
-        d.put(b"acquired resource `");
-        d.put(res.var.get());
-        d.put(b"` is passed to `");
-        d.put(callee.get());
-        d.put(b"` which has no ownership contract");
-        f.detail(d.get());
-        function.contract_fix(system, nodes, module, &mut f, callee, b":retains :none")?;
-        function.report(f)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_allocator_mismatch(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        function: &mut Function,
-        res: &Resource,
-        callee: &Name,
-        at_span: Span,
-        call_node: u32,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(Safety::Raii, Reason::AllocatorMismatch, at_span, res.var);
-        let mut d = Text::new();
-        d.put(b"`");
-        d.put(res.var.get());
-        d.put(b"` (resource ");
-        d.put(res.kind.tag.get());
-        d.put(b") is released by `");
-        d.put(callee.get());
-        d.put(b"`, expected `");
-        d.put(res.destructor.get());
-        d.put(b"`");
-        f.detail(d.get());
-        let head_node = child(system, nodes, call_node, 0)?;
-        let head_span = span(system, nodes, head_node)?;
-        let mut extra = Text::new();
-        extra.string(res.destructor.get());
-        f.fix(
-            action(b":match-release", res.var.get(), extra.get()).get(),
-            replace(head_span, res.destructor.get()),
-        );
-        function.report(f)
-    }
-
-    fn emit_longjmp_bypass(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        function: &mut Function,
-        res: &Resource,
-        at_span: Span,
-        call_node: u32,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(Safety::Raii, Reason::LongjmpBypass, at_span, res.var);
-        let mut d = Text::new();
-        d.put(b"non-local `longjmp` may bypass deterministic cleanup of `");
-        d.put(res.var.get());
-        d.put(b"`");
-        f.detail(d.get());
-        function.unsafe_fix(system, nodes, &mut f, call_node)?;
-        function.report(f)
-    }
-
-    fn emit_unknown_destructor(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        module: &mut Module,
-        function: &mut Function,
-        res: &Resource,
-    ) -> Result<(), Error> {
-        self.had_finding = true;
-        let mut f = Finding::unproven(
-            Safety::Raii,
-            Reason::UnknownDestructor,
-            res.acquire_span,
-            res.var,
-        );
-        let mut d = Text::new();
-        d.put(b"acquired resource `");
-        d.put(res.var.get());
-        d.put(b"` has no known deterministic destructor or release contract");
-        f.detail(d.get());
-        if let Some(callee) = head(system, nodes, res.acquire_node)? {
-            function.contract_fix(
-                system,
-                nodes,
-                module,
-                &mut f,
-                &callee,
-                b":destructor c/free",
-            )?;
-        } else {
-            function.unsafe_fix(system, nodes, &mut f, res.acquire_node)?;
-        }
-        function.report(f)
     }
 }
 
-fn name_of(bytes: &[u8]) -> Name {
-    match Name::from(bytes) {
-        Some(n) => n,
-        None => Name::new(),
+impl Resource {
+    fn add_release(&mut self, node: u32) {
+        let mut i = 0;
+        while i < self.release_count {
+            if self.release_nodes[i] == node {
+                return;
+            }
+            i += 1;
+        }
+        if self.release_count < 8 {
+            self.release_nodes[self.release_count] = node;
+            self.release_count += 1;
+        }
+    }
+
+    fn add_transfer(&mut self, node: u32) {
+        let mut i = 0;
+        while i < self.transfer_count {
+            if self.transfer_nodes[i] == node {
+                return;
+            }
+            i += 1;
+        }
+        if self.transfer_count < 8 {
+            self.transfer_nodes[self.transfer_count] = node;
+            self.transfer_count += 1;
+        }
+    }
+
+    fn empty() -> Resource {
+        Resource {
+            var: Name::new(),
+            kind: ResKind::unknown(),
+            destructor: Name::new(),
+            acquire_span: Span::new(0, Position::new(), 0),
+            acquire_node: NO_NODE,
+            type_node: NO_NODE,
+            pointee: ShortName::new(),
+            indexed: false,
+            written: false,
+            aliased: false,
+            flagged: false,
+            release_nodes: [NO_NODE; 8],
+            release_count: 0,
+            transfer_nodes: [NO_NODE; 8],
+            transfer_count: 0,
+            let_bound: false,
+        }
     }
 }
 
-fn strip_prefix(name: &[u8]) -> &[u8] {
-    if name.len() > 2 && &name[..2] == b"c/" {
-        return &name[2..];
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
     }
-    if name.len() > 4 && &name[..4] == b"cxx/" {
-        return &name[4..];
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
     }
-    name
+    false
+}
+
+fn field_owner(
+    system: &mut System,
+    nodes: &mut Nodes,
+    function: &Function,
+    base: u32,
+) -> Result<Option<Name>, Error> {
+    let target = if headed(system, nodes, base, b"deref")? {
+        child(system, nodes, base, 1)?
+    } else {
+        base
+    };
+    if let Some(s) = symbol(system, nodes, target)?
+        && let Some(v) = function.find_var(&s)
+    {
+        let e = function.vars[v].ty.element;
+        if !e.is_empty() {
+            return Ok(Some(e.name()));
+        }
+    }
+    Ok(None)
 }
 
 fn is_builtin_safe_call(w: &[u8]) -> bool {
@@ -1894,6 +1909,30 @@ fn is_builtin_safe_call(w: &[u8]) -> bool {
         )
 }
 
+fn is_destructor_name(fname: &[u8], record: &[u8]) -> bool {
+    let b = strip_prefix(fname);
+    if b.starts_with(b"_ZN") && (contains_bytes(b, b"D1E") || contains_bytes(b, b"D2E")) {
+        return contains_bytes(b, record);
+    }
+    if b.len() > record.len() && &b[..record.len()] == record {
+        let rest = &b[record.len()..];
+        return rest == b"-drop"
+            || rest == b"_drop"
+            || rest == b"-destroy"
+            || rest == b"_destroy"
+            || rest == b"-free"
+            || rest == b"_free";
+    }
+    false
+}
+
+fn name_of(bytes: &[u8]) -> Name {
+    match Name::from(bytes) {
+        Some(n) => n,
+        None => Name::new(),
+    }
+}
+
 fn pointed_record(system: &mut System, nodes: &mut Nodes, t: u32) -> Result<Option<Name>, Error> {
     if t == NO_NODE {
         return Ok(None);
@@ -1912,55 +1951,12 @@ fn pointed_record(system: &mut System, nodes: &mut Nodes, t: u32) -> Result<Opti
     symbol(system, nodes, inner)
 }
 
-fn is_destructor_name(fname: &[u8], record: &[u8]) -> bool {
-    let b = strip_prefix(fname);
-    if b.starts_with(b"_ZN") && (contains_bytes(b, b"D1E") || contains_bytes(b, b"D2E")) {
-        return contains_bytes(b, record);
+fn strip_prefix(name: &[u8]) -> &[u8] {
+    if name.len() > 2 && &name[..2] == b"c/" {
+        return &name[2..];
     }
-    if b.len() > record.len() && &b[..record.len()] == record {
-        let rest = &b[record.len()..];
-        return rest == b"-drop"
-            || rest == b"_drop"
-            || rest == b"-destroy"
-            || rest == b"_destroy"
-            || rest == b"-free"
-            || rest == b"_free";
+    if name.len() > 4 && &name[..4] == b"cxx/" {
+        return &name[4..];
     }
-    false
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn field_owner(
-    system: &mut System,
-    nodes: &mut Nodes,
-    function: &Function,
-    base: u32,
-) -> Result<Option<Name>, Error> {
-    let target = if headed(system, nodes, base, b"deref")? {
-        child(system, nodes, base, 1)?
-    } else {
-        base
-    };
-    if let Some(s) = symbol(system, nodes, target)?
-        && let Some(v) = function.find_var(&s)
-    {
-        let e = function.vars[v].ty.element;
-        if !e.is_empty() {
-            return Ok(Some(e.name()));
-        }
-    }
-    Ok(None)
+    name
 }

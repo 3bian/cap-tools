@@ -474,3 +474,228 @@ fn whole_tree_conditional_free_callee_stays_unproven_without_false_x001() {
         "conditional may-free callee must remain fail-closed unproven:\n{stdout}"
     );
 }
+
+#[test]
+fn defer_cross_tu_warnings_defers_w019_w020_w022_raii_while_keeping_w032_immediate() {
+    // 1. W022 (capability-lifetime) & W020 (capability-bounds) on non-{:owned true} struct pointer field
+    //    (modeled on Linux fs/proc/base.c `struct tgid_iter { struct task_struct *task; }`).
+    let iter_src = r#"(ns proc_base {:language :c})
+(record task_struct [pid i32])
+(record tgid_iter [tgid u32, task (ptr task_struct)])
+(defn next_tgid [it (ptr tgid_iter)] i32
+  (let [t (field (deref it) task)]
+    (if (ne t nil)
+      (return (field (deref t) pid)))
+    (return 0)))
+"#;
+    // Plain RV64 without --defer-cross-tu-warnings emits W020/W022/W036; with --defer-cross-tu-warnings emits 0 warnings!
+    let mdir = scratch_dir("wt-w022-manifest");
+    write(&mdir, "iter.lisp", iter_src);
+
+    let rv64_direct = run_infer_cli(
+        &mdir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imac",
+            "iter.lisp",
+            "-o",
+            "rv64_direct.lisp",
+        ],
+    );
+    let rv64_direct_err = as_str(&rv64_direct.stderr);
+    assert_eq!(rv64_direct.status.code(), Some(0), "{rv64_direct_err}");
+    assert!(
+        rv64_direct_err.contains("W022") && rv64_direct_err.contains("W020"),
+        "explicit cap-infer on RV64 must emit W020 and W022:\n{rv64_direct_err}"
+    );
+    let rv64_deferred = run_infer_cli(
+        &mdir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imac",
+            "--defer-cross-tu-warnings",
+            "iter.lisp",
+            "-o",
+            "rv64_defer.lisp",
+        ],
+    );
+    let rv64_defer_err = as_str(&rv64_deferred.stderr);
+    let rv64_defer_out = std::fs::read_to_string(mdir.join("rv64_defer.lisp")).unwrap();
+    assert_eq!(rv64_deferred.status.code(), Some(0), "{rv64_defer_err}");
+    assert!(
+        !rv64_defer_err.contains("W020")
+            && !rv64_defer_err.contains("W022")
+            && !rv64_defer_err.contains("W036"),
+        "per-file RV64 --defer-cross-tu-warnings must suppress W020/W022/W036:\n{rv64_defer_err}"
+    );
+    assert!(
+        rv64_defer_out.contains(":lifetime :capability")
+            && rv64_defer_out.contains(":bounds :capability")
+            && rv64_defer_out.contains("(unsafe {:ignore"),
+        "deferred RV64 output must preserve :lifetime/:bounds :capability and unsafe annotations:\n{rv64_defer_out}"
+    );
+
+    // Purecap RV64Y (hardware bounds, no hardware Cornucopia revocation): explicit cap-infer emits W022,
+    // --defer-cross-tu-warnings suppresses W022 while preserving {:lifetime :capability} + unsafe for Stage 5 --manifest.
+    let rvy_direct = run_infer_cli(
+        &mdir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imacy",
+            "--allow-draft",
+            "y=0.9.10",
+            "iter.lisp",
+            "-o",
+            "rvy_direct.lisp",
+        ],
+    );
+    let rvy_direct_err = as_str(&rvy_direct.stderr);
+    assert_eq!(rvy_direct.status.code(), Some(0), "{rvy_direct_err}");
+    assert!(
+        rvy_direct_err.contains("W022"),
+        "explicit cap-infer on RV64Y must report W022 capability-lifetime:\n{rvy_direct_err}"
+    );
+    let rvy_deferred = run_infer_cli(
+        &mdir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imacy",
+            "--allow-draft",
+            "y=0.9.10",
+            "--defer-cross-tu-warnings",
+            "iter.lisp",
+            "-o",
+            "proc_base.lisp",
+        ],
+    );
+    let rvy_defer_err = as_str(&rvy_deferred.stderr);
+    let rvy_defer_out = std::fs::read_to_string(mdir.join("proc_base.lisp")).unwrap();
+    assert_eq!(rvy_deferred.status.code(), Some(0), "{rvy_defer_err}");
+    assert!(
+        !rvy_defer_err.contains("W022")
+            && !rvy_defer_err.contains("W020")
+            && !rvy_defer_err.contains("W035"),
+        "per-file RV64Y --defer-cross-tu-warnings must emit zero W022/W020/W035:\n{rvy_defer_err}"
+    );
+    assert!(
+        rvy_defer_out.contains(":lifetime :capability")
+            && rvy_defer_out.contains("(unsafe {:ignore")
+            && rvy_defer_out.contains(":temporal"),
+        "deferred RV64Y output must preserve {{:lifetime :capability}} and temporal unsafe site:\n{rvy_defer_out}"
+    );
+
+    // Feed the deferred RV64Y .lisp output into Stage 5 `cap-infer --manifest` and confirm Stage 5 sees the unresolved site!
+    write(
+        &mdir,
+        "vmlinux.build.lisp",
+        r#"(build-manifest
+  {:version 1
+   :output "vmlinux"
+   :entry "next_tgid"
+   :bits 64
+   :target "rv64imacy"
+   :units
+   [{:object "proc_base.o" :source-lisp "proc_base.lisp"}]})
+"#,
+    );
+    let m_out = run_infer_cli(
+        &mdir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imacy",
+            "--allow-draft",
+            "y=0.9.10",
+            "--manifest",
+            "vmlinux.build.lisp",
+        ],
+    );
+    let m_stdout = as_str(&m_out.stdout);
+    assert_eq!(m_out.status.code(), Some(0), "{m_stdout}");
+    assert!(
+        m_stdout.contains("unsafe regions: 1 -> 1 (0 resolved)"),
+        "Stage 5 --manifest must surface the deferred W022 temporal region:\n{m_stdout}"
+    );
+    let m_facts = std::fs::read_to_string(mdir.join("vmlinux.facts")).unwrap();
+    assert!(
+        m_facts.contains("(facts unsafe_region") && m_facts.contains("temporal"),
+        "Stage 5 facts must record temporal unsafe_region:\n{m_facts}"
+    );
+
+    // 2. W019 (signature-cycle) on mutually recursive functions that cannot settle a pure signature:
+    let cycle_src = r#"(ns cyc)
+(declare sink [p (ptr i32)] unit)
+(declare fb [p (ptr i32), n i32] i32)
+(defn fa [p (ptr i32), n i32] i32
+  (if (le n 0) (return 0))
+  (if (eq n 1) (sink p))
+  (return (fb p (sub.wrap n 1))))
+(defn fb [p (ptr i32), n i32] i32
+  (if (le n 0) (return 0))
+  (return (fa p (sub.wrap n 1))))
+"#;
+    let cyc_direct = infer("w019-direct", cycle_src, &[]);
+    assert!(
+        cyc_direct.count("W019") >= 1,
+        "explicit cap-infer must report W019 on unsettled signature cycle:\n{}",
+        cyc_direct.report
+    );
+    let cyc_defer = infer("w019-defer", cycle_src, &["--defer-cross-tu-warnings"]);
+    assert_eq!(
+        cyc_defer.count("W019"),
+        0,
+        "--defer-cross-tu-warnings must defer W019:\n{}",
+        cyc_defer.report
+    );
+
+    // 3. Unproven RAII warnings W030, W031, W033, W034 are deferred, while definite local W032 remains immediate!
+    for (code, src) in [
+        ("W030", crate::coverage_cases::W030_CONDITIONAL_LEAK),
+        ("W031", crate::coverage_cases::W031_ESCAPING_OWNER),
+        ("W033", crate::coverage_cases::W033_LONGJMP_BYPASS),
+        ("W034", crate::coverage_cases::W034_UNKNOWN_DESTRUCTOR),
+    ] {
+        let full = format!("(ns raii_defer)\n{src}\n");
+        let direct = infer(&format!("{code}-direct"), &full, &[]);
+        assert!(
+            direct.count(code) >= 1,
+            "explicit cap-infer must report {code}:\n{}",
+            direct.report
+        );
+        let deferred = infer(
+            &format!("{code}-defer"),
+            &full,
+            &["--defer-cross-tu-warnings"],
+        );
+        assert_eq!(
+            deferred.count(code),
+            0,
+            "--defer-cross-tu-warnings must defer {code}:\n{}",
+            deferred.report
+        );
+    }
+
+    let w032_full = format!(
+        "(ns raii_w032)\n{}\n",
+        crate::coverage_cases::W032_ALLOCATOR_MISMATCH
+    );
+    let w032_deferred = infer(
+        "w032-immediate",
+        &w032_full,
+        &["--defer-cross-tu-warnings"],
+    );
+    assert!(
+        w032_deferred.count("W032") >= 1,
+        "definite local allocator mismatch W032 must remain immediate under --defer-cross-tu-warnings:\n{}",
+        w032_deferred.report
+    );
+}

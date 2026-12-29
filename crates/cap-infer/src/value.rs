@@ -1,47 +1,22 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use cap_common::lisp::position::Position;
-use cap_common::lisp::span::Span;
+pub mod provenance;
 
-use crate::length::{Length, NONE};
-use crate::place::Insert;
+use crate::length::Length;
+use crate::length::NONE;
 use crate::reason::Reason;
 use crate::text::ShortName;
+pub use crate::value::provenance::Provenance;
 
-pub const FROM_NOTHING: u8 = 0;
-pub const FROM_PARAM: u8 = 1;
+pub const FROM_ASM: u8 = 7;
 pub const FROM_CALL: u8 = 2;
-pub const FROM_FIELD: u8 = 3;
 pub const FROM_CAST: u8 = 4;
 pub const FROM_ELEMENT: u8 = 5;
+pub const FROM_FIELD: u8 = 3;
 pub const FROM_GLOBAL: u8 = 6;
-pub const FROM_ASM: u8 = 7;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Provenance {
-    pub kind: u8,
-    pub a: ShortName,
-    pub b: ShortName,
-    pub base: ShortName,
-    pub param: u8,
-    pub span: Span,
-    pub insert: Insert,
-}
-
-impl Provenance {
-    pub fn none() -> Provenance {
-        Provenance {
-            kind: FROM_NOTHING,
-            a: ShortName::new(),
-            b: ShortName::new(),
-            base: ShortName::new(),
-            param: NONE,
-            span: Span::new(0, Position::new(), 0),
-            insert: Insert::nowhere(),
-        }
-    }
-}
+pub const FROM_NOTHING: u8 = 0;
+pub const FROM_PARAM: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Value {
@@ -72,52 +47,10 @@ pub struct Value {
 }
 
 impl Value {
-    pub fn null() -> Value {
-        let mut v = Value::none();
-        v.pointer = true;
-        v.null = true;
-        v.length = Length::constant(0);
-        v.behind = Length::constant(0);
-        v
-    }
-
-    pub fn none() -> Value {
-        Value {
-            pointer: false,
-            mask: 0,
-            must: 0,
-            origin: 0,
-            length: Length::unknown(Reason::MissingBound),
-            behind: Length::unknown(Reason::MissingBound),
-            element: ShortName::new(),
-            element_size: 0,
-            element_pointer: false,
-            from: NONE,
-            fresh: 0,
-            linear: Length::unknown(Reason::MissingBound),
-            record: ShortName::new(),
-            var: NONE,
-            provenance: Provenance::none(),
-            extent: NONE,
-            extent_offset: Length::constant(0),
-            extent_epoch: 0,
-            object: NONE,
-            zt: false,
-            byte_scaled: false,
-            zt_src: NONE,
-            zt_off: Length::unknown(Reason::MissingBound),
-            null: false,
-        }
-    }
-
     pub fn integer(linear: Length) -> Value {
         let mut v = Value::none();
         v.linear = linear;
         v
-    }
-
-    pub fn reaches(&self) -> bool {
-        self.pointer || self.mask != 0
     }
 
     pub fn join(&self, other: &Value) -> Value {
@@ -166,5 +99,47 @@ impl Value {
             v.provenance = other.provenance;
         }
         v
+    }
+
+    pub fn none() -> Value {
+        Value {
+            pointer: false,
+            mask: 0,
+            must: 0,
+            origin: 0,
+            length: Length::unknown(Reason::MissingBound),
+            behind: Length::unknown(Reason::MissingBound),
+            element: ShortName::new(),
+            element_size: 0,
+            element_pointer: false,
+            from: NONE,
+            fresh: 0,
+            linear: Length::unknown(Reason::MissingBound),
+            record: ShortName::new(),
+            var: NONE,
+            provenance: Provenance::none(),
+            extent: NONE,
+            extent_offset: Length::constant(0),
+            extent_epoch: 0,
+            object: NONE,
+            zt: false,
+            byte_scaled: false,
+            zt_src: NONE,
+            zt_off: Length::unknown(Reason::MissingBound),
+            null: false,
+        }
+    }
+
+    pub fn null() -> Value {
+        let mut v = Value::none();
+        v.pointer = true;
+        v.null = true;
+        v.length = Length::constant(0);
+        v.behind = Length::constant(0);
+        v
+    }
+
+    pub fn reaches(&self) -> bool {
+        self.pointer || self.mask != 0
     }
 }

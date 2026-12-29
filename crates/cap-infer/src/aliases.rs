@@ -11,14 +11,6 @@ pub struct Aliases {
 }
 
 impl Aliases {
-    pub fn new() -> Aliases {
-        Aliases {
-            mask: [0; VARS],
-            must: [0; VARS],
-            origin: [0; VARS],
-        }
-    }
-
     pub fn add(&mut self, v: usize, mask: u32, must: u32, origin: u8) {
         self.mask[v] = mask;
         self.must[v] = must;
@@ -43,5 +35,13 @@ impl Aliases {
             v += 1;
         }
         a
+    }
+
+    pub fn new() -> Aliases {
+        Aliases {
+            mask: [0; VARS],
+            must: [0; VARS],
+            origin: [0; VARS],
+        }
     }
 }

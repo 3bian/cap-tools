@@ -1,21 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod kind;
+
 use cap_common::lisp::position::Position;
 use cap_common::lisp::span::Span;
 
 use crate::length::NONE;
+pub use crate::site::kind::Kind;
 use crate::text::Name;
 use crate::value::Provenance;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Heap,
-    Param,
-    Stack,
-    Borrowed,
-    Static,
-}
+pub const NO_VAR: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Site {
@@ -33,9 +29,11 @@ pub struct Site {
     pub var: usize,
 }
 
-pub const NO_VAR: usize = usize::MAX;
-
 impl Site {
+    pub fn empty() -> Site {
+        Site::new(Kind::Heap, Name::new(), Span::new(0, Position::new(), 0))
+    }
+
     pub fn new(kind: Kind, name: Name, span: Span) -> Site {
         Site {
             kind,
@@ -51,9 +49,5 @@ impl Site {
             exposed: Provenance::none(),
             var: NO_VAR,
         }
-    }
-
-    pub fn empty() -> Site {
-        Site::new(Kind::Heap, Name::new(), Span::new(0, Position::new(), 0))
     }
 }

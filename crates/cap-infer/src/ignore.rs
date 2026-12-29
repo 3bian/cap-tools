@@ -11,6 +11,14 @@ pub struct Ignore {
 }
 
 impl Ignore {
+    pub fn ignores(&self, safety: Safety) -> bool {
+        match safety {
+            Safety::Temporal => self.temporal,
+            Safety::Spatial => self.spatial,
+            Safety::Raii => self.raii,
+        }
+    }
+
     pub fn new() -> Ignore {
         Ignore {
             temporal: false,
@@ -31,14 +39,6 @@ impl Ignore {
             true
         } else {
             false
-        }
-    }
-
-    pub fn ignores(&self, safety: Safety) -> bool {
-        match safety {
-            Safety::Temporal => self.temporal,
-            Safety::Spatial => self.spatial,
-            Safety::Raii => self.raii,
         }
     }
 }

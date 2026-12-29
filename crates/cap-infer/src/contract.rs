@@ -1,67 +1,65 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod size;
+
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
-
-use crate::codec::{
-    NAME_WIDTH, SHORT_NAME_WIDTH, put_i64, put_name, put_short, take_i64, take_name, take_short,
-};
-use crate::error::Error;
-use crate::length::NONE;
-use crate::place::{INSERT_WIDTH, Insert};
-use crate::source::{child, get, head, integer, is_map, is_vector, lookup, next, source, symbol};
-use crate::text::{Name, ShortName, Text};
-use crate::types::Types;
-use crate::verdict::Verdict;
 use cap_common::text::field::Field;
 
+use crate::codec::NAME_WIDTH;
+use crate::codec::SHORT_NAME_WIDTH;
+use crate::codec::put_name;
+use crate::codec::put_short;
+use crate::codec::take_name;
+use crate::codec::take_short;
+pub use crate::contract::size::Size;
+use crate::error::Error;
+use crate::length::NONE;
+use crate::place::INSERT_WIDTH;
+use crate::place::Insert;
+use crate::source::child;
+use crate::source::get;
+use crate::source::head;
+use crate::source::integer;
+use crate::source::is_map;
+use crate::source::is_vector;
+use crate::source::lookup;
+use crate::source::next;
+use crate::source::source;
+use crate::source::symbol;
+use crate::text::Name;
+use crate::text::ShortName;
+use crate::text::Text;
+use crate::types::Types;
+use crate::verdict::Verdict;
+
 pub const PARAMS: usize = 8;
-pub const SHAPE: usize = 448;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Size {
-    pub present: bool,
-    pub bytes: bool,
-    pub param: u8,
-    pub constant: i64,
-}
+pub const RETURNS_FIELD: u8 = 4;
 
-impl Size {
-    pub fn none() -> Size {
-        Size {
-            present: false,
-            bytes: false,
-            param: NONE,
-            constant: 0,
-        }
-    }
+pub const RETURNS_OWNED: u8 = 1;
 
-    fn put(&self, b: &mut [u8], at: usize) {
-        b[at] = self.present as u8;
-        b[at + 1] = self.bytes as u8;
-        b[at + 2] = self.param;
-        put_i64(b, at + 3, self.constant);
-    }
+pub const RETURNS_PARAM: u8 = 3;
 
-    fn take(b: &[u8], at: usize) -> Size {
-        Size {
-            present: b[at] != 0,
-            bytes: b[at + 1] != 0,
-            param: b[at + 2],
-            constant: take_i64(b, at + 3),
-        }
-    }
-}
-
-const SIZE_WIDTH: usize = 11;
+pub const RETURNS_STATIC: u8 = 2;
 
 pub const RETURNS_UNSAID: u8 = 0;
-pub const RETURNS_OWNED: u8 = 1;
-pub const RETURNS_STATIC: u8 = 2;
-pub const RETURNS_PARAM: u8 = 3;
-pub const RETURNS_FIELD: u8 = 4;
+
+pub const SHAPE: usize = 448;
+
+pub const WIDTH: usize = NAME_WIDTH * (PARAMS + 3)
+    + 1
+    + 4 * 6
+    + 6
+    + SIZE_WIDTH * (2 * PARAMS + 1)
+    + INSERT_WIDTH
+    + 3
+    + SHORT_NAME_WIDTH * 3
+    + SHAPE;
+
+const SIZE_WIDTH: usize = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Contract {
@@ -98,64 +96,7 @@ pub struct Contract {
     pub shape_length: usize,
 }
 
-pub const WIDTH: usize = NAME_WIDTH * (PARAMS + 3)
-    + 1
-    + 4 * 6
-    + 6
-    + SIZE_WIDTH * (2 * PARAMS + 1)
-    + INSERT_WIDTH
-    + 3
-    + SHORT_NAME_WIDTH * 3
-    + SHAPE;
-
 impl Contract {
-    pub fn new(name: Name) -> Contract {
-        Contract {
-            name,
-            params: [Name::new(); PARAMS],
-            count: 0,
-            pointers: 0,
-            result_pointer: false,
-            result_one: false,
-            has_contract: false,
-            defined: false,
-            explicit: false,
-            retains_said: false,
-            retains: 0,
-            frees: 0,
-            zero_terminated: 0,
-            nullable: 0,
-            reads: [Size::none(); PARAMS],
-            writes: [Size::none(); PARAMS],
-            fills: 0,
-            returns: RETURNS_UNSAID,
-            returns_param: NONE,
-            returns_owner: Name::new(),
-            returns_field: Name::new(),
-            verdict: Verdict::Proven,
-            result_size: Size::none(),
-            allocates: false,
-            noreturn: false,
-            acquires: ShortName::new(),
-            releases: ShortName::new(),
-            destructor: ShortName::new(),
-            map: Insert::nowhere(),
-            shape: [0; SHAPE],
-            shape_length: 0,
-        }
-    }
-
-    pub fn param(&self, name: &[u8]) -> Option<usize> {
-        let mut i = 0;
-        while i < self.count {
-            if self.params[i].is(name) {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
     pub fn clear_keys(&mut self) {
         self.has_contract = false;
         self.retains_said = false;
@@ -178,72 +119,122 @@ impl Contract {
         self.destructor = ShortName::new();
     }
 
-    pub fn parse(
-        system: &mut System,
-        nodes: &mut Nodes,
-        types: &mut Types,
-        form: u32,
-    ) -> Result<Option<Contract>, Error> {
-        let name_node = child(system, nodes, form, 1)?;
-        let name = match symbol(system, nodes, name_node)? {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        let mut c = Contract::new(name);
-        let mut at = next(system, nodes, name_node)?;
-        let mut map = NO_NODE;
-        if is_map(system, nodes, at)? {
-            map = at;
-            at = next(system, nodes, at)?;
+    pub fn decode(b: &[u8; WIDTH]) -> Contract {
+        let mut at = 0;
+        let mut c = Contract::new(take_name(b, at));
+        at += NAME_WIDTH;
+        let mut i = 0;
+        while i < PARAMS {
+            c.params[i] = take_name(b, at);
+            at += NAME_WIDTH;
+            i += 1;
         }
-        c.map = Insert::at(system, nodes, map, name_node)?;
-        if !is_vector(system, nodes, at)? {
-            return Ok(None);
+        c.count = b[at] as usize;
+        at += 1;
+        c.pointers = Field::get32(b, at);
+        c.retains = Field::get32(b, at + 4);
+        c.frees = Field::get32(b, at + 8);
+        c.shape_length = Field::get32(b, at + 12) as usize;
+        c.zero_terminated = Field::get32(b, at + 16);
+        c.nullable = Field::get32(b, at + 20);
+        at += 24;
+        c.result_pointer = b[at] & 1 != 0;
+        c.result_one = b[at] & 2 != 0;
+        c.allocates = b[at] & 4 != 0;
+        c.noreturn = b[at] & 8 != 0;
+        c.has_contract = b[at + 1] != 0;
+        c.defined = b[at + 2] != 0;
+        c.retains_said = b[at + 3] != 0;
+        c.returns = b[at + 4];
+        c.returns_param = b[at + 5];
+        at += 6;
+        i = 0;
+        while i < PARAMS {
+            c.reads[i] = Size::take(b, at);
+            c.writes[i] = Size::take(b, at + SIZE_WIDTH);
+            at += 2 * SIZE_WIDTH;
+            i += 1;
         }
-        let params = at;
-        let result = next(system, nodes, params)?;
-        let mut p = get(system, nodes, params)?.first;
-        while p != NO_NODE {
-            let t = next(system, nodes, p)?;
-            if c.count < PARAMS
-                && let Some(n) = symbol(system, nodes, p)?
-            {
-                c.params[c.count] = n;
-                if types.describe(system, nodes, t)?.is_pointer() {
-                    c.pointers |= 1 << c.count;
-                }
+        c.result_size = Size::take(b, at);
+        at += SIZE_WIDTH;
+        c.map = Insert::take(b, at);
+        c.explicit = b[at + INSERT_WIDTH] != 0;
+        c.fills = b[at + INSERT_WIDTH + 1];
+        c.verdict = Verdict::from_code(b[at + INSERT_WIDTH + 2]);
+        at += INSERT_WIDTH + 3;
+        c.returns_owner = take_name(b, at);
+        c.returns_field = take_name(b, at + NAME_WIDTH);
+        at += NAME_WIDTH * 2;
+        c.acquires = take_short(b, at);
+        c.releases = take_short(b, at + SHORT_NAME_WIDTH);
+        c.destructor = take_short(b, at + SHORT_NAME_WIDTH * 2);
+        at += SHORT_NAME_WIDTH * 3;
+        c.shape.copy_from_slice(&b[at..at + SHAPE]);
+        c
+    }
+
+    pub fn emittable(&self) -> bool {
+        let mut i = 0;
+        while i < PARAMS {
+            if self.writes[i].present && self.fills & (1 << i) == 0 {
+                return false;
             }
-            c.count += 1;
-            let mut after = next(system, nodes, t)?;
-            if is_map(system, nodes, after)? {
-                after = next(system, nodes, after)?;
-            }
-            p = after;
+            i += 1;
         }
-        if c.count > PARAMS {
-            c.count = PARAMS;
+        self.has_contract
+    }
+
+    pub fn encode(&self, b: &mut [u8; WIDTH]) {
+        let mut at = 0;
+        put_name(b, at, &self.name);
+        at += NAME_WIDTH;
+        let mut i = 0;
+        while i < PARAMS {
+            put_name(b, at, &self.params[i]);
+            at += NAME_WIDTH;
+            i += 1;
         }
-        if result != NO_NODE {
-            let t = types.describe(system, nodes, result)?;
-            c.result_pointer = t.is_pointer();
-            c.result_one = t.one;
+        b[at] = self.count as u8;
+        at += 1;
+        Field::put32(b, at, self.pointers);
+        Field::put32(b, at + 4, self.retains);
+        Field::put32(b, at + 8, self.frees);
+        Field::put32(b, at + 12, self.shape_length as u32);
+        Field::put32(b, at + 16, self.zero_terminated);
+        Field::put32(b, at + 20, self.nullable);
+        at += 24;
+        b[at] = self.result_pointer as u8
+            | (self.result_one as u8) << 1
+            | (self.allocates as u8) << 2
+            | (self.noreturn as u8) << 3;
+        b[at + 1] = self.has_contract as u8;
+        b[at + 2] = self.defined as u8;
+        b[at + 3] = self.retains_said as u8;
+        b[at + 4] = self.returns;
+        b[at + 5] = self.returns_param;
+        at += 6;
+        i = 0;
+        while i < PARAMS {
+            self.reads[i].put(b, at);
+            self.writes[i].put(b, at + SIZE_WIDTH);
+            at += 2 * SIZE_WIDTH;
+            i += 1;
         }
-        let mut shape = Text::new();
-        source(system, nodes, params, &mut shape)?;
-        shape.put(b" ");
-        if result != NO_NODE {
-            source(system, nodes, result, &mut shape)?;
-        } else {
-            shape.put(b"unit");
-        }
-        if shape.length <= SHAPE {
-            c.shape[..shape.length].copy_from_slice(shape.get());
-            c.shape_length = shape.length;
-        }
-        if map != NO_NODE {
-            c.keys_from(system, nodes, map)?;
-        }
-        Ok(Some(c))
+        self.result_size.put(b, at);
+        at += SIZE_WIDTH;
+        self.map.put(b, at);
+        b[at + INSERT_WIDTH] = self.explicit as u8;
+        b[at + INSERT_WIDTH + 1] = self.fills;
+        b[at + INSERT_WIDTH + 2] = self.verdict.code();
+        at += INSERT_WIDTH + 3;
+        put_name(b, at, &self.returns_owner);
+        put_name(b, at + NAME_WIDTH, &self.returns_field);
+        at += NAME_WIDTH * 2;
+        put_short(b, at, &self.acquires);
+        put_short(b, at + SHORT_NAME_WIDTH, &self.releases);
+        put_short(b, at + SHORT_NAME_WIDTH * 2, &self.destructor);
+        at += SHORT_NAME_WIDTH * 3;
+        b[at..at + SHAPE].copy_from_slice(&self.shape);
     }
 
     pub fn keys_from(
@@ -435,30 +426,119 @@ impl Contract {
         Ok(mask)
     }
 
-    fn sizes(
-        &self,
+    pub fn new(name: Name) -> Contract {
+        Contract {
+            name,
+            params: [Name::new(); PARAMS],
+            count: 0,
+            pointers: 0,
+            result_pointer: false,
+            result_one: false,
+            has_contract: false,
+            defined: false,
+            explicit: false,
+            retains_said: false,
+            retains: 0,
+            frees: 0,
+            zero_terminated: 0,
+            nullable: 0,
+            reads: [Size::none(); PARAMS],
+            writes: [Size::none(); PARAMS],
+            fills: 0,
+            returns: RETURNS_UNSAID,
+            returns_param: NONE,
+            returns_owner: Name::new(),
+            returns_field: Name::new(),
+            verdict: Verdict::Proven,
+            result_size: Size::none(),
+            allocates: false,
+            noreturn: false,
+            acquires: ShortName::new(),
+            releases: ShortName::new(),
+            destructor: ShortName::new(),
+            map: Insert::nowhere(),
+            shape: [0; SHAPE],
+            shape_length: 0,
+        }
+    }
+
+    pub fn param(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.count {
+            if self.params[i].is(name) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn parse(
         system: &mut System,
         nodes: &mut Nodes,
-        v: u32,
-        out: &mut [Size; PARAMS],
-    ) -> Result<(), Error> {
-        if !is_vector(system, nodes, v)? {
-            return Ok(());
+        types: &mut Types,
+        form: u32,
+    ) -> Result<Option<Contract>, Error> {
+        let name_node = child(system, nodes, form, 1)?;
+        let name = match symbol(system, nodes, name_node)? {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let mut c = Contract::new(name);
+        let mut at = next(system, nodes, name_node)?;
+        let mut map = NO_NODE;
+        if is_map(system, nodes, at)? {
+            map = at;
+            at = next(system, nodes, at)?;
         }
-        let mut at = get(system, nodes, v)?.first;
-        while at != NO_NODE {
-            let s = next(system, nodes, at)?;
-            if let Some(n) = symbol(system, nodes, at)?
-                && let Some(i) = self.param(n.get())
+        c.map = Insert::at(system, nodes, map, name_node)?;
+        if !is_vector(system, nodes, at)? {
+            return Ok(None);
+        }
+        let params = at;
+        let result = next(system, nodes, params)?;
+        let mut p = get(system, nodes, params)?.first;
+        while p != NO_NODE {
+            let t = next(system, nodes, p)?;
+            if c.count < PARAMS
+                && let Some(n) = symbol(system, nodes, p)?
             {
-                out[i] = self.size(system, nodes, s)?;
+                c.params[c.count] = n;
+                if types.describe(system, nodes, t)?.is_pointer() {
+                    c.pointers |= 1 << c.count;
+                }
             }
-            if s == NO_NODE {
-                break;
+            c.count += 1;
+            let mut after = next(system, nodes, t)?;
+            if is_map(system, nodes, after)? {
+                after = next(system, nodes, after)?;
             }
-            at = next(system, nodes, s)?;
+            p = after;
         }
-        Ok(())
+        if c.count > PARAMS {
+            c.count = PARAMS;
+        }
+        if result != NO_NODE {
+            let t = types.describe(system, nodes, result)?;
+            c.result_pointer = t.is_pointer();
+            c.result_one = t.one;
+        }
+        let mut shape = Text::new();
+        source(system, nodes, params, &mut shape)?;
+        shape.put(b" ");
+        if result != NO_NODE {
+            source(system, nodes, result, &mut shape)?;
+        } else {
+            shape.put(b"unit");
+        }
+        if shape.length <= SHAPE {
+            c.shape[..shape.length].copy_from_slice(shape.get());
+            c.shape_length = shape.length;
+        }
+        if map != NO_NODE {
+            c.keys_from(system, nodes, map)?;
+        }
+        Ok(Some(c))
     }
 
     fn size(&self, system: &mut System, nodes: &mut Nodes, v: u32) -> Result<Size, Error> {
@@ -484,66 +564,30 @@ impl Contract {
         Ok(size)
     }
 
-    fn write_names(&self, mask: u32, out: &mut Text) {
-        out.put(b"[");
-        let mut i = 0;
-        let mut first = true;
-        while i < self.count {
-            if mask & (1 << i) != 0 {
-                if !first {
-                    out.put(b" ");
-                }
-                first = false;
-                out.put(self.params[i].get());
+    fn sizes(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        v: u32,
+        out: &mut [Size; PARAMS],
+    ) -> Result<(), Error> {
+        if !is_vector(system, nodes, v)? {
+            return Ok(());
+        }
+        let mut at = get(system, nodes, v)?.first;
+        while at != NO_NODE {
+            let s = next(system, nodes, at)?;
+            if let Some(n) = symbol(system, nodes, at)?
+                && let Some(i) = self.param(n.get())
+            {
+                out[i] = self.size(system, nodes, s)?;
             }
-            i += 1;
-        }
-        out.put(b"]");
-    }
-
-    fn write_size(&self, s: &Size, out: &mut Text) {
-        out.put(if s.bytes { b"(bytes " } else { b"(count " });
-        if s.param != NONE {
-            out.put(self.params[s.param as usize].get());
-        } else {
-            out.number(s.constant);
-        }
-        out.put(b")");
-    }
-
-    fn write_sizes(&self, key: &[u8], sizes: &[Size; PARAMS], out: &mut Text) {
-        let mut any = false;
-        let mut i = 0;
-        while i < self.count {
-            if sizes[i].present {
-                if !any {
-                    out.put(b", ");
-                    out.put(key);
-                    out.put(b" [");
-                } else {
-                    out.put(b", ");
-                }
-                any = true;
-                out.put(self.params[i].get());
-                out.put(b" ");
-                self.write_size(&sizes[i], out);
+            if s == NO_NODE {
+                break;
             }
-            i += 1;
+            at = next(system, nodes, s)?;
         }
-        if any {
-            out.put(b"]");
-        }
-    }
-
-    pub fn emittable(&self) -> bool {
-        let mut i = 0;
-        while i < PARAMS {
-            if self.writes[i].present && self.fills & (1 << i) == 0 {
-                return false;
-            }
-            i += 1;
-        }
-        self.has_contract
+        Ok(())
     }
 
     pub fn write(&self, out: &mut Text) {
@@ -618,110 +662,54 @@ impl Contract {
         }
     }
 
-    pub fn encode(&self, b: &mut [u8; WIDTH]) {
-        let mut at = 0;
-        put_name(b, at, &self.name);
-        at += NAME_WIDTH;
+    fn write_names(&self, mask: u32, out: &mut Text) {
+        out.put(b"[");
         let mut i = 0;
-        while i < PARAMS {
-            put_name(b, at, &self.params[i]);
-            at += NAME_WIDTH;
+        let mut first = true;
+        while i < self.count {
+            if mask & (1 << i) != 0 {
+                if !first {
+                    out.put(b" ");
+                }
+                first = false;
+                out.put(self.params[i].get());
+            }
             i += 1;
         }
-        b[at] = self.count as u8;
-        at += 1;
-        Field::put32(b, at, self.pointers);
-        Field::put32(b, at + 4, self.retains);
-        Field::put32(b, at + 8, self.frees);
-        Field::put32(b, at + 12, self.shape_length as u32);
-        Field::put32(b, at + 16, self.zero_terminated);
-        Field::put32(b, at + 20, self.nullable);
-        at += 24;
-        b[at] = self.result_pointer as u8
-            | (self.result_one as u8) << 1
-            | (self.allocates as u8) << 2
-            | (self.noreturn as u8) << 3;
-        b[at + 1] = self.has_contract as u8;
-        b[at + 2] = self.defined as u8;
-        b[at + 3] = self.retains_said as u8;
-        b[at + 4] = self.returns;
-        b[at + 5] = self.returns_param;
-        at += 6;
-        i = 0;
-        while i < PARAMS {
-            self.reads[i].put(b, at);
-            self.writes[i].put(b, at + SIZE_WIDTH);
-            at += 2 * SIZE_WIDTH;
-            i += 1;
-        }
-        self.result_size.put(b, at);
-        at += SIZE_WIDTH;
-        self.map.put(b, at);
-        b[at + INSERT_WIDTH] = self.explicit as u8;
-        b[at + INSERT_WIDTH + 1] = self.fills;
-        b[at + INSERT_WIDTH + 2] = self.verdict.code();
-        at += INSERT_WIDTH + 3;
-        put_name(b, at, &self.returns_owner);
-        put_name(b, at + NAME_WIDTH, &self.returns_field);
-        at += NAME_WIDTH * 2;
-        put_short(b, at, &self.acquires);
-        put_short(b, at + SHORT_NAME_WIDTH, &self.releases);
-        put_short(b, at + SHORT_NAME_WIDTH * 2, &self.destructor);
-        at += SHORT_NAME_WIDTH * 3;
-        b[at..at + SHAPE].copy_from_slice(&self.shape);
+        out.put(b"]");
     }
 
-    pub fn decode(b: &[u8; WIDTH]) -> Contract {
-        let mut at = 0;
-        let mut c = Contract::new(take_name(b, at));
-        at += NAME_WIDTH;
+    fn write_size(&self, s: &Size, out: &mut Text) {
+        out.put(if s.bytes { b"(bytes " } else { b"(count " });
+        if s.param != NONE {
+            out.put(self.params[s.param as usize].get());
+        } else {
+            out.number(s.constant);
+        }
+        out.put(b")");
+    }
+
+    fn write_sizes(&self, key: &[u8], sizes: &[Size; PARAMS], out: &mut Text) {
+        let mut any = false;
         let mut i = 0;
-        while i < PARAMS {
-            c.params[i] = take_name(b, at);
-            at += NAME_WIDTH;
+        while i < self.count {
+            if sizes[i].present {
+                if !any {
+                    out.put(b", ");
+                    out.put(key);
+                    out.put(b" [");
+                } else {
+                    out.put(b", ");
+                }
+                any = true;
+                out.put(self.params[i].get());
+                out.put(b" ");
+                self.write_size(&sizes[i], out);
+            }
             i += 1;
         }
-        c.count = b[at] as usize;
-        at += 1;
-        c.pointers = Field::get32(b, at);
-        c.retains = Field::get32(b, at + 4);
-        c.frees = Field::get32(b, at + 8);
-        c.shape_length = Field::get32(b, at + 12) as usize;
-        c.zero_terminated = Field::get32(b, at + 16);
-        c.nullable = Field::get32(b, at + 20);
-        at += 24;
-        c.result_pointer = b[at] & 1 != 0;
-        c.result_one = b[at] & 2 != 0;
-        c.allocates = b[at] & 4 != 0;
-        c.noreturn = b[at] & 8 != 0;
-        c.has_contract = b[at + 1] != 0;
-        c.defined = b[at + 2] != 0;
-        c.retains_said = b[at + 3] != 0;
-        c.returns = b[at + 4];
-        c.returns_param = b[at + 5];
-        at += 6;
-        i = 0;
-        while i < PARAMS {
-            c.reads[i] = Size::take(b, at);
-            c.writes[i] = Size::take(b, at + SIZE_WIDTH);
-            at += 2 * SIZE_WIDTH;
-            i += 1;
+        if any {
+            out.put(b"]");
         }
-        c.result_size = Size::take(b, at);
-        at += SIZE_WIDTH;
-        c.map = Insert::take(b, at);
-        c.explicit = b[at + INSERT_WIDTH] != 0;
-        c.fills = b[at + INSERT_WIDTH + 1];
-        c.verdict = Verdict::from_code(b[at + INSERT_WIDTH + 2]);
-        at += INSERT_WIDTH + 3;
-        c.returns_owner = take_name(b, at);
-        c.returns_field = take_name(b, at + NAME_WIDTH);
-        at += NAME_WIDTH * 2;
-        c.acquires = take_short(b, at);
-        c.releases = take_short(b, at + SHORT_NAME_WIDTH);
-        c.destructor = take_short(b, at + SHORT_NAME_WIDTH * 2);
-        at += SHORT_NAME_WIDTH * 3;
-        c.shape.copy_from_slice(&b[at..at + SHAPE]);
-        c
     }
 }

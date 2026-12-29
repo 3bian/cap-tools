@@ -8,8 +8,8 @@ use crate::reason::Reason;
 use crate::relations::Relations;
 
 pub const ABSENT: u8 = 0;
-pub const LIVE: u8 = 1;
 pub const FREED: u8 = 2;
+pub const LIVE: u8 = 1;
 pub const MAYBE: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,29 +32,15 @@ pub struct State {
 }
 
 impl State {
-    pub fn new() -> State {
-        State {
-            dead: false,
-            site: [ABSENT; SITES],
-            exposure: Exposure::new(),
-            aliases: Aliases::new(),
-            length: [Length::unknown(Reason::MissingBound); VARS],
-            behind: [Length::unknown(Reason::MissingBound); VARS],
-            from: [NONE; VARS],
-            known: Known::new(),
-            rel: Relations::new(),
-            object: [NONE; VARS],
-            zt: [false; VARS],
-            byte_scaled: [false; VARS],
-            zt_src: [NONE; VARS],
-            zt_off: [Length::unknown(Reason::MissingBound); VARS],
-            zt_nz: 0,
-        }
-    }
-
     pub fn dead() -> State {
         let mut s = State::new();
         s.dead = true;
+        s
+    }
+
+    pub fn join(&self, other: &State) -> State {
+        let mut s = *self;
+        s.join_from(other);
         s
     }
 
@@ -105,9 +91,23 @@ impl State {
         self.rel = self.rel.join(&other.rel);
     }
 
-    pub fn join(&self, other: &State) -> State {
-        let mut s = *self;
-        s.join_from(other);
-        s
+    pub fn new() -> State {
+        State {
+            dead: false,
+            site: [ABSENT; SITES],
+            exposure: Exposure::new(),
+            aliases: Aliases::new(),
+            length: [Length::unknown(Reason::MissingBound); VARS],
+            behind: [Length::unknown(Reason::MissingBound); VARS],
+            from: [NONE; VARS],
+            known: Known::new(),
+            rel: Relations::new(),
+            object: [NONE; VARS],
+            zt: [false; VARS],
+            byte_scaled: [false; VARS],
+            zt_src: [NONE; VARS],
+            zt_off: [Length::unknown(Reason::MissingBound); VARS],
+            zt_nz: 0,
+        }
     }
 }

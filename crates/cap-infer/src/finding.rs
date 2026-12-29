@@ -5,13 +5,13 @@ use cap_common::lisp::position::Position;
 use cap_common::lisp::span::Span;
 use cap_common::report::fix::Fix;
 use cap_common::report::place::Place;
+use cap_common::text::words;
 
 use crate::place::Insert;
 use crate::reason::{Reason, Wrong};
 use crate::safety::{EnforcedBy, Safety};
 use crate::text::{Name, Text};
 use crate::verdict::Verdict;
-use cap_common::text::words;
 
 pub const LINE: usize = 256;
 
@@ -32,14 +32,21 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn unproven(safety: Safety, reason: Reason, span: Span, subject: Name) -> Finding {
-        Finding::new(safety, Verdict::Unproven, Some(reason), span, subject)
+    pub fn action_text(&self) -> &[u8] {
+        &self.action[..self.action_length]
     }
 
-    pub fn violation(safety: Safety, wrong: Wrong, span: Span, subject: Name) -> Finding {
-        let mut f = Finding::new(safety, Verdict::Violation, None, span, subject);
-        f.wrong = Some(wrong);
-        f
+    pub fn detail(&mut self, text: &[u8]) {
+        self.detail_length = words::copy(&mut self.detail, text);
+    }
+
+    pub fn detail_text(&self) -> &[u8] {
+        &self.detail[..self.detail_length]
+    }
+
+    pub fn fix(&mut self, action: &[u8], fix: Fix) {
+        self.action_length = words::copy(&mut self.action, action);
+        self.fix = fix;
     }
 
     fn new(
@@ -65,28 +72,6 @@ impl Finding {
         }
     }
 
-    pub fn with_enforced_by(mut self, enforced_by: EnforcedBy) -> Finding {
-        self.enforced_by = enforced_by;
-        self
-    }
-
-    pub fn detail(&mut self, text: &[u8]) {
-        self.detail_length = words::copy(&mut self.detail, text);
-    }
-
-    pub fn detail_text(&self) -> &[u8] {
-        &self.detail[..self.detail_length]
-    }
-
-    pub fn action_text(&self) -> &[u8] {
-        &self.action[..self.action_length]
-    }
-
-    pub fn fix(&mut self, action: &[u8], fix: Fix) {
-        self.action_length = words::copy(&mut self.action, action);
-        self.fix = fix;
-    }
-
     pub fn same(&self, other: &Finding) -> bool {
         self.safety == other.safety
             && self.verdict == other.verdict
@@ -95,10 +80,21 @@ impl Finding {
             && self.subject == other.subject
             && (self.verdict != Verdict::Violation || self.span == other.span)
     }
-}
 
-fn at(position: Position, length: u64) -> Place {
-    Place::Span(Span::new(0, position, length))
+    pub fn unproven(safety: Safety, reason: Reason, span: Span, subject: Name) -> Finding {
+        Finding::new(safety, Verdict::Unproven, Some(reason), span, subject)
+    }
+
+    pub fn violation(safety: Safety, wrong: Wrong, span: Span, subject: Name) -> Finding {
+        let mut f = Finding::new(safety, Verdict::Violation, None, span, subject);
+        f.wrong = Some(wrong);
+        f
+    }
+
+    pub fn with_enforced_by(mut self, enforced_by: EnforcedBy) -> Finding {
+        self.enforced_by = enforced_by;
+        self
+    }
 }
 
 pub fn add_entry(insert: &Insert, entry: &[u8]) -> Fix {
@@ -107,6 +103,16 @@ pub fn add_entry(insert: &Insert, entry: &[u8]) -> Fix {
     let mut fix = Fix::new();
     fix.add_attribute(at(insert.position, 0), text.get());
     fix
+}
+
+pub fn add_form(position: Position, form: &[u8]) -> Fix {
+    let mut fix = Fix::new();
+    fix.add_contract(at(position, 0), form);
+    fix
+}
+
+fn at(position: Position, length: u64) -> Place {
+    Place::Span(Span::new(0, position, length))
 }
 
 pub fn replace(span: Span, text: &[u8]) -> Fix {
@@ -119,11 +125,5 @@ pub fn wrap(span: Span, end: Position, before: &[u8], after: &[u8]) -> Fix {
     let mut fix = Fix::new();
     fix.insert(at(span.start, 0), before);
     fix.insert(at(end, 0), after);
-    fix
-}
-
-pub fn add_form(position: Position, form: &[u8]) -> Fix {
-    let mut fix = Fix::new();
-    fix.add_contract(at(position, 0), form);
     fix
 }

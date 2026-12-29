@@ -1,73 +1,28 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod counts;
+pub mod region;
+
 use cap_common::report::codes::Codes;
 use cap_common::report::diagnostic::Diagnostic;
 use cap_common::report::severity::Severity;
 
 use crate::finding::Finding;
+pub use crate::gate::counts::Counts;
+pub use crate::gate::region::Region;
 use crate::ignore::Ignore;
 use crate::reason::Reason;
-use crate::safety::{Checks, EnforcedBy, Enforcement, Safety};
-use crate::text::{Name, Text};
+use crate::safety::Checks;
+use crate::safety::EnforcedBy;
+use crate::safety::Enforcement;
+use crate::safety::Safety;
+use crate::text::Name;
+use crate::text::Text;
 use crate::verdict::Verdict;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Region {
-    pub name: Name,
-    pub node: u64,
-    pub temporal: Verdict,
-    pub spatial: Verdict,
-    pub raii: Verdict,
-    pub temporal_reason: Option<Reason>,
-    pub spatial_reason: Option<Reason>,
-    pub raii_reason: Option<Reason>,
-    pub wrap_temporal: bool,
-    pub wrap_spatial: bool,
-    pub wrap_raii: bool,
-}
-
-impl Region {
-    fn take(&mut self, f: &Finding, v: Verdict) {
-        let (verdict, reason) = match f.safety {
-            Safety::Temporal => (&mut self.temporal, &mut self.temporal_reason),
-            Safety::Spatial => (&mut self.spatial, &mut self.spatial_reason),
-            Safety::Raii => (&mut self.raii, &mut self.raii_reason),
-        };
-        *verdict = verdict.worst(v);
-        if reason.is_none() && v == Verdict::Unproven {
-            *reason = f.reason;
-        }
-    }
-
-    pub fn verdict(&self, safety: Safety) -> Verdict {
-        match safety {
-            Safety::Temporal => self.temporal,
-            Safety::Spatial => self.spatial,
-            Safety::Raii => self.raii,
-        }
-    }
-
-    pub fn reason(&self, safety: Safety) -> Option<Reason> {
-        match safety {
-            Safety::Temporal => self.temporal_reason,
-            Safety::Spatial => self.spatial_reason,
-            Safety::Raii => self.raii_reason,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Counts {
-    pub functions: u64,
-    pub proven: u64,
-    pub capability: u64,
-    pub soft_capability: u64,
-    pub temporal_unproven: u64,
-    pub spatial_unproven: u64,
-    pub raii_unproven: u64,
-    pub violations: u64,
-}
+pub const SPATIAL_VIOLATION_CODE: &[u8] = b"X002";
+pub const TEMPORAL_VIOLATION_CODE: &[u8] = b"X001";
 
 pub struct Gate {
     pub ignore: Ignore,
@@ -77,46 +32,7 @@ pub struct Gate {
     pub enforcement: Enforcement,
 }
 
-pub const TEMPORAL_VIOLATION_CODE: &[u8] = b"X001";
-pub const SPATIAL_VIOLATION_CODE: &[u8] = b"X002";
-
-pub fn raii_warning_code(reason: Option<Reason>) -> &'static [u8] {
-    match reason {
-        Some(Reason::ConditionalLeak) => b"W030",
-        Some(Reason::EscapingOwner) => b"W031",
-        Some(Reason::AllocatorMismatch) => b"W032",
-        Some(Reason::LongjmpBypass) => b"W033",
-        Some(Reason::UnknownDestructor) => b"W034",
-        _ => b"W030",
-    }
-}
-
 impl Gate {
-    pub fn new(ignore: Ignore) -> Gate {
-        Gate {
-            ignore,
-            strict_safety: false,
-            counts: Counts {
-                functions: 0,
-                proven: 0,
-                capability: 0,
-                soft_capability: 0,
-                temporal_unproven: 0,
-                spatial_unproven: 0,
-                raii_unproven: 0,
-                violations: 0,
-            },
-            checks: Checks::none(),
-            enforcement: Enforcement::none(),
-        }
-    }
-
-    pub fn strict(ignore: Ignore) -> Gate {
-        let mut g = Gate::new(ignore);
-        g.strict_safety = true;
-        g
-    }
-
     pub fn code(&self, f: &Finding) -> (&'static [u8], Severity) {
         let ignored = self.ignore.ignores(f.safety);
         match (f.safety, f.verdict) {
@@ -161,25 +77,6 @@ impl Gate {
         }
     }
 
-    pub fn enforced_by(&self, f: &Finding) -> EnforcedBy {
-        if f.enforced_by != EnforcedBy::None {
-            f.enforced_by
-        } else {
-            self.enforcement.of(f.safety)
-        }
-    }
-
-    pub fn run(
-        &self,
-        codes: &Codes,
-        f: &Finding,
-        file: &[u8],
-        with_fix: bool,
-    ) -> Option<Diagnostic> {
-        let (code, severity) = self.code(f);
-        self.diagnostic(codes, f, file, with_fix, code, severity)
-    }
-
     pub fn diagnostic(
         &self,
         codes: &Codes,
@@ -221,6 +118,33 @@ impl Gate {
             d.fix(f.fix);
         }
         Some(d)
+    }
+
+    pub fn enforced_by(&self, f: &Finding) -> EnforcedBy {
+        if f.enforced_by != EnforcedBy::None {
+            f.enforced_by
+        } else {
+            self.enforcement.of(f.safety)
+        }
+    }
+
+    pub fn new(ignore: Ignore) -> Gate {
+        Gate {
+            ignore,
+            strict_safety: false,
+            counts: Counts {
+                functions: 0,
+                proven: 0,
+                capability: 0,
+                soft_capability: 0,
+                temporal_unproven: 0,
+                spatial_unproven: 0,
+                raii_unproven: 0,
+                violations: 0,
+            },
+            checks: Checks::none(),
+            enforcement: Enforcement::none(),
+        }
     }
 
     pub fn region(
@@ -308,6 +232,23 @@ impl Gate {
         }
         r
     }
+
+    pub fn run(
+        &self,
+        codes: &Codes,
+        f: &Finding,
+        file: &[u8],
+        with_fix: bool,
+    ) -> Option<Diagnostic> {
+        let (code, severity) = self.code(f);
+        self.diagnostic(codes, f, file, with_fix, code, severity)
+    }
+
+    pub fn strict(ignore: Ignore) -> Gate {
+        let mut g = Gate::new(ignore);
+        g.strict_safety = true;
+        g
+    }
 }
 
 pub fn fix_key(fix: &cap_common::report::fix::Fix) -> u64 {
@@ -334,4 +275,15 @@ pub fn fix_key(fix: &cap_common::report::fix::Fix) -> u64 {
         i += 1;
     }
     h.finish()
+}
+
+pub fn raii_warning_code(reason: Option<Reason>) -> &'static [u8] {
+    match reason {
+        Some(Reason::ConditionalLeak) => b"W030",
+        Some(Reason::EscapingOwner) => b"W031",
+        Some(Reason::AllocatorMismatch) => b"W032",
+        Some(Reason::LongjmpBypass) => b"W033",
+        Some(Reason::UnknownDestructor) => b"W034",
+        _ => b"W030",
+    }
 }

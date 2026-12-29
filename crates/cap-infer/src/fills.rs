@@ -25,12 +25,6 @@ struct Guard {
     i: Name,
 }
 
-impl Guard {
-    fn names(&self, s: &Name) -> bool {
-        *s == self.p || !self.n.is_empty() && *s == self.n || !self.i.is_empty() && *s == self.i
-    }
-}
-
 struct Walk {
     guard: Guard,
     constant: i64,
@@ -42,13 +36,6 @@ struct Walk {
     read: bool,
     initialized: bool,
     touched: bool,
-}
-
-impl Walk {
-    fn saw(&mut self, named: bool) {
-        self.read |= named;
-        self.touched |= named;
-    }
 }
 
 impl Function {
@@ -139,66 +126,257 @@ impl Function {
     }
 }
 
-fn reads_pointee(system: &mut System, nodes: &mut Nodes, at: u32, p: &Name) -> Result<bool, Error> {
-    let mut top = at;
-    while top != NO_NODE {
-        let n = get(system, nodes, top)?;
-        if n.kind == Kind::Symbol {
-            if symbol(system, nodes, top)? == Some(*p) && !stored_place(system, nodes, top)? {
-                return Ok(true);
-            }
-        } else if n.kind == Kind::List && reads_pointee(system, nodes, n.first, p)? {
-            return Ok(true);
-        }
-        top = n.next;
+impl Guard {
+    fn names(&self, s: &Name) -> bool {
+        *s == self.p || !self.n.is_empty() && *s == self.n || !self.i.is_empty() && *s == self.i
     }
-    Ok(false)
 }
 
-fn stored_place(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<bool, Error> {
-    let deref = get(system, nodes, at)?.parent;
-    if deref == NO_NODE
-        || !headed(system, nodes, deref, b"deref")?
-        || child(system, nodes, deref, 1)? != at
+impl Walk {
+    fn saw(&mut self, named: bool) {
+        self.read |= named;
+        self.touched |= named;
+    }
+}
+
+fn bare(system: &mut System, nodes: &mut Nodes, mut at: u32) -> Result<u32, Error> {
+    let mut depth = 0;
+    while depth < 8 {
+        match head(system, nodes, at)? {
+            Some(h) if h.is(b"the") || h.is(b"cast") => {
+                at = child(system, nodes, at, 2)?;
+            }
+            _ => return Ok(at),
+        }
+        depth += 1;
+    }
+    Ok(at)
+}
+
+fn clean(
+    system: &mut System,
+    nodes: &mut Nodes,
+    at: u32,
+    guard: &Guard,
+    depth: u32,
+) -> Result<bool, Error> {
+    if at == NO_NODE {
+        return Ok(true);
+    }
+    if depth > 256 {
+        return Ok(false);
+    }
+    let h = match head(system, nodes, at)? {
+        Some(h) => h,
+        None => {
+            let n = get(system, nodes, at)?;
+            let mut c = n.first;
+            while c != NO_NODE {
+                if !clean(system, nodes, c, guard, depth + 1)? {
+                    return Ok(false);
+                }
+                c = next(system, nodes, c)?;
+            }
+            return Ok(true);
+        }
+    };
+    if h.is(b"return")
+        || h.is(b"go")
+        || h.is(b"go-indirect")
+        || h.is(b"tagbody")
+        || h.is(b"asm")
+        || h.is(b"break")
+        || h.is(b"continue")
     {
         return Ok(false);
     }
-    let mut place = deref;
-    loop {
-        let up = get(system, nodes, place)?.parent;
-        if up == NO_NODE || child(system, nodes, up, 1)? != place {
+    if h.is(b"set!") || h.is(b"addr-of") {
+        let a = child(system, nodes, at, 1)?;
+        if let Some(s) = symbol(system, nodes, a)?
+            && guard.names(&s)
+        {
             return Ok(false);
         }
-        if headed(system, nodes, up, b"field")? || headed(system, nodes, up, b"index")? {
-            place = up;
-            continue;
-        }
-        return headed(system, nodes, up, b"set!");
     }
+    if h.is(b"let") {
+        let bindings = child(system, nodes, at, 1)?;
+        let mut b = get(system, nodes, bindings)?.first;
+        while b != NO_NODE {
+            let (name_at, _) = binding_name(system, nodes, b)?;
+            if let Some(s) = symbol(system, nodes, name_at)?
+                && guard.names(&s)
+            {
+                return Ok(false);
+            }
+            b = next(system, nodes, b)?;
+            if b != NO_NODE {
+                b = next(system, nodes, b)?;
+            }
+        }
+    }
+    let mut c = child(system, nodes, at, 1)?;
+    while c != NO_NODE {
+        if !clean(system, nodes, c, guard, depth + 1)? {
+            return Ok(false);
+        }
+        c = next(system, nodes, c)?;
+    }
+    Ok(true)
 }
 
-fn sequence(
+fn constant(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<Option<i64>, Error> {
+    if at == NO_NODE {
+        return Ok(None);
+    }
+    let b = bare(system, nodes, at)?;
+    integer(system, nodes, b)
+}
+
+fn counted_loop(
     system: &mut System,
     nodes: &mut Nodes,
-    module: &mut Module,
-    mut at: u32,
-    w: &mut Walk,
-    depth: u32,
-) -> Result<u8, Error> {
-    if depth > 64 {
-        return Ok(STOPPED);
+    at: u32,
+    w: &Walk,
+    i: &Name,
+) -> Result<bool, Error> {
+    let condition = child(system, nodes, at, 1)?;
+    match head(system, nodes, condition)? {
+        Some(h) if h.is(b"lt") => {}
+        _ => return Ok(false),
     }
-    if w.constant == 0 {
-        return Ok(FILLED);
+    let x = child(system, nodes, condition, 1)?;
+    let bound = next(system, nodes, x)?;
+    if bound == NO_NODE || next(system, nodes, bound)? != NO_NODE {
+        return Ok(false);
     }
-    while at != NO_NODE {
-        let r = form(system, nodes, module, at, w, depth)?;
-        if r != GOING {
-            return Ok(r);
+    if !is_name(system, nodes, x, i)? {
+        return Ok(false);
+    }
+    let enough = if w.constant < 0 {
+        is_name(system, nodes, bound, &w.guard.n)?
+    } else {
+        match constant(system, nodes, bound)? {
+            Some(k) => k >= w.constant,
+            None => false,
+        }
+    };
+    if !enough {
+        return Ok(false);
+    }
+    let mut guard = w.guard;
+    guard.i = *i;
+    let first = next(system, nodes, condition)?;
+    if first == NO_NODE {
+        return Ok(false);
+    }
+    let mut last = first;
+    while next(system, nodes, last)? != NO_NODE {
+        last = next(system, nodes, last)?;
+    }
+    if last == first || !steps_by_one(system, nodes, last, i)? {
+        return Ok(false);
+    }
+    let mut stored = false;
+    let mut at = first;
+    while at != last {
+        if !clean(system, nodes, at, &guard, 0)? {
+            return Ok(false);
+        }
+        if stores_at(system, nodes, at, &guard.p, i, 0)? {
+            stored = true;
+        }
+        if reads_in_loop(system, nodes, at, &guard.p, i, 0)? {
+            return Ok(false);
         }
         at = next(system, nodes, at)?;
     }
-    Ok(GOING)
+    Ok(stored)
+}
+
+fn covers(
+    system: &mut System,
+    nodes: &mut Nodes,
+    size: &Size,
+    args: &[u32; PARAMS],
+    count: usize,
+    w: &Walk,
+) -> Result<bool, Error> {
+    if !size.present {
+        return Ok(false);
+    }
+    if size.bytes && w.element_size != 1 {
+        return Ok(false);
+    }
+    if size.param == NONE {
+        return Ok(w.constant >= 0 && size.constant >= w.constant);
+    }
+    let p = size.param as usize;
+    if p >= count {
+        return Ok(false);
+    }
+    if w.constant < 0 {
+        return is_name(system, nodes, args[p], &w.guard.n);
+    }
+    Ok(match constant(system, nodes, args[p])? {
+        Some(k) => k >= w.constant,
+        None => false,
+    })
+}
+
+fn element(
+    system: &mut System,
+    nodes: &mut Nodes,
+    place: u32,
+    p: &Name,
+) -> Result<Option<i64>, Error> {
+    let h = match head(system, nodes, place)? {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+    let base = child(system, nodes, place, 1)?;
+    if !is_name(system, nodes, base, p)? {
+        return Ok(None);
+    }
+    if h.is(b"deref") {
+        return Ok(Some(0));
+    }
+    if h.is(b"index") {
+        let k = next(system, nodes, base)?;
+        return constant(system, nodes, k);
+    }
+    Ok(None)
+}
+
+fn fills_by_call(
+    system: &mut System,
+    nodes: &mut Nodes,
+    module: &mut Module,
+    at: u32,
+    h: &Name,
+    w: &Walk,
+) -> Result<bool, Error> {
+    let c = match module.contracts.find(system, h)? {
+        Some((_, c)) => c,
+        None => return Ok(false),
+    };
+    let mut args = [NO_NODE; PARAMS];
+    let mut count = 0;
+    let mut a = child(system, nodes, at, 1)?;
+    while a != NO_NODE && count < PARAMS {
+        args[count] = a;
+        count += 1;
+        a = next(system, nodes, a)?;
+    }
+    let mut k = 0;
+    while k < count {
+        if is_name(system, nodes, args[k], &w.guard.p)?
+            && covers(system, nodes, &c.writes[k], &args, count, w)?
+        {
+            return Ok(true);
+        }
+        k += 1;
+    }
+    Ok(false)
 }
 
 fn form(
@@ -313,6 +491,177 @@ fn form(
     Ok(GOING)
 }
 
+fn is_name(system: &mut System, nodes: &mut Nodes, at: u32, name: &Name) -> Result<bool, Error> {
+    if at == NO_NODE || name.is_empty() {
+        return Ok(false);
+    }
+    Ok(match symbol(system, nodes, at)? {
+        Some(s) => s == *name,
+        None => false,
+    })
+}
+
+fn is_zero(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<bool, Error> {
+    Ok(constant(system, nodes, at)? == Some(0))
+}
+
+fn names_p(
+    system: &mut System,
+    nodes: &mut Nodes,
+    at: u32,
+    p: &Name,
+    depth: u32,
+) -> Result<bool, Error> {
+    if at == NO_NODE {
+        return Ok(false);
+    }
+    if depth > 256 || is_name(system, nodes, at, p)? {
+        return Ok(true);
+    }
+    let mut c = get(system, nodes, at)?.first;
+    while c != NO_NODE {
+        if names_p(system, nodes, c, p, depth + 1)? {
+            return Ok(true);
+        }
+        c = next(system, nodes, c)?;
+    }
+    Ok(false)
+}
+
+fn reads_in_loop(
+    system: &mut System,
+    nodes: &mut Nodes,
+    at: u32,
+    p: &Name,
+    i: &Name,
+    depth: u32,
+) -> Result<bool, Error> {
+    if depth > 64 {
+        return Ok(true);
+    }
+    match head(system, nodes, at)? {
+        Some(h) if h.is(b"begin") => {
+            let mut c = child(system, nodes, at, 1)?;
+            while c != NO_NODE {
+                if reads_in_loop(system, nodes, c, p, i, depth + 1)? {
+                    return Ok(true);
+                }
+                c = next(system, nodes, c)?;
+            }
+            Ok(false)
+        }
+        _ if stores_at(system, nodes, at, p, i, depth)? => {
+            let place = child(system, nodes, at, 1)?;
+            let value = next(system, nodes, place)?;
+            names_p(system, nodes, value, p, 0)
+        }
+        _ => names_p(system, nodes, at, p, 0),
+    }
+}
+
+fn reads_pointee(system: &mut System, nodes: &mut Nodes, at: u32, p: &Name) -> Result<bool, Error> {
+    let mut top = at;
+    while top != NO_NODE {
+        let n = get(system, nodes, top)?;
+        if n.kind == Kind::Symbol {
+            if symbol(system, nodes, top)? == Some(*p) && !stored_place(system, nodes, top)? {
+                return Ok(true);
+            }
+        } else if n.kind == Kind::List && reads_pointee(system, nodes, n.first, p)? {
+            return Ok(true);
+        }
+        top = n.next;
+    }
+    Ok(false)
+}
+
+fn sequence(
+    system: &mut System,
+    nodes: &mut Nodes,
+    module: &mut Module,
+    mut at: u32,
+    w: &mut Walk,
+    depth: u32,
+) -> Result<u8, Error> {
+    if depth > 64 {
+        return Ok(STOPPED);
+    }
+    if w.constant == 0 {
+        return Ok(FILLED);
+    }
+    while at != NO_NODE {
+        let r = form(system, nodes, module, at, w, depth)?;
+        if r != GOING {
+            return Ok(r);
+        }
+        at = next(system, nodes, at)?;
+    }
+    Ok(GOING)
+}
+
+fn sequence_after_zero(
+    system: &mut System,
+    nodes: &mut Nodes,
+    module: &mut Module,
+    at: u32,
+    w: &mut Walk,
+    depth: u32,
+) -> Result<u8, Error> {
+    if at == NO_NODE {
+        return Ok(GOING);
+    }
+    let r = form(system, nodes, module, at, w, depth + 1)?;
+    if r != GOING {
+        return Ok(r);
+    }
+    let rest = next(system, nodes, at)?;
+    sequence(system, nodes, module, rest, w, depth + 1)
+}
+
+fn steps_by_one(system: &mut System, nodes: &mut Nodes, at: u32, i: &Name) -> Result<bool, Error> {
+    match head(system, nodes, at)? {
+        Some(h) if h.is(b"set!") => {}
+        _ => return Ok(false),
+    }
+    let place = child(system, nodes, at, 1)?;
+    if !is_name(system, nodes, place, i)? {
+        return Ok(false);
+    }
+    let value = next(system, nodes, place)?;
+    match head(system, nodes, value)? {
+        Some(h) if h.is(b"add.trap") || h.is(b"add.wrap") => {}
+        _ => return Ok(false),
+    }
+    let a = child(system, nodes, value, 1)?;
+    let b = next(system, nodes, a)?;
+    let a_is_i = is_name(system, nodes, a, i)?;
+    let b_is_i = is_name(system, nodes, b, i)?;
+    Ok(a_is_i && constant(system, nodes, b)? == Some(1)
+        || b_is_i && constant(system, nodes, a)? == Some(1))
+}
+
+fn stored_place(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<bool, Error> {
+    let deref = get(system, nodes, at)?.parent;
+    if deref == NO_NODE
+        || !headed(system, nodes, deref, b"deref")?
+        || child(system, nodes, deref, 1)? != at
+    {
+        return Ok(false);
+    }
+    let mut place = deref;
+    loop {
+        let up = get(system, nodes, place)?.parent;
+        if up == NO_NODE || child(system, nodes, up, 1)? != place {
+            return Ok(false);
+        }
+        if headed(system, nodes, up, b"field")? || headed(system, nodes, up, b"index")? {
+            place = up;
+            continue;
+        }
+        return headed(system, nodes, up, b"set!");
+    }
+}
+
 fn stores(
     system: &mut System,
     nodes: &mut Nodes,
@@ -365,224 +714,6 @@ fn stores(
     Ok(())
 }
 
-fn names_p(
-    system: &mut System,
-    nodes: &mut Nodes,
-    at: u32,
-    p: &Name,
-    depth: u32,
-) -> Result<bool, Error> {
-    if at == NO_NODE {
-        return Ok(false);
-    }
-    if depth > 256 || is_name(system, nodes, at, p)? {
-        return Ok(true);
-    }
-    let mut c = get(system, nodes, at)?.first;
-    while c != NO_NODE {
-        if names_p(system, nodes, c, p, depth + 1)? {
-            return Ok(true);
-        }
-        c = next(system, nodes, c)?;
-    }
-    Ok(false)
-}
-
-fn fills_by_call(
-    system: &mut System,
-    nodes: &mut Nodes,
-    module: &mut Module,
-    at: u32,
-    h: &Name,
-    w: &Walk,
-) -> Result<bool, Error> {
-    let c = match module.contracts.find(system, h)? {
-        Some((_, c)) => c,
-        None => return Ok(false),
-    };
-    let mut args = [NO_NODE; PARAMS];
-    let mut count = 0;
-    let mut a = child(system, nodes, at, 1)?;
-    while a != NO_NODE && count < PARAMS {
-        args[count] = a;
-        count += 1;
-        a = next(system, nodes, a)?;
-    }
-    let mut k = 0;
-    while k < count {
-        if is_name(system, nodes, args[k], &w.guard.p)?
-            && covers(system, nodes, &c.writes[k], &args, count, w)?
-        {
-            return Ok(true);
-        }
-        k += 1;
-    }
-    Ok(false)
-}
-
-fn covers(
-    system: &mut System,
-    nodes: &mut Nodes,
-    size: &Size,
-    args: &[u32; PARAMS],
-    count: usize,
-    w: &Walk,
-) -> Result<bool, Error> {
-    if !size.present {
-        return Ok(false);
-    }
-    if size.bytes && w.element_size != 1 {
-        return Ok(false);
-    }
-    if size.param == NONE {
-        return Ok(w.constant >= 0 && size.constant >= w.constant);
-    }
-    let p = size.param as usize;
-    if p >= count {
-        return Ok(false);
-    }
-    if w.constant < 0 {
-        return is_name(system, nodes, args[p], &w.guard.n);
-    }
-    Ok(match constant(system, nodes, args[p])? {
-        Some(k) => k >= w.constant,
-        None => false,
-    })
-}
-
-fn sequence_after_zero(
-    system: &mut System,
-    nodes: &mut Nodes,
-    module: &mut Module,
-    at: u32,
-    w: &mut Walk,
-    depth: u32,
-) -> Result<u8, Error> {
-    if at == NO_NODE {
-        return Ok(GOING);
-    }
-    let r = form(system, nodes, module, at, w, depth + 1)?;
-    if r != GOING {
-        return Ok(r);
-    }
-    let rest = next(system, nodes, at)?;
-    sequence(system, nodes, module, rest, w, depth + 1)
-}
-
-fn counted_loop(
-    system: &mut System,
-    nodes: &mut Nodes,
-    at: u32,
-    w: &Walk,
-    i: &Name,
-) -> Result<bool, Error> {
-    let condition = child(system, nodes, at, 1)?;
-    match head(system, nodes, condition)? {
-        Some(h) if h.is(b"lt") => {}
-        _ => return Ok(false),
-    }
-    let x = child(system, nodes, condition, 1)?;
-    let bound = next(system, nodes, x)?;
-    if bound == NO_NODE || next(system, nodes, bound)? != NO_NODE {
-        return Ok(false);
-    }
-    if !is_name(system, nodes, x, i)? {
-        return Ok(false);
-    }
-    let enough = if w.constant < 0 {
-        is_name(system, nodes, bound, &w.guard.n)?
-    } else {
-        match constant(system, nodes, bound)? {
-            Some(k) => k >= w.constant,
-            None => false,
-        }
-    };
-    if !enough {
-        return Ok(false);
-    }
-    let mut guard = w.guard;
-    guard.i = *i;
-    let first = next(system, nodes, condition)?;
-    if first == NO_NODE {
-        return Ok(false);
-    }
-    let mut last = first;
-    while next(system, nodes, last)? != NO_NODE {
-        last = next(system, nodes, last)?;
-    }
-    if last == first || !steps_by_one(system, nodes, last, i)? {
-        return Ok(false);
-    }
-    let mut stored = false;
-    let mut at = first;
-    while at != last {
-        if !clean(system, nodes, at, &guard, 0)? {
-            return Ok(false);
-        }
-        if stores_at(system, nodes, at, &guard.p, i, 0)? {
-            stored = true;
-        }
-        if reads_in_loop(system, nodes, at, &guard.p, i, 0)? {
-            return Ok(false);
-        }
-        at = next(system, nodes, at)?;
-    }
-    Ok(stored)
-}
-
-fn reads_in_loop(
-    system: &mut System,
-    nodes: &mut Nodes,
-    at: u32,
-    p: &Name,
-    i: &Name,
-    depth: u32,
-) -> Result<bool, Error> {
-    if depth > 64 {
-        return Ok(true);
-    }
-    match head(system, nodes, at)? {
-        Some(h) if h.is(b"begin") => {
-            let mut c = child(system, nodes, at, 1)?;
-            while c != NO_NODE {
-                if reads_in_loop(system, nodes, c, p, i, depth + 1)? {
-                    return Ok(true);
-                }
-                c = next(system, nodes, c)?;
-            }
-            Ok(false)
-        }
-        _ if stores_at(system, nodes, at, p, i, depth)? => {
-            let place = child(system, nodes, at, 1)?;
-            let value = next(system, nodes, place)?;
-            names_p(system, nodes, value, p, 0)
-        }
-        _ => names_p(system, nodes, at, p, 0),
-    }
-}
-
-fn steps_by_one(system: &mut System, nodes: &mut Nodes, at: u32, i: &Name) -> Result<bool, Error> {
-    match head(system, nodes, at)? {
-        Some(h) if h.is(b"set!") => {}
-        _ => return Ok(false),
-    }
-    let place = child(system, nodes, at, 1)?;
-    if !is_name(system, nodes, place, i)? {
-        return Ok(false);
-    }
-    let value = next(system, nodes, place)?;
-    match head(system, nodes, value)? {
-        Some(h) if h.is(b"add.trap") || h.is(b"add.wrap") => {}
-        _ => return Ok(false),
-    }
-    let a = child(system, nodes, value, 1)?;
-    let b = next(system, nodes, a)?;
-    let a_is_i = is_name(system, nodes, a, i)?;
-    let b_is_i = is_name(system, nodes, b, i)?;
-    Ok(a_is_i && constant(system, nodes, b)? == Some(1)
-        || b_is_i && constant(system, nodes, a)? == Some(1))
-}
-
 fn stores_at(
     system: &mut System,
     nodes: &mut Nodes,
@@ -620,135 +751,4 @@ fn stores_at(
         }
         _ => Ok(false),
     }
-}
-
-fn element(
-    system: &mut System,
-    nodes: &mut Nodes,
-    place: u32,
-    p: &Name,
-) -> Result<Option<i64>, Error> {
-    let h = match head(system, nodes, place)? {
-        Some(h) => h,
-        None => return Ok(None),
-    };
-    let base = child(system, nodes, place, 1)?;
-    if !is_name(system, nodes, base, p)? {
-        return Ok(None);
-    }
-    if h.is(b"deref") {
-        return Ok(Some(0));
-    }
-    if h.is(b"index") {
-        let k = next(system, nodes, base)?;
-        return constant(system, nodes, k);
-    }
-    Ok(None)
-}
-
-fn bare(system: &mut System, nodes: &mut Nodes, mut at: u32) -> Result<u32, Error> {
-    let mut depth = 0;
-    while depth < 8 {
-        match head(system, nodes, at)? {
-            Some(h) if h.is(b"the") || h.is(b"cast") => {
-                at = child(system, nodes, at, 2)?;
-            }
-            _ => return Ok(at),
-        }
-        depth += 1;
-    }
-    Ok(at)
-}
-
-fn constant(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<Option<i64>, Error> {
-    if at == NO_NODE {
-        return Ok(None);
-    }
-    let b = bare(system, nodes, at)?;
-    integer(system, nodes, b)
-}
-
-fn is_name(system: &mut System, nodes: &mut Nodes, at: u32, name: &Name) -> Result<bool, Error> {
-    if at == NO_NODE || name.is_empty() {
-        return Ok(false);
-    }
-    Ok(match symbol(system, nodes, at)? {
-        Some(s) => s == *name,
-        None => false,
-    })
-}
-
-fn is_zero(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<bool, Error> {
-    Ok(constant(system, nodes, at)? == Some(0))
-}
-
-fn clean(
-    system: &mut System,
-    nodes: &mut Nodes,
-    at: u32,
-    guard: &Guard,
-    depth: u32,
-) -> Result<bool, Error> {
-    if at == NO_NODE {
-        return Ok(true);
-    }
-    if depth > 256 {
-        return Ok(false);
-    }
-    let h = match head(system, nodes, at)? {
-        Some(h) => h,
-        None => {
-            let n = get(system, nodes, at)?;
-            let mut c = n.first;
-            while c != NO_NODE {
-                if !clean(system, nodes, c, guard, depth + 1)? {
-                    return Ok(false);
-                }
-                c = next(system, nodes, c)?;
-            }
-            return Ok(true);
-        }
-    };
-    if h.is(b"return")
-        || h.is(b"go")
-        || h.is(b"go-indirect")
-        || h.is(b"tagbody")
-        || h.is(b"asm")
-        || h.is(b"break")
-        || h.is(b"continue")
-    {
-        return Ok(false);
-    }
-    if h.is(b"set!") || h.is(b"addr-of") {
-        let a = child(system, nodes, at, 1)?;
-        if let Some(s) = symbol(system, nodes, a)?
-            && guard.names(&s)
-        {
-            return Ok(false);
-        }
-    }
-    if h.is(b"let") {
-        let bindings = child(system, nodes, at, 1)?;
-        let mut b = get(system, nodes, bindings)?.first;
-        while b != NO_NODE {
-            let (name_at, _) = binding_name(system, nodes, b)?;
-            if let Some(s) = symbol(system, nodes, name_at)?
-                && guard.names(&s)
-            {
-                return Ok(false);
-            }
-            b = next(system, nodes, b)?;
-            if b != NO_NODE {
-                b = next(system, nodes, b)?;
-            }
-        }
-    }
-    let mut c = child(system, nodes, at, 1)?;
-    while c != NO_NODE {
-        if !clean(system, nodes, c, guard, depth + 1)? {
-            return Ok(false);
-        }
-        c = next(system, nodes, c)?;
-    }
-    Ok(true)
 }

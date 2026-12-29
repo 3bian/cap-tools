@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod path;
+
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::report::color::Color;
@@ -9,29 +11,24 @@ use cap_common::target::capabilities::Format as CapFormat;
 use cap_common::target::target::Target;
 
 use crate::ignore::Ignore;
-use crate::safety::{Checks, Enforcement};
+pub use crate::options::path::Path;
+use crate::safety::Checks;
+use crate::safety::Enforcement;
 
-pub const PATH: usize = 1024;
 pub const CONTRACTS: usize = 32;
 
 pub const FLAGS: [Flag; 7] = [
-    Flag::new(
-        b"--ignore-temporal",
-        Takes::Nothing,
-        b"",
-        b"compile regions whose temporal safety is unproven, wrapped as (unsafe {:ignore :temporal})",
-    ),
-    Flag::new(
-        b"--ignore-spatial",
-        Takes::Nothing,
-        b"",
-        b"compile regions whose spatial safety is unproven, wrapped as (unsafe {:ignore :spatial})",
-    ),
     Flag::new(
         b"--contracts",
         Takes::Value,
         b"FILE",
         b"extern contracts for functions defined elsewhere",
+    ),
+    Flag::new(
+        b"--defer-cross-tu-warnings",
+        Takes::Nothing,
+        b"",
+        b"defer unproven external-callee warnings to Stage 5 manifest inference",
     ),
     Flag::new(
         b"--emit-signatures",
@@ -46,51 +43,26 @@ pub const FLAGS: [Flag; 7] = [
         b"allow unproven RAII resource ownership even under --strict-safety",
     ),
     Flag::new(
+        b"--ignore-spatial",
+        Takes::Nothing,
+        b"",
+        b"compile regions whose spatial safety is unproven, wrapped as (unsafe {:ignore :spatial})",
+    ),
+    Flag::new(
+        b"--ignore-temporal",
+        Takes::Nothing,
+        b"",
+        b"compile regions whose temporal safety is unproven, wrapped as (unsafe {:ignore :temporal})",
+    ),
+    Flag::new(
         b"--strict-safety",
         Takes::Nothing,
         b"",
         b"treat unproven RAII, temporal, and spatial sites as errors unless ignored",
     ),
-    Flag::new(
-        b"--defer-cross-tu-warnings",
-        Takes::Nothing,
-        b"",
-        b"defer unproven external-callee warnings to Stage 5 manifest inference",
-    ),
 ];
 
-#[derive(Clone, Copy)]
-pub struct Path {
-    pub bytes: [u8; PATH],
-    pub length: usize,
-}
-
-impl Path {
-    pub fn new() -> Path {
-        Path {
-            bytes: [0; PATH],
-            length: 0,
-        }
-    }
-
-    pub fn from(text: &[u8]) -> Option<Path> {
-        if text.len() > PATH {
-            return None;
-        }
-        let mut p = Path::new();
-        p.bytes[..text.len()].copy_from_slice(text);
-        p.length = text.len();
-        Some(p)
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-}
+pub const PATH: usize = 1024;
 
 pub struct Options {
     pub ignore: Ignore,
@@ -115,6 +87,13 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn effective_enforcement(&self) -> Enforcement {
+        match self.enforcement {
+            Some(e) => e,
+            None => Enforcement::from_checks(self.checks),
+        }
+    }
+
     pub fn new() -> Options {
         Options {
             ignore: Ignore::new(),
@@ -139,29 +118,6 @@ impl Options {
             source: None,
             map_locations: false,
             quiet: false,
-        }
-    }
-
-    pub fn set_target(&mut self, target: &Target) {
-        let addr = target.base.bits() as u64 / 8;
-        self.address_bytes = addr;
-        self.pointer_bytes = if target.capabilities.purecap() {
-            match target.capabilities.format {
-                CapFormat::Y => addr * 2,
-                CapFormat::Cheriot => 8,
-                CapFormat::None => addr,
-            }
-        } else {
-            addr
-        };
-        self.checks = Checks::from_target(target);
-        self.enforcement = Some(Enforcement::from_target(target));
-    }
-
-    pub fn effective_enforcement(&self) -> Enforcement {
-        match self.enforcement {
-            Some(e) => e,
-            None => Enforcement::from_checks(self.checks),
         }
     }
 
@@ -200,5 +156,21 @@ impl Options {
             };
         }
         false
+    }
+
+    pub fn set_target(&mut self, target: &Target) {
+        let addr = target.base.bits() as u64 / 8;
+        self.address_bytes = addr;
+        self.pointer_bytes = if target.capabilities.purecap() {
+            match target.capabilities.format {
+                CapFormat::Y => addr * 2,
+                CapFormat::Cheriot => 8,
+                CapFormat::None => addr,
+            }
+        } else {
+            addr
+        };
+        self.checks = Checks::from_target(target);
+        self.enforcement = Some(Enforcement::from_target(target));
     }
 }

@@ -24,16 +24,16 @@ pub static FLAGS: [Flag; 21] = [
         b"checked Cap LISP file (stdin when omitted)",
     ),
     Flag::new(
-        b"-o",
-        Takes::Value,
-        b"FILE",
-        b"write annotated Cap LISP to FILE (default stdout)",
-    ),
-    Flag::new(
         b"--facts",
         Takes::Value,
         b"FILE",
         b"write verdict and unsafe_region facts to FILE",
+    ),
+    Flag::new(
+        b"--follow-shared-libs",
+        Takes::Nothing,
+        b"",
+        b"follow :shared-libs :manifest paths in --manifest",
     ),
     Flag::new(
         b"--manifest",
@@ -42,10 +42,10 @@ pub static FLAGS: [Flag; 21] = [
         b"Stage 5 whole-tree inference over .build.lisp",
     ),
     Flag::new(
-        b"--follow-shared-libs",
+        b"--no-facts",
         Takes::Nothing,
         b"",
-        b"follow :shared-libs :manifest paths in --manifest",
+        b"skip default <stem>.facts output in --manifest",
     ),
     Flag::new(
         b"--roots",
@@ -60,10 +60,10 @@ pub static FLAGS: [Flag; 21] = [
         b"fail --manifest on any unresolved cross-TU site",
     ),
     Flag::new(
-        b"--no-facts",
-        Takes::Nothing,
-        b"",
-        b"skip default <stem>.facts output in --manifest",
+        b"-o",
+        Takes::Value,
+        b"FILE",
+        b"write annotated Cap LISP to FILE (default stdout)",
     ),
     UNIT_FLAG,
     INFER_FLAGS[0],
@@ -86,34 +86,6 @@ fn copy_path(to: &mut [u8; PATH], from: &[u8]) -> Option<usize> {
     }
     to[..from.len()].copy_from_slice(from);
     Some(from.len())
-}
-
-fn spool_stdin(system: &mut System, directory: &[u8]) -> Option<File> {
-    let tmp = match system.open(directory, Access::Temporary) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let mut buf = [0u8; 4096];
-    loop {
-        match system.read(File::INPUT, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if system.write(tmp, &buf[..n]).is_err() {
-                    system.close(tmp);
-                    return None;
-                }
-            }
-            Err(_) => {
-                system.close(tmp);
-                return None;
-            }
-        }
-    }
-    if system.seek(tmp, 0).is_err() {
-        system.close(tmp);
-        return None;
-    }
-    Some(tmp)
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -339,4 +311,32 @@ pub fn run(system: &mut System) -> i32 {
         system.close(f);
     }
     outcome.status
+}
+
+fn spool_stdin(system: &mut System, directory: &[u8]) -> Option<File> {
+    let tmp = match system.open(directory, Access::Temporary) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let mut buf = [0u8; 4096];
+    loop {
+        match system.read(File::INPUT, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if system.write(tmp, &buf[..n]).is_err() {
+                    system.close(tmp);
+                    return None;
+                }
+            }
+            Err(_) => {
+                system.close(tmp);
+                return None;
+            }
+        }
+    }
+    if system.seek(tmp, 0).is_err() {
+        system.close(tmp);
+        return None;
+    }
+    Some(tmp)
 }

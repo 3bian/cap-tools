@@ -13,22 +13,10 @@ pub struct Exposure {
 }
 
 impl Exposure {
-    pub fn new() -> Exposure {
-        Exposure {
-            reason: [0; SITES],
-            called: 0,
-            moved: 0,
-        }
-    }
-
     pub fn add(&mut self, site: usize, reason: Reason) {
         if self.reason[site] == 0 {
             self.reason[site] = reason.code();
         }
-    }
-
-    pub fn has(&self, site: usize) -> Option<Reason> {
-        Reason::from_code(self.reason[site])
     }
 
     pub fn call(&mut self) {
@@ -39,6 +27,10 @@ impl Exposure {
             }
             s += 1;
         }
+    }
+
+    pub fn has(&self, site: usize) -> Option<Reason> {
+        Reason::from_code(self.reason[site])
     }
 
     pub fn join(&self, other: &Exposure) -> Exposure {
@@ -55,5 +47,13 @@ impl Exposure {
         e.called = self.called | other.called;
         e.moved = self.moved | other.moved;
         e
+    }
+
+    pub fn new() -> Exposure {
+        Exposure {
+            reason: [0; SITES],
+            called: 0,
+            moved: 0,
+        }
     }
 }

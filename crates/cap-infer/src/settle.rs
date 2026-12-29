@@ -17,17 +17,16 @@ use crate::leasing::Entry;
 use crate::pass::Infer;
 use crate::source::{child, get, head, symbol};
 
-pub const DEFS: usize = 256;
-const CALLEES: usize = 32;
-const DEPTH: u32 = 64;
 pub const CYCLES: usize = 16;
+pub const DEFS: usize = 256;
 
-const WAITING: u8 = 0;
 const ACTIVE: u8 = 1;
-const DONE: u8 = 2;
-
-const DEF_WIDTH: usize = 8 + POSITION_WIDTH + 4 + 3 + CALLEES * 4;
+const CALLEES: usize = 32;
 const CYCLE_WIDTH: usize = 8;
+const DEF_WIDTH: usize = 8 + POSITION_WIDTH + 4 + 3 + CALLEES * 4;
+const DEPTH: u32 = 64;
+const DONE: u8 = 2;
+const WAITING: u8 = 0;
 
 #[derive(Clone, Copy)]
 struct Def {
@@ -42,37 +41,13 @@ struct Def {
     callees: [u32; CALLEES],
 }
 
+pub struct Settle {
+    defs: Option<Arena>,
+    defined: u32,
+    cycles: Option<Arena>,
+}
+
 impl Def {
-    fn new() -> Def {
-        Def {
-            hash: 0,
-            at: Position::new(),
-            order: 0,
-            state: WAITING,
-            twice: false,
-            again: false,
-            recursive: false,
-            count: 0,
-            callees: [0; CALLEES],
-        }
-    }
-
-    fn encode(&self, b: &mut [u8; DEF_WIDTH]) {
-        Field::put64(b, 0, self.hash);
-        put_position(b, 8, self.at);
-        let at = 8 + POSITION_WIDTH;
-        Field::put32(b, at, self.order);
-        b[at + 4] = self.state;
-        b[at + 5] = (self.twice as u8) | ((self.again as u8) << 1) | ((self.recursive as u8) << 2);
-        b[at + 6] = self.count;
-        let mut i = 0;
-        let base = at + 7;
-        while i < CALLEES {
-            Field::put32(b, base + i * 4, self.callees[i]);
-            i += 1;
-        }
-    }
-
     fn decode(b: &[u8; DEF_WIDTH]) -> Def {
         let mut d = Def::new();
         d.hash = Field::get64(b, 0);
@@ -93,197 +68,35 @@ impl Def {
         }
         d
     }
-}
 
-pub struct Settle {
-    defs: Option<Arena>,
-    defined: u32,
-    cycles: Option<Arena>,
-}
-
-impl Settle {
-    pub fn new() -> Settle {
-        Settle {
-            defs: Arena::new(DEF_WIDTH, DEFS),
-            defined: 0,
-            cycles: Arena::new(CYCLE_WIDTH, CYCLES),
-        }
-    }
-
-    pub fn finish(&mut self) {
-        if let Some(a) = &mut self.defs {
-            a.free();
-        }
-        self.defs = None;
-        if let Some(a) = &mut self.cycles {
-            a.free();
-        }
-        self.cycles = None;
-    }
-
-    pub fn clear(&mut self) {
-        if let Some(a) = &mut self.defs {
-            a.clear();
-        }
-        self.defined = 0;
-        if let Some(a) = &mut self.cycles {
-            a.clear();
-        }
-    }
-
-    fn count(&self) -> usize {
-        match &self.defs {
-            Some(a) => a.length(),
-            None => 0,
-        }
-    }
-
-    fn get_def(&self, index: usize) -> Option<Def> {
-        let a = &self.defs?;
-        let mut b = [0u8; DEF_WIDTH];
-        if a.get(index, &mut b) {
-            Some(Def::decode(&b))
-        } else {
-            None
-        }
-    }
-
-    fn set_def(&mut self, index: usize, d: &Def) {
-        if let Some(a) = &self.defs {
-            let mut b = [0u8; DEF_WIDTH];
-            d.encode(&mut b);
-            let _ = a.set(index, &b);
-        }
-    }
-
-    fn push_def(&mut self, d: &Def) -> Option<usize> {
-        let a = self.defs.as_mut()?;
-        let mut b = [0u8; DEF_WIDTH];
-        d.encode(&mut b);
-        a.push(&b)
-    }
-
-    fn find(&self, hash: u64) -> Option<usize> {
-        let a = &self.defs?;
-        let n = a.length();
-        let mut b = [0u8; DEF_WIDTH];
+    fn encode(&self, b: &mut [u8; DEF_WIDTH]) {
+        Field::put64(b, 0, self.hash);
+        put_position(b, 8, self.at);
+        let at = 8 + POSITION_WIDTH;
+        Field::put32(b, at, self.order);
+        b[at + 4] = self.state;
+        b[at + 5] = (self.twice as u8) | ((self.again as u8) << 1) | ((self.recursive as u8) << 2);
+        b[at + 6] = self.count;
         let mut i = 0;
-        while i < n {
-            if a.get(i, &mut b) && Field::get64(&b, 0) == hash {
-                return Some(i);
-            }
+        let base = at + 7;
+        while i < CALLEES {
+            Field::put32(b, base + i * 4, self.callees[i]);
             i += 1;
         }
-        None
     }
 
-    pub fn note(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
-        let h = match head(system, nodes, 0)? {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let defn = h.is(b"defn");
-        if !defn && !h.is(b"declare") && !h.is(b"extern") {
-            return Ok(());
+    fn new() -> Def {
+        Def {
+            hash: 0,
+            at: Position::new(),
+            order: 0,
+            state: WAITING,
+            twice: false,
+            again: false,
+            recursive: false,
+            count: 0,
+            callees: [0; CALLEES],
         }
-        let n = child(system, nodes, 0, 1)?;
-        let name = match symbol(system, nodes, n)? {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let hash = hash_of(name.get());
-        let k = match self.find(hash) {
-            Some(k) => k,
-            None => {
-                let mut d = Def::new();
-                d.hash = hash;
-                match self.push_def(&d) {
-                    Some(idx) => idx,
-                    None => return Ok(()),
-                }
-            }
-        };
-        if !defn {
-            return Ok(());
-        }
-        let mut d = match self.get_def(k) {
-            Some(d) => d,
-            None => return Ok(()),
-        };
-        if d.order != 0 {
-            d.twice = true;
-            self.set_def(k, &d);
-            return Ok(());
-        }
-        self.defined += 1;
-        d.order = self.defined;
-        d.at = get(system, nodes, 0)?.start;
-        let mut at = child(system, nodes, 0, 2)?;
-        while at != NO_NODE {
-            let node = get(system, nodes, at)?;
-            if node.kind == Kind::List
-                && node.first != NO_NODE
-                && let Some(c) = head(system, nodes, at)?
-                && let Some(j) = self.find(hash_of(c.get()))
-            {
-                if j == k {
-                    d.recursive = true;
-                    at = following(system, nodes, at)?;
-                    continue;
-                }
-                let mut i = 0;
-                while i < d.count as usize && d.callees[i] as usize != j {
-                    i += 1;
-                }
-                if i == d.count as usize && i < CALLEES {
-                    d.callees[i] = j as u32;
-                    d.count += 1;
-                }
-            }
-            at = following(system, nodes, at)?;
-        }
-        self.set_def(k, &d);
-        Ok(())
-    }
-
-    fn cycle(&mut self, k: usize) {
-        let a = match &mut self.cycles {
-            Some(a) => a,
-            None => return,
-        };
-        let n = a.length();
-        let mut b = [0u8; CYCLE_WIDTH];
-        let mut i = 0;
-        while i < n {
-            if a.get(i, &mut b) && Field::get64(&b, 0) as usize == k {
-                return;
-            }
-            i += 1;
-        }
-        Field::put64(&mut b, 0, k as u64);
-        let _ = a.push(&b);
-    }
-
-    pub fn cycled(&self, system: &mut System, nodes: &mut Nodes) -> Result<bool, Error> {
-        let n = child(system, nodes, 0, 1)?;
-        let k = match symbol(system, nodes, n)? {
-            Some(s) => self.find(hash_of(s.get())),
-            None => None,
-        };
-        let a = match &self.cycles {
-            Some(a) => a,
-            None => return Ok(false),
-        };
-        let len = a.length();
-        let mut b = [0u8; CYCLE_WIDTH];
-        let mut i = 0;
-        while i < len {
-            if a.get(i, &mut b) && Some(Field::get64(&b, 0) as usize) == k {
-                return Ok(true);
-            }
-            i += 1;
-        }
-        Ok(false)
     }
 }
 
@@ -421,6 +234,202 @@ impl Infer {
     }
 }
 
+impl Settle {
+    pub fn clear(&mut self) {
+        if let Some(a) = &mut self.defs {
+            a.clear();
+        }
+        self.defined = 0;
+        if let Some(a) = &mut self.cycles {
+            a.clear();
+        }
+    }
+
+    fn count(&self) -> usize {
+        match &self.defs {
+            Some(a) => a.length(),
+            None => 0,
+        }
+    }
+
+    fn cycle(&mut self, k: usize) {
+        let a = match &mut self.cycles {
+            Some(a) => a,
+            None => return,
+        };
+        let n = a.length();
+        let mut b = [0u8; CYCLE_WIDTH];
+        let mut i = 0;
+        while i < n {
+            if a.get(i, &mut b) && Field::get64(&b, 0) as usize == k {
+                return;
+            }
+            i += 1;
+        }
+        Field::put64(&mut b, 0, k as u64);
+        let _ = a.push(&b);
+    }
+
+    pub fn cycled(&self, system: &mut System, nodes: &mut Nodes) -> Result<bool, Error> {
+        let n = child(system, nodes, 0, 1)?;
+        let k = match symbol(system, nodes, n)? {
+            Some(s) => self.find(hash_of(s.get())),
+            None => None,
+        };
+        let a = match &self.cycles {
+            Some(a) => a,
+            None => return Ok(false),
+        };
+        let len = a.length();
+        let mut b = [0u8; CYCLE_WIDTH];
+        let mut i = 0;
+        while i < len {
+            if a.get(i, &mut b) && Some(Field::get64(&b, 0) as usize) == k {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn find(&self, hash: u64) -> Option<usize> {
+        let a = &self.defs?;
+        let n = a.length();
+        let mut b = [0u8; DEF_WIDTH];
+        let mut i = 0;
+        while i < n {
+            if a.get(i, &mut b) && Field::get64(&b, 0) == hash {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn finish(&mut self) {
+        if let Some(a) = &mut self.defs {
+            a.free();
+        }
+        self.defs = None;
+        if let Some(a) = &mut self.cycles {
+            a.free();
+        }
+        self.cycles = None;
+    }
+
+    fn get_def(&self, index: usize) -> Option<Def> {
+        let a = &self.defs?;
+        let mut b = [0u8; DEF_WIDTH];
+        if a.get(index, &mut b) {
+            Some(Def::decode(&b))
+        } else {
+            None
+        }
+    }
+
+    pub fn new() -> Settle {
+        Settle {
+            defs: Arena::new(DEF_WIDTH, DEFS),
+            defined: 0,
+            cycles: Arena::new(CYCLE_WIDTH, CYCLES),
+        }
+    }
+
+    pub fn note(&mut self, system: &mut System, nodes: &mut Nodes) -> Result<(), Error> {
+        let h = match head(system, nodes, 0)? {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+        let defn = h.is(b"defn");
+        if !defn && !h.is(b"declare") && !h.is(b"extern") {
+            return Ok(());
+        }
+        let n = child(system, nodes, 0, 1)?;
+        let name = match symbol(system, nodes, n)? {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let hash = hash_of(name.get());
+        let k = match self.find(hash) {
+            Some(k) => k,
+            None => {
+                let mut d = Def::new();
+                d.hash = hash;
+                match self.push_def(&d) {
+                    Some(idx) => idx,
+                    None => return Ok(()),
+                }
+            }
+        };
+        if !defn {
+            return Ok(());
+        }
+        let mut d = match self.get_def(k) {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        if d.order != 0 {
+            d.twice = true;
+            self.set_def(k, &d);
+            return Ok(());
+        }
+        self.defined += 1;
+        d.order = self.defined;
+        d.at = get(system, nodes, 0)?.start;
+        let mut at = child(system, nodes, 0, 2)?;
+        while at != NO_NODE {
+            let node = get(system, nodes, at)?;
+            if node.kind == Kind::List
+                && node.first != NO_NODE
+                && let Some(c) = head(system, nodes, at)?
+                && let Some(j) = self.find(hash_of(c.get()))
+            {
+                if j == k {
+                    d.recursive = true;
+                    at = following(system, nodes, at)?;
+                    continue;
+                }
+                let mut i = 0;
+                while i < d.count as usize && d.callees[i] as usize != j {
+                    i += 1;
+                }
+                if i == d.count as usize && i < CALLEES {
+                    d.callees[i] = j as u32;
+                    d.count += 1;
+                }
+            }
+            at = following(system, nodes, at)?;
+        }
+        self.set_def(k, &d);
+        Ok(())
+    }
+
+    fn push_def(&mut self, d: &Def) -> Option<usize> {
+        let a = self.defs.as_mut()?;
+        let mut b = [0u8; DEF_WIDTH];
+        d.encode(&mut b);
+        a.push(&b)
+    }
+
+    fn set_def(&mut self, index: usize, d: &Def) {
+        if let Some(a) = &self.defs {
+            let mut b = [0u8; DEF_WIDTH];
+            d.encode(&mut b);
+            let _ = a.set(index, &b);
+        }
+    }
+}
+
+fn following(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<u32, Error> {
+    crate::leasing::following(system, nodes, at, 0)
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    let mut h = Hash::new();
+    h.add(bytes);
+    h.finish()
+}
+
 fn read_at(
     system: &mut System,
     reader: &mut Reader,
@@ -436,14 +445,4 @@ fn read_at(
         )),
         Err(e) => Err(lisp(e)),
     }
-}
-
-fn hash_of(bytes: &[u8]) -> u64 {
-    let mut h = Hash::new();
-    h.add(bytes);
-    h.finish()
-}
-
-fn following(system: &mut System, nodes: &mut Nodes, at: u32) -> Result<u32, Error> {
-    crate::leasing::following(system, nodes, at, 0)
 }

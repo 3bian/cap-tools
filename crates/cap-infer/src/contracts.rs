@@ -17,19 +17,8 @@ use crate::text::{Name, Text};
 use crate::types::Types;
 
 const BUCKETS: usize = 1024;
-const NO_LINK: u32 = u32::MAX;
 const ENTRY_WIDTH: usize = WIDTH + 4;
-
-fn hash_bytes(bytes: &[u8]) -> usize {
-    let mut h: u32 = 2166136261;
-    let mut i = 0;
-    while i < bytes.len() {
-        h ^= bytes[i] as u32;
-        h = h.wrapping_mul(16777619);
-        i += 1;
-    }
-    (h as usize) & (BUCKETS - 1)
-}
+const NO_LINK: u32 = u32::MAX;
 
 pub struct Contracts {
     store: Store,
@@ -37,48 +26,6 @@ pub struct Contracts {
 }
 
 impl Contracts {
-    pub fn new(system: &mut System, directory: &[u8]) -> Result<Contracts, Error> {
-        match Store::new(system, directory, ENTRY_WIDTH, 32) {
-            Ok(store) => Ok(Contracts {
-                store,
-                heads: [NO_LINK; BUCKETS],
-            }),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    pub fn finish(&mut self, system: &mut System) {
-        self.store.finish(system);
-    }
-
-    pub fn length(&self) -> u64 {
-        self.store.length()
-    }
-
-    pub fn get(&mut self, system: &mut System, index: u64) -> Result<Contract, Error> {
-        let mut b = [0u8; ENTRY_WIDTH];
-        if let Err(e) = self.store.get(system, index, &mut b) {
-            return Err(window(e));
-        }
-        let mut raw = [0u8; WIDTH];
-        raw.copy_from_slice(&b[..WIDTH]);
-        Ok(Contract::decode(&raw))
-    }
-
-    pub fn set(&mut self, system: &mut System, index: u64, c: &Contract) -> Result<(), Error> {
-        let mut b = [0u8; ENTRY_WIDTH];
-        if let Err(e) = self.store.get(system, index, &mut b) {
-            return Err(window(e));
-        }
-        let mut raw = [0u8; WIDTH];
-        c.encode(&mut raw);
-        b[..WIDTH].copy_from_slice(&raw);
-        match self.store.set(system, index, &b) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(window(e)),
-        }
-    }
-
     pub fn add(&mut self, system: &mut System, c: &Contract) -> Result<u64, Error> {
         if let Some((i, old)) = self.find_exact(system, &c.name)? {
             let mut merged = *c;
@@ -112,6 +59,24 @@ impl Contracts {
         }
     }
 
+    pub fn find(
+        &mut self,
+        system: &mut System,
+        name: &Name,
+    ) -> Result<Option<(u64, Contract)>, Error> {
+        if let Some(found) = self.find_exact(system, name)? {
+            return Ok(Some(found));
+        }
+        let n = name.get();
+        if n.len() > 2 && &n[..2] == b"c/" {
+            let bare = Name::from(&n[2..]);
+            if let Some(bare) = bare {
+                return self.find_exact(system, &bare);
+            }
+        }
+        Ok(None)
+    }
+
     fn find_exact(
         &mut self,
         system: &mut System,
@@ -134,22 +99,61 @@ impl Contracts {
         Ok(None)
     }
 
-    pub fn find(
+    pub fn finish(&mut self, system: &mut System) {
+        self.store.finish(system);
+    }
+
+    fn forms(
         &mut self,
         system: &mut System,
-        name: &Name,
-    ) -> Result<Option<(u64, Contract)>, Error> {
-        if let Some(found) = self.find_exact(system, name)? {
-            return Ok(Some(found));
-        }
-        let n = name.get();
-        if n.len() > 2 && &n[..2] == b"c/" {
-            let bare = Name::from(&n[2..]);
-            if let Some(bare) = bare {
-                return self.find_exact(system, &bare);
+        reader: &mut Reader,
+        nodes: &mut Nodes,
+        types: &mut Types,
+    ) -> Result<u64, Error> {
+        let mut count = 0;
+        loop {
+            match reader.run(system, nodes) {
+                Ok(true) => {}
+                Ok(false) => return Ok(count),
+                Err(e) => return Err(lisp(e)),
+            }
+            let h = match head(system, nodes, 0)? {
+                Some(h) => h,
+                None => continue,
+            };
+            if !h.is(b"extern") && !h.is(b"declare") {
+                continue;
+            }
+            if let Some(mut c) = Contract::parse(system, nodes, types, 0)? {
+                c.map = crate::place::Insert::nowhere();
+                self.add(system, &c)?;
+                count += 1;
             }
         }
-        Ok(None)
+    }
+
+    pub fn get(&mut self, system: &mut System, index: u64) -> Result<Contract, Error> {
+        let mut b = [0u8; ENTRY_WIDTH];
+        if let Err(e) = self.store.get(system, index, &mut b) {
+            return Err(window(e));
+        }
+        let mut raw = [0u8; WIDTH];
+        raw.copy_from_slice(&b[..WIDTH]);
+        Ok(Contract::decode(&raw))
+    }
+
+    pub fn length(&self) -> u64 {
+        self.store.length()
+    }
+
+    pub fn new(system: &mut System, directory: &[u8]) -> Result<Contracts, Error> {
+        match Store::new(system, directory, ENTRY_WIDTH, 32) {
+            Ok(store) => Ok(Contracts {
+                store,
+                heads: [NO_LINK; BUCKETS],
+            }),
+            Err(e) => Err(window(e)),
+        }
     }
 
     pub fn read(
@@ -186,32 +190,17 @@ impl Contracts {
         result
     }
 
-    fn forms(
-        &mut self,
-        system: &mut System,
-        reader: &mut Reader,
-        nodes: &mut Nodes,
-        types: &mut Types,
-    ) -> Result<u64, Error> {
-        let mut count = 0;
-        loop {
-            match reader.run(system, nodes) {
-                Ok(true) => {}
-                Ok(false) => return Ok(count),
-                Err(e) => return Err(lisp(e)),
-            }
-            let h = match head(system, nodes, 0)? {
-                Some(h) => h,
-                None => continue,
-            };
-            if !h.is(b"extern") && !h.is(b"declare") {
-                continue;
-            }
-            if let Some(mut c) = Contract::parse(system, nodes, types, 0)? {
-                c.map = crate::place::Insert::nowhere();
-                self.add(system, &c)?;
-                count += 1;
-            }
+    pub fn set(&mut self, system: &mut System, index: u64, c: &Contract) -> Result<(), Error> {
+        let mut b = [0u8; ENTRY_WIDTH];
+        if let Err(e) = self.store.get(system, index, &mut b) {
+            return Err(window(e));
+        }
+        let mut raw = [0u8; WIDTH];
+        c.encode(&mut raw);
+        b[..WIDTH].copy_from_slice(&raw);
+        match self.store.set(system, index, &b) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(window(e)),
         }
     }
 
@@ -232,4 +221,15 @@ impl Contracts {
         }
         Ok(count)
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> usize {
+    let mut h: u32 = 2166136261;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    (h as usize) & (BUCKETS - 1)
 }

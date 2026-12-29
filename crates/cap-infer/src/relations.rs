@@ -1,293 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod lin;
+pub mod row;
+
+pub use crate::relations::lin::Lin;
+pub use crate::relations::row::Row;
+
 pub const DIMS: usize = 10;
 pub const ROWS: usize = 16;
-const WORK: usize = 64;
+
 const COLUMNS: usize = DIMS + 1;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Row {
-    pub a: [i8; DIMS],
-    pub c: i32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Lin {
-    pub a: [i64; COLUMNS],
-    pub c: i64,
-}
-
-impl Lin {
-    pub fn constant(c: i64) -> Lin {
-        Lin { a: [0; COLUMNS], c }
-    }
-
-    pub fn dim(d: usize) -> Lin {
-        let mut l = Lin::constant(0);
-        if d < COLUMNS {
-            l.a[d] = 1;
-        }
-        l
-    }
-
-    pub fn is_constant(&self) -> bool {
-        let mut i = 0;
-        while i < COLUMNS {
-            if self.a[i] != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    pub fn combine(&self, p: i64, other: &Lin, q: i64) -> Option<Lin> {
-        let mut out = Lin::constant(0);
-        let mut i = 0;
-        while i < COLUMNS {
-            out.a[i] = add(mul(self.a[i], p)?, mul(other.a[i], q)?)?;
-            i += 1;
-        }
-        out.c = add(mul(self.c, p)?, mul(other.c, q)?)?;
-        Some(out)
-    }
-
-    pub fn plus(&self, other: &Lin) -> Option<Lin> {
-        self.combine(1, other, 1)
-    }
-
-    pub fn minus(&self, other: &Lin) -> Option<Lin> {
-        self.combine(1, other, -1)
-    }
-
-    pub fn scale(&self, k: i64) -> Option<Lin> {
-        self.combine(k, &Lin::constant(0), 0)
-    }
-
-    pub fn add_constant(&self, k: i64) -> Option<Lin> {
-        let mut out = *self;
-        out.c = add(out.c, k)?;
-        Some(out)
-    }
-
-    fn of(r: &Row) -> Lin {
-        let mut l = Lin::constant(r.c as i64);
-        let mut i = 0;
-        while i < DIMS {
-            l.a[i] = r.a[i] as i64;
-            i += 1;
-        }
-        l
-    }
-
-    fn row(&self) -> Option<Row> {
-        if self.a[DIMS] != 0 {
-            return None;
-        }
-        let mut r = Row {
-            a: [0; DIMS],
-            c: narrow(self.c)?,
-        };
-        let mut i = 0;
-        while i < DIMS {
-            r.a[i] = narrow8(self.a[i])?;
-            i += 1;
-        }
-        Some(r)
-    }
-
-    fn factor(&self) -> i64 {
-        let mut g = 0;
-        let mut i = 0;
-        while i < COLUMNS {
-            g = gcd(g, self.a[i]);
-            i += 1;
-        }
-        g
-    }
-
-    fn tightened(&self) -> Lin {
-        let g = self.factor();
-        if g <= 1 {
-            return *self;
-        }
-        let mut out = *self;
-        let mut i = 0;
-        while i < COLUMNS {
-            out.a[i] /= g;
-            i += 1;
-        }
-        out.c = self.c.div_euclid(g);
-        out
-    }
-
-    fn pivot(&self) -> Option<usize> {
-        let mut i = 0;
-        while i < COLUMNS {
-            if self.a[i] != 0 {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    fn equality(&self) -> Option<Lin> {
-        let g = self.factor();
-        if g == 0 {
-            return Some(*self);
-        }
-        if self.c % g != 0 {
-            return None;
-        }
-        let mut out = *self;
-        let mut i = 0;
-        while i < COLUMNS {
-            out.a[i] /= g;
-            i += 1;
-        }
-        out.c /= g;
-        if let Some(p) = out.pivot()
-            && out.a[p] < 0
-        {
-            let mut i = 0;
-            while i < COLUMNS {
-                out.a[i] = -out.a[i];
-                i += 1;
-            }
-            out.c = -out.c;
-        }
-        Some(out)
-    }
-
-    fn eliminate(&self, d: usize, e: &Lin) -> Option<Lin> {
-        if self.a[d] == 0 {
-            return Some(*self);
-        }
-        let k = e.a[d];
-        let s = self.a[d];
-        let g = gcd(k, s);
-        let out = self.combine(k / g, e, -(s / g))?;
-        Some(out)
-    }
-}
-
-fn mul(a: i64, b: i64) -> Option<i64> {
-    a.checked_mul(b)
-}
-
-fn add(a: i64, b: i64) -> Option<i64> {
-    a.checked_add(b)
-}
-
-fn narrow(v: i64) -> Option<i32> {
-    if v < i32::MIN as i64 || v > i32::MAX as i64 {
-        return None;
-    }
-    Some(v as i32)
-}
-
-fn narrow8(v: i64) -> Option<i8> {
-    if v < i8::MIN as i64 || v > i8::MAX as i64 {
-        return None;
-    }
-    Some(v as i8)
-}
-
-fn gcd(a: i64, b: i64) -> i64 {
-    let mut x = a.unsigned_abs();
-    let mut y = b.unsigned_abs();
-    while y != 0 {
-        let t = x % y;
-        x = y;
-        y = t;
-    }
-    x as i64
-}
-
-fn empty_row() -> Row {
-    Row { a: [0; DIMS], c: 0 }
-}
-
-struct Work {
-    rows: [Lin; WORK],
-    count: usize,
-    lost: bool,
-}
-
-impl Work {
-    fn new() -> Work {
-        Work {
-            rows: [Lin::constant(0); WORK],
-            count: 0,
-            lost: false,
-        }
-    }
-
-    fn push(&mut self, l: Lin) {
-        let t = l.tightened();
-        if t.is_constant() && t.c >= 0 {
-            return;
-        }
-        let mut i = 0;
-        while i < self.count {
-            if self.rows[i] == t {
-                return;
-            }
-            i += 1;
-        }
-        if self.count == WORK {
-            self.lost = true;
-            return;
-        }
-        self.rows[self.count] = t;
-        self.count += 1;
-    }
-
-    fn contradiction(&self) -> bool {
-        let mut i = 0;
-        while i < self.count {
-            if self.rows[i].is_constant() && self.rows[i].c < 0 {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    fn eliminate(&self, d: usize) -> Work {
-        let mut out = Work::new();
-        out.lost = self.lost;
-        let mut i = 0;
-        while i < self.count {
-            if self.rows[i].a[d] == 0 {
-                out.push(self.rows[i]);
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < self.count {
-            let p = self.rows[i];
-            if p.a[d] > 0 {
-                let mut j = 0;
-                while j < self.count {
-                    let n = self.rows[j];
-                    if n.a[d] < 0 {
-                        let g = gcd(p.a[d], n.a[d]);
-                        match p.combine(-n.a[d] / g, &n, p.a[d] / g) {
-                            Some(r) => out.push(r),
-                            None => out.lost = true,
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-        out
-    }
-}
+const WORK: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Relations {
@@ -297,51 +21,13 @@ pub struct Relations {
     pub ge_count: usize,
 }
 
+struct Work {
+    rows: [Lin; WORK],
+    count: usize,
+    lost: bool,
+}
+
 impl Relations {
-    pub fn new() -> Relations {
-        Relations {
-            eq: [empty_row(); DIMS],
-            eq_count: 0,
-            ge: [empty_row(); ROWS],
-            ge_count: 0,
-        }
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.eq_count == 0 && self.ge_count == 0
-    }
-
-    pub fn mentions(&self, d: usize) -> bool {
-        let mut i = 0;
-        while i < self.eq_count {
-            if self.eq[i].a[d] != 0 {
-                return true;
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < self.ge_count {
-            if self.ge[i].a[d] != 0 {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    pub fn reduce(&self, l: &Lin) -> Option<Lin> {
-        let mut out = *l;
-        let mut i = 0;
-        while i < self.eq_count {
-            let e = Lin::of(&self.eq[i]);
-            if let Some(p) = e.pivot() {
-                out = out.eliminate(p, &e)?;
-            }
-            i += 1;
-        }
-        Some(out)
-    }
-
     pub fn add_eq(&mut self, l: &Lin) -> bool {
         let r = match self.reduce(l) {
             Some(r) => r,
@@ -495,75 +181,62 @@ impl Relations {
         true
     }
 
-    pub fn assume_ge(&mut self, l: &Lin) -> bool {
-        self.add_ge(l) && self.feasible_near(l)
+    pub fn assign(&mut self, x: usize, l: &Lin) {
+        let k = l.a[x];
+        if k == 0 {
+            self.forget(x);
+            if let Some(e) = l.minus(&Lin::dim(x)) {
+                self.add_eq(&e);
+            }
+            return;
+        }
+        let mut rest = *l;
+        rest.a[x] = 0;
+        let s = if k > 0 { 1 } else { -1 };
+        let mut eqs = [Lin::constant(0); DIMS];
+        let mut ok = [false; DIMS];
+        let mut i = 0;
+        while i < self.eq_count {
+            if let Some(r) = substitute(&Lin::of(&self.eq[i]), x, k, s, &rest) {
+                eqs[i] = r;
+                ok[i] = true;
+            }
+            i += 1;
+        }
+        let mut ges = [Lin::constant(0); ROWS];
+        let mut gok = [false; ROWS];
+        i = 0;
+        while i < self.ge_count {
+            if let Some(r) = substitute(&Lin::of(&self.ge[i]), x, k, s, &rest) {
+                ges[i] = r;
+                gok[i] = true;
+            }
+            i += 1;
+        }
+        let (ec, gc) = (self.eq_count, self.ge_count);
+        *self = Relations::new();
+        i = 0;
+        while i < ec {
+            if ok[i] {
+                self.add_eq(&eqs[i]);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < gc {
+            if gok[i] {
+                self.add_ge(&ges[i]);
+            }
+            i += 1;
+        }
     }
 
     pub fn assume_eq(&mut self, l: &Lin) -> bool {
         self.add_eq(l) && self.feasible_near(l)
     }
 
-    fn feasible_near(&self, l: &Lin) -> bool {
-        let mut seed = *l;
-        if let Some(r) = self.reduce(l) {
-            let mut i = 0;
-            while i < COLUMNS {
-                if r.a[i] != 0 {
-                    seed.a[i] = 1;
-                }
-                i += 1;
-            }
-        }
-        !infeasible(focus(&self.work(), &seed))
-    }
-
-    fn work(&self) -> Work {
-        let mut w = Work::new();
-        let mut i = 0;
-        while i < self.ge_count {
-            w.push(Lin::of(&self.ge[i]));
-            i += 1;
-        }
-        w
-    }
-
-    pub fn feasible(&self) -> bool {
-        !infeasible(self.work())
-    }
-
-    pub fn entails_ge(&self, l: &Lin, extra: &[Lin]) -> bool {
-        let r = match self.reduce(l) {
-            Some(r) => r,
-            None => return false,
-        };
-        if r.is_constant() {
-            return r.c >= 0;
-        }
-        let mut w = self.work();
-        let mut i = 0;
-        while i < extra.len() {
-            if let Some(x) = self.reduce(&extra[i]) {
-                w.push(x);
-            }
-            i += 1;
-        }
-        match negated(&r) {
-            Some(n) => w.push(n),
-            None => return false,
-        }
-        infeasible(focus(&w, &r))
-    }
-
-    pub fn entails_eq(&self, l: &Lin, extra: &[Lin]) -> bool {
-        if let Some(r) = self.reduce(l)
-            && r.is_constant()
-        {
-            return r.c == 0;
-        }
-        match l.scale(-1) {
-            Some(n) => self.entails_ge(l, extra) && self.entails_ge(&n, extra),
-            None => false,
-        }
+    pub fn assume_ge(&mut self, l: &Lin) -> bool {
+        self.add_ge(l) && self.feasible_near(l)
     }
 
     pub fn bounds(&self, l: &Lin, extra: &[Lin]) -> (Option<i64>, Option<i64>) {
@@ -613,6 +286,59 @@ impl Relations {
             i += 1;
         }
         (low, high)
+    }
+
+    pub fn entails_eq(&self, l: &Lin, extra: &[Lin]) -> bool {
+        if let Some(r) = self.reduce(l)
+            && r.is_constant()
+        {
+            return r.c == 0;
+        }
+        match l.scale(-1) {
+            Some(n) => self.entails_ge(l, extra) && self.entails_ge(&n, extra),
+            None => false,
+        }
+    }
+
+    pub fn entails_ge(&self, l: &Lin, extra: &[Lin]) -> bool {
+        let r = match self.reduce(l) {
+            Some(r) => r,
+            None => return false,
+        };
+        if r.is_constant() {
+            return r.c >= 0;
+        }
+        let mut w = self.work();
+        let mut i = 0;
+        while i < extra.len() {
+            if let Some(x) = self.reduce(&extra[i]) {
+                w.push(x);
+            }
+            i += 1;
+        }
+        match negated(&r) {
+            Some(n) => w.push(n),
+            None => return false,
+        }
+        infeasible(focus(&w, &r))
+    }
+
+    pub fn feasible(&self) -> bool {
+        !infeasible(self.work())
+    }
+
+    fn feasible_near(&self, l: &Lin) -> bool {
+        let mut seed = *l;
+        if let Some(r) = self.reduce(l) {
+            let mut i = 0;
+            while i < COLUMNS {
+                if r.a[i] != 0 {
+                    seed.a[i] = 1;
+                }
+                i += 1;
+            }
+        }
+        !infeasible(focus(&self.work(), &seed))
     }
 
     pub fn forget(&mut self, d: usize) {
@@ -680,56 +406,6 @@ impl Relations {
         }
     }
 
-    pub fn assign(&mut self, x: usize, l: &Lin) {
-        let k = l.a[x];
-        if k == 0 {
-            self.forget(x);
-            if let Some(e) = l.minus(&Lin::dim(x)) {
-                self.add_eq(&e);
-            }
-            return;
-        }
-        let mut rest = *l;
-        rest.a[x] = 0;
-        let s = if k > 0 { 1 } else { -1 };
-        let mut eqs = [Lin::constant(0); DIMS];
-        let mut ok = [false; DIMS];
-        let mut i = 0;
-        while i < self.eq_count {
-            if let Some(r) = substitute(&Lin::of(&self.eq[i]), x, k, s, &rest) {
-                eqs[i] = r;
-                ok[i] = true;
-            }
-            i += 1;
-        }
-        let mut ges = [Lin::constant(0); ROWS];
-        let mut gok = [false; ROWS];
-        i = 0;
-        while i < self.ge_count {
-            if let Some(r) = substitute(&Lin::of(&self.ge[i]), x, k, s, &rest) {
-                ges[i] = r;
-                gok[i] = true;
-            }
-            i += 1;
-        }
-        let (ec, gc) = (self.eq_count, self.ge_count);
-        *self = Relations::new();
-        i = 0;
-        while i < ec {
-            if ok[i] {
-                self.add_eq(&eqs[i]);
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < gc {
-            if gok[i] {
-                self.add_ge(&ges[i]);
-            }
-            i += 1;
-        }
-    }
-
     fn generators(&self, out: &mut [[i64; COLUMNS]; COLUMNS]) -> usize {
         let mut m = [[0i64; COLUMNS]; COLUMNS];
         let mut i = 0;
@@ -744,6 +420,17 @@ impl Relations {
             i += 1;
         }
         null_space(&m, self.eq_count, out)
+    }
+
+    fn holds(&self, l: &Lin) -> bool {
+        match self.shows(l) {
+            Some(b) => b,
+            None => self.entails_ge(l, &[]),
+        }
+    }
+
+    pub fn is_top(&self) -> bool {
+        self.eq_count == 0 && self.ge_count == 0
     }
 
     pub fn join(&self, other: &Relations) -> Relations {
@@ -761,17 +448,44 @@ impl Relations {
         out
     }
 
-    pub fn widen(&self, newer: &Relations) -> Relations {
-        if self.is_top() || newer.is_top() {
-            return Relations::new();
+    pub fn mentions(&self, d: usize) -> bool {
+        let mut i = 0;
+        while i < self.eq_count {
+            if self.eq[i].a[d] != 0 {
+                return true;
+            }
+            i += 1;
         }
-        if self == newer {
-            return *self;
+        i = 0;
+        while i < self.ge_count {
+            if self.ge[i].a[d] != 0 {
+                return true;
+            }
+            i += 1;
         }
-        let mut out = Relations::new();
-        hull(self, newer, &mut out);
-        keep_held(self, newer, &mut out, false);
-        out
+        false
+    }
+
+    pub fn new() -> Relations {
+        Relations {
+            eq: [empty_row(); DIMS],
+            eq_count: 0,
+            ge: [empty_row(); ROWS],
+            ge_count: 0,
+        }
+    }
+
+    pub fn reduce(&self, l: &Lin) -> Option<Lin> {
+        let mut out = *l;
+        let mut i = 0;
+        while i < self.eq_count {
+            let e = Lin::of(&self.eq[i]);
+            if let Some(p) = e.pivot() {
+                out = out.eliminate(p, &e)?;
+            }
+            i += 1;
+        }
+        Some(out)
     }
 
     fn shows(&self, l: &Lin) -> Option<bool> {
@@ -790,37 +504,187 @@ impl Relations {
         None
     }
 
-    fn holds(&self, l: &Lin) -> bool {
-        match self.shows(l) {
-            Some(b) => b,
-            None => self.entails_ge(l, &[]),
+    pub fn widen(&self, newer: &Relations) -> Relations {
+        if self.is_top() || newer.is_top() {
+            return Relations::new();
         }
+        if self == newer {
+            return *self;
+        }
+        let mut out = Relations::new();
+        hull(self, newer, &mut out);
+        keep_held(self, newer, &mut out, false);
+        out
+    }
+
+    fn work(&self) -> Work {
+        let mut w = Work::new();
+        let mut i = 0;
+        while i < self.ge_count {
+            w.push(Lin::of(&self.ge[i]));
+            i += 1;
+        }
+        w
     }
 }
 
-fn negated(r: &Lin) -> Option<Lin> {
-    r.scale(-1)?.add_constant(-1)
+impl Work {
+    fn contradiction(&self) -> bool {
+        let mut i = 0;
+        while i < self.count {
+            if self.rows[i].is_constant() && self.rows[i].c < 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn eliminate(&self, d: usize) -> Work {
+        let mut out = Work::new();
+        out.lost = self.lost;
+        let mut i = 0;
+        while i < self.count {
+            if self.rows[i].a[d] == 0 {
+                out.push(self.rows[i]);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.count {
+            let p = self.rows[i];
+            if p.a[d] > 0 {
+                let mut j = 0;
+                while j < self.count {
+                    let n = self.rows[j];
+                    if n.a[d] < 0 {
+                        let g = gcd(p.a[d], n.a[d]);
+                        match p.combine(-n.a[d] / g, &n, p.a[d] / g) {
+                            Some(r) => out.push(r),
+                            None => out.lost = true,
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn new() -> Work {
+        Work {
+            rows: [Lin::constant(0); WORK],
+            count: 0,
+            lost: false,
+        }
+    }
+
+    fn push(&mut self, l: Lin) {
+        let t = l.tightened();
+        if t.is_constant() && t.c >= 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.count {
+            if self.rows[i] == t {
+                return;
+            }
+            i += 1;
+        }
+        if self.count == WORK {
+            self.lost = true;
+            return;
+        }
+        self.rows[self.count] = t;
+        self.count += 1;
+    }
 }
 
-fn greater(x: &Row, y: &Row) -> bool {
+fn add(a: i64, b: i64) -> Option<i64> {
+    a.checked_add(b)
+}
+
+fn add_candidates(r: &Relations, out: &mut [Lin], n: &mut usize, bounds: bool) {
     let mut i = 0;
-    while i < DIMS {
-        if x.a[i] != y.a[i] {
-            return x.a[i] > y.a[i];
+    while i < r.ge_count && *n < out.len() {
+        out[*n] = Lin::of(&r.ge[i]);
+        *n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < r.eq_count && *n + 1 < out.len() {
+        let e = Lin::of(&r.eq[i]);
+        out[*n] = e;
+        *n += 1;
+        if let Some(m) = e.scale(-1) {
+            out[*n] = m;
+            *n += 1;
         }
         i += 1;
     }
-    x.c > y.c
+    if !bounds {
+        return;
+    }
+    let mut d = 0;
+    while d < DIMS {
+        if r.mentions(d) {
+            let (low, high) = r.bounds(&Lin::dim(d), &[]);
+            if let Some(l) = low
+                && *n < out.len()
+                && let Some(x) = Lin::dim(d).add_constant(-l)
+            {
+                out[*n] = x;
+                *n += 1;
+            }
+            if let Some(h) = high
+                && *n < out.len()
+                && let Some(x) = Lin::dim(d).combine(-1, &Lin::constant(h), 1)
+            {
+                out[*n] = x;
+                *n += 1;
+            }
+        }
+        d += 1;
+    }
 }
 
-fn substitute(r: &Lin, x: usize, k: i64, s: i64, rest: &Lin) -> Option<Lin> {
-    let rx = r.a[x];
-    let mut base = *r;
-    base.a[x] = 0;
-    let base = base.scale(k.abs())?;
-    let mut t = rest.scale(-1)?;
-    t.a[x] = 1;
-    base.combine(1, &t, mul(rx, s)?)
+fn eliminate_all(mut w: Work, keep: usize) -> Work {
+    loop {
+        if w.contradiction() {
+            return w;
+        }
+        let mut best = COLUMNS;
+        let mut cost = usize::MAX;
+        let mut d = 0;
+        while d < COLUMNS {
+            if d != keep {
+                let (mut pos, mut neg) = (0, 0);
+                let mut i = 0;
+                while i < w.count {
+                    if w.rows[i].a[d] > 0 {
+                        pos += 1;
+                    } else if w.rows[i].a[d] < 0 {
+                        neg += 1;
+                    }
+                    i += 1;
+                }
+                if pos + neg > 0 && pos * neg < cost {
+                    cost = pos * neg;
+                    best = d;
+                }
+            }
+            d += 1;
+        }
+        if best == COLUMNS {
+            return w;
+        }
+        w = w.eliminate(best);
+    }
+}
+
+fn empty_row() -> Row {
+    Row { a: [0; DIMS], c: 0 }
 }
 
 fn focus(w: &Work, seed: &Lin) -> Work {
@@ -872,100 +736,67 @@ fn focus(w: &Work, seed: &Lin) -> Work {
     out
 }
 
-fn eliminate_all(mut w: Work, keep: usize) -> Work {
-    loop {
-        if w.contradiction() {
-            return w;
+fn gcd(a: i64, b: i64) -> i64 {
+    let mut x = a.unsigned_abs();
+    let mut y = b.unsigned_abs();
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    x as i64
+}
+
+fn greater(x: &Row, y: &Row) -> bool {
+    let mut i = 0;
+    while i < DIMS {
+        if x.a[i] != y.a[i] {
+            return x.a[i] > y.a[i];
         }
-        let mut best = COLUMNS;
-        let mut cost = usize::MAX;
-        let mut d = 0;
-        while d < COLUMNS {
-            if d != keep {
-                let (mut pos, mut neg) = (0, 0);
-                let mut i = 0;
-                while i < w.count {
-                    if w.rows[i].a[d] > 0 {
-                        pos += 1;
-                    } else if w.rows[i].a[d] < 0 {
-                        neg += 1;
-                    }
-                    i += 1;
-                }
-                if pos + neg > 0 && pos * neg < cost {
-                    cost = pos * neg;
-                    best = d;
-                }
-            }
-            d += 1;
+        i += 1;
+    }
+    x.c > y.c
+}
+
+fn hull(a: &Relations, b: &Relations, out: &mut Relations) {
+    let mut ga = [[0i64; COLUMNS]; COLUMNS];
+    let mut gb = [[0i64; COLUMNS]; COLUMNS];
+    let na = a.generators(&mut ga);
+    let nb = b.generators(&mut gb);
+    if na > COLUMNS || nb > COLUMNS {
+        return;
+    }
+    let mut m = [[0i64; COLUMNS]; 2 * COLUMNS];
+    let mut i = 0;
+    while i < na {
+        m[i] = ga[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < nb {
+        m[na + j] = gb[j];
+        j += 1;
+    }
+    let mut eqs = [[0i64; COLUMNS]; COLUMNS];
+    let count = null_space_rows(&m, na + nb, &mut eqs);
+    if count > COLUMNS {
+        return;
+    }
+    i = 0;
+    while i < count {
+        let mut l = Lin::constant(eqs[i][DIMS]);
+        let mut k = 0;
+        while k < DIMS {
+            l.a[k] = eqs[i][k];
+            k += 1;
         }
-        if best == COLUMNS {
-            return w;
-        }
-        w = w.eliminate(best);
+        out.add_eq(&l);
+        i += 1;
     }
 }
 
 fn infeasible(w: Work) -> bool {
     eliminate_all(w, COLUMNS).contradiction()
-}
-
-fn keep_held(from: &Relations, other: &Relations, out: &mut Relations, bounds: bool) {
-    let mut candidates = [Lin::constant(0); ROWS + 2 * DIMS + 2 * DIMS];
-    let mut n = 0;
-    add_candidates(from, &mut candidates, &mut n, bounds);
-    let mut i = 0;
-    while i < n {
-        let c = candidates[i];
-        if out.shows(&c) != Some(true) && other.holds(&c) {
-            out.add_ge(&c);
-        }
-        i += 1;
-    }
-}
-
-fn add_candidates(r: &Relations, out: &mut [Lin], n: &mut usize, bounds: bool) {
-    let mut i = 0;
-    while i < r.ge_count && *n < out.len() {
-        out[*n] = Lin::of(&r.ge[i]);
-        *n += 1;
-        i += 1;
-    }
-    i = 0;
-    while i < r.eq_count && *n + 1 < out.len() {
-        let e = Lin::of(&r.eq[i]);
-        out[*n] = e;
-        *n += 1;
-        if let Some(m) = e.scale(-1) {
-            out[*n] = m;
-            *n += 1;
-        }
-        i += 1;
-    }
-    if !bounds {
-        return;
-    }
-    let mut d = 0;
-    while d < DIMS {
-        if r.mentions(d) {
-            let (low, high) = r.bounds(&Lin::dim(d), &[]);
-            if let Some(l) = low
-                && *n < out.len()
-                && let Some(x) = Lin::dim(d).add_constant(-l)
-            {
-                out[*n] = x;
-                *n += 1;
-            }
-            if let Some(h) = high
-                && *n < out.len()
-                && let Some(x) = Lin::dim(d).combine(-1, &Lin::constant(h), 1)
-            {
-                out[*n] = x;
-                *n += 1;
-            }
-        }
-        d += 1;
-    }
 }
 
 fn join_differences(a: &Relations, b: &Relations, out: &mut Relations) {
@@ -1034,41 +865,40 @@ fn join_differences(a: &Relations, b: &Relations, out: &mut Relations) {
     }
 }
 
-fn hull(a: &Relations, b: &Relations, out: &mut Relations) {
-    let mut ga = [[0i64; COLUMNS]; COLUMNS];
-    let mut gb = [[0i64; COLUMNS]; COLUMNS];
-    let na = a.generators(&mut ga);
-    let nb = b.generators(&mut gb);
-    if na > COLUMNS || nb > COLUMNS {
-        return;
-    }
-    let mut m = [[0i64; COLUMNS]; 2 * COLUMNS];
+fn keep_held(from: &Relations, other: &Relations, out: &mut Relations, bounds: bool) {
+    let mut candidates = [Lin::constant(0); ROWS + 2 * DIMS + 2 * DIMS];
+    let mut n = 0;
+    add_candidates(from, &mut candidates, &mut n, bounds);
     let mut i = 0;
-    while i < na {
-        m[i] = ga[i];
-        i += 1;
-    }
-    let mut j = 0;
-    while j < nb {
-        m[na + j] = gb[j];
-        j += 1;
-    }
-    let mut eqs = [[0i64; COLUMNS]; COLUMNS];
-    let count = null_space_rows(&m, na + nb, &mut eqs);
-    if count > COLUMNS {
-        return;
-    }
-    i = 0;
-    while i < count {
-        let mut l = Lin::constant(eqs[i][DIMS]);
-        let mut k = 0;
-        while k < DIMS {
-            l.a[k] = eqs[i][k];
-            k += 1;
+    while i < n {
+        let c = candidates[i];
+        if out.shows(&c) != Some(true) && other.holds(&c) {
+            out.add_ge(&c);
         }
-        out.add_eq(&l);
         i += 1;
     }
+}
+
+fn mul(a: i64, b: i64) -> Option<i64> {
+    a.checked_mul(b)
+}
+
+fn narrow(v: i64) -> Option<i32> {
+    if v < i32::MIN as i64 || v > i32::MAX as i64 {
+        return None;
+    }
+    Some(v as i32)
+}
+
+fn narrow8(v: i64) -> Option<i8> {
+    if v < i8::MIN as i64 || v > i8::MAX as i64 {
+        return None;
+    }
+    Some(v as i8)
+}
+
+fn negated(r: &Lin) -> Option<Lin> {
+    r.scale(-1)?.add_constant(-1)
 }
 
 fn null_space(
@@ -1201,4 +1031,14 @@ fn null_space_rows(
         f += 1;
     }
     count
+}
+
+fn substitute(r: &Lin, x: usize, k: i64, s: i64, rest: &Lin) -> Option<Lin> {
+    let rx = r.a[x];
+    let mut base = *r;
+    base.a[x] = 0;
+    let base = base.scale(k.abs())?;
+    let mut t = rest.scale(-1)?;
+    t.a[x] = 1;
+    base.combine(1, &t, mul(rx, s)?)
 }

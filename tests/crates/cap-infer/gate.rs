@@ -466,15 +466,26 @@ fn unsafe_ignore_callee_cannot_discharge_proven_caller_without_contract() {
 
 #[test]
 fn codes_appear_only_in_the_gate() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
         for code in ["X001", "X002", "X003", "X004"] {
             assert!(
-                name == "gate.rs" || !text.contains(code),
-                "{code} in {name}"
+                rel == "gate.rs" || rel.starts_with("gate/") || !text.contains(code),
+                "{code} in {rel}"
             );
         }
     }
