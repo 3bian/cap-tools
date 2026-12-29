@@ -13,14 +13,37 @@ use cap_kernel::program::check_script;
 
 use crate::solver::{ProofBuf, prove};
 
+const MAX_BINDINGS: usize = 16;
 const MAX_MATCH_INSNS: usize = 8;
 const MAX_OPERANDS: usize = 4;
-const MAX_BINDINGS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct InsnPat {
+    op: Sym,
+    args: [Sym; MAX_OPERANDS],
+    argc: usize,
+}
 
 #[derive(Clone, Copy)]
 struct Sym {
     bytes: [u8; MAX_NAME],
     len: usize,
+}
+
+struct SymEnv {
+    names: [Sym; MAX_BINDINGS],
+    exprs: [u16; MAX_BINDINGS],
+    count: usize,
+}
+
+impl InsnPat {
+    fn empty() -> InsnPat {
+        InsnPat {
+            op: Sym::empty(),
+            args: [Sym::empty(); MAX_OPERANDS],
+            argc: 0,
+        }
+    }
 }
 
 impl Sym {
@@ -44,38 +67,7 @@ impl Sym {
     }
 }
 
-#[derive(Clone, Copy)]
-struct InsnPat {
-    op: Sym,
-    args: [Sym; MAX_OPERANDS],
-    argc: usize,
-}
-
-impl InsnPat {
-    fn empty() -> InsnPat {
-        InsnPat {
-            op: Sym::empty(),
-            args: [Sym::empty(); MAX_OPERANDS],
-            argc: 0,
-        }
-    }
-}
-
-struct SymEnv {
-    names: [Sym; MAX_BINDINGS],
-    exprs: [u16; MAX_BINDINGS],
-    count: usize,
-}
-
 impl SymEnv {
-    fn new() -> SymEnv {
-        SymEnv {
-            names: [Sym::empty(); MAX_BINDINGS],
-            exprs: [0u16; MAX_BINDINGS],
-            count: 0,
-        }
-    }
-
     fn get_or_var(&mut self, exprs: &mut Exprs, tok: &[u8]) -> Option<u16> {
         if let Some(n) = parse_i128(tok) {
             return exprs.int(n);
@@ -102,6 +94,14 @@ impl SymEnv {
         Some(v)
     }
 
+    fn new() -> SymEnv {
+        SymEnv {
+            names: [Sym::empty(); MAX_BINDINGS],
+            exprs: [0u16; MAX_BINDINGS],
+            count: 0,
+        }
+    }
+
     fn set(&mut self, name: &[u8], expr: u16) -> bool {
         let mut i = 0;
         while i < self.count {
@@ -119,156 +119,6 @@ impl SymEnv {
         self.count += 1;
         true
     }
-}
-
-fn parse_insn_pat(src: &[u8], pos: &mut usize) -> Option<InsnPat> {
-    skip_ws(src, pos);
-    if *pos >= src.len() || src[*pos] != b'(' {
-        return None;
-    }
-    *pos += 1;
-    let mut pat = InsnPat::empty();
-    let op = read_token(src, pos)?;
-    pat.op = Sym::from_slice(op);
-    loop {
-        skip_ws(src, pos);
-        if *pos >= src.len() {
-            return None;
-        }
-        if src[*pos] == b')' {
-            *pos += 1;
-            break;
-        }
-        let tok = read_token(src, pos)?;
-        if pat.argc >= MAX_OPERANDS {
-            return None;
-        }
-        pat.args[pat.argc] = Sym::from_slice(tok);
-        pat.argc += 1;
-    }
-    Some(pat)
-}
-
-/// Evaluate one RISC-V instruction symbolically according to `tables/semantics/riscv.lisp`
-/// and RV64 Zba/Zbb bitmanip semantics.
-fn eval_insn_sem(exprs: &mut Exprs, env: &mut SymEnv, pat: &InsnPat) -> Option<(Sym, u16)> {
-    let op = pat.op.slice();
-    if pat.argc < 2 {
-        return None;
-    }
-    let dst = pat.args[0];
-    let val = if op == b"add" || op == b"addi" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::Add(a, b))?
-    } else if op == b"sub" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::Sub(a, b))?
-    } else if op == b"slli" || op == b"sll" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::Shl(a, b))?
-    } else if op == b"srli" || op == b"srl" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::Shr(a, b))?
-    } else if op == b"and" || op == b"andi" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::BitAnd(a, b))?
-    } else if op == b"or" || op == b"ori" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::BitOr(a, b))?
-    } else if op == b"xor" || op == b"xori" {
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        exprs.add(Expr::BitXor(a, b))?
-    } else if op == b"sh1add" || op == b"sh2add" || op == b"sh3add" {
-        // Zba: sh{1,2,3}add rd, rs1, rs2  ==>  rd = (rs1 << {1,2,3}) + rs2
-        if pat.argc != 3 {
-            return None;
-        }
-        let sh = if op == b"sh1add" {
-            1
-        } else if op == b"sh2add" {
-            2
-        } else {
-            3
-        };
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        let sh_e = exprs.int(sh)?;
-        let shifted = exprs.add(Expr::Shl(a, sh_e))?;
-        exprs.add(Expr::Add(shifted, b))?
-    } else if op == b"andn" {
-        // Zbb: andn rd, rs1, rs2  ==>  rd = rs1 & (rs2 ^ -1)
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        let m1 = exprs.int(-1)?;
-        let nb = exprs.add(Expr::BitXor(b, m1))?;
-        exprs.add(Expr::BitAnd(a, nb))?
-    } else if op == b"orn" {
-        // Zbb: orn rd, rs1, rs2  ==>  rd = rs1 | (rs2 ^ -1)
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        let m1 = exprs.int(-1)?;
-        let nb = exprs.add(Expr::BitXor(b, m1))?;
-        exprs.add(Expr::BitOr(a, nb))?
-    } else if op == b"xnor" {
-        // Zbb: xnor rd, rs1, rs2  ==>  rd = (rs1 ^ rs2) ^ -1
-        if pat.argc != 3 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let b = env.get_or_var(exprs, pat.args[2].slice())?;
-        let m1 = exprs.int(-1)?;
-        let ab = exprs.add(Expr::BitXor(a, b))?;
-        exprs.add(Expr::BitXor(ab, m1))?
-    } else if op == b"zext.w" {
-        // Zba (RV64): zext.w rd, rs1  ==>  rd = (rs1 << 32) >>u 32
-        if pat.argc != 2 {
-            return None;
-        }
-        let a = env.get_or_var(exprs, pat.args[1].slice())?;
-        let c32 = exprs.int(32)?;
-        let shl = exprs.add(Expr::Shl(a, c32))?;
-        exprs.add(Expr::Shr(shl, c32))?
-    } else {
-        return None;
-    };
-    if !env.set(dst.slice(), val) {
-        return None;
-    }
-    Some((dst, val))
 }
 
 /// Verify every `(combine-rule ...)` in `src` universally against `tables/semantics/riscv.lisp`,
@@ -440,4 +290,154 @@ pub fn validate_combine_rules(
     }
 
     (proved, failed)
+}
+
+/// Evaluate one RISC-V instruction symbolically according to `tables/semantics/riscv.lisp`
+/// and RV64 Zba/Zbb bitmanip semantics.
+fn eval_insn_sem(exprs: &mut Exprs, env: &mut SymEnv, pat: &InsnPat) -> Option<(Sym, u16)> {
+    let op = pat.op.slice();
+    if pat.argc < 2 {
+        return None;
+    }
+    let dst = pat.args[0];
+    let val = if op == b"add" || op == b"addi" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::Add(a, b))?
+    } else if op == b"sub" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::Sub(a, b))?
+    } else if op == b"slli" || op == b"sll" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::Shl(a, b))?
+    } else if op == b"srli" || op == b"srl" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::Shr(a, b))?
+    } else if op == b"and" || op == b"andi" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::BitAnd(a, b))?
+    } else if op == b"or" || op == b"ori" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::BitOr(a, b))?
+    } else if op == b"xor" || op == b"xori" {
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        exprs.add(Expr::BitXor(a, b))?
+    } else if op == b"sh1add" || op == b"sh2add" || op == b"sh3add" {
+        // Zba: sh{1,2,3}add rd, rs1, rs2  ==>  rd = (rs1 << {1,2,3}) + rs2
+        if pat.argc != 3 {
+            return None;
+        }
+        let sh = if op == b"sh1add" {
+            1
+        } else if op == b"sh2add" {
+            2
+        } else {
+            3
+        };
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        let sh_e = exprs.int(sh)?;
+        let shifted = exprs.add(Expr::Shl(a, sh_e))?;
+        exprs.add(Expr::Add(shifted, b))?
+    } else if op == b"andn" {
+        // Zbb: andn rd, rs1, rs2  ==>  rd = rs1 & (rs2 ^ -1)
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        let m1 = exprs.int(-1)?;
+        let nb = exprs.add(Expr::BitXor(b, m1))?;
+        exprs.add(Expr::BitAnd(a, nb))?
+    } else if op == b"orn" {
+        // Zbb: orn rd, rs1, rs2  ==>  rd = rs1 | (rs2 ^ -1)
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        let m1 = exprs.int(-1)?;
+        let nb = exprs.add(Expr::BitXor(b, m1))?;
+        exprs.add(Expr::BitOr(a, nb))?
+    } else if op == b"xnor" {
+        // Zbb: xnor rd, rs1, rs2  ==>  rd = (rs1 ^ rs2) ^ -1
+        if pat.argc != 3 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let b = env.get_or_var(exprs, pat.args[2].slice())?;
+        let m1 = exprs.int(-1)?;
+        let ab = exprs.add(Expr::BitXor(a, b))?;
+        exprs.add(Expr::BitXor(ab, m1))?
+    } else if op == b"zext.w" {
+        // Zba (RV64): zext.w rd, rs1  ==>  rd = (rs1 << 32) >>u 32
+        if pat.argc != 2 {
+            return None;
+        }
+        let a = env.get_or_var(exprs, pat.args[1].slice())?;
+        let c32 = exprs.int(32)?;
+        let shl = exprs.add(Expr::Shl(a, c32))?;
+        exprs.add(Expr::Shr(shl, c32))?
+    } else {
+        return None;
+    };
+    if !env.set(dst.slice(), val) {
+        return None;
+    }
+    Some((dst, val))
+}
+
+fn parse_insn_pat(src: &[u8], pos: &mut usize) -> Option<InsnPat> {
+    skip_ws(src, pos);
+    if *pos >= src.len() || src[*pos] != b'(' {
+        return None;
+    }
+    *pos += 1;
+    let mut pat = InsnPat::empty();
+    let op = read_token(src, pos)?;
+    pat.op = Sym::from_slice(op);
+    loop {
+        skip_ws(src, pos);
+        if *pos >= src.len() {
+            return None;
+        }
+        if src[*pos] == b')' {
+            *pos += 1;
+            break;
+        }
+        let tok = read_token(src, pos)?;
+        if pat.argc >= MAX_OPERANDS {
+            return None;
+        }
+        pat.args[pat.argc] = Sym::from_slice(tok);
+        pat.argc += 1;
+    }
+    Some(pat)
 }

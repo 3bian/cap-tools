@@ -17,6 +17,33 @@ use crate::expr::{skip_sexpr, skip_ws};
 use crate::inspect::{show_symbol, write_hashes};
 use crate::rv64::{check_asm_refines_form, check_rv64_equiv_form, check_rv64_form, load_rv64_set};
 
+static FLAGS: [Flag; 4] = [
+    Flag::new(
+        b"FILE",
+        Takes::Position,
+        b"",
+        b"proof certificate script (.proof.lisp) to verify",
+    ),
+    Flag::new(
+        b"--allow-axioms",
+        Takes::Nothing,
+        b"",
+        b"permit explicit (axiom NAME) proof steps",
+    ),
+    Flag::new(
+        b"--hashes",
+        Takes::Nothing,
+        b"",
+        b"emit deterministic SHA-256 content hashes for checked items",
+    ),
+    Flag::new(
+        b"--show",
+        Takes::Value,
+        b"SYMBOL",
+        b"print elaborated theorem statement, transitive deps, and axioms for SYMBOL",
+    ),
+];
+
 const MAX_FILE: usize = 262_144;
 
 pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Result<Stats, Reject> {
@@ -82,33 +109,6 @@ pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Resu
     }
     Ok(stats)
 }
-
-static FLAGS: [Flag; 4] = [
-    Flag::new(
-        b"FILE",
-        Takes::Position,
-        b"",
-        b"proof certificate script (.proof.lisp) to verify",
-    ),
-    Flag::new(
-        b"--allow-axioms",
-        Takes::Nothing,
-        b"",
-        b"permit explicit (axiom NAME) proof steps",
-    ),
-    Flag::new(
-        b"--show",
-        Takes::Value,
-        b"SYMBOL",
-        b"print elaborated theorem statement, transitive deps, and axioms for SYMBOL",
-    ),
-    Flag::new(
-        b"--hashes",
-        Takes::Nothing,
-        b"",
-        b"emit deterministic SHA-256 content hashes for checked items",
-    ),
-];
 
 fn kernel_error(system: &mut System, color: Color, message: &[u8]) {
     if color.enabled(system, File::ERROR) {

@@ -1,40 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod proof_buf;
+
 use cap_kernel::check::{Context, MAX_HYPS};
-use cap_kernel::expr::{
-    BvAtoms, CmpOp, ConstVal, Dir, Expr, Exprs, LinIneq, MAX_LIN_COLS, write_bytes, write_i128,
-};
+use cap_kernel::expr::{BvAtoms, CmpOp, ConstVal, Dir, Expr, Exprs, LinIneq, MAX_LIN_COLS, write_bytes, write_i128};
+
+pub use crate::solver::proof_buf::ProofBuf;
 
 const MAX_FM_ROWS: usize = 96;
 const MAX_ORIGINS: usize = 24;
 const MAX_PROOF_BYTES: usize = 8192;
 const MAX_SOLVE_DEPTH: usize = 16;
-
-pub struct ProofBuf {
-    pub bytes: [u8; MAX_PROOF_BYTES],
-    pub len: usize,
-}
-
-impl ProofBuf {
-    pub fn new() -> ProofBuf {
-        ProofBuf {
-            bytes: [0u8; MAX_PROOF_BYTES],
-            len: 0,
-        }
-    }
-
-    pub fn slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-#[derive(Clone, Copy)]
-struct OriginTerm {
-    hyp: u16,
-    dir: Dir,
-    weight: i128,
-}
 
 #[derive(Clone, Copy)]
 struct FmRow {
@@ -45,39 +22,41 @@ struct FmRow {
     goal_weight: i128,
 }
 
-impl FmRow {
-    fn empty() -> FmRow {
-        FmRow {
-            ineq: LinIneq::zero(),
-            terms: [OriginTerm {
-                hyp: 0,
-                dir: Dir::Normal,
-                weight: 0,
-            }; MAX_ORIGINS],
-            term_count: 0,
-            goal_dir: Dir::Normal,
-            goal_weight: 0,
-        }
-    }
+#[derive(Clone, Copy)]
+struct OriginTerm {
+    hyp: u16,
+    dir: Dir,
+    weight: i128,
+}
 
-    fn from_hyp(ineq: LinIneq, hyp: u16, dir: Dir) -> FmRow {
-        let mut r = FmRow::empty();
-        r.ineq = ineq;
-        r.terms[0] = OriginTerm {
+impl FmRow {
+    fn add_term(&mut self, hyp: u16, dir: Dir, w: i128) -> bool {
+        if w == 0 {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.term_count {
+            if self.terms[i].hyp == hyp && self.terms[i].dir == dir {
+                match self.terms[i].weight.checked_add(w) {
+                    Some(nw) => {
+                        self.terms[i].weight = nw;
+                        return true;
+                    }
+                    None => return false,
+                }
+            }
+            i += 1;
+        }
+        if self.term_count >= MAX_ORIGINS {
+            return false;
+        }
+        self.terms[self.term_count] = OriginTerm {
             hyp,
             dir,
-            weight: 1,
+            weight: w,
         };
-        r.term_count = 1;
-        r
-    }
-
-    fn from_goal(ineq: LinIneq, dir: Dir) -> FmRow {
-        let mut r = FmRow::empty();
-        r.ineq = ineq;
-        r.goal_dir = dir;
-        r.goal_weight = 1;
-        r
+        self.term_count += 1;
+        true
     }
 
     fn combine(a: &FmRow, wa: i128, b: &FmRow, wb: i128, vc: usize) -> Option<FmRow> {
@@ -118,66 +97,17 @@ impl FmRow {
         Some(out)
     }
 
-    fn add_term(&mut self, hyp: u16, dir: Dir, w: i128) -> bool {
-        if w == 0 {
-            return true;
-        }
-        let mut i = 0;
-        while i < self.term_count {
-            if self.terms[i].hyp == hyp && self.terms[i].dir == dir {
-                match self.terms[i].weight.checked_add(w) {
-                    Some(nw) => {
-                        self.terms[i].weight = nw;
-                        return true;
-                    }
-                    None => return false,
-                }
-            }
-            i += 1;
-        }
-        if self.term_count >= MAX_ORIGINS {
-            return false;
-        }
-        self.terms[self.term_count] = OriginTerm {
-            hyp,
-            dir,
-            weight: w,
-        };
-        self.term_count += 1;
-        true
-    }
-
-    fn reduce_gcd(&mut self, vc: usize) {
-        let mut g = self.goal_weight;
-        let mut i = 0;
-        while i < self.term_count {
-            g = gcd_i128(g, self.terms[i].weight);
-            i += 1;
-        }
-        if g <= 1 {
-            return;
-        }
-        if self.ineq.rhs % g != 0 {
-            return;
-        }
-        let mut v = 0;
-        while v < vc {
-            if self.ineq.coeffs[v] % g != 0 {
-                return;
-            }
-            v += 1;
-        }
-        self.goal_weight /= g;
-        let mut k = 0;
-        while k < self.term_count {
-            self.terms[k].weight /= g;
-            k += 1;
-        }
-        self.ineq.rhs /= g;
-        let mut v2 = 0;
-        while v2 < vc {
-            self.ineq.coeffs[v2] /= g;
-            v2 += 1;
+    fn empty() -> FmRow {
+        FmRow {
+            ineq: LinIneq::zero(),
+            terms: [OriginTerm {
+                hyp: 0,
+                dir: Dir::Normal,
+                weight: 0,
+            }; MAX_ORIGINS],
+            term_count: 0,
+            goal_dir: Dir::Normal,
+            goal_weight: 0,
         }
     }
 
@@ -239,21 +169,60 @@ impl FmRow {
         }
         write_i128(self.goal_weight, out, pos) && write_bytes(b")", out, pos)
     }
-}
 
-fn abs_i128(x: i128) -> i128 {
-    if x < 0 { -x } else { x }
-}
-
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = abs_i128(a);
-    b = abs_i128(b);
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
+    fn from_goal(ineq: LinIneq, dir: Dir) -> FmRow {
+        let mut r = FmRow::empty();
+        r.ineq = ineq;
+        r.goal_dir = dir;
+        r.goal_weight = 1;
+        r
     }
-    a
+
+    fn from_hyp(ineq: LinIneq, hyp: u16, dir: Dir) -> FmRow {
+        let mut r = FmRow::empty();
+        r.ineq = ineq;
+        r.terms[0] = OriginTerm {
+            hyp,
+            dir,
+            weight: 1,
+        };
+        r.term_count = 1;
+        r
+    }
+
+    fn reduce_gcd(&mut self, vc: usize) {
+        let mut g = self.goal_weight;
+        let mut i = 0;
+        while i < self.term_count {
+            g = gcd_i128(g, self.terms[i].weight);
+            i += 1;
+        }
+        if g <= 1 {
+            return;
+        }
+        if self.ineq.rhs % g != 0 {
+            return;
+        }
+        let mut v = 0;
+        while v < vc {
+            if self.ineq.coeffs[v] % g != 0 {
+                return;
+            }
+            v += 1;
+        }
+        self.goal_weight /= g;
+        let mut k = 0;
+        while k < self.term_count {
+            self.terms[k].weight /= g;
+            k += 1;
+        }
+        self.ineq.rhs /= g;
+        let mut v2 = 0;
+        while v2 < vc {
+            self.ineq.coeffs[v2] /= g;
+            v2 += 1;
+        }
+    }
 }
 
 pub fn prove(exprs: &mut Exprs, hyps: &[u16], goal: u16, out: &mut ProofBuf) -> bool {
@@ -315,6 +284,522 @@ pub fn prove(exprs: &mut Exprs, hyps: &[u16], goal: u16, out: &mut ProofBuf) -> 
         out.len = 0;
         false
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_loop_induct(
+    exprs: &mut Exprs,
+    hyps: &[u16],
+    vars: &[u16],
+    inits: &[u16],
+    nexts: &[u16],
+    cond: u16,
+    inv: u16,
+    goal: u16,
+    out: &mut ProofBuf,
+) -> bool {
+    if hyps.len() > MAX_HYPS || vars.len() != inits.len() || vars.len() != nexts.len() {
+        return false;
+    }
+    let saved_count = exprs.count;
+    let saved_vars = exprs.var_count;
+
+    let inv_base = match exprs.subst_vars(inv, vars, inits) {
+        Some(e) => e,
+        None => return false,
+    };
+    let mut p_base = ProofBuf::new();
+    if !prove(exprs, hyps, inv_base, &mut p_base) {
+        exprs.count = saved_count;
+        exprs.var_count = saved_vars;
+        return false;
+    }
+
+    let mut frame = [0u16; MAX_HYPS];
+    let mut fcount = 0usize;
+    let mut h = 0;
+    while h < hyps.len() {
+        let mut mentions = false;
+        let mut k = 0;
+        while k < vars.len() {
+            if exprs.mentions_var(hyps[h], vars[k]) {
+                mentions = true;
+                break;
+            }
+            k += 1;
+        }
+        if !mentions && fcount < MAX_HYPS {
+            frame[fcount] = hyps[h];
+            fcount += 1;
+        }
+        h += 1;
+    }
+    if fcount + 2 > MAX_HYPS {
+        exprs.count = saved_count;
+        exprs.var_count = saved_vars;
+        return false;
+    }
+
+    let inv_next = match exprs.subst_vars(inv, vars, nexts) {
+        Some(e) => e,
+        None => {
+            exprs.count = saved_count;
+            exprs.var_count = saved_vars;
+            return false;
+        }
+    };
+    frame[fcount] = inv;
+    frame[fcount + 1] = cond;
+    let mut p_step = ProofBuf::new();
+    if !prove(exprs, &frame[..fcount + 2], inv_next, &mut p_step) {
+        exprs.count = saved_count;
+        exprs.var_count = saved_vars;
+        return false;
+    }
+
+    let not_cond = match exprs.add(Expr::Not(cond)) {
+        Some(e) => e,
+        None => {
+            exprs.count = saved_count;
+            exprs.var_count = saved_vars;
+            return false;
+        }
+    };
+    frame[fcount] = inv;
+    frame[fcount + 1] = not_cond;
+    let mut p_exit = ProofBuf::new();
+    if !prove(exprs, &frame[..fcount + 2], goal, &mut p_exit) {
+        exprs.count = saved_count;
+        exprs.var_count = saved_vars;
+        return false;
+    }
+
+    let mut pos = 0usize;
+    let mut ok = write_bytes(b"(loop-induct [", &mut out.bytes, &mut pos);
+    let mut k = 0;
+    while ok && k < vars.len() {
+        if k > 0 {
+            ok = write_bytes(b" ", &mut out.bytes, &mut pos);
+        }
+        let vnode = match exprs.add(Expr::Var(vars[k])) {
+            Some(v) => v,
+            None => {
+                ok = false;
+                break;
+            }
+        };
+        ok = ok
+            && write_bytes(b"(", &mut out.bytes, &mut pos)
+            && exprs.format(vnode, &mut out.bytes, &mut pos)
+            && write_bytes(b" ", &mut out.bytes, &mut pos)
+            && exprs.format(inits[k], &mut out.bytes, &mut pos)
+            && write_bytes(b" ", &mut out.bytes, &mut pos)
+            && exprs.format(nexts[k], &mut out.bytes, &mut pos)
+            && write_bytes(b")", &mut out.bytes, &mut pos);
+        k += 1;
+    }
+    ok = ok
+        && write_bytes(b"] ", &mut out.bytes, &mut pos)
+        && exprs.format(cond, &mut out.bytes, &mut pos)
+        && write_bytes(b" ", &mut out.bytes, &mut pos)
+        && exprs.format(inv, &mut out.bytes, &mut pos)
+        && write_bytes(b" ", &mut out.bytes, &mut pos)
+        && write_bytes(p_base.slice(), &mut out.bytes, &mut pos)
+        && write_bytes(b" ", &mut out.bytes, &mut pos)
+        && write_bytes(p_step.slice(), &mut out.bytes, &mut pos)
+        && write_bytes(b" ", &mut out.bytes, &mut pos)
+        && write_bytes(p_exit.slice(), &mut out.bytes, &mut pos)
+        && write_bytes(b")", &mut out.bytes, &mut pos);
+
+    exprs.count = saved_count;
+    exprs.var_count = saved_vars;
+    if !ok {
+        out.len = 0;
+        return false;
+    }
+    out.len = pos;
+
+    let mut ctx = Context::new();
+    let mut i = 0;
+    while i < saved_count {
+        ctx.exprs.nodes[i] = exprs.nodes[i];
+        i += 1;
+    }
+    ctx.exprs.count = saved_count;
+    let mut v = 0;
+    while v < saved_vars {
+        ctx.exprs.vars[v] = exprs.vars[v];
+        v += 1;
+    }
+    ctx.exprs.var_count = saved_vars;
+    let mut hi = 0;
+    while hi < hyps.len() {
+        if ctx.push_hyp(hyps[hi]).is_err() {
+            out.len = 0;
+            return false;
+        }
+        hi += 1;
+    }
+    if ctx.verify(goal, &out.bytes[..out.len]).is_ok() {
+        true
+    } else {
+        out.len = 0;
+        false
+    }
+}
+
+fn abs_i128(x: i128) -> i128 {
+    if x < 0 { -x } else { x }
+}
+
+fn collect_bv_terms(exprs: &Exprs, id: u16, out: &mut [u16; 16], count: &mut usize) {
+    if *count >= 16 {
+        return;
+    }
+    let node = match exprs.get(id) {
+        Some(n) => n,
+        None => return,
+    };
+    match node {
+        Expr::BitAnd(a, b) | Expr::BitOr(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) => {
+            collect_bv_terms(exprs, a, out, count);
+            collect_bv_terms(exprs, b, out, count);
+            if *count < 16 {
+                let mut dup = false;
+                let mut i = 0;
+                while i < *count {
+                    if exprs.same(out[i], id) {
+                        dup = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !dup {
+                    out[*count] = id;
+                    *count += 1;
+                }
+            }
+        }
+        Expr::BitXor(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Implies(a, b)
+        | Expr::Cmp(_, a, b) => {
+            collect_bv_terms(exprs, a, out, count);
+            collect_bv_terms(exprs, b, out, count);
+        }
+        Expr::Neg(a) | Expr::Not(a) => collect_bv_terms(exprs, a, out, count),
+        Expr::Ite(c, t, e) => {
+            collect_bv_terms(exprs, c, out, count);
+            collect_bv_terms(exprs, t, out, count);
+            collect_bv_terms(exprs, e, out, count);
+        }
+        Expr::Int(_) | Expr::Bool(_) | Expr::Var(_) => {}
+    }
+}
+
+fn extract_ne(exprs: &Exprs, id: u16) -> Option<(u16, u16)> {
+    match exprs.get(id)? {
+        Expr::Cmp(CmpOp::Ne, a, b) => Some((a, b)),
+        Expr::Not(inner) => match exprs.get(inner)? {
+            Expr::Cmp(CmpOp::Eq, a, b) => Some((a, b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn find_ite_cond(
+    exprs: &Exprs,
+    goal: u16,
+    hyps: &[u16; MAX_HYPS],
+    hyp_count: usize,
+) -> Option<u16> {
+    if let Some(c) = find_ite_in_expr(exprs, goal) {
+        return Some(c);
+    }
+    let mut i = 0;
+    while i < hyp_count {
+        if let Some(c) = find_ite_in_expr(exprs, hyps[i]) {
+            return Some(c);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ite_in_expr(exprs: &Exprs, id: u16) -> Option<u16> {
+    match exprs.get(id)? {
+        Expr::Ite(c, _, _) => Some(c),
+        Expr::Neg(a) | Expr::Not(a) => find_ite_in_expr(exprs, a),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Implies(a, b)
+        | Expr::Cmp(_, a, b) => {
+            if let Some(c) = find_ite_in_expr(exprs, a) {
+                return Some(c);
+            }
+            find_ite_in_expr(exprs, b)
+        }
+        Expr::Int(_) | Expr::Bool(_) | Expr::Var(_) => None,
+    }
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = abs_i128(a);
+    b = abs_i128(b);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn has_hyp(exprs: &Exprs, hyps: &[u16; MAX_HYPS], hyp_count: usize, target: u16) -> bool {
+    let mut i = 0;
+    while i < hyp_count {
+        if exprs.same(hyps[i], target) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_direct_neg(exprs: &Exprs, a: u16, b: u16) -> bool {
+    if let Some(Expr::Not(inner)) = exprs.get(a)
+        && exprs.same(inner, b)
+    {
+        return true;
+    }
+    if let Some(Expr::Not(inner)) = exprs.get(b)
+        && exprs.same(inner, a)
+    {
+        return true;
+    }
+    if let (Some(Expr::Cmp(op1, x1, y1)), Some(Expr::Cmp(op2, x2, y2))) =
+        (exprs.get(a), exprs.get(b))
+        && op1.negate() == op2
+        && exprs.same(x1, x2)
+        && exprs.same(y1, y2)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_equality(exprs: &Exprs, id: u16) -> bool {
+    match exprs.get(id) {
+        Some(Expr::Cmp(CmpOp::Eq, _, _)) => true,
+        Some(Expr::Not(inner)) => match exprs.get(inner) {
+            Some(Expr::Cmp(CmpOp::Ne, _, _)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_tautology(ineq: &LinIneq, vc: usize) -> bool {
+    if ineq.rhs < 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < vc {
+        if ineq.coeffs[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn match_aligned_step(exprs: &Exprs, x: u16, step: i128) -> Option<(u16, u16, u32)> {
+    let mut k = 0u32;
+    let mut s = step;
+    while s > 1 {
+        s >>= 1;
+        k += 1;
+    }
+    if k < 1 || k > 16 {
+        return None;
+    }
+    if let Some(Expr::Add(a, b)) = exprs.get(x) {
+        if let Some(Expr::Mul(i, c)) = exprs.get(b)
+            && let Some(ConstVal::Int(cv)) = exprs.eval_const(c)
+            && cv == step
+        {
+            return Some((a, i, k));
+        }
+        if let Some(Expr::Mul(c, i)) = exprs.get(b)
+            && let Some(ConstVal::Int(cv)) = exprs.eval_const(c)
+            && cv == step
+        {
+            return Some((a, i, k));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_farkas(
+    exprs: &Exprs,
+    hyps: &[u16; MAX_HYPS],
+    hyp_count: usize,
+    goal: u16,
+    goal_dir: Dir,
+    include_goal: bool,
+    out: &mut [u8],
+    pos: &mut usize,
+) -> bool {
+    let mut atoms = BvAtoms::new();
+    let mut rows = [FmRow::empty(); MAX_FM_ROWS];
+    let mut row_count = 0usize;
+
+    let mut i = 0;
+    while i < hyp_count {
+        let h = hyps[i];
+        let is_eq = is_equality(exprs, h);
+        if is_eq {
+            if let Some(ineq_le) = exprs.to_ineq_with_atoms(h, false, Dir::EqLe, &mut atoms, true)
+                && row_count < MAX_FM_ROWS
+            {
+                rows[row_count] = FmRow::from_hyp(ineq_le, i as u16, Dir::EqLe);
+                row_count += 1;
+            }
+            if let Some(ineq_ge) = exprs.to_ineq_with_atoms(h, false, Dir::EqGe, &mut atoms, true)
+                && row_count < MAX_FM_ROWS
+            {
+                rows[row_count] = FmRow::from_hyp(ineq_ge, i as u16, Dir::EqGe);
+                row_count += 1;
+            }
+        } else if let Some(ineq) = exprs.to_ineq_with_atoms(h, false, Dir::Normal, &mut atoms, true)
+            && row_count < MAX_FM_ROWS
+        {
+            rows[row_count] = FmRow::from_hyp(ineq, i as u16, Dir::Normal);
+            row_count += 1;
+        }
+        i += 1;
+    }
+
+    if include_goal {
+        let is_false_goal = match exprs.eval_const(goal) {
+            Some(ConstVal::Bool(false)) => true,
+            _ => false,
+        };
+        if !is_false_goal
+            && let Some(g_ineq) = exprs.to_ineq_with_atoms(goal, true, goal_dir, &mut atoms, true)
+            && row_count < MAX_FM_ROWS
+        {
+            rows[row_count] = FmRow::from_goal(g_ineq, goal_dir);
+            row_count += 1;
+        }
+    }
+
+    let vc = atoms.col_count(exprs.var_count);
+
+    let mut r = 0;
+    while r < row_count {
+        if rows[r].ineq.is_contradiction(vc) {
+            return rows[r].format_farkas(out, pos);
+        }
+        r += 1;
+    }
+
+    let mut eliminated = [false; MAX_LIN_COLS];
+    let mut step = 0;
+    while step < vc {
+        let mut best_var: Option<usize> = None;
+        let mut best_cost = usize::MAX;
+        let mut v = 0;
+        while v < vc {
+            if !eliminated[v] {
+                let mut pos_c = 0usize;
+                let mut neg_c = 0usize;
+                let mut k = 0;
+                while k < row_count {
+                    let c = rows[k].ineq.coeffs[v];
+                    if c > 0 {
+                        pos_c += 1;
+                    } else if c < 0 {
+                        neg_c += 1;
+                    }
+                    k += 1;
+                }
+                if pos_c > 0 && neg_c > 0 {
+                    let cost = pos_c * neg_c;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_var = Some(v);
+                    }
+                }
+            }
+            v += 1;
+        }
+
+        let var = match best_var {
+            Some(v) => v,
+            None => break,
+        };
+        eliminated[var] = true;
+
+        let mut next = [FmRow::empty(); MAX_FM_ROWS];
+        let mut next_count = 0usize;
+
+        let mut k = 0;
+        while k < row_count {
+            if rows[k].ineq.coeffs[var] == 0 && next_count < MAX_FM_ROWS {
+                next[next_count] = rows[k];
+                next_count += 1;
+            }
+            k += 1;
+        }
+
+        let mut pi = 0;
+        while pi < row_count {
+            let cp = rows[pi].ineq.coeffs[var];
+            if cp > 0 {
+                let mut ni = 0;
+                while ni < row_count {
+                    let cn = rows[ni].ineq.coeffs[var];
+                    if cn < 0 {
+                        let b = -cn;
+                        let g = gcd_i128(cp, b);
+                        let wp = b / g;
+                        let wn = cp / g;
+                        if let Some(comb) = FmRow::combine(&rows[pi], wp, &rows[ni], wn, vc) {
+                            if comb.ineq.is_contradiction(vc) {
+                                return comb.format_farkas(out, pos);
+                            }
+                            if next_count < MAX_FM_ROWS && !is_tautology(&comb.ineq, vc) {
+                                next[next_count] = comb;
+                                next_count += 1;
+                            }
+                        }
+                    }
+                    ni += 1;
+                }
+            }
+            pi += 1;
+        }
+
+        rows = next;
+        row_count = next_count;
+        step += 1;
+    }
+
+    false
 }
 
 fn solve_rec(
@@ -620,269 +1105,6 @@ fn solve_rec(
     }
 
     false
-}
-
-fn extract_ne(exprs: &Exprs, id: u16) -> Option<(u16, u16)> {
-    match exprs.get(id)? {
-        Expr::Cmp(CmpOp::Ne, a, b) => Some((a, b)),
-        Expr::Not(inner) => match exprs.get(inner)? {
-            Expr::Cmp(CmpOp::Eq, a, b) => Some((a, b)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_farkas(
-    exprs: &Exprs,
-    hyps: &[u16; MAX_HYPS],
-    hyp_count: usize,
-    goal: u16,
-    goal_dir: Dir,
-    include_goal: bool,
-    out: &mut [u8],
-    pos: &mut usize,
-) -> bool {
-    let mut atoms = BvAtoms::new();
-    let mut rows = [FmRow::empty(); MAX_FM_ROWS];
-    let mut row_count = 0usize;
-
-    let mut i = 0;
-    while i < hyp_count {
-        let h = hyps[i];
-        let is_eq = is_equality(exprs, h);
-        if is_eq {
-            if let Some(ineq_le) = exprs.to_ineq_with_atoms(h, false, Dir::EqLe, &mut atoms, true)
-                && row_count < MAX_FM_ROWS
-            {
-                rows[row_count] = FmRow::from_hyp(ineq_le, i as u16, Dir::EqLe);
-                row_count += 1;
-            }
-            if let Some(ineq_ge) = exprs.to_ineq_with_atoms(h, false, Dir::EqGe, &mut atoms, true)
-                && row_count < MAX_FM_ROWS
-            {
-                rows[row_count] = FmRow::from_hyp(ineq_ge, i as u16, Dir::EqGe);
-                row_count += 1;
-            }
-        } else if let Some(ineq) = exprs.to_ineq_with_atoms(h, false, Dir::Normal, &mut atoms, true)
-            && row_count < MAX_FM_ROWS
-        {
-            rows[row_count] = FmRow::from_hyp(ineq, i as u16, Dir::Normal);
-            row_count += 1;
-        }
-        i += 1;
-    }
-
-    if include_goal {
-        let is_false_goal = match exprs.eval_const(goal) {
-            Some(ConstVal::Bool(false)) => true,
-            _ => false,
-        };
-        if !is_false_goal
-            && let Some(g_ineq) = exprs.to_ineq_with_atoms(goal, true, goal_dir, &mut atoms, true)
-            && row_count < MAX_FM_ROWS
-        {
-            rows[row_count] = FmRow::from_goal(g_ineq, goal_dir);
-            row_count += 1;
-        }
-    }
-
-    let vc = atoms.col_count(exprs.var_count);
-
-    let mut r = 0;
-    while r < row_count {
-        if rows[r].ineq.is_contradiction(vc) {
-            return rows[r].format_farkas(out, pos);
-        }
-        r += 1;
-    }
-
-    let mut eliminated = [false; MAX_LIN_COLS];
-    let mut step = 0;
-    while step < vc {
-        let mut best_var: Option<usize> = None;
-        let mut best_cost = usize::MAX;
-        let mut v = 0;
-        while v < vc {
-            if !eliminated[v] {
-                let mut pos_c = 0usize;
-                let mut neg_c = 0usize;
-                let mut k = 0;
-                while k < row_count {
-                    let c = rows[k].ineq.coeffs[v];
-                    if c > 0 {
-                        pos_c += 1;
-                    } else if c < 0 {
-                        neg_c += 1;
-                    }
-                    k += 1;
-                }
-                if pos_c > 0 && neg_c > 0 {
-                    let cost = pos_c * neg_c;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_var = Some(v);
-                    }
-                }
-            }
-            v += 1;
-        }
-
-        let var = match best_var {
-            Some(v) => v,
-            None => break,
-        };
-        eliminated[var] = true;
-
-        let mut next = [FmRow::empty(); MAX_FM_ROWS];
-        let mut next_count = 0usize;
-
-        let mut k = 0;
-        while k < row_count {
-            if rows[k].ineq.coeffs[var] == 0 && next_count < MAX_FM_ROWS {
-                next[next_count] = rows[k];
-                next_count += 1;
-            }
-            k += 1;
-        }
-
-        let mut pi = 0;
-        while pi < row_count {
-            let cp = rows[pi].ineq.coeffs[var];
-            if cp > 0 {
-                let mut ni = 0;
-                while ni < row_count {
-                    let cn = rows[ni].ineq.coeffs[var];
-                    if cn < 0 {
-                        let b = -cn;
-                        let g = gcd_i128(cp, b);
-                        let wp = b / g;
-                        let wn = cp / g;
-                        if let Some(comb) = FmRow::combine(&rows[pi], wp, &rows[ni], wn, vc) {
-                            if comb.ineq.is_contradiction(vc) {
-                                return comb.format_farkas(out, pos);
-                            }
-                            if next_count < MAX_FM_ROWS && !is_tautology(&comb.ineq, vc) {
-                                next[next_count] = comb;
-                                next_count += 1;
-                            }
-                        }
-                    }
-                    ni += 1;
-                }
-            }
-            pi += 1;
-        }
-
-        rows = next;
-        row_count = next_count;
-        step += 1;
-    }
-
-    false
-}
-
-fn is_tautology(ineq: &LinIneq, vc: usize) -> bool {
-    if ineq.rhs < 0 {
-        return false;
-    }
-    let mut i = 0;
-    while i < vc {
-        if ineq.coeffs[i] != 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn is_equality(exprs: &Exprs, id: u16) -> bool {
-    match exprs.get(id) {
-        Some(Expr::Cmp(CmpOp::Eq, _, _)) => true,
-        Some(Expr::Not(inner)) => match exprs.get(inner) {
-            Some(Expr::Cmp(CmpOp::Ne, _, _)) => true,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn has_hyp(exprs: &Exprs, hyps: &[u16; MAX_HYPS], hyp_count: usize, target: u16) -> bool {
-    let mut i = 0;
-    while i < hyp_count {
-        if exprs.same(hyps[i], target) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn is_direct_neg(exprs: &Exprs, a: u16, b: u16) -> bool {
-    if let Some(Expr::Not(inner)) = exprs.get(a)
-        && exprs.same(inner, b)
-    {
-        return true;
-    }
-    if let Some(Expr::Not(inner)) = exprs.get(b)
-        && exprs.same(inner, a)
-    {
-        return true;
-    }
-    if let (Some(Expr::Cmp(op1, x1, y1)), Some(Expr::Cmp(op2, x2, y2))) =
-        (exprs.get(a), exprs.get(b))
-        && op1.negate() == op2
-        && exprs.same(x1, x2)
-        && exprs.same(y1, y2)
-    {
-        return true;
-    }
-    false
-}
-
-fn find_ite_cond(
-    exprs: &Exprs,
-    goal: u16,
-    hyps: &[u16; MAX_HYPS],
-    hyp_count: usize,
-) -> Option<u16> {
-    if let Some(c) = find_ite_in_expr(exprs, goal) {
-        return Some(c);
-    }
-    let mut i = 0;
-    while i < hyp_count {
-        if let Some(c) = find_ite_in_expr(exprs, hyps[i]) {
-            return Some(c);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_ite_in_expr(exprs: &Exprs, id: u16) -> Option<u16> {
-    match exprs.get(id)? {
-        Expr::Ite(c, _, _) => Some(c),
-        Expr::Neg(a) | Expr::Not(a) => find_ite_in_expr(exprs, a),
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::BitAnd(a, b)
-        | Expr::BitOr(a, b)
-        | Expr::BitXor(a, b)
-        | Expr::Shl(a, b)
-        | Expr::Shr(a, b)
-        | Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Implies(a, b)
-        | Expr::Cmp(_, a, b) => {
-            if let Some(c) = find_ite_in_expr(exprs, a) {
-                return Some(c);
-            }
-            find_ite_in_expr(exprs, b)
-        }
-        Expr::Int(_) | Expr::Bool(_) | Expr::Var(_) => None,
-    }
 }
 
 fn try_bv_lemma(
@@ -1206,242 +1428,4 @@ fn try_bv_lemma(
         }
     }
     false
-}
-
-fn match_aligned_step(exprs: &Exprs, x: u16, step: i128) -> Option<(u16, u16, u32)> {
-    let mut k = 0u32;
-    let mut s = step;
-    while s > 1 {
-        s >>= 1;
-        k += 1;
-    }
-    if k < 1 || k > 16 {
-        return None;
-    }
-    if let Some(Expr::Add(a, b)) = exprs.get(x) {
-        if let Some(Expr::Mul(i, c)) = exprs.get(b)
-            && let Some(ConstVal::Int(cv)) = exprs.eval_const(c)
-            && cv == step
-        {
-            return Some((a, i, k));
-        }
-        if let Some(Expr::Mul(c, i)) = exprs.get(b)
-            && let Some(ConstVal::Int(cv)) = exprs.eval_const(c)
-            && cv == step
-        {
-            return Some((a, i, k));
-        }
-    }
-    None
-}
-
-fn collect_bv_terms(exprs: &Exprs, id: u16, out: &mut [u16; 16], count: &mut usize) {
-    if *count >= 16 {
-        return;
-    }
-    let node = match exprs.get(id) {
-        Some(n) => n,
-        None => return,
-    };
-    match node {
-        Expr::BitAnd(a, b) | Expr::BitOr(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) => {
-            collect_bv_terms(exprs, a, out, count);
-            collect_bv_terms(exprs, b, out, count);
-            if *count < 16 {
-                let mut dup = false;
-                let mut i = 0;
-                while i < *count {
-                    if exprs.same(out[i], id) {
-                        dup = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !dup {
-                    out[*count] = id;
-                    *count += 1;
-                }
-            }
-        }
-        Expr::BitXor(a, b)
-        | Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Implies(a, b)
-        | Expr::Cmp(_, a, b) => {
-            collect_bv_terms(exprs, a, out, count);
-            collect_bv_terms(exprs, b, out, count);
-        }
-        Expr::Neg(a) | Expr::Not(a) => collect_bv_terms(exprs, a, out, count),
-        Expr::Ite(c, t, e) => {
-            collect_bv_terms(exprs, c, out, count);
-            collect_bv_terms(exprs, t, out, count);
-            collect_bv_terms(exprs, e, out, count);
-        }
-        Expr::Int(_) | Expr::Bool(_) | Expr::Var(_) => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn prove_loop_induct(
-    exprs: &mut Exprs,
-    hyps: &[u16],
-    vars: &[u16],
-    inits: &[u16],
-    nexts: &[u16],
-    cond: u16,
-    inv: u16,
-    goal: u16,
-    out: &mut ProofBuf,
-) -> bool {
-    if hyps.len() > MAX_HYPS || vars.len() != inits.len() || vars.len() != nexts.len() {
-        return false;
-    }
-    let saved_count = exprs.count;
-    let saved_vars = exprs.var_count;
-
-    let inv_base = match exprs.subst_vars(inv, vars, inits) {
-        Some(e) => e,
-        None => return false,
-    };
-    let mut p_base = ProofBuf::new();
-    if !prove(exprs, hyps, inv_base, &mut p_base) {
-        exprs.count = saved_count;
-        exprs.var_count = saved_vars;
-        return false;
-    }
-
-    let mut frame = [0u16; MAX_HYPS];
-    let mut fcount = 0usize;
-    let mut h = 0;
-    while h < hyps.len() {
-        let mut mentions = false;
-        let mut k = 0;
-        while k < vars.len() {
-            if exprs.mentions_var(hyps[h], vars[k]) {
-                mentions = true;
-                break;
-            }
-            k += 1;
-        }
-        if !mentions && fcount < MAX_HYPS {
-            frame[fcount] = hyps[h];
-            fcount += 1;
-        }
-        h += 1;
-    }
-    if fcount + 2 > MAX_HYPS {
-        exprs.count = saved_count;
-        exprs.var_count = saved_vars;
-        return false;
-    }
-
-    let inv_next = match exprs.subst_vars(inv, vars, nexts) {
-        Some(e) => e,
-        None => {
-            exprs.count = saved_count;
-            exprs.var_count = saved_vars;
-            return false;
-        }
-    };
-    frame[fcount] = inv;
-    frame[fcount + 1] = cond;
-    let mut p_step = ProofBuf::new();
-    if !prove(exprs, &frame[..fcount + 2], inv_next, &mut p_step) {
-        exprs.count = saved_count;
-        exprs.var_count = saved_vars;
-        return false;
-    }
-
-    let not_cond = match exprs.add(Expr::Not(cond)) {
-        Some(e) => e,
-        None => {
-            exprs.count = saved_count;
-            exprs.var_count = saved_vars;
-            return false;
-        }
-    };
-    frame[fcount] = inv;
-    frame[fcount + 1] = not_cond;
-    let mut p_exit = ProofBuf::new();
-    if !prove(exprs, &frame[..fcount + 2], goal, &mut p_exit) {
-        exprs.count = saved_count;
-        exprs.var_count = saved_vars;
-        return false;
-    }
-
-    let mut pos = 0usize;
-    let mut ok = write_bytes(b"(loop-induct [", &mut out.bytes, &mut pos);
-    let mut k = 0;
-    while ok && k < vars.len() {
-        if k > 0 {
-            ok = write_bytes(b" ", &mut out.bytes, &mut pos);
-        }
-        let vnode = match exprs.add(Expr::Var(vars[k])) {
-            Some(v) => v,
-            None => {
-                ok = false;
-                break;
-            }
-        };
-        ok = ok
-            && write_bytes(b"(", &mut out.bytes, &mut pos)
-            && exprs.format(vnode, &mut out.bytes, &mut pos)
-            && write_bytes(b" ", &mut out.bytes, &mut pos)
-            && exprs.format(inits[k], &mut out.bytes, &mut pos)
-            && write_bytes(b" ", &mut out.bytes, &mut pos)
-            && exprs.format(nexts[k], &mut out.bytes, &mut pos)
-            && write_bytes(b")", &mut out.bytes, &mut pos);
-        k += 1;
-    }
-    ok = ok
-        && write_bytes(b"] ", &mut out.bytes, &mut pos)
-        && exprs.format(cond, &mut out.bytes, &mut pos)
-        && write_bytes(b" ", &mut out.bytes, &mut pos)
-        && exprs.format(inv, &mut out.bytes, &mut pos)
-        && write_bytes(b" ", &mut out.bytes, &mut pos)
-        && write_bytes(p_base.slice(), &mut out.bytes, &mut pos)
-        && write_bytes(b" ", &mut out.bytes, &mut pos)
-        && write_bytes(p_step.slice(), &mut out.bytes, &mut pos)
-        && write_bytes(b" ", &mut out.bytes, &mut pos)
-        && write_bytes(p_exit.slice(), &mut out.bytes, &mut pos)
-        && write_bytes(b")", &mut out.bytes, &mut pos);
-
-    exprs.count = saved_count;
-    exprs.var_count = saved_vars;
-    if !ok {
-        out.len = 0;
-        return false;
-    }
-    out.len = pos;
-
-    let mut ctx = Context::new();
-    let mut i = 0;
-    while i < saved_count {
-        ctx.exprs.nodes[i] = exprs.nodes[i];
-        i += 1;
-    }
-    ctx.exprs.count = saved_count;
-    let mut v = 0;
-    while v < saved_vars {
-        ctx.exprs.vars[v] = exprs.vars[v];
-        v += 1;
-    }
-    ctx.exprs.var_count = saved_vars;
-    let mut hi = 0;
-    while hi < hyps.len() {
-        if ctx.push_hyp(hyps[hi]).is_err() {
-            out.len = 0;
-            return false;
-        }
-        hi += 1;
-    }
-    if ctx.verify(goal, &out.bytes[..out.len]).is_ok() {
-        true
-    } else {
-        out.len = 0;
-        false
-    }
 }

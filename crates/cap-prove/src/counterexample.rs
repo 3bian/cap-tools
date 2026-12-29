@@ -4,29 +4,114 @@
 //! Concrete counterexample extraction for failed VCs (`V001`, `PRV-009`, `PRV-TST-003`)
 //! and concrete `:pre` satisfiability witness synthesis (`VAC-002`, `ASM-012`).
 
+pub mod model;
+
 use cap_kernel::expr::{CmpOp, ConstVal, Expr, Exprs, MAX_VARS, write_bytes, write_i128};
+
+pub use crate::counterexample::model::Model;
 
 const MAX_CANDS: usize = 24;
 const MAX_EVAL_BUDGET: usize = 4096;
 
-#[derive(Clone, Copy)]
-pub struct Model {
-    pub vals: [i128; MAX_VARS],
-    pub count: usize,
-}
-
-impl Model {
-    pub fn empty(count: usize) -> Model {
-        Model {
-            vals: [0i128; MAX_VARS],
-            count,
-        }
-    }
-}
-
 /// Evaluate an `Expr` under a concrete integer variable assignment.
 pub fn eval_expr(exprs: &Exprs, id: u16, vals: &[i128]) -> Option<ConstVal> {
     eval_expr_depth(exprs, id, vals, 0)
+}
+
+/// Find a concrete falsifying assignment satisfying `hyps` and violating `goal` (`PRV-009`).
+pub fn find_counterexample(exprs: &Exprs, hyps: &[u16], goal: u16) -> Option<Model> {
+    search_model(exprs, hyps, Some(goal))
+}
+
+/// Find a concrete witness assignment satisfying all `:pre` hypotheses (`VAC-002`, `ASM-012`).
+pub fn find_pre_witness(exprs: &Exprs, pre_hyps: &[u16]) -> Option<Model> {
+    search_model(exprs, pre_hyps, None)
+}
+
+/// Format a concrete variable assignment as `x = 0, y = 1`.
+pub fn format_model(exprs: &Exprs, model: &Model, out: &mut [u8], pos: &mut usize) -> bool {
+    let mut i = 0usize;
+    while i < model.count && i < exprs.var_count {
+        if i > 0 && !write_bytes(b", ", out, pos) {
+            return false;
+        }
+        if !write_bytes(exprs.vars[i].slice(), out, pos)
+            || !write_bytes(b" = ", out, pos)
+            || !write_i128(model.vals[i], out, pos)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_sat(exprs: &Exprs, hyps: &[u16], goal_opt: Option<u16>, vals: &[i128]) -> bool {
+    let mut i = 0;
+    while i < hyps.len() {
+        match eval_expr(exprs, hyps[i], vals) {
+            Some(ConstVal::Bool(true)) => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    if let Some(g) = goal_opt {
+        match eval_expr(exprs, g, vals) {
+            Some(ConstVal::Bool(false)) => true,
+            _ => false,
+        }
+    } else {
+        true
+    }
+}
+
+fn collect_consts(
+    exprs: &Exprs,
+    id: u16,
+    cands: &mut [i128; MAX_CANDS],
+    count: &mut usize,
+    depth: usize,
+) {
+    if depth >= 32 || *count >= MAX_CANDS {
+        return;
+    }
+    let node = match exprs.get(id) {
+        Some(n) => n,
+        None => return,
+    };
+    match node {
+        Expr::Int(n) => {
+            push_cand(cands, count, n);
+            if let Some(m) = n.checked_sub(1) {
+                push_cand(cands, count, m);
+            }
+            if let Some(p) = n.checked_add(1) {
+                push_cand(cands, count, p);
+            }
+        }
+        Expr::Neg(a) | Expr::Not(a) => collect_consts(exprs, a, cands, count, depth + 1),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Implies(a, b)
+        | Expr::Cmp(_, a, b) => {
+            collect_consts(exprs, a, cands, count, depth + 1);
+            collect_consts(exprs, b, cands, count, depth + 1);
+        }
+        Expr::Ite(c, t, e) => {
+            collect_consts(exprs, c, cands, count, depth + 1);
+            collect_consts(exprs, t, cands, count, depth + 1);
+            collect_consts(exprs, e, cands, count, depth + 1);
+        }
+        _ => {}
+    }
 }
 
 fn eval_expr_depth(exprs: &Exprs, id: u16, vals: &[i128], depth: usize) -> Option<ConstVal> {
@@ -155,69 +240,6 @@ fn eval_expr_depth(exprs: &Exprs, id: u16, vals: &[i128], depth: usize) -> Optio
     }
 }
 
-fn push_cand(cands: &mut [i128; MAX_CANDS], count: &mut usize, val: i128) {
-    let mut i = 0;
-    while i < *count {
-        if cands[i] == val {
-            return;
-        }
-        i += 1;
-    }
-    if *count < MAX_CANDS {
-        cands[*count] = val;
-        *count += 1;
-    }
-}
-
-fn collect_consts(
-    exprs: &Exprs,
-    id: u16,
-    cands: &mut [i128; MAX_CANDS],
-    count: &mut usize,
-    depth: usize,
-) {
-    if depth >= 32 || *count >= MAX_CANDS {
-        return;
-    }
-    let node = match exprs.get(id) {
-        Some(n) => n,
-        None => return,
-    };
-    match node {
-        Expr::Int(n) => {
-            push_cand(cands, count, n);
-            if let Some(m) = n.checked_sub(1) {
-                push_cand(cands, count, m);
-            }
-            if let Some(p) = n.checked_add(1) {
-                push_cand(cands, count, p);
-            }
-        }
-        Expr::Neg(a) | Expr::Not(a) => collect_consts(exprs, a, cands, count, depth + 1),
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::BitAnd(a, b)
-        | Expr::BitOr(a, b)
-        | Expr::BitXor(a, b)
-        | Expr::Shl(a, b)
-        | Expr::Shr(a, b)
-        | Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Implies(a, b)
-        | Expr::Cmp(_, a, b) => {
-            collect_consts(exprs, a, cands, count, depth + 1);
-            collect_consts(exprs, b, cands, count, depth + 1);
-        }
-        Expr::Ite(c, t, e) => {
-            collect_consts(exprs, c, cands, count, depth + 1);
-            collect_consts(exprs, t, cands, count, depth + 1);
-            collect_consts(exprs, e, cands, count, depth + 1);
-        }
-        _ => {}
-    }
-}
-
 /// Propagate equality definitions `(= var expr)` in hypotheses to compute derived variables
 /// (such as `result = (+ x 1)`) before checking predicates.
 fn propagate_equalities(exprs: &Exprs, hyps: &[u16], vals: &mut [i128]) {
@@ -250,22 +272,17 @@ fn propagate_equalities(exprs: &Exprs, hyps: &[u16], vals: &mut [i128]) {
     }
 }
 
-fn check_sat(exprs: &Exprs, hyps: &[u16], goal_opt: Option<u16>, vals: &[i128]) -> bool {
+fn push_cand(cands: &mut [i128; MAX_CANDS], count: &mut usize, val: i128) {
     let mut i = 0;
-    while i < hyps.len() {
-        match eval_expr(exprs, hyps[i], vals) {
-            Some(ConstVal::Bool(true)) => {}
-            _ => return false,
+    while i < *count {
+        if cands[i] == val {
+            return;
         }
         i += 1;
     }
-    if let Some(g) = goal_opt {
-        match eval_expr(exprs, g, vals) {
-            Some(ConstVal::Bool(false)) => true,
-            _ => false,
-        }
-    } else {
-        true
+    if *count < MAX_CANDS {
+        cands[*count] = val;
+        *count += 1;
     }
 }
 
@@ -408,32 +425,4 @@ fn search_model(exprs: &Exprs, hyps: &[u16], goal_opt: Option<u16>) -> Option<Mo
         base += 1;
     }
     None
-}
-
-/// Find a concrete falsifying assignment satisfying `hyps` and violating `goal` (`PRV-009`).
-pub fn find_counterexample(exprs: &Exprs, hyps: &[u16], goal: u16) -> Option<Model> {
-    search_model(exprs, hyps, Some(goal))
-}
-
-/// Find a concrete witness assignment satisfying all `:pre` hypotheses (`VAC-002`, `ASM-012`).
-pub fn find_pre_witness(exprs: &Exprs, pre_hyps: &[u16]) -> Option<Model> {
-    search_model(exprs, pre_hyps, None)
-}
-
-/// Format a concrete variable assignment as `x = 0, y = 1`.
-pub fn format_model(exprs: &Exprs, model: &Model, out: &mut [u8], pos: &mut usize) -> bool {
-    let mut i = 0usize;
-    while i < model.count && i < exprs.var_count {
-        if i > 0 && !write_bytes(b", ", out, pos) {
-            return false;
-        }
-        if !write_bytes(exprs.vars[i].slice(), out, pos)
-            || !write_bytes(b" = ", out, pos)
-            || !write_i128(model.vals[i], out, pos)
-        {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }

@@ -5,64 +5,18 @@
 //! declaration-level proof caching with `--no-cache` fail-closed standalone kernel
 //! re-checking (`PRV-007`, `HYG-012`).
 
+pub mod unfold_def;
+
 use cap_common::system::access::Access;
 use cap_common::system::system::System;
 use cap_kernel::check::read_token;
 use cap_kernel::expr::{MAX_NAME, skip_sexpr, skip_ws, write_bytes};
 use cap_kernel::inspect::sha256_hex;
 
+pub use crate::cache::unfold_def::UnfoldDef;
 use crate::lisp::{DefnSpan, MAX_FUNCS};
 
 const MAX_UNFOLD_PARAMS: usize = 4;
-
-#[derive(Clone, Copy)]
-pub struct UnfoldDef {
-    pub name: [u8; MAX_NAME],
-    pub name_len: usize,
-    pub params: [[u8; MAX_NAME]; MAX_UNFOLD_PARAMS],
-    pub param_lens: [usize; MAX_UNFOLD_PARAMS],
-    pub param_count: usize,
-    pub body_start: usize,
-    pub body_end: usize,
-    pub span_start: usize,
-    pub span_end: usize,
-    pub marked_unfold: bool,
-}
-
-impl UnfoldDef {
-    pub fn empty() -> UnfoldDef {
-        UnfoldDef {
-            name: [0u8; MAX_NAME],
-            name_len: 0,
-            params: [[0u8; MAX_NAME]; MAX_UNFOLD_PARAMS],
-            param_lens: [0usize; MAX_UNFOLD_PARAMS],
-            param_count: 0,
-            body_start: 0,
-            body_end: 0,
-            span_start: 0,
-            span_end: 0,
-            marked_unfold: false,
-        }
-    }
-
-    pub fn name_slice(&self) -> &[u8] {
-        &self.name[..self.name_len]
-    }
-}
-
-fn slice_has(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
 
 /// Extract single-expression helper definitions and record whether each carries `:unfold true`.
 pub fn collect_unfold_defs(
@@ -143,62 +97,75 @@ pub fn collect_unfold_defs(
     count
 }
 
-fn caller_allows_unfold(caller_src: &[u8], callee_name: &[u8], callee: &UnfoldDef) -> bool {
-    if callee.marked_unfold {
-        return true;
-    }
-    // Check if caller's attribute map explicitly requests `:unfold [callee]` or `:unfold callee`.
-    let mut p = 0usize;
-    while p < caller_src.len() && caller_src[p] != b'{' {
-        p += 1;
-    }
-    if p >= caller_src.len() {
-        return false;
-    }
-    let ms = p;
-    let mut me = p;
-    if skip_sexpr(caller_src, &mut me).is_none() {
-        return false;
-    }
-    let map = &caller_src[ms..me];
-    let mut mp = 1usize;
-    while mp + 1 < map.len() {
-        skip_ws(map, &mut mp);
-        if mp >= map.len() || map[mp] == b'}' {
-            break;
+/// Compute transitive SHA-256 content digest for a declaration + any unfolded dependencies (`PRV-007`).
+pub fn decl_digest_hex(
+    defn_bytes: &[u8],
+    allow_axioms: bool,
+    out_hex: &mut [u8; 64],
+) {
+    let mut payload = [0u8; 32_768];
+    let mut pos = 0usize;
+    let _ = write_bytes(b"cap-prove-v1:", &mut payload, &mut pos);
+    let _ = write_bytes(
+        if allow_axioms { b"ax1:" } else { b"ax0:" },
+        &mut payload,
+        &mut pos,
+    );
+    let take = if defn_bytes.len() > payload.len() - pos {
+        payload.len() - pos
+    } else {
+        defn_bytes.len()
+    };
+    payload[pos..pos + take].copy_from_slice(&defn_bytes[..take]);
+    pos += take;
+    sha256_hex(&payload[..pos], out_hex);
+}
+
+/// Load a cached declaration certificate if present under `cache_dir`.
+pub fn load_cached_proof(
+    system: &mut System,
+    cache_dir: &[u8],
+    hex: &[u8; 64],
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut path = [0u8; 512];
+    let plen = cache_entry_path(cache_dir, hex, &mut path);
+    let fd = system.open(&path[..plen], Access::Read).ok()?;
+    let mut total = 0usize;
+    loop {
+        if total >= out.len() {
+            system.close(fd);
+            return None;
         }
-        let key = match read_token(map, &mut mp) {
-            Some(k) => k,
-            None => break,
-        };
-        skip_ws(map, &mut mp);
-        let vs = mp;
-        if skip_sexpr(map, &mut mp).is_none() {
-            break;
-        }
-        let ve = mp;
-        if key == b":unfold" {
-            let val = &map[vs..ve];
-            if val == callee_name {
-                return true;
-            }
-            if val.len() >= 2 && val[0] == b'[' {
-                let mut vp = 1usize;
-                while vp + 1 < val.len() {
-                    skip_ws(val, &mut vp);
-                    if vp >= val.len() || val[vp] == b']' {
-                        break;
-                    }
-                    if let Some(tok) = read_token(val, &mut vp)
-                        && tok == callee_name
-                    {
-                        return true;
-                    }
-                }
+        match system.read(fd, &mut out[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                system.close(fd);
+                return None;
             }
         }
     }
-    false
+    system.close(fd);
+    if total == 0 { None } else { Some(total) }
+}
+
+/// Store a kernel-checked declaration certificate under `cache_dir`.
+pub fn store_cached_proof(
+    system: &mut System,
+    cache_dir: &[u8],
+    hex: &[u8; 64],
+    cert: &[u8],
+) -> bool {
+    let mut path = [0u8; 512];
+    let plen = cache_entry_path(cache_dir, hex, &mut path);
+    let fd = match system.open(&path[..plen], Access::Write) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let ok = system.write(fd, cert).is_ok();
+    system.close(fd);
+    ok
 }
 
 /// Expand calls to `:unfold`-permitted helper definitions inside a single `defn` span,
@@ -291,30 +258,6 @@ pub fn unfold_defn_calls(
     (opos, did_unfold)
 }
 
-/// Compute transitive SHA-256 content digest for a declaration + any unfolded dependencies (`PRV-007`).
-pub fn decl_digest_hex(
-    defn_bytes: &[u8],
-    allow_axioms: bool,
-    out_hex: &mut [u8; 64],
-) {
-    let mut payload = [0u8; 32_768];
-    let mut pos = 0usize;
-    let _ = write_bytes(b"cap-prove-v1:", &mut payload, &mut pos);
-    let _ = write_bytes(
-        if allow_axioms { b"ax1:" } else { b"ax0:" },
-        &mut payload,
-        &mut pos,
-    );
-    let take = if defn_bytes.len() > payload.len() - pos {
-        payload.len() - pos
-    } else {
-        defn_bytes.len()
-    };
-    payload[pos..pos + take].copy_from_slice(&defn_bytes[..take]);
-    pos += take;
-    sha256_hex(&payload[..pos], out_hex);
-}
-
 fn cache_entry_path(cache_dir: &[u8], hex: &[u8; 64], out: &mut [u8; 512]) -> usize {
     let mut pos = 0usize;
     let _ = write_bytes(cache_dir, out, &mut pos);
@@ -326,49 +269,74 @@ fn cache_entry_path(cache_dir: &[u8], hex: &[u8; 64], out: &mut [u8; 512]) -> us
     pos
 }
 
-/// Load a cached declaration certificate if present under `cache_dir`.
-pub fn load_cached_proof(
-    system: &mut System,
-    cache_dir: &[u8],
-    hex: &[u8; 64],
-    out: &mut [u8],
-) -> Option<usize> {
-    let mut path = [0u8; 512];
-    let plen = cache_entry_path(cache_dir, hex, &mut path);
-    let fd = system.open(&path[..plen], Access::Read).ok()?;
-    let mut total = 0usize;
-    loop {
-        if total >= out.len() {
-            system.close(fd);
-            return None;
+fn caller_allows_unfold(caller_src: &[u8], callee_name: &[u8], callee: &UnfoldDef) -> bool {
+    if callee.marked_unfold {
+        return true;
+    }
+    // Check if caller's attribute map explicitly requests `:unfold [callee]` or `:unfold callee`.
+    let mut p = 0usize;
+    while p < caller_src.len() && caller_src[p] != b'{' {
+        p += 1;
+    }
+    if p >= caller_src.len() {
+        return false;
+    }
+    let ms = p;
+    let mut me = p;
+    if skip_sexpr(caller_src, &mut me).is_none() {
+        return false;
+    }
+    let map = &caller_src[ms..me];
+    let mut mp = 1usize;
+    while mp + 1 < map.len() {
+        skip_ws(map, &mut mp);
+        if mp >= map.len() || map[mp] == b'}' {
+            break;
         }
-        match system.read(fd, &mut out[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => {
-                system.close(fd);
-                return None;
+        let key = match read_token(map, &mut mp) {
+            Some(k) => k,
+            None => break,
+        };
+        skip_ws(map, &mut mp);
+        let vs = mp;
+        if skip_sexpr(map, &mut mp).is_none() {
+            break;
+        }
+        let ve = mp;
+        if key == b":unfold" {
+            let val = &map[vs..ve];
+            if val == callee_name {
+                return true;
+            }
+            if val.len() >= 2 && val[0] == b'[' {
+                let mut vp = 1usize;
+                while vp + 1 < val.len() {
+                    skip_ws(val, &mut vp);
+                    if vp >= val.len() || val[vp] == b']' {
+                        break;
+                    }
+                    if let Some(tok) = read_token(val, &mut vp)
+                        && tok == callee_name
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }
-    system.close(fd);
-    if total == 0 { None } else { Some(total) }
+    false
 }
 
-/// Store a kernel-checked declaration certificate under `cache_dir`.
-pub fn store_cached_proof(
-    system: &mut System,
-    cache_dir: &[u8],
-    hex: &[u8; 64],
-    cert: &[u8],
-) -> bool {
-    let mut path = [0u8; 512];
-    let plen = cache_entry_path(cache_dir, hex, &mut path);
-    let fd = match system.open(&path[..plen], Access::Write) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let ok = system.write(fd, cert).is_ok();
-    system.close(fd);
-    ok
+fn slice_has(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }

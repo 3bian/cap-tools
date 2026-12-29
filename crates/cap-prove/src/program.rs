@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod verdict;
+
 use cap_common::lisp::form_index::{FormIndex, FormKind};
 use cap_common::options::common::VERSION;
 use cap_common::report::color::{BOLD, CYAN, Color, GREEN, PLACEHOLDER, RED, RESET};
@@ -16,22 +18,16 @@ use cap_kernel::program::check_script;
 use cap_kernel::rv64::TargetIsa;
 
 use crate::asm_refine::prove_asm_routines;
-use crate::cache::{
-    UnfoldDef, collect_unfold_defs, decl_digest_hex, load_cached_proof, store_cached_proof,
-    unfold_defn_calls,
-};
-use crate::compose::{
-    MAX_COMPOSE_CERTS, MAX_COMPOSE_SYMS, NameBuf, PathItem, run_compose,
-};
+use crate::cache::{UnfoldDef, collect_unfold_defs, decl_digest_hex, load_cached_proof, store_cached_proof, unfold_defn_calls};
+use crate::compose::{MAX_COMPOSE_CERTS, MAX_COMPOSE_SYMS, NameBuf, PathItem, run_compose};
 use crate::counterexample::{find_counterexample, find_pre_witness, format_model};
 use crate::lisp::{DefnSpan, FuncAnalysis, MAX_FUNCS, Vc, analyze_defn, scan_defns};
+pub use crate::program::verdict::Verdict;
 use crate::rules::validate_combine_rules;
 use crate::solver::{ProofBuf, prove, prove_loop_induct};
 use crate::stdlib::{STDLIB_LEMMAS, verify_stdlib};
 use crate::upgrade::upgrade_bytes_ex;
-use crate::validate::{
-    ValidateStatus, init_rv64, validate_equiv_objects, validate_function_isa, validate_opt_source,
-};
+use crate::validate::{ValidateStatus, init_rv64, validate_equiv_objects, validate_function_isa, validate_opt_source};
 
 const MAX_FILE: usize = 262_144;
 const MAX_PROOFS_OUT: usize = 262_144;
@@ -46,47 +42,6 @@ enum Mode {
     Compose,
     ValidateRules,
     Stdlib,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Verdict {
-    pub tier: u8,
-    pub proved: u32,
-    pub manual: u32,
-    pub validated: u32,
-    pub unproved: u32,
-    pub axioms: u32,
-    pub kernel_rejected: u32,
-    pub contract_errors: u32,
-}
-
-impl Verdict {
-    pub fn new() -> Verdict {
-        Verdict {
-            tier: 0,
-            proved: 0,
-            manual: 0,
-            validated: 0,
-            unproved: 0,
-            axioms: 0,
-            kernel_rejected: 0,
-            contract_errors: 0,
-        }
-    }
-
-    pub fn compute_tier(&mut self, validated_mode: bool) {
-        if self.unproved > 0 || self.kernel_rejected > 0 || self.contract_errors > 0 {
-            self.tier = 0;
-        } else if validated_mode && self.validated > 0 {
-            self.tier = 3;
-        } else if self.manual > 0 || self.axioms > 0 {
-            self.tier = 2;
-        } else if self.proved > 0 {
-            self.tier = 1;
-        } else {
-            self.tier = 0;
-        }
-    }
 }
 
 pub fn run(system: &mut System) -> i32 {
@@ -887,33 +842,70 @@ pub fn run(system: &mut System) -> i32 {
     }
 }
 
-fn verify_manual(
+fn append_theorem(
     exprs: &cap_kernel::expr::Exprs,
     vc: &Vc,
     proof_bytes: &[u8],
-    allow_axioms: bool,
-) -> Result<u32, Reject> {
-    let mut ctx = Context::new();
-    ctx.allow_axioms = allow_axioms;
-    let mut k = 0;
-    while k < exprs.count {
-        ctx.exprs.nodes[k] = exprs.nodes[k];
-        k += 1;
-    }
-    ctx.exprs.count = exprs.count;
-    let mut v = 0;
-    while v < exprs.var_count {
-        ctx.exprs.vars[v] = exprs.vars[v];
-        v += 1;
-    }
-    ctx.exprs.var_count = exprs.var_count;
+    out: &mut [u8],
+    pos: &mut usize,
+) {
+    let _ = write_bytes(b"(theorem ", out, pos);
+    let _ = write_bytes(vc.name_slice(), out, pos);
+    let _ = write_bytes(b" :hyps [", out, pos);
     let mut h = 0;
     while h < vc.hyp_count {
-        ctx.push_hyp(vc.hyps[h])?;
+        if h > 0 {
+            let _ = write_bytes(b" ", out, pos);
+        }
+        let _ = exprs.format(vc.hyps[h], out, pos);
         h += 1;
     }
-    ctx.verify(vc.goal, proof_bytes)?;
-    Ok(ctx.axioms_used)
+    let _ = write_bytes(b"] :goal ", out, pos);
+    let _ = exprs.format(vc.goal, out, pos);
+    let _ = write_bytes(b" :proof ", out, pos);
+    let _ = write_bytes(proof_bytes, out, pos);
+    let _ = write_bytes(b")\n", out, pos);
+}
+
+fn copy_into(src: &[u8], dst: &mut [u8]) -> usize {
+    let n = if src.len() > dst.len() {
+        dst.len()
+    } else {
+        src.len()
+    };
+    let mut i = 0;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+    n
+}
+
+fn emit_open_goal(system: &mut System, exprs: &cap_kernel::expr::Exprs, vc: &Vc) {
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
+    let _ = write_bytes(b"error[V001]: could not prove `", &mut buf, &mut pos);
+    let _ = write_bytes(vc.name_slice(), &mut buf, &mut pos);
+    let _ = write_bytes(b"`\n(goal ", &mut buf, &mut pos);
+    let _ = write_bytes(vc.name_slice(), &mut buf, &mut pos);
+    let _ = write_bytes(b" :hyps [", &mut buf, &mut pos);
+    let mut h = 0;
+    while h < vc.hyp_count {
+        if h > 0 {
+            let _ = write_bytes(b" ", &mut buf, &mut pos);
+        }
+        let _ = exprs.format(vc.hyps[h], &mut buf, &mut pos);
+        h += 1;
+    }
+    let _ = write_bytes(b"] :goal ", &mut buf, &mut pos);
+    let _ = exprs.format(vc.goal, &mut buf, &mut pos);
+    let _ = write_bytes(b")\n", &mut buf, &mut pos);
+    if let Some(model) = find_counterexample(exprs, &vc.hyps[..vc.hyp_count], vc.goal) {
+        let _ = write_bytes(b"note: counterexample: ", &mut buf, &mut pos);
+        let _ = format_model(exprs, &model, &mut buf, &mut pos);
+        let _ = write_bytes(b"\n", &mut buf, &mut pos);
+    }
+    let _ = system.write(File::ERROR, &buf[..pos]);
 }
 
 fn find_manual_proof<'a>(src: &'a [u8], vc_name: &[u8]) -> Option<&'a [u8]> {
@@ -955,180 +947,6 @@ fn find_manual_proof<'a>(src: &'a [u8], vc_name: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
-fn append_theorem(
-    exprs: &cap_kernel::expr::Exprs,
-    vc: &Vc,
-    proof_bytes: &[u8],
-    out: &mut [u8],
-    pos: &mut usize,
-) {
-    let _ = write_bytes(b"(theorem ", out, pos);
-    let _ = write_bytes(vc.name_slice(), out, pos);
-    let _ = write_bytes(b" :hyps [", out, pos);
-    let mut h = 0;
-    while h < vc.hyp_count {
-        if h > 0 {
-            let _ = write_bytes(b" ", out, pos);
-        }
-        let _ = exprs.format(vc.hyps[h], out, pos);
-        h += 1;
-    }
-    let _ = write_bytes(b"] :goal ", out, pos);
-    let _ = exprs.format(vc.goal, out, pos);
-    let _ = write_bytes(b" :proof ", out, pos);
-    let _ = write_bytes(proof_bytes, out, pos);
-    let _ = write_bytes(b")\n", out, pos);
-}
-
-fn emit_open_goal(system: &mut System, exprs: &cap_kernel::expr::Exprs, vc: &Vc) {
-    let mut buf = [0u8; 4096];
-    let mut pos = 0usize;
-    let _ = write_bytes(b"error[V001]: could not prove `", &mut buf, &mut pos);
-    let _ = write_bytes(vc.name_slice(), &mut buf, &mut pos);
-    let _ = write_bytes(b"`\n(goal ", &mut buf, &mut pos);
-    let _ = write_bytes(vc.name_slice(), &mut buf, &mut pos);
-    let _ = write_bytes(b" :hyps [", &mut buf, &mut pos);
-    let mut h = 0;
-    while h < vc.hyp_count {
-        if h > 0 {
-            let _ = write_bytes(b" ", &mut buf, &mut pos);
-        }
-        let _ = exprs.format(vc.hyps[h], &mut buf, &mut pos);
-        h += 1;
-    }
-    let _ = write_bytes(b"] :goal ", &mut buf, &mut pos);
-    let _ = exprs.format(vc.goal, &mut buf, &mut pos);
-    let _ = write_bytes(b")\n", &mut buf, &mut pos);
-    if let Some(model) = find_counterexample(exprs, &vc.hyps[..vc.hyp_count], vc.goal) {
-        let _ = write_bytes(b"note: counterexample: ", &mut buf, &mut pos);
-        let _ = format_model(exprs, &model, &mut buf, &mut pos);
-        let _ = write_bytes(b"\n", &mut buf, &mut pos);
-    }
-    let _ = system.write(File::ERROR, &buf[..pos]);
-}
-
-fn write_verdict(system: &mut System, fd: File, v: &Verdict) {
-    let mut n_tier = [0u8; 16];
-    let mut n_proved = [0u8; 16];
-    let mut n_val = [0u8; 16];
-    let mut n_unp = [0u8; 16];
-    let mut n_ax = [0u8; 16];
-    let l1 = decimal(v.tier as u64, &mut n_tier);
-    let l2 = decimal(v.proved as u64, &mut n_proved);
-    let l3 = decimal(v.validated as u64, &mut n_val);
-    let l4 = decimal(v.unproved as u64, &mut n_unp);
-    let l5 = decimal(v.axioms as u64, &mut n_ax);
-    let _ = system.write(fd, b"(verdict {:tier ");
-    let _ = system.write(fd, &n_tier[..l1]);
-    let _ = system.write(fd, b", :proved ");
-    let _ = system.write(fd, &n_proved[..l2]);
-    let _ = system.write(fd, b", :validated ");
-    let _ = system.write(fd, &n_val[..l3]);
-    let _ = system.write(fd, b", :unproved ");
-    let _ = system.write(fd, &n_unp[..l4]);
-    let _ = system.write(fd, b", :axioms ");
-    let _ = system.write(fd, &n_ax[..l5]);
-    let _ = system.write(fd, b"})\n");
-}
-
-fn write_error(system: &mut System, color: Color, code: &[u8], message: &[u8]) {
-    let colored = color.enabled(system, File::ERROR);
-    if colored {
-        let _ = system.write(File::ERROR, RED);
-    }
-    let _ = system.write(File::ERROR, b"error[");
-    let _ = system.write(File::ERROR, code);
-    let _ = system.write(File::ERROR, b"]");
-    if colored {
-        let _ = system.write(File::ERROR, RESET);
-        let _ = system.write(File::ERROR, BOLD);
-    }
-    let _ = system.write(File::ERROR, b": ");
-    let _ = system.write(File::ERROR, message);
-    if colored {
-        let _ = system.write(File::ERROR, RESET);
-    }
-    let _ = system.write(File::ERROR, b"\n");
-}
-
-fn write_styled(system: &mut System, colored: bool, ansi: &[u8], text: &[u8]) {
-    if colored {
-        let _ = system.write(File::OUTPUT, ansi);
-    }
-    let _ = system.write(File::OUTPUT, text);
-    if colored {
-        let _ = system.write(File::OUTPUT, RESET);
-    }
-}
-
-fn write_help_text(system: &mut System, text: &[u8], color: Color) {
-    let colored = color.enabled(system, File::OUTPUT);
-    if !colored {
-        let _ = system.write(File::OUTPUT, text);
-        return;
-    }
-    let mut section = 0u8;
-    let mut pos = 0usize;
-    while pos < text.len() {
-        let start = pos;
-        while pos < text.len() && text[pos] != b'\n' {
-            pos += 1;
-        }
-        let line = &text[start..pos];
-        if line == b"Commands:" || line == b"Arguments:" || line == b"Options:" {
-            section = if line == b"Arguments:" { 2 } else { 1 };
-            write_styled(system, true, GREEN, line);
-        } else if let Some(rest) = line.strip_prefix(b"Usage: ") {
-            write_styled(system, true, GREEN, b"Usage:");
-            let _ = system.write(File::OUTPUT, b" ");
-            let mut end = 0usize;
-            while end < rest.len() && rest[end] != b' ' {
-                end += 1;
-            }
-            write_styled(system, true, CYAN, &rest[..end]);
-            if end < rest.len() {
-                write_styled(system, true, PLACEHOLDER, &rest[end..]);
-            }
-        } else if section != 0 && line.starts_with(b"  ") && line.len() > 2 {
-            let mut col_end = 2usize;
-            while col_end < line.len() {
-                if col_end + 1 < line.len() && line[col_end] == b' ' && line[col_end + 1] == b' ' {
-                    break;
-                }
-                col_end += 1;
-            }
-            let _ = system.write(File::OUTPUT, b"  ");
-            let spec = &line[2..col_end];
-            if section == 2 {
-                write_styled(system, true, PLACEHOLDER, spec);
-            } else {
-                let mut sp = 0usize;
-                while sp < spec.len() && spec[sp] != b' ' {
-                    sp += 1;
-                }
-                if sp < spec.len() && spec[sp] == b' ' && sp > 0 && spec[sp - 1] == b',' {
-                    write_styled(system, true, CYAN, spec);
-                } else {
-                    write_styled(system, true, CYAN, &spec[..sp]);
-                    if sp < spec.len() {
-                        write_styled(system, true, PLACEHOLDER, &spec[sp..]);
-                    }
-                }
-            }
-            let _ = system.write(File::OUTPUT, &line[col_end..]);
-        } else {
-            if line.is_empty() {
-                section = 0;
-            }
-            let _ = system.write(File::OUTPUT, line);
-        }
-        if pos < text.len() && text[pos] == b'\n' {
-            let _ = system.write(File::OUTPUT, b"\n");
-            pos += 1;
-        }
-    }
-}
-
 fn print_help(system: &mut System, color: Color) {
     write_help_text(
         system,
@@ -1160,6 +978,33 @@ Options:\n\
 \n\
 See 'cap-prove help <command>' for more information on a specific command.\n",
         color,
+    );
+}
+
+fn print_help_lisp(system: &mut System) {
+    let _ = system.write(
+        File::OUTPUT,
+        b"(program cap-prove \"Verify Cap LISP contracts and RV64I translation via cap-kernel.\")\n\
+(command prove \"INPUT\" \"prove contracts and :total obligations (default)\")\n\
+(command validate \"INPUT OBJECT\" \"prove and validate machine code in OBJECT.o (Tier 3)\")\n\
+(command validate-opt \"BEFORE AFTER\" \"prove source equivalence BEFORE.lisp vs AFTER.lisp\")\n\
+(command validate-equiv \"BEFORE AFTER\" \"prove object equivalence BEFORE.o vs AFTER.o\")\n\
+(command upgrade \"INPUT\" \"discharge cap-infer :unproven sites to :proven\")\n\
+(command help \"[COMMAND]\" \"show this help, or a command's help\")\n\
+(flag \"--isa\" value \"ISA\" \"rv64imc|rv64imcy|cheriot\")\n\
+(flag \"--symbol\" value \"NAME\" \"symbol name (validate-equiv)\")\n\
+(flag \"--params\" value \"N\" \"parameter count 0..8 (validate-equiv)\")\n\
+(flag \"--proofs\" value \"FILE\" \"manual proof certificates (Tier 2)\")\n\
+(flag \"--emit-proofs\" value \"FILE\" \"write kernel-checkable proof certificates\")\n\
+(flag \"--allow-axioms\" nothing \"permit explicit (axiom NAME) steps\")\n\
+(flag \"--erase-traps\" nothing \"rewrite kernel-proved *.trap ops to *.wrap\")\n\
+(flag \"--only\" value \"PREFIX\" \"verify only functions matching PREFIX\")\n\
+(flag \"-o\" value \"FILE\" \"output path (upgrade)\")\n\
+(flag \"-h\" nothing \"show this help\")\n\
+(flag \"--help\" nothing \"show this help\")\n\
+(flag \"-V\" nothing \"print version\")\n\
+(flag \"--version\" nothing \"print version\")\n\
+(flag \"--help-lisp\" nothing \"show every command and flag as LISP data\")\n",
     );
 }
 
@@ -1274,45 +1119,28 @@ Usage: cap-prove stdlib [--emit-proofs FILE]\n"
     write_help_text(system, text, color);
 }
 
-fn print_help_lisp(system: &mut System) {
-    let _ = system.write(
-        File::OUTPUT,
-        b"(program cap-prove \"Verify Cap LISP contracts and RV64I translation via cap-kernel.\")\n\
-(command prove \"INPUT\" \"prove contracts and :total obligations (default)\")\n\
-(command validate \"INPUT OBJECT\" \"prove and validate machine code in OBJECT.o (Tier 3)\")\n\
-(command validate-opt \"BEFORE AFTER\" \"prove source equivalence BEFORE.lisp vs AFTER.lisp\")\n\
-(command validate-equiv \"BEFORE AFTER\" \"prove object equivalence BEFORE.o vs AFTER.o\")\n\
-(command upgrade \"INPUT\" \"discharge cap-infer :unproven sites to :proven\")\n\
-(command help \"[COMMAND]\" \"show this help, or a command's help\")\n\
-(flag \"--isa\" value \"ISA\" \"rv64imc|rv64imcy|cheriot\")\n\
-(flag \"--symbol\" value \"NAME\" \"symbol name (validate-equiv)\")\n\
-(flag \"--params\" value \"N\" \"parameter count 0..8 (validate-equiv)\")\n\
-(flag \"--proofs\" value \"FILE\" \"manual proof certificates (Tier 2)\")\n\
-(flag \"--emit-proofs\" value \"FILE\" \"write kernel-checkable proof certificates\")\n\
-(flag \"--allow-axioms\" nothing \"permit explicit (axiom NAME) steps\")\n\
-(flag \"--erase-traps\" nothing \"rewrite kernel-proved *.trap ops to *.wrap\")\n\
-(flag \"--only\" value \"PREFIX\" \"verify only functions matching PREFIX\")\n\
-(flag \"-o\" value \"FILE\" \"output path (upgrade)\")\n\
-(flag \"-h\" nothing \"show this help\")\n\
-(flag \"--help\" nothing \"show this help\")\n\
-(flag \"-V\" nothing \"print version\")\n\
-(flag \"--version\" nothing \"print version\")\n\
-(flag \"--help-lisp\" nothing \"show every command and flag as LISP data\")\n",
-    );
-}
-
-fn copy_into(src: &[u8], dst: &mut [u8]) -> usize {
-    let n = if src.len() > dst.len() {
-        dst.len()
-    } else {
-        src.len()
+fn read_file(system: &mut System, path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let fd = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return None,
     };
-    let mut i = 0;
-    while i < n {
-        dst[i] = src[i];
-        i += 1;
+    let mut total = 0usize;
+    loop {
+        if total >= buf.len() {
+            system.close(fd);
+            return None;
+        }
+        match system.read(fd, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                system.close(fd);
+                return None;
+            }
+        }
     }
-    n
+    system.close(fd);
+    Some(total)
 }
 
 fn slice_has_bytes(hay: &[u8], needle: &[u8]) -> bool {
@@ -1396,28 +1224,53 @@ fn try_read_single_form(
     result
 }
 
-fn read_file(system: &mut System, path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let fd = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let mut total = 0usize;
-    loop {
-        if total >= buf.len() {
-            system.close(fd);
-            return None;
-        }
-        match system.read(fd, &mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => {
-                system.close(fd);
-                return None;
-            }
-        }
+fn verify_manual(
+    exprs: &cap_kernel::expr::Exprs,
+    vc: &Vc,
+    proof_bytes: &[u8],
+    allow_axioms: bool,
+) -> Result<u32, Reject> {
+    let mut ctx = Context::new();
+    ctx.allow_axioms = allow_axioms;
+    let mut k = 0;
+    while k < exprs.count {
+        ctx.exprs.nodes[k] = exprs.nodes[k];
+        k += 1;
     }
-    system.close(fd);
-    Some(total)
+    ctx.exprs.count = exprs.count;
+    let mut v = 0;
+    while v < exprs.var_count {
+        ctx.exprs.vars[v] = exprs.vars[v];
+        v += 1;
+    }
+    ctx.exprs.var_count = exprs.var_count;
+    let mut h = 0;
+    while h < vc.hyp_count {
+        ctx.push_hyp(vc.hyps[h])?;
+        h += 1;
+    }
+    ctx.verify(vc.goal, proof_bytes)?;
+    Ok(ctx.axioms_used)
+}
+
+fn write_error(system: &mut System, color: Color, code: &[u8], message: &[u8]) {
+    let colored = color.enabled(system, File::ERROR);
+    if colored {
+        let _ = system.write(File::ERROR, RED);
+    }
+    let _ = system.write(File::ERROR, b"error[");
+    let _ = system.write(File::ERROR, code);
+    let _ = system.write(File::ERROR, b"]");
+    if colored {
+        let _ = system.write(File::ERROR, RESET);
+        let _ = system.write(File::ERROR, BOLD);
+    }
+    let _ = system.write(File::ERROR, b": ");
+    let _ = system.write(File::ERROR, message);
+    if colored {
+        let _ = system.write(File::ERROR, RESET);
+    }
+    let _ = system.write(File::ERROR, b"\n");
 }
 
 fn write_file(system: &mut System, path: &[u8], data: &[u8]) -> bool {
@@ -1428,4 +1281,106 @@ fn write_file(system: &mut System, path: &[u8], data: &[u8]) -> bool {
     let ok = system.write(fd, data).is_ok();
     system.close(fd);
     ok
+}
+
+fn write_help_text(system: &mut System, text: &[u8], color: Color) {
+    let colored = color.enabled(system, File::OUTPUT);
+    if !colored {
+        let _ = system.write(File::OUTPUT, text);
+        return;
+    }
+    let mut section = 0u8;
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let start = pos;
+        while pos < text.len() && text[pos] != b'\n' {
+            pos += 1;
+        }
+        let line = &text[start..pos];
+        if line == b"Commands:" || line == b"Arguments:" || line == b"Options:" {
+            section = if line == b"Arguments:" { 2 } else { 1 };
+            write_styled(system, true, GREEN, line);
+        } else if let Some(rest) = line.strip_prefix(b"Usage: ") {
+            write_styled(system, true, GREEN, b"Usage:");
+            let _ = system.write(File::OUTPUT, b" ");
+            let mut end = 0usize;
+            while end < rest.len() && rest[end] != b' ' {
+                end += 1;
+            }
+            write_styled(system, true, CYAN, &rest[..end]);
+            if end < rest.len() {
+                write_styled(system, true, PLACEHOLDER, &rest[end..]);
+            }
+        } else if section != 0 && line.starts_with(b"  ") && line.len() > 2 {
+            let mut col_end = 2usize;
+            while col_end < line.len() {
+                if col_end + 1 < line.len() && line[col_end] == b' ' && line[col_end + 1] == b' ' {
+                    break;
+                }
+                col_end += 1;
+            }
+            let _ = system.write(File::OUTPUT, b"  ");
+            let spec = &line[2..col_end];
+            if section == 2 {
+                write_styled(system, true, PLACEHOLDER, spec);
+            } else {
+                let mut sp = 0usize;
+                while sp < spec.len() && spec[sp] != b' ' {
+                    sp += 1;
+                }
+                if sp < spec.len() && spec[sp] == b' ' && sp > 0 && spec[sp - 1] == b',' {
+                    write_styled(system, true, CYAN, spec);
+                } else {
+                    write_styled(system, true, CYAN, &spec[..sp]);
+                    if sp < spec.len() {
+                        write_styled(system, true, PLACEHOLDER, &spec[sp..]);
+                    }
+                }
+            }
+            let _ = system.write(File::OUTPUT, &line[col_end..]);
+        } else {
+            if line.is_empty() {
+                section = 0;
+            }
+            let _ = system.write(File::OUTPUT, line);
+        }
+        if pos < text.len() && text[pos] == b'\n' {
+            let _ = system.write(File::OUTPUT, b"\n");
+            pos += 1;
+        }
+    }
+}
+
+fn write_styled(system: &mut System, colored: bool, ansi: &[u8], text: &[u8]) {
+    if colored {
+        let _ = system.write(File::OUTPUT, ansi);
+    }
+    let _ = system.write(File::OUTPUT, text);
+    if colored {
+        let _ = system.write(File::OUTPUT, RESET);
+    }
+}
+
+fn write_verdict(system: &mut System, fd: File, v: &Verdict) {
+    let mut n_tier = [0u8; 16];
+    let mut n_proved = [0u8; 16];
+    let mut n_val = [0u8; 16];
+    let mut n_unp = [0u8; 16];
+    let mut n_ax = [0u8; 16];
+    let l1 = decimal(v.tier as u64, &mut n_tier);
+    let l2 = decimal(v.proved as u64, &mut n_proved);
+    let l3 = decimal(v.validated as u64, &mut n_val);
+    let l4 = decimal(v.unproved as u64, &mut n_unp);
+    let l5 = decimal(v.axioms as u64, &mut n_ax);
+    let _ = system.write(fd, b"(verdict {:tier ");
+    let _ = system.write(fd, &n_tier[..l1]);
+    let _ = system.write(fd, b", :proved ");
+    let _ = system.write(fd, &n_proved[..l2]);
+    let _ = system.write(fd, b", :validated ");
+    let _ = system.write(fd, &n_val[..l3]);
+    let _ = system.write(fd, b", :unproved ");
+    let _ = system.write(fd, &n_unp[..l4]);
+    let _ = system.write(fd, b", :axioms ");
+    let _ = system.write(fd, &n_ax[..l5]);
+    let _ = system.write(fd, b"})\n");
 }

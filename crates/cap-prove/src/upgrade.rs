@@ -1,19 +1,15 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod upgrade_stats;
+
 use cap_kernel::expr::write_bytes;
 
 use crate::lisp::{DefnSpan, FuncAnalysis, MAX_FUNCS, TrapOp, analyze_defn, scan_defns};
 use crate::solver::{ProofBuf, prove};
+pub use crate::upgrade::upgrade_stats::UpgradeStats;
 
 const MAX_EDITS: usize = 64;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EditKind {
-    Slice,
-    Proven,
-    WrapOp(TrapOp),
-}
 
 #[derive(Clone, Copy)]
 struct Edit {
@@ -24,25 +20,11 @@ struct Edit {
     kind: EditKind,
 }
 
-#[derive(Clone, Copy)]
-pub struct UpgradeStats {
-    pub functions_upgraded: u32,
-    pub wrappers_stripped: u32,
-    pub traps_erased: u32,
-    pub vcs_proved: u32,
-    pub vcs_unproved: u32,
-}
-
-impl UpgradeStats {
-    pub fn new() -> UpgradeStats {
-        UpgradeStats {
-            functions_upgraded: 0,
-            wrappers_stripped: 0,
-            traps_erased: 0,
-            vcs_proved: 0,
-            vcs_unproved: 0,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Slice,
+    Proven,
+    WrapOp(TrapOp),
 }
 
 pub fn upgrade_bytes(

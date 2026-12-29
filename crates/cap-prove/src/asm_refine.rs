@@ -15,24 +15,8 @@ use cap_kernel::rv64::{
 
 use crate::solver::{ProofBuf, prove};
 
-const MAX_WORDS: usize = 64;
 const MAX_CERT: usize = 16_384;
-
-fn hex_u32(val: u32, out: &mut [u8], pos: &mut usize) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    if !write_bytes(b"0x", out, pos) {
-        return false;
-    }
-    let mut shift = 28i32;
-    while shift >= 0 {
-        let nib = ((val >> shift) & 0xf) as usize;
-        if !write_bytes(&HEX[nib..nib + 1], out, pos) {
-            return false;
-        }
-        shift -= 4;
-    }
-    true
-}
+const MAX_WORDS: usize = 64;
 
 /// Scan source for `(defn NAME {:asm true, :pre [...], :spec EXPR} [params...] ret (asm [0x... ...]))`
 /// or `(asm-fn NAME {:pre [...], :spec EXPR} [params...] [0x... ...])` and verify each against
@@ -358,4 +342,20 @@ pub fn prove_asm_routines(
         pos = form_end;
     }
     (proved, failed)
+}
+
+fn hex_u32(val: u32, out: &mut [u8], pos: &mut usize) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !write_bytes(b"0x", out, pos) {
+        return false;
+    }
+    let mut shift = 28i32;
+    while shift >= 0 {
+        let nib = ((val >> shift) & 0xf) as usize;
+        if !write_bytes(&HEX[nib..nib + 1], out, pos) {
+            return false;
+        }
+        shift -= 4;
+    }
+    true
 }
