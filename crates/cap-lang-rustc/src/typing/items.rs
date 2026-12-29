@@ -3,14 +3,471 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::{Bracket, NO_NODE};
+use cap_common::text::text_buf::TextBuf;
 
-use super::{NAME, Typing, last_dot, library_signature, line_of};
 use crate::lifetimes;
 use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer, count, element};
+use crate::scope::item::Item;
+use crate::tys::{TYPE, Ty, UNKNOWN, count, element, put, put_decimal};
+
+use super::{NAME, Typing, last_dot, library_signature, line_of};
 
 impl Typing {
+    fn all_fields_public(&mut self, vector: u32) -> Result<bool, Problem> {
+        let mut at = self.node(vector)?.first;
+        while at != NO_NODE {
+            let t = self.next(at)?;
+            let after = self.next(t)?;
+            if !self.is_map(after)? {
+                at = after;
+                continue;
+            }
+            if self.flag_true(after, b":private")? || self.has_entry(after, b":rust/pub")? {
+                return Ok(false);
+            }
+            at = self.next(after)?;
+        }
+        Ok(true)
+    }
+
+    pub fn case_fields(&mut self, cases: Ty, case: &[u8]) -> Result<Ty, Problem> {
+        self.field_type(cases, case)
+    }
+
+    pub(super) fn constructed(
+        &mut self,
+        fname: &[u8],
+        first: u32,
+        params: Ty,
+        result: Ty,
+    ) -> Result<Option<Ty>, Problem> {
+        if !self.in_constant || fname.len() + 2 > NAME {
+            return Ok(None);
+        }
+        let mut k = [0u8; NAME];
+        k[..2].copy_from_slice(b"K/");
+        k[2..2 + fname.len()].copy_from_slice(fname);
+        let e = self.scope.item(&mut self.system, &k[..2 + fname.len()])?;
+        if e.item != Item::Value || e.ty == UNKNOWN {
+            return Ok(None);
+        }
+        let shape = self.text(e.ty);
+        let px = self.text(params);
+        let written = self.text(result);
+        let mut q = [0u8; TYPE];
+        let ql = self.qualified(written.get(), &mut q)?;
+        self.write(b"(make ")?;
+        self.write(&q[..ql])?;
+        self.write(b" {")?;
+        let mut i = 0;
+        let mut first_field = true;
+        while let Some((a, b)) = element(shape.get(), i) {
+            let (c, d) = match element(shape.get(), i + 1) {
+                Some(x) => x,
+                None => break,
+            };
+            let mut position = 0usize;
+            let mut j = c;
+            while j < d {
+                position = position * 10 + (shape.get()[j] - b'0') as usize;
+                j += 1;
+            }
+            if !first_field {
+                self.write(b", ")?;
+            }
+            first_field = false;
+            self.write(&shape.get()[a..b])?;
+            self.write(b" ")?;
+            let want = match element(px.get(), 2 * position + 1) {
+                Some((x, y)) => {
+                    let mut part = [0u8; TYPE];
+                    part[..y - x].copy_from_slice(&px.get()[x..y]);
+                    self.tys.intern(&mut self.system, &part[..y - x])?
+                }
+                None => UNKNOWN,
+            };
+            let mut arg = first;
+            let mut n = 0;
+            while n < position && arg != NO_NODE {
+                arg = self.next(arg)?;
+                n += 1;
+            }
+            if arg == NO_NODE {
+                self.write(b"unit")?;
+            } else {
+                self.expression(arg, want)?;
+            }
+            i += 2;
+        }
+        self.write(b"})")?;
+        Ok(Some(result))
+    }
+
+    fn constructor(&mut self, name: &[u8], params: u32, result: u32) -> Result<(), Problem> {
+        let body = self.next(result)?;
+        let mut make = NO_NODE;
+        let mut at = body;
+        while at != NO_NODE {
+            let mut h = [0u8; NAME];
+            let hl = self.head(at, &mut h)?;
+            if &h[..hl] != b"loc" {
+                if make != NO_NODE {
+                    return Ok(());
+                }
+                make = at;
+            }
+            at = self.next(at)?;
+        }
+        if make == NO_NODE {
+            return Ok(());
+        }
+        let mut h = [0u8; NAME];
+        let hl = self.head(make, &mut h)?;
+        if &h[..hl] != b"make" || self.node(result)?.kind != Kind::Symbol {
+            return Ok(());
+        }
+        let t = self.child(make, 1)?;
+        let map = self.next(t)?;
+        if t == NO_NODE || self.node(t)?.kind != Kind::Symbol || !self.is_map(map)? {
+            return Ok(());
+        }
+        let mut tn = [0u8; NAME];
+        let tl = self.word(t, &mut tn)?;
+        let mut rn = [0u8; NAME];
+        let rl = self.word(result, &mut rn)?;
+        if tn[..tl] != rn[..rl] || self.next(map)? != NO_NODE {
+            return Ok(());
+        }
+        if !self.own {
+            let key = self.contract_key(b"P/", &tn[..tl]);
+            if self.scope.item(&mut self.system, &key.0[..key.1])?.item != Item::None {
+                return Ok(());
+            }
+        }
+        let mut text = [0u8; TYPE];
+        let mut w = TextBuf::new(&mut text);
+        put(&mut w, b"[");
+        let mut key = self.node(map)?.first;
+        let mut first = true;
+        while key != NO_NODE {
+            let value = self.next(key)?;
+            if value == NO_NODE || self.node(value)?.kind != Kind::Symbol {
+                return Ok(());
+            }
+            let mut v = [0u8; NAME];
+            let vl = self.word(value, &mut v)?;
+            let mut p = self.node(params)?.first;
+            let mut k = 0u64;
+            let mut found = false;
+            while p != NO_NODE {
+                let mut pn = [0u8; NAME];
+                let pl = self.word(p, &mut pn)?;
+                if pn[..pl] == v[..vl] {
+                    found = true;
+                    break;
+                }
+                p = self.next(p)?;
+                p = self.next(p)?;
+                k += 1;
+            }
+            if !found {
+                return Ok(());
+            }
+            let mut f = [0u8; NAME];
+            let fl = self.word(key, &mut f)?;
+            if !first {
+                put(&mut w, b" ");
+            }
+            first = false;
+            put(&mut w, &f[..fl]);
+            put(&mut w, b" ");
+            put_decimal(&mut w, k);
+            key = self.next(value)?;
+        }
+        put(&mut w, b"]");
+        let l = w.len();
+        let shape = self.tys.intern(&mut self.system, &text[..l])?;
+        let mut k = [0u8; NAME + 2];
+        k[..2].copy_from_slice(b"K/");
+        k[2..2 + name.len()].copy_from_slice(name);
+        self.scope.define(
+            &mut self.system,
+            &k[..2 + name.len()],
+            Item::Value,
+            shape,
+            0,
+        )
+    }
+
+    fn contract_import(&mut self, path: u32) -> Result<(), Problem> {
+        let mut p = [0u8; NAME];
+        let pl = self.word(path, &mut p)?;
+        let list = self.next(path)?;
+        if pl == 0 || list == NO_NODE || self.node(list)?.kind != Kind::List {
+            return Ok(());
+        }
+        if p[..pl].starts_with(b"crate")
+            || p[..pl].starts_with(b"self")
+            || p[..pl].starts_with(b"super")
+        {
+            return Ok(());
+        }
+        let module = self.tys.intern(&mut self.system, &p[..pl])?;
+        let mut item = self.node(list)?.first;
+        while item != NO_NODE {
+            let mut t = [0u8; NAME];
+            let l = self.word(item, &mut t)?;
+            let next = self.next(item)?;
+            let mut a = [0u8; NAME];
+            let al = self.word(next, &mut a)?;
+            if &a[..al] == b":as" {
+                let alias = self.next(next)?;
+                let mut y = [0u8; NAME];
+                let yl = self.word(alias, &mut y)?;
+                if self.origin != UNKNOWN && l > 0 && yl > 0 && pl + 1 + l <= NAME {
+                    let o = self.text(self.origin);
+                    let ol = o.length;
+                    if 3 + ol + 1 + yl <= NAME {
+                        let mut target = [0u8; NAME];
+                        target[..pl].copy_from_slice(&p[..pl]);
+                        target[pl] = b'.';
+                        target[pl + 1..pl + 1 + l].copy_from_slice(&t[..l]);
+                        let full_ty = self.tys.intern(&mut self.system, &target[..pl + 1 + l])?;
+                        let mut rk = [0u8; NAME];
+                        rk[..3].copy_from_slice(b"rx/");
+                        rk[3..3 + ol].copy_from_slice(o.get());
+                        rk[3 + ol] = b'.';
+                        rk[4 + ol..4 + ol + yl].copy_from_slice(&y[..yl]);
+                        self.scope.define(
+                            &mut self.system,
+                            &rk[..4 + ol + yl],
+                            Item::Value,
+                            full_ty,
+                            0,
+                        )?;
+                    }
+                }
+                if l > 0
+                    && yl > 0
+                    && yl + 3 <= NAME
+                    && t[0].is_ascii_uppercase()
+                    && y[0].is_ascii_uppercase()
+                    && pl + 1 + l <= NAME
+                {
+                    let mut target = [0u8; NAME];
+                    target[..pl].copy_from_slice(&p[..pl]);
+                    target[pl] = b'.';
+                    target[pl + 1..pl + 1 + l].copy_from_slice(&t[..l]);
+                    let full_ty = self.tys.intern(&mut self.system, &target[..pl + 1 + l])?;
+                    let mut ck = [0u8; NAME];
+                    ck[..3].copy_from_slice(b"ca/");
+                    ck[3..3 + yl].copy_from_slice(&y[..yl]);
+                    let ci = self.contract_index;
+                    self.scope
+                        .define(&mut self.system, &ck[..3 + yl], Item::Value, full_ty, ci)?;
+                    let mut key = [0u8; NAME];
+                    key[..3].copy_from_slice(b"oa/");
+                    key[3..3 + yl].copy_from_slice(&y[..yl]);
+                    let e = self.scope.item(&mut self.system, &key[..3 + yl])?;
+                    if e.item != Item::Value {
+                        self.scope.define(
+                            &mut self.system,
+                            &key[..3 + yl],
+                            Item::Value,
+                            full_ty,
+                            1,
+                        )?;
+                    } else if e.ty != full_ty {
+                        self.scope.define(
+                            &mut self.system,
+                            &key[..3 + yl],
+                            Item::Value,
+                            UNKNOWN,
+                            1,
+                        )?;
+                    }
+                }
+                item = self.next(alias)?;
+                continue;
+            }
+            if self.origin != UNKNOWN && l > 0 && pl + 1 + l <= NAME {
+                let o = self.text(self.origin);
+                let ol = o.length;
+                if 3 + ol + 1 + l <= NAME {
+                    let mut target = [0u8; NAME];
+                    target[..pl].copy_from_slice(&p[..pl]);
+                    target[pl] = b'.';
+                    target[pl + 1..pl + 1 + l].copy_from_slice(&t[..l]);
+                    let full_ty = self.tys.intern(&mut self.system, &target[..pl + 1 + l])?;
+                    let mut rk = [0u8; NAME];
+                    rk[..3].copy_from_slice(b"rx/");
+                    rk[3..3 + ol].copy_from_slice(o.get());
+                    rk[3 + ol] = b'.';
+                    rk[4 + ol..4 + ol + l].copy_from_slice(&t[..l]);
+                    self.scope.define(
+                        &mut self.system,
+                        &rk[..4 + ol + l],
+                        Item::Value,
+                        full_ty,
+                        0,
+                    )?;
+                }
+            }
+            if l > 0 && l + 2 <= NAME && t[0].is_ascii_uppercase() {
+                let mut c = [0u8; NAME];
+                c[..2].copy_from_slice(b"c/");
+                c[2..2 + l].copy_from_slice(&t[..l]);
+                let index = self.contract_index;
+                self.scope
+                    .define(&mut self.system, &c[..2 + l], Item::Value, module, index)?;
+                let mut key = [0u8; NAME];
+                key[..2].copy_from_slice(b"o/");
+                key[2..2 + l].copy_from_slice(&t[..l]);
+                let e = self.scope.item(&mut self.system, &key[..2 + l])?;
+                if e.item != Item::Value {
+                    self.scope
+                        .define(&mut self.system, &key[..2 + l], Item::Value, module, 1)?;
+                } else if e.extra == 1 && e.ty != module {
+                    self.scope
+                        .define(&mut self.system, &key[..2 + l], Item::Value, UNKNOWN, 1)?;
+                }
+            }
+            item = next;
+        }
+        Ok(())
+    }
+
+    pub(super) fn contract_key(&self, prefix: &[u8], name: &[u8]) -> ([u8; NAME + 16], usize) {
+        let mut key = [0u8; NAME + 16];
+        let mut w = TextBuf::new(&mut key);
+        put(&mut w, prefix);
+        put(&mut w, name);
+        put(&mut w, b"@");
+        put_decimal(&mut w, self.contract_index as u64);
+        let l = w.len();
+        (key, l)
+    }
+
+    pub(super) fn declare_pending(&mut self, mark: u64) -> Result<(), Problem> {
+        let mut text = [0u8; 2048];
+        let mut i = 0;
+        while i < self.pending_length {
+            let mut j = i;
+            while self.pending[j] != b'\n' {
+                j += 1;
+            }
+            let mut name = [0u8; NAME + 16];
+            let nl = j - i;
+            name[..nl].copy_from_slice(&self.pending[i..j]);
+            i = j + 1;
+            if let Some((p, r)) = library_signature(&name[..nl]) {
+                let mut w = TextBuf::new(&mut text);
+                put(&mut w, b"(declare rust/");
+                put(&mut w, &name[..nl]);
+                put(&mut w, b" ");
+                put(&mut w, p);
+                put(&mut w, b" ");
+                put(&mut w, r);
+                put(&mut w, b")\n");
+                let l = w.len();
+                self.out.insert(mark, &text[..l])?;
+                if self.declared_length + nl + 1 > self.declared.len() {
+                    return Err(Problem::Full);
+                }
+                self.declared[self.declared_length..self.declared_length + nl]
+                    .copy_from_slice(&name[..nl]);
+                self.declared_length += nl;
+                self.declared[self.declared_length] = b'\n';
+                self.declared_length += 1;
+            }
+        }
+        self.pending_length = 0;
+        if self.qualifying_length > 0 {
+            let mut text = [0u8; 65536];
+            let l = self.qualifying_length;
+            text[..l].copy_from_slice(&self.qualifying[..l]);
+            self.out.insert(mark, &text[..l])?;
+            self.qualifying_length = 0;
+        }
+        Ok(())
+    }
+
+    fn define_both(&mut self, name: &[u8], item: Item, ty: Ty, extra: u32) -> Result<(), Problem> {
+        if !self.own && !self.refixing && self.origin != UNKNOWN {
+            let o = self.text(self.origin);
+            let ol = o.length;
+            let nl = name.len();
+            if ol + 1 + nl <= NAME {
+                let mut full = [0u8; NAME];
+                full[..ol].copy_from_slice(o.get());
+                full[ol] = b'.';
+                full[ol + 1..ol + 1 + nl].copy_from_slice(name);
+                self.scope
+                    .define(&mut self.system, &full[..ol + 1 + nl], item, ty, extra)?;
+            }
+        }
+        self.scope.define(&mut self.system, name, item, ty, extra)
+    }
+
+    pub(super) fn entry_value(&mut self, map: u32, key: &[u8]) -> Result<u32, Problem> {
+        let mut at = self.node(map)?.first;
+        while at != NO_NODE {
+            let value = self.next(at)?;
+            if value == NO_NODE {
+                return Ok(NO_NODE);
+            }
+            let mut k = [0u8; NAME];
+            let kl = self.word(at, &mut k)?;
+            if &k[..kl] == key {
+                return Ok(value);
+            }
+            at = self.next(value)?;
+        }
+        Ok(NO_NODE)
+    }
+
+    pub fn field_type(&mut self, fields: Ty, field: &[u8]) -> Result<Ty, Problem> {
+        let x = self.text(fields);
+        let n = count(x.get());
+        let mut k = 0;
+        while k + 1 < n {
+            if let Some((a, b)) = element(x.get(), k)
+                && &x.get()[a..b] == field
+                && let Some((c, d)) = element(x.get(), k + 1)
+            {
+                let mut part = [0u8; TYPE];
+                part[..d - c].copy_from_slice(&x.get()[c..d]);
+                return self.tys.intern(&mut self.system, &part[..d - c]);
+            }
+            k += 2;
+        }
+        Ok(UNKNOWN)
+    }
+
+    pub(super) fn fields(
+        &mut self,
+        vector: u32,
+        cases: bool,
+        record: &[u8],
+    ) -> Result<(Ty, bool), Problem> {
+        let mut text = [0u8; TYPE];
+        let mut w = TextBuf::new(&mut text);
+        let tuple = self.write_fields(vector, cases, record, &mut w)?;
+        let l = w.len();
+        Ok((self.tys.intern(&mut self.system, &text[..l])?, tuple))
+    }
+
+    pub(super) fn flag_true(&mut self, map: u32, key: &[u8]) -> Result<bool, Problem> {
+        let value = self.entry_value(map, key)?;
+        if value == NO_NODE {
+            return Ok(false);
+        }
+        let mut v = [0u8; NAME];
+        let vl = self.word(value, &mut v)?;
+        let n = self.node(value)?;
+        Ok(&v[..vl] == b"true" || (n.kind == Kind::Boolean && n.value != 0))
+    }
+
     pub(super) fn gather(&mut self, form: u32) -> Result<(), Problem> {
         let mut h = [0u8; NAME];
         let hl = self.head(form, &mut h)?;
@@ -56,9 +513,9 @@ impl Typing {
                     && let Some(num) = self.eval_const_int(value, 0)?
                 {
                     let mut digits = [0u8; 32];
-                    let mut dw = Writer::new(&mut digits);
-                    dw.number(num);
-                    let dl = dw.length;
+                    let mut dw = TextBuf::new(&mut digits);
+                    put_decimal(&mut dw, num);
+                    let dl = dw.len();
                     let v = self.tys.intern(&mut self.system, &digits[..dl])?;
                     let o = self.text(self.origin);
                     let ol = o.length;
@@ -187,140 +644,6 @@ impl Typing {
         r
     }
 
-    fn scan_type(&mut self, word: &[u8], name: &[u8]) -> Result<(), Problem> {
-        let is_type =
-            word == b"record" || word == b"variant" || word == b"enum" || word == b"deftype";
-        if !is_type || name.is_empty() || name.len() + 2 > NAME || name.contains(&b'.') {
-            return Ok(());
-        }
-        let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"k/");
-        key[2..2 + name.len()].copy_from_slice(name);
-        let index = self.contract_index;
-        self.scope.define(
-            &mut self.system,
-            &key[..2 + name.len()],
-            Item::Value,
-            UNKNOWN,
-            index,
-        )
-    }
-
-    fn contract_import(&mut self, path: u32) -> Result<(), Problem> {
-        let mut p = [0u8; NAME];
-        let pl = self.word(path, &mut p)?;
-        let list = self.next(path)?;
-        if pl == 0 || list == NO_NODE || self.node(list)?.kind != Kind::List {
-            return Ok(());
-        }
-        if p[..pl].starts_with(b"crate")
-            || p[..pl].starts_with(b"self")
-            || p[..pl].starts_with(b"super")
-        {
-            return Ok(());
-        }
-        let module = self.tys.intern(&mut self.system, &p[..pl])?;
-        let mut item = self.node(list)?.first;
-        while item != NO_NODE {
-            let mut t = [0u8; NAME];
-            let l = self.word(item, &mut t)?;
-            let next = self.next(item)?;
-            let mut a = [0u8; NAME];
-            let al = self.word(next, &mut a)?;
-            if &a[..al] == b":as" {
-                let alias = self.next(next)?;
-                let mut y = [0u8; NAME];
-                let yl = self.word(alias, &mut y)?;
-                if l > 0
-                    && yl > 0
-                    && yl + 3 <= NAME
-                    && t[0].is_ascii_uppercase()
-                    && y[0].is_ascii_uppercase()
-                    && pl + 1 + l <= NAME
-                {
-                    let mut target = [0u8; NAME];
-                    target[..pl].copy_from_slice(&p[..pl]);
-                    target[pl] = b'.';
-                    target[pl + 1..pl + 1 + l].copy_from_slice(&t[..l]);
-                    let full_ty = self.tys.intern(&mut self.system, &target[..pl + 1 + l])?;
-                    let mut ck = [0u8; NAME];
-                    ck[..3].copy_from_slice(b"ca/");
-                    ck[3..3 + yl].copy_from_slice(&y[..yl]);
-                    let ci = self.contract_index;
-                    self.scope
-                        .define(&mut self.system, &ck[..3 + yl], Item::Value, full_ty, ci)?;
-                    let mut key = [0u8; NAME];
-                    key[..3].copy_from_slice(b"oa/");
-                    key[3..3 + yl].copy_from_slice(&y[..yl]);
-                    let e = self.scope.item(&mut self.system, &key[..3 + yl])?;
-                    if e.item != Item::Value {
-                        self.scope.define(
-                            &mut self.system,
-                            &key[..3 + yl],
-                            Item::Value,
-                            full_ty,
-                            1,
-                        )?;
-                    } else if e.ty != full_ty {
-                        self.scope.define(
-                            &mut self.system,
-                            &key[..3 + yl],
-                            Item::Value,
-                            UNKNOWN,
-                            1,
-                        )?;
-                    }
-                }
-                item = self.next(alias)?;
-                continue;
-            }
-            if self.origin != UNKNOWN && l > 0 && pl + 1 + l <= NAME {
-                let o = self.text(self.origin);
-                let ol = o.length;
-                if 3 + ol + 1 + l <= NAME {
-                    let mut target = [0u8; NAME];
-                    target[..pl].copy_from_slice(&p[..pl]);
-                    target[pl] = b'.';
-                    target[pl + 1..pl + 1 + l].copy_from_slice(&t[..l]);
-                    let full_ty = self.tys.intern(&mut self.system, &target[..pl + 1 + l])?;
-                    let mut rk = [0u8; NAME];
-                    rk[..3].copy_from_slice(b"rx/");
-                    rk[3..3 + ol].copy_from_slice(o.get());
-                    rk[3 + ol] = b'.';
-                    rk[4 + ol..4 + ol + l].copy_from_slice(&t[..l]);
-                    self.scope.define(
-                        &mut self.system,
-                        &rk[..4 + ol + l],
-                        Item::Value,
-                        full_ty,
-                        0,
-                    )?;
-                }
-            }
-            if l > 0 && l + 2 <= NAME && t[0].is_ascii_uppercase() {
-                let mut c = [0u8; NAME];
-                c[..2].copy_from_slice(b"c/");
-                c[2..2 + l].copy_from_slice(&t[..l]);
-                let index = self.contract_index;
-                self.scope
-                    .define(&mut self.system, &c[..2 + l], Item::Value, module, index)?;
-                let mut key = [0u8; NAME];
-                key[..2].copy_from_slice(b"o/");
-                key[2..2 + l].copy_from_slice(&t[..l]);
-                let e = self.scope.item(&mut self.system, &key[..2 + l])?;
-                if e.item != Item::Value {
-                    self.scope
-                        .define(&mut self.system, &key[..2 + l], Item::Value, module, 1)?;
-                } else if e.extra == 1 && e.ty != module {
-                    self.scope
-                        .define(&mut self.system, &key[..2 + l], Item::Value, UNKNOWN, 1)?;
-                }
-            }
-            item = next;
-        }
-        Ok(())
-    }
-
     fn gather_item(
         &mut self,
         form: u32,
@@ -358,11 +681,11 @@ impl Typing {
                 } else if attrs && self.flag_true(after, b":gen")? {
                     let rx = self.text(rt);
                     let mut gt = [0u8; TYPE];
-                    let mut gw = Writer::new(&mut gt);
-                    gw.put(b"(generator _ ");
-                    gw.put(if rx.length == 0 { b"unit" } else { rx.get() });
-                    gw.put(b")");
-                    let gl = gw.length;
+                    let mut gw = TextBuf::new(&mut gt);
+                    put(&mut gw, b"(generator _ ");
+                    put(&mut gw, if rx.length == 0 { b"unit" } else { rx.get() });
+                    put(&mut gw, b")");
+                    let gl = gw.len();
                     rt = self.tys.intern(&mut self.system, &gt[..gl])?;
                 }
                 self.define_both(&name[..nl], Item::Function, pt, rt)
@@ -419,9 +742,9 @@ impl Typing {
                 if value != NO_NODE && nl + 2 <= NAME {
                     if let Some(num) = self.eval_const_int(value, 0)? {
                         let mut digits = [0u8; 32];
-                        let mut dw = Writer::new(&mut digits);
-                        dw.number(num);
-                        let dl = dw.length;
+                        let mut dw = TextBuf::new(&mut digits);
+                        put_decimal(&mut dw, num);
+                        let dl = dw.len();
                         let v = self.tys.intern(&mut self.system, &digits[..dl])?;
                         if self.in_contract && !self.refixing {
                             let ck = self.contract_key(b"v/", &name[..nl]);
@@ -528,246 +851,8 @@ impl Typing {
         }
     }
 
-    fn define_both(&mut self, name: &[u8], item: Item, ty: Ty, extra: u32) -> Result<(), Problem> {
-        if !self.own && !self.refixing && self.origin != UNKNOWN {
-            let o = self.text(self.origin);
-            let ol = o.length;
-            let nl = name.len();
-            if ol + 1 + nl <= NAME {
-                let mut full = [0u8; NAME];
-                full[..ol].copy_from_slice(o.get());
-                full[ol] = b'.';
-                full[ol + 1..ol + 1 + nl].copy_from_slice(name);
-                self.scope
-                    .define(&mut self.system, &full[..ol + 1 + nl], item, ty, extra)?;
-            }
-        }
-        self.scope.define(&mut self.system, name, item, ty, extra)
-    }
-
-    pub(super) fn contract_key(&self, prefix: &[u8], name: &[u8]) -> ([u8; NAME + 16], usize) {
-        let mut key = [0u8; NAME + 16];
-        let mut w = Writer::new(&mut key);
-        w.put(prefix);
-        w.put(name);
-        w.put(b"@");
-        w.number(self.contract_index as u64);
-        let l = w.length;
-        (key, l)
-    }
-
-    pub(super) fn entry_value(&mut self, map: u32, key: &[u8]) -> Result<u32, Problem> {
-        let mut at = self.node(map)?.first;
-        while at != NO_NODE {
-            let value = self.next(at)?;
-            if value == NO_NODE {
-                return Ok(NO_NODE);
-            }
-            let mut k = [0u8; NAME];
-            let kl = self.word(at, &mut k)?;
-            if &k[..kl] == key {
-                return Ok(value);
-            }
-            at = self.next(value)?;
-        }
-        Ok(NO_NODE)
-    }
-
     pub(super) fn has_entry(&mut self, map: u32, key: &[u8]) -> Result<bool, Problem> {
         Ok(self.entry_value(map, key)? != NO_NODE)
-    }
-
-    pub(super) fn flag_true(&mut self, map: u32, key: &[u8]) -> Result<bool, Problem> {
-        let value = self.entry_value(map, key)?;
-        if value == NO_NODE {
-            return Ok(false);
-        }
-        let mut v = [0u8; NAME];
-        let vl = self.word(value, &mut v)?;
-        let n = self.node(value)?;
-        Ok(&v[..vl] == b"true" || (n.kind == Kind::Boolean && n.value != 0))
-    }
-
-    fn all_fields_public(&mut self, vector: u32) -> Result<bool, Problem> {
-        let mut at = self.node(vector)?.first;
-        while at != NO_NODE {
-            let t = self.next(at)?;
-            let after = self.next(t)?;
-            if !self.is_map(after)? {
-                at = after;
-                continue;
-            }
-            if self.flag_true(after, b":private")? || self.has_entry(after, b":rust/pub")? {
-                return Ok(false);
-            }
-            at = self.next(after)?;
-        }
-        Ok(true)
-    }
-
-    fn constructor(&mut self, name: &[u8], params: u32, result: u32) -> Result<(), Problem> {
-        let body = self.next(result)?;
-        let mut make = NO_NODE;
-        let mut at = body;
-        while at != NO_NODE {
-            let mut h = [0u8; NAME];
-            let hl = self.head(at, &mut h)?;
-            if &h[..hl] != b"loc" {
-                if make != NO_NODE {
-                    return Ok(());
-                }
-                make = at;
-            }
-            at = self.next(at)?;
-        }
-        if make == NO_NODE {
-            return Ok(());
-        }
-        let mut h = [0u8; NAME];
-        let hl = self.head(make, &mut h)?;
-        if &h[..hl] != b"make" || self.node(result)?.kind != Kind::Symbol {
-            return Ok(());
-        }
-        let t = self.child(make, 1)?;
-        let map = self.next(t)?;
-        if t == NO_NODE || self.node(t)?.kind != Kind::Symbol || !self.is_map(map)? {
-            return Ok(());
-        }
-        let mut tn = [0u8; NAME];
-        let tl = self.word(t, &mut tn)?;
-        let mut rn = [0u8; NAME];
-        let rl = self.word(result, &mut rn)?;
-        if tn[..tl] != rn[..rl] || self.next(map)? != NO_NODE {
-            return Ok(());
-        }
-        if !self.own {
-            let key = self.contract_key(b"P/", &tn[..tl]);
-            if self.scope.item(&mut self.system, &key.0[..key.1])?.item != Item::None {
-                return Ok(());
-            }
-        }
-        let mut text = [0u8; TYPE];
-        let mut w = Writer::new(&mut text);
-        w.put(b"[");
-        let mut key = self.node(map)?.first;
-        let mut first = true;
-        while key != NO_NODE {
-            let value = self.next(key)?;
-            if value == NO_NODE || self.node(value)?.kind != Kind::Symbol {
-                return Ok(());
-            }
-            let mut v = [0u8; NAME];
-            let vl = self.word(value, &mut v)?;
-            let mut p = self.node(params)?.first;
-            let mut k = 0u64;
-            let mut found = false;
-            while p != NO_NODE {
-                let mut pn = [0u8; NAME];
-                let pl = self.word(p, &mut pn)?;
-                if pn[..pl] == v[..vl] {
-                    found = true;
-                    break;
-                }
-                p = self.next(p)?;
-                p = self.next(p)?;
-                k += 1;
-            }
-            if !found {
-                return Ok(());
-            }
-            let mut f = [0u8; NAME];
-            let fl = self.word(key, &mut f)?;
-            if !first {
-                w.put(b" ");
-            }
-            first = false;
-            w.put(&f[..fl]);
-            w.put(b" ");
-            w.number(k);
-            key = self.next(value)?;
-        }
-        w.put(b"]");
-        let l = w.length;
-        let shape = self.tys.intern(&mut self.system, &text[..l])?;
-        let mut k = [0u8; NAME + 2];
-        k[..2].copy_from_slice(b"K/");
-        k[2..2 + name.len()].copy_from_slice(name);
-        self.scope.define(
-            &mut self.system,
-            &k[..2 + name.len()],
-            Item::Value,
-            shape,
-            0,
-        )
-    }
-
-    pub(super) fn constructed(
-        &mut self,
-        fname: &[u8],
-        first: u32,
-        params: Ty,
-        result: Ty,
-    ) -> Result<Option<Ty>, Problem> {
-        if !self.in_constant || fname.len() + 2 > NAME {
-            return Ok(None);
-        }
-        let mut k = [0u8; NAME];
-        k[..2].copy_from_slice(b"K/");
-        k[2..2 + fname.len()].copy_from_slice(fname);
-        let e = self.scope.item(&mut self.system, &k[..2 + fname.len()])?;
-        if e.item != Item::Value || e.ty == UNKNOWN {
-            return Ok(None);
-        }
-        let shape = self.text(e.ty);
-        let px = self.text(params);
-        let written = self.text(result);
-        let mut q = [0u8; TYPE];
-        let ql = self.qualified(written.get(), &mut q)?;
-        self.write(b"(make ")?;
-        self.write(&q[..ql])?;
-        self.write(b" {")?;
-        let mut i = 0;
-        let mut first_field = true;
-        while let Some((a, b)) = element(shape.get(), i) {
-            let (c, d) = match element(shape.get(), i + 1) {
-                Some(x) => x,
-                None => break,
-            };
-            let mut position = 0usize;
-            let mut j = c;
-            while j < d {
-                position = position * 10 + (shape.get()[j] - b'0') as usize;
-                j += 1;
-            }
-            if !first_field {
-                self.write(b", ")?;
-            }
-            first_field = false;
-            self.write(&shape.get()[a..b])?;
-            self.write(b" ")?;
-            let want = match element(px.get(), 2 * position + 1) {
-                Some((x, y)) => {
-                    let mut part = [0u8; TYPE];
-                    part[..y - x].copy_from_slice(&px.get()[x..y]);
-                    self.tys.intern(&mut self.system, &part[..y - x])?
-                }
-                None => UNKNOWN,
-            };
-            let mut arg = first;
-            let mut n = 0;
-            while n < position && arg != NO_NODE {
-                arg = self.next(arg)?;
-                n += 1;
-            }
-            if arg == NO_NODE {
-                self.write(b"unit")?;
-            } else {
-                self.expression(arg, want)?;
-            }
-            i += 2;
-        }
-        self.write(b"})")?;
-        Ok(Some(result))
     }
 
     pub fn is_map(&mut self, index: u32) -> Result<bool, Problem> {
@@ -776,117 +861,6 @@ impl Typing {
         }
         let n = self.node(index)?;
         Ok(n.kind == Kind::List && n.bracket == Bracket::Curly)
-    }
-
-    pub(super) fn signature(&mut self, params: u32, result: u32) -> Result<(Ty, Ty), Problem> {
-        let mut text = [0u8; TYPE];
-        let mut w = Writer::new(&mut text);
-        w.put(b"[");
-        let mut at = self.node(params)?.first;
-        let mut first = true;
-        while at != NO_NODE {
-            if !first {
-                w.put(b" ");
-            }
-            first = false;
-            let mut name = [0u8; NAME];
-            let nl = self.word(at, &mut name)?;
-            w.put(&name[..nl]);
-            w.put(b" ");
-            let t = self.next(at)?;
-            let ty = self.type_of_type(t)?;
-            let x = self.text(ty);
-            w.put(x.get());
-            at = self.next(t)?;
-        }
-        w.put(b"]");
-        let pl = w.length;
-        let pt = self.tys.intern(&mut self.system, &text[..pl])?;
-        let rt = self.type_of_type(result)?;
-        let from = lifetimes::elide(&text[..pl]);
-        let rt = {
-            let from_slice: &[u8] = match from {
-                Some((a, b)) => &text[a..b],
-                None => b"",
-            };
-            let r = self.text(rt);
-            if !from_slice.is_empty()
-                || cap_common::text::words::find(r.get(), b":region _").is_some()
-            {
-                let mut out = [0u8; TYPE];
-                let mut w = Writer::new(&mut out);
-                let multi = lifetimes::lease_count(&text[..pl]) >= 2;
-                lifetimes::region(r.get(), from_slice, multi, &mut w);
-                let l = w.length;
-                self.tys.intern(&mut self.system, &out[..l])?
-            } else {
-                rt
-            }
-        };
-        let rt = self.record_region(&text[..pl], rt)?;
-        let rt = self.unconstrained_regions(&text[..pl], rt)?;
-        let rt = self.slice_result(rt)?;
-        Ok((pt, rt))
-    }
-
-    fn note_local_type(&mut self, name: &[u8]) {
-        if name.is_empty()
-            || name.contains(&b'.')
-            || line_of(&self.local_types[..self.local_types_length], name)
-            || self.local_types_length + name.len() + 1 > self.local_types.len()
-        {
-            return;
-        }
-        let at = self.local_types_length;
-        self.local_types[at..at + name.len()].copy_from_slice(name);
-        self.local_types[at + name.len()] = b'\n';
-        self.local_types_length = at + name.len() + 1;
-    }
-
-    fn unconstrained_regions(&mut self, params: &[u8], rt: Ty) -> Result<Ty, Problem> {
-        if rt == UNKNOWN {
-            return Ok(rt);
-        }
-        let r = self.text(rt);
-        let b = r.get();
-        if cap_common::text::words::find(b, b":region ").is_none() {
-            return Ok(rt);
-        }
-        let mut out = [0u8; TYPE];
-        let mut w = Writer::new(&mut out);
-        let mut changed = false;
-        let mut i = 0;
-        while i < b.len() {
-            if i + 8 <= b.len() && &b[i..i + 8] == b":region " {
-                w.put(b":region ");
-                i += 8;
-                let start = i;
-                while i < b.len() && b[i] != b' ' && b[i] != b')' && b[i] != b']' {
-                    i += 1;
-                }
-                let rname = &b[start..i];
-                if !rname.is_empty() && rname != b"static" && rname != b"_" && rname.len() + 8 <= 64
-                {
-                    let mut pat = [0u8; 64];
-                    pat[..8].copy_from_slice(b":region ");
-                    pat[8..8 + rname.len()].copy_from_slice(rname);
-                    if cap_common::text::words::find(params, &pat[..8 + rname.len()]).is_none() {
-                        w.put(b"static");
-                        changed = true;
-                        continue;
-                    }
-                }
-                w.put(rname);
-            } else {
-                w.put(&b[i..i + 1]);
-                i += 1;
-            }
-        }
-        if !changed {
-            return Ok(rt);
-        }
-        let l = w.length;
-        self.tys.intern(&mut self.system, &out[..l])
     }
 
     pub(super) fn is_slice_type(&mut self, t: Ty) -> Result<bool, Problem> {
@@ -917,61 +891,40 @@ impl Typing {
         Ok(())
     }
 
-    pub(super) fn declare_pending(&mut self, mark: u64) -> Result<(), Problem> {
-        let mut text = [0u8; 2048];
-        let mut i = 0;
-        while i < self.pending_length {
-            let mut j = i;
-            while self.pending[j] != b'\n' {
-                j += 1;
-            }
-            let mut name = [0u8; NAME + 16];
-            let nl = j - i;
-            name[..nl].copy_from_slice(&self.pending[i..j]);
-            i = j + 1;
-            if let Some((p, r)) = library_signature(&name[..nl]) {
-                let mut w = Writer::new(&mut text);
-                w.put(b"(declare rust/");
-                w.put(&name[..nl]);
-                w.put(b" ");
-                w.put(p);
-                w.put(b" ");
-                w.put(r);
-                w.put(b")\n");
-                let l = w.length;
-                self.out.insert(mark, &text[..l])?;
-                if self.declared_length + nl + 1 > self.declared.len() {
-                    return Err(Problem::Full);
-                }
-                self.declared[self.declared_length..self.declared_length + nl]
-                    .copy_from_slice(&name[..nl]);
-                self.declared_length += nl;
-                self.declared[self.declared_length] = b'\n';
-                self.declared_length += 1;
-            }
+    fn note_local_type(&mut self, name: &[u8]) {
+        if name.is_empty()
+            || name.contains(&b'.')
+            || line_of(&self.local_types[..self.local_types_length], name)
+            || self.local_types_length + name.len() + 1 > self.local_types.len()
+        {
+            return;
         }
-        self.pending_length = 0;
-        if self.qualifying_length > 0 {
-            let mut text = [0u8; 65536];
-            let l = self.qualifying_length;
-            text[..l].copy_from_slice(&self.qualifying[..l]);
-            self.out.insert(mark, &text[..l])?;
-            self.qualifying_length = 0;
-        }
-        Ok(())
+        let at = self.local_types_length;
+        self.local_types[at..at + name.len()].copy_from_slice(name);
+        self.local_types[at + name.len()] = b'\n';
+        self.local_types_length = at + name.len() + 1;
     }
 
-    fn slice_result(&mut self, rt: Ty) -> Result<Ty, Problem> {
-        let r = self.resolve(rt)?;
-        if !self.tys.is(&mut self.system, r, b"lease") {
-            return Ok(rt);
+    pub fn record_field_type(
+        &mut self,
+        record: &[u8],
+        fields: Ty,
+        field: &[u8],
+    ) -> Result<Ty, Problem> {
+        if !record.is_empty() && !field.is_empty() && 2 + record.len() + 1 + field.len() <= NAME {
+            let mut fk = [0u8; NAME];
+            fk[..2].copy_from_slice(b"f/");
+            fk[2..2 + record.len()].copy_from_slice(record);
+            fk[2 + record.len()] = b'.';
+            fk[3 + record.len()..3 + record.len() + field.len()].copy_from_slice(field);
+            let e = self
+                .scope
+                .item(&mut self.system, &fk[..3 + record.len() + field.len()])?;
+            if e.item == Item::Value && e.ty != UNKNOWN {
+                return Ok(e.ty);
+            }
         }
-        let inner = self.tys.element(&mut self.system, r, 2)?;
-        let i = self.resolve(inner)?;
-        if self.tys.is(&mut self.system, i, b"slice") {
-            return Ok(i);
-        }
-        Ok(rt)
+        self.field_type(fields, field)
     }
 
     fn record_region(&mut self, params: &[u8], rt: Ty) -> Result<Ty, Problem> {
@@ -995,25 +948,141 @@ impl Typing {
             return Ok(rt);
         }
         let mut out = [0u8; TYPE];
-        let mut w = Writer::new(&mut out);
-        w.put(&t[..i]);
-        w.put(b":from self");
-        w.put(&t[end..]);
-        let l = w.length;
+        let mut w = TextBuf::new(&mut out);
+        put(&mut w, &t[..i]);
+        put(&mut w, b":from self");
+        put(&mut w, &t[end..]);
+        let l = w.len();
         self.tys.intern(&mut self.system, &out[..l])
     }
 
-    pub(super) fn fields(
-        &mut self,
-        vector: u32,
-        cases: bool,
-        record: &[u8],
-    ) -> Result<(Ty, bool), Problem> {
+    fn scan_type(&mut self, word: &[u8], name: &[u8]) -> Result<(), Problem> {
+        let is_type =
+            word == b"record" || word == b"variant" || word == b"enum" || word == b"deftype";
+        if !is_type || name.is_empty() || name.len() + 2 > NAME || name.contains(&b'.') {
+            return Ok(());
+        }
+        let mut key = [0u8; NAME];
+        key[..2].copy_from_slice(b"k/");
+        key[2..2 + name.len()].copy_from_slice(name);
+        let index = self.contract_index;
+        self.scope.define(
+            &mut self.system,
+            &key[..2 + name.len()],
+            Item::Value,
+            UNKNOWN,
+            index,
+        )
+    }
+
+    pub(super) fn signature(&mut self, params: u32, result: u32) -> Result<(Ty, Ty), Problem> {
         let mut text = [0u8; TYPE];
-        let mut w = Writer::new(&mut text);
-        let tuple = self.write_fields(vector, cases, record, &mut w)?;
-        let l = w.length;
-        Ok((self.tys.intern(&mut self.system, &text[..l])?, tuple))
+        let mut w = TextBuf::new(&mut text);
+        put(&mut w, b"[");
+        let mut at = self.node(params)?.first;
+        let mut first = true;
+        while at != NO_NODE {
+            if !first {
+                put(&mut w, b" ");
+            }
+            first = false;
+            let mut name = [0u8; NAME];
+            let nl = self.word(at, &mut name)?;
+            put(&mut w, &name[..nl]);
+            put(&mut w, b" ");
+            let t = self.next(at)?;
+            let ty = self.type_of_type(t)?;
+            let x = self.text(ty);
+            put(&mut w, x.get());
+            at = self.next(t)?;
+        }
+        put(&mut w, b"]");
+        let pl = w.len();
+        let pt = self.tys.intern(&mut self.system, &text[..pl])?;
+        let rt = self.type_of_type(result)?;
+        let from = lifetimes::elide(&text[..pl]);
+        let rt = {
+            let from_slice: &[u8] = match from {
+                Some((a, b)) => &text[a..b],
+                None => b"",
+            };
+            let r = self.text(rt);
+            if !from_slice.is_empty()
+                || cap_common::text::words::find(r.get(), b":region _").is_some()
+            {
+                let mut out = [0u8; TYPE];
+                let mut w = TextBuf::new(&mut out);
+                let multi = lifetimes::lease_count(&text[..pl]) >= 2;
+                lifetimes::region(r.get(), from_slice, multi, &mut w);
+                let l = w.len();
+                self.tys.intern(&mut self.system, &out[..l])?
+            } else {
+                rt
+            }
+        };
+        let rt = self.record_region(&text[..pl], rt)?;
+        let rt = self.unconstrained_regions(&text[..pl], rt)?;
+        let rt = self.slice_result(rt)?;
+        Ok((pt, rt))
+    }
+
+    fn slice_result(&mut self, rt: Ty) -> Result<Ty, Problem> {
+        let r = self.resolve(rt)?;
+        if !self.tys.is(&mut self.system, r, b"lease") {
+            return Ok(rt);
+        }
+        let inner = self.tys.element(&mut self.system, r, 2)?;
+        let i = self.resolve(inner)?;
+        if self.tys.is(&mut self.system, i, b"slice") {
+            return Ok(i);
+        }
+        Ok(rt)
+    }
+
+    fn unconstrained_regions(&mut self, params: &[u8], rt: Ty) -> Result<Ty, Problem> {
+        if rt == UNKNOWN {
+            return Ok(rt);
+        }
+        let r = self.text(rt);
+        let b = r.get();
+        if cap_common::text::words::find(b, b":region ").is_none() {
+            return Ok(rt);
+        }
+        let mut out = [0u8; TYPE];
+        let mut w = TextBuf::new(&mut out);
+        let mut changed = false;
+        let mut i = 0;
+        while i < b.len() {
+            if i + 8 <= b.len() && &b[i..i + 8] == b":region " {
+                put(&mut w, b":region ");
+                i += 8;
+                let start = i;
+                while i < b.len() && b[i] != b' ' && b[i] != b')' && b[i] != b']' {
+                    i += 1;
+                }
+                let rname = &b[start..i];
+                if !rname.is_empty() && rname != b"static" && rname != b"_" && rname.len() + 8 <= 64
+                {
+                    let mut pat = [0u8; 64];
+                    pat[..8].copy_from_slice(b":region ");
+                    pat[8..8 + rname.len()].copy_from_slice(rname);
+                    if cap_common::text::words::find(params, &pat[..8 + rname.len()]).is_none() {
+                        put(&mut w, b"static");
+                        changed = true;
+                        continue;
+                    }
+                }
+                put(&mut w, rname);
+            } else {
+                put(&mut w, &b[i..i + 1]);
+                i += 1;
+            }
+        }
+        if !changed {
+            return Ok(rt);
+        }
+        let l = w.len();
+        self.tys.intern(&mut self.system, &out[..l])
     }
 
     fn write_fields(
@@ -1021,15 +1090,15 @@ impl Typing {
         vector: u32,
         cases: bool,
         record: &[u8],
-        w: &mut Writer,
+        w: &mut TextBuf,
     ) -> Result<bool, Problem> {
         let mut tuple = false;
-        w.put(b"[");
+        put(w, b"[");
         let mut at = self.node(vector)?.first;
         let mut first = true;
         while at != NO_NODE {
             if !first {
-                w.put(b" ");
+                put(w, b" ");
             }
             first = false;
             let mut name = [0u8; NAME];
@@ -1037,8 +1106,8 @@ impl Typing {
             if nl > 0 && name[0].is_ascii_digit() {
                 tuple = true;
             }
-            w.put(&name[..nl]);
-            w.put(b" ");
+            put(w, &name[..nl]);
+            put(w, b" ");
             let t = self.next(at)?;
             if cases {
                 self.write_fields(t, false, b"", w)?;
@@ -1080,59 +1149,15 @@ impl Typing {
                     }
                 }
                 let x = self.text(ty);
-                w.put(x.get());
+                put(w, x.get());
             }
             at = self.next(t)?;
             if self.is_map(at)? {
                 at = self.next(at)?;
             }
         }
-        w.put(b"]");
+        put(w, b"]");
         Ok(tuple)
-    }
-
-    pub fn record_field_type(
-        &mut self,
-        record: &[u8],
-        fields: Ty,
-        field: &[u8],
-    ) -> Result<Ty, Problem> {
-        if !record.is_empty() && !field.is_empty() && 2 + record.len() + 1 + field.len() <= NAME {
-            let mut fk = [0u8; NAME];
-            fk[..2].copy_from_slice(b"f/");
-            fk[2..2 + record.len()].copy_from_slice(record);
-            fk[2 + record.len()] = b'.';
-            fk[3 + record.len()..3 + record.len() + field.len()].copy_from_slice(field);
-            let e = self
-                .scope
-                .item(&mut self.system, &fk[..3 + record.len() + field.len()])?;
-            if e.item == Item::Value && e.ty != UNKNOWN {
-                return Ok(e.ty);
-            }
-        }
-        self.field_type(fields, field)
-    }
-
-    pub fn field_type(&mut self, fields: Ty, field: &[u8]) -> Result<Ty, Problem> {
-        let x = self.text(fields);
-        let n = count(x.get());
-        let mut k = 0;
-        while k + 1 < n {
-            if let Some((a, b)) = element(x.get(), k)
-                && &x.get()[a..b] == field
-                && let Some((c, d)) = element(x.get(), k + 1)
-            {
-                let mut part = [0u8; TYPE];
-                part[..d - c].copy_from_slice(&x.get()[c..d]);
-                return self.tys.intern(&mut self.system, &part[..d - c]);
-            }
-            k += 2;
-        }
-        Ok(UNKNOWN)
-    }
-
-    pub fn case_fields(&mut self, cases: Ty, case: &[u8]) -> Result<Ty, Problem> {
-        self.field_type(cases, case)
     }
 }
 

@@ -3,13 +3,89 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::scope::item::Item;
+use crate::tys::{TYPE, Ty, UNKNOWN, count, element, put};
 
 use super::{NAME, Text, Typing, builtin, last_dot, suffix};
-use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer, count, element};
+
+const VOLATILE: [&[u8]; 2] = [b"read_volatile", b"write_volatile"];
 
 impl Typing {
+    pub(super) fn adjust(&mut self, mark: u64, have: Ty, want: Ty) -> Result<(), Problem> {
+        let have_lease = self.tys.is(&mut self.system, have, b"lease");
+        let want_lease = self.tys.is(&mut self.system, want, b"lease");
+        if want_lease && !have_lease {
+            let mut mode = [0u8; 64];
+            let x = self.text(want);
+            let kind = match element(x.get(), 1) {
+                Some((a, b)) => {
+                    mode[..b - a].copy_from_slice(&x.get()[a..b]);
+                    &mode[..b - a]
+                }
+                None => b"read",
+            };
+            self.out.insert(
+                mark,
+                if kind == b"write" {
+                    b"(borrow-mut "
+                } else {
+                    b"(borrow "
+                },
+            )?;
+            self.write(b")")?;
+        } else if !want_lease && have_lease && want != UNKNOWN {
+            self.out.insert(mark, b"(deref ")?;
+            self.write(b")")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn after_self(&mut self, params: Ty) -> Result<Ty, Problem> {
+        let params = self.text(params);
+        let mut rest = [0u8; TYPE];
+        let mut rw = TextBuf::new(&mut rest);
+        put(&mut rw, b"[");
+        let n = count(params.get());
+        let mut k = 2;
+        while k < n {
+            if k > 2 {
+                put(&mut rw, b" ");
+            }
+            if let Some((a, bb)) = element(params.get(), k) {
+                put(&mut rw, &params.get()[a..bb]);
+            }
+            k += 1;
+        }
+        put(&mut rw, b"]");
+        let rl = rw.len();
+        self.tys.intern(&mut self.system, &rest[..rl])
+    }
+
+    pub(super) fn arguments(&mut self, first: u32, params: Ty, named: bool) -> Result<(), Problem> {
+        let x = self.text(params);
+        let mut at = first;
+        let mut k = 0;
+        while at != NO_NODE {
+            self.write(b" ")?;
+            let slot = if named { 2 * k + 1 } else { k };
+            let want = match element(x.get(), slot) {
+                Some((a, b)) => {
+                    let mut part = [0u8; TYPE];
+                    part[..b - a].copy_from_slice(&x.get()[a..b]);
+                    self.tys.intern(&mut self.system, &part[..b - a])?
+                }
+                None => UNKNOWN,
+            };
+            self.expression(at, want)?;
+            at = self.next(at)?;
+            k += 1;
+        }
+        Ok(())
+    }
+
     pub(super) fn call(&mut self, index: u32, want: Ty) -> Result<Ty, Problem> {
         let f = self.child(index, 0)?;
         let first = self.next(f)?;
@@ -114,11 +190,11 @@ impl Typing {
                 };
                 let ok_x = self.text(ok_ty);
                 let mut rt = [0u8; TYPE];
-                let mut rw = Writer::new(&mut rt);
-                rw.put(b"(result ");
-                rw.put(if ok_x.length == 0 { b"_" } else { ok_x.get() });
-                rw.put(b" (opaque))");
-                let rl = rw.length;
+                let mut rw = TextBuf::new(&mut rt);
+                put(&mut rw, b"(result ");
+                put(&mut rw, if ok_x.length == 0 { b"_" } else { ok_x.get() });
+                put(&mut rw, b" (opaque))");
+                let rl = rw.len();
                 return self.tys.intern(&mut self.system, &rt[..rl]);
             } else if k == 1 {
                 self.write(b"(unwind-resume ")?;
@@ -188,15 +264,18 @@ impl Typing {
             let ut = self.tys.wrap(&mut self.system, b"uninit", it, b"")?;
             let ux = self.text(ut);
             let mut head = [0u8; TYPE + 8];
-            let mut hw = Writer::new(&mut head);
-            hw.put(b"(the ");
-            hw.put(if ux.length == 0 {
-                b"(uninit _)"
-            } else {
-                ux.get()
-            });
-            hw.put(b" ");
-            let hl = hw.length;
+            let mut hw = TextBuf::new(&mut head);
+            put(&mut hw, b"(the ");
+            put(
+                &mut hw,
+                if ux.length == 0 {
+                    b"(uninit _)"
+                } else {
+                    ux.get()
+                },
+            );
+            put(&mut hw, b" ");
+            let hl = hw.len();
             self.out.insert(mark, &head[..hl])?;
             self.write(b")")?;
             return Ok(ut);
@@ -468,8 +547,14 @@ impl Typing {
                 if let Some(t) = self.constructed(fname, first, e.ty, e.extra)? {
                     return Ok(t);
                 }
+                let mut q = [0u8; NAME];
+                let ql = self.moved_impl_name(fname, &mut q)?;
                 self.write(b"(")?;
-                self.write(fname)?;
+                if ql > 0 {
+                    self.write(&q[..ql])?;
+                } else {
+                    self.write(fname)?;
+                }
                 self.arguments(first, e.ty, true)?;
                 self.write(b")")?;
                 return Ok(e.extra);
@@ -485,7 +570,14 @@ impl Typing {
             _ => {}
         }
         if let Some(dot) = last_dot(fname) {
-            let o = self.scope.item(&mut self.system, &fname[..dot])?;
+            let mut o = self.scope.item(&mut self.system, &fname[..dot])?;
+            if o.item == Item::None {
+                let mut target = [0u8; NAME];
+                let tl = self.follow_reexport(&fname[..dot], &mut target)?;
+                if tl > 0 {
+                    o = self.scope.item(&mut self.system, &target[..tl])?;
+                }
+            }
             if o.item == Item::Variant {
                 let fields = self.case_fields(o.ty, &fname[dot + 1..])?;
                 self.write(b"(make ")?;
@@ -516,134 +608,26 @@ impl Typing {
         Ok(UNKNOWN)
     }
 
-    fn volatile_access(
+    pub(crate) fn lookup_method(
         &mut self,
-        mark: u64,
-        pt: Ty,
-        write: bool,
-        value: u32,
-    ) -> Result<Ty, Problem> {
-        let r = self.resolve(pt)?;
-        if !self.tys.is(&mut self.system, r, b"ptr") {
-            self.outside(&[
-                b"`read_volatile`/`write_volatile` of a value that is not a raw pointer",
-            ]);
-            return Ok(UNKNOWN);
+        h: &Text,
+        m: &[u8],
+    ) -> Result<(crate::scope::entry::Entry, bool), Problem> {
+        let mut full = [0u8; NAME + 8];
+        let mut w = TextBuf::new(&mut full);
+        put(&mut w, h.get());
+        put(&mut w, b".");
+        put(&mut w, m);
+        let fl = w.len();
+        let e = self.scope.item(&mut self.system, &full[..fl])?;
+        if e.item == Item::Function {
+            return Ok((e, false));
         }
-        let t = self.tys.element(&mut self.system, r, 1)?;
-        let x = self.text(t);
-        let mut head = [0u8; TYPE + 48];
-        let mut w = Writer::new(&mut head);
-        w.put(if write {
-            b"(vreset! (cast (ptr (volatile " as &[u8]
-        } else {
-            b"(deref (deref (cast (ptr (volatile "
-        });
-        w.put(x.get());
-        w.put(b")) ");
-        let hl = w.length;
-        self.out.insert(mark, &head[..hl])?;
-        if write {
-            self.write(b") ")?;
-            self.expression(value, t)?;
-            self.write(b")")?;
-            return Ok(self.tys.unit);
-        }
-        self.write(b")))")?;
-        Ok(t)
-    }
-
-    fn result_case(&mut self, case: &[u8], first: u32, want: Ty) -> Result<Ty, Problem> {
-        let known = want != UNKNOWN && self.tys.is(&mut self.system, want, b"result");
-        let slot = if case == b"Ok" { 1 } else { 2 };
-        let inner = if known {
-            self.tys.element(&mut self.system, want, slot)?
-        } else {
-            UNKNOWN
-        };
-        self.write(b"(make ")?;
-        if known {
-            self.write_type(want)?;
-        } else {
-            self.write(b"(result _ _)")?;
-        }
-        self.write(if case == b"Ok" { b" [:ok " } else { b" [:err " })?;
-        let et = self.expression(first, inner)?;
-        self.write(b"])")?;
-        if known {
-            return Ok(want);
-        }
-        if et != UNKNOWN {
-            let et = if et == self.integer {
-                self.tys.i32_
-            } else {
-                et
-            };
-            let ex = self.text(et);
-            let mut out = [0u8; TYPE];
-            let mut w = Writer::new(&mut out);
-            if case == b"Ok" {
-                w.put(b"(result ");
-                w.put(ex.get());
-                w.put(b" _)");
-            } else {
-                w.put(b"(result _ ");
-                w.put(ex.get());
-                w.put(b")");
-            }
-            let ol = w.length;
-            return self.tys.intern(&mut self.system, &out[..ol]);
-        }
-        Ok(UNKNOWN)
-    }
-
-    pub(super) fn arguments(&mut self, first: u32, params: Ty, named: bool) -> Result<(), Problem> {
-        let x = self.text(params);
-        let mut at = first;
-        let mut k = 0;
-        while at != NO_NODE {
-            self.write(b" ")?;
-            let slot = if named { 2 * k + 1 } else { k };
-            let want = match element(x.get(), slot) {
-                Some((a, b)) => {
-                    let mut part = [0u8; TYPE];
-                    part[..b - a].copy_from_slice(&x.get()[a..b]);
-                    self.tys.intern(&mut self.system, &part[..b - a])?
-                }
-                None => UNKNOWN,
-            };
-            self.expression(at, want)?;
-            at = self.next(at)?;
-            k += 1;
-        }
-        Ok(())
-    }
-
-    fn positional(&mut self, first: u32, fields: Ty) -> Result<(), Problem> {
-        let x = self.text(fields);
-        self.write(b"{")?;
-        let mut at = first;
-        let mut k = 0;
-        while at != NO_NODE {
-            if k > 0 {
-                self.write(b", ")?;
-            }
-            self.write(b":")?;
-            self.number(k as u64)?;
-            self.write(b" ")?;
-            let want = match element(x.get(), 2 * k + 1) {
-                Some((a, b)) => {
-                    let mut part = [0u8; TYPE];
-                    part[..b - a].copy_from_slice(&x.get()[a..b]);
-                    self.tys.intern(&mut self.system, &part[..b - a])?
-                }
-                None => UNKNOWN,
-            };
-            self.expression(at, want)?;
-            at = self.next(at)?;
-            k += 1;
-        }
-        self.write(b"}")
+        let mut f = [0u8; NAME + 16];
+        f[..5].copy_from_slice(b"rust/");
+        f[5..5 + fl].copy_from_slice(&full[..fl]);
+        let c = self.scope.item(&mut self.system, &f[..5 + fl])?;
+        Ok((c, true))
     }
 
     pub(super) fn method(&mut self, index: u32, m: &[u8], want: Ty) -> Result<Ty, Problem> {
@@ -729,11 +713,11 @@ impl Typing {
             h = t;
         }
         let mut full = [0u8; NAME];
-        let mut w = Writer::new(&mut full);
-        w.put(h.get());
-        w.put(b".");
-        w.put(m);
-        let fl = w.length;
+        let mut w = TextBuf::new(&mut full);
+        put(&mut w, h.get());
+        put(&mut w, b".");
+        put(&mut w, m);
+        let fl = w.len();
         if h.get().contains(&b'.') {
             let mut f = [0u8; NAME];
             f[..fl].copy_from_slice(&full[..fl]);
@@ -745,11 +729,11 @@ impl Typing {
             if gi.item == Item::Value {
                 let template = self.text(gi.ty);
                 let mut member = [0u8; NAME + 8];
-                let mut mw = Writer::new(&mut member);
-                mw.put(template.get());
-                mw.put(b".");
-                mw.put(m);
-                let ml = mw.length;
+                let mut mw = TextBuf::new(&mut member);
+                put(&mut mw, template.get());
+                put(&mut mw, b".");
+                put(&mut mw, m);
+                let ml = mw.len();
                 if let Some(t) = self.member_call(&member[..ml], mark, rt, first)? {
                     return Ok(t);
                 }
@@ -826,20 +810,31 @@ impl Typing {
         let mut name = [0u8; NAME + 8];
         let mut name_length = 0;
         if e.item == Item::Function {
-            let mut q = [0u8; NAME];
-            let ql = if moved_origin {
+            let mut mname = [0u8; NAME];
+            let ml = if moved_origin {
                 0
             } else {
-                self.qualify_method_type(h.get(), &mut q)?
+                self.moved_impl_name(&full[..fl], &mut mname)?
             };
-            if ql > 0 && ql + 1 + m.len() <= name.len() {
-                name[..ql].copy_from_slice(&q[..ql]);
-                name[ql] = b'.';
-                name[ql + 1..ql + 1 + m.len()].copy_from_slice(m);
-                name_length = ql + 1 + m.len();
+            if ml > 0 {
+                name[..ml].copy_from_slice(&mname[..ml]);
+                name_length = ml;
             } else {
-                name[..fl].copy_from_slice(&full[..fl]);
-                name_length = fl;
+                let mut q = [0u8; NAME];
+                let ql = if moved_origin {
+                    0
+                } else {
+                    self.qualify_method_type(h.get(), &mut q)?
+                };
+                if ql > 0 && ql + 1 + m.len() <= name.len() {
+                    name[..ql].copy_from_slice(&q[..ql]);
+                    name[ql] = b'.';
+                    name[ql + 1..ql + 1 + m.len()].copy_from_slice(m);
+                    name_length = ql + 1 + m.len();
+                } else {
+                    name[..fl].copy_from_slice(&full[..fl]);
+                    name_length = fl;
+                }
             }
         } else if !(h.get() == b"slice" || h.get() == b"slice-mut") || {
             let elem = self.tys.element(&mut self.system, b, 1)?;
@@ -925,17 +920,17 @@ impl Typing {
             0
         };
         let mut head = [0u8; NAME + 16];
-        let mut hw = Writer::new(&mut head);
-        hw.put(b"(");
+        let mut hw = TextBuf::new(&mut head);
+        put(&mut hw, b"(");
         if ql > 0 {
-            hw.put(&q[..ql]);
+            put(&mut hw, &q[..ql]);
         } else {
-            hw.put(h.get());
+            put(&mut hw, h.get());
         }
-        hw.put(b".");
-        hw.put(m);
-        hw.put(b" ");
-        let hl = hw.length;
+        put(&mut hw, b".");
+        put(&mut hw, m);
+        put(&mut hw, b" ");
+        let hl = hw.len();
         self.out.insert(mark, &head[..hl])?;
         let mut at = first;
         while at != NO_NODE {
@@ -947,80 +942,173 @@ impl Typing {
         Ok(UNKNOWN)
     }
 
-    pub(super) fn after_self(&mut self, params: Ty) -> Result<Ty, Problem> {
-        let params = self.text(params);
-        let mut rest = [0u8; TYPE];
-        let mut rw = Writer::new(&mut rest);
-        rw.put(b"[");
-        let n = count(params.get());
-        let mut k = 2;
-        while k < n {
-            if k > 2 {
-                rw.put(b" ");
+    fn moved_impl_name(&mut self, fname: &[u8], out: &mut [u8; NAME]) -> Result<usize, Problem> {
+        if fname.is_empty()
+            || !fname[0].is_ascii_uppercase()
+            || fname.len() + 2 > NAME
+            || self.marked(b"d/", fname)?
+        {
+            return Ok(0);
+        }
+        let dot = match last_dot(fname) {
+            Some(d) => d,
+            None => return Ok(0),
+        };
+        let type_name = &fname[..dot];
+        if type_name.is_empty() || type_name.contains(&b'.') {
+            return Ok(0);
+        }
+        let mut ok = [0u8; NAME];
+        ok[..2].copy_from_slice(b"o/");
+        ok[2..2 + fname.len()].copy_from_slice(fname);
+        let oe = self.scope.item(&mut self.system, &ok[..2 + fname.len()])?;
+        if oe.item != Item::Value || oe.ty == UNKNOWN {
+            return Ok(0);
+        }
+        let mo = self.text(oe.ty);
+        if mo.length == 0 || mo.get() == &self.module[..self.module_length] {
+            return Ok(0);
+        }
+        if !self.marked(b"d/", type_name)? {
+            let mut lk = [0u8; NAME];
+            lk[..2].copy_from_slice(b"L/");
+            lk[2..2 + type_name.len()].copy_from_slice(type_name);
+            let le = self
+                .scope
+                .item(&mut self.system, &lk[..2 + type_name.len()])?;
+            if le.item == Item::Value && le.ty != UNKNOWN && self.text(le.ty).get() == mo.get() {
+                return Ok(0);
             }
-            if let Some((a, bb)) = element(params.get(), k) {
-                rw.put(&params.get()[a..bb]);
+            lk[..2].copy_from_slice(b"o/");
+            let te = self
+                .scope
+                .item(&mut self.system, &lk[..2 + type_name.len()])?;
+            if te.item == Item::Value && te.ty != UNKNOWN && self.text(te.ty).get() == mo.get() {
+                return Ok(0);
             }
+        }
+        if mo.length + 1 + fname.len() > NAME {
+            return Ok(0);
+        }
+        out[..mo.length].copy_from_slice(mo.get());
+        out[mo.length] = b'.';
+        out[mo.length + 1..mo.length + 1 + fname.len()].copy_from_slice(fname);
+        let fl = mo.length + 1 + fname.len();
+        self.import_qualified_item(mo.get(), fname, &out[..fl])?;
+        Ok(fl)
+    }
+
+    fn positional(&mut self, first: u32, fields: Ty) -> Result<(), Problem> {
+        let x = self.text(fields);
+        self.write(b"{")?;
+        let mut at = first;
+        let mut k = 0;
+        while at != NO_NODE {
+            if k > 0 {
+                self.write(b", ")?;
+            }
+            self.write(b":")?;
+            self.number(k as u64)?;
+            self.write(b" ")?;
+            let want = match element(x.get(), 2 * k + 1) {
+                Some((a, b)) => {
+                    let mut part = [0u8; TYPE];
+                    part[..b - a].copy_from_slice(&x.get()[a..b]);
+                    self.tys.intern(&mut self.system, &part[..b - a])?
+                }
+                None => UNKNOWN,
+            };
+            self.expression(at, want)?;
+            at = self.next(at)?;
             k += 1;
         }
-        rw.put(b"]");
-        let rl = rw.length;
-        self.tys.intern(&mut self.system, &rest[..rl])
+        self.write(b"}")
     }
 
-    pub(crate) fn lookup_method(
-        &mut self,
-        h: &Text,
-        m: &[u8],
-    ) -> Result<(crate::scope::Entry, bool), Problem> {
-        let mut full = [0u8; NAME + 8];
-        let mut w = Writer::new(&mut full);
-        w.put(h.get());
-        w.put(b".");
-        w.put(m);
-        let fl = w.length;
-        let e = self.scope.item(&mut self.system, &full[..fl])?;
-        if e.item == Item::Function {
-            return Ok((e, false));
+    fn result_case(&mut self, case: &[u8], first: u32, want: Ty) -> Result<Ty, Problem> {
+        let known = want != UNKNOWN && self.tys.is(&mut self.system, want, b"result");
+        let slot = if case == b"Ok" { 1 } else { 2 };
+        let inner = if known {
+            self.tys.element(&mut self.system, want, slot)?
+        } else {
+            UNKNOWN
+        };
+        self.write(b"(make ")?;
+        if known {
+            self.write_type(want)?;
+        } else {
+            self.write(b"(result _ _)")?;
         }
-        let mut f = [0u8; NAME + 16];
-        f[..5].copy_from_slice(b"rust/");
-        f[5..5 + fl].copy_from_slice(&full[..fl]);
-        let c = self.scope.item(&mut self.system, &f[..5 + fl])?;
-        Ok((c, true))
-    }
-
-    pub(super) fn adjust(&mut self, mark: u64, have: Ty, want: Ty) -> Result<(), Problem> {
-        let have_lease = self.tys.is(&mut self.system, have, b"lease");
-        let want_lease = self.tys.is(&mut self.system, want, b"lease");
-        if want_lease && !have_lease {
-            let mut mode = [0u8; 64];
-            let x = self.text(want);
-            let kind = match element(x.get(), 1) {
-                Some((a, b)) => {
-                    mode[..b - a].copy_from_slice(&x.get()[a..b]);
-                    &mode[..b - a]
-                }
-                None => b"read",
+        self.write(if case == b"Ok" { b" [:ok " } else { b" [:err " })?;
+        let et = self.expression(first, inner)?;
+        self.write(b"])")?;
+        if known {
+            return Ok(want);
+        }
+        if et != UNKNOWN {
+            let et = if et == self.integer {
+                self.tys.i32_
+            } else {
+                et
             };
-            self.out.insert(
-                mark,
-                if kind == b"write" {
-                    b"(borrow-mut "
-                } else {
-                    b"(borrow "
-                },
-            )?;
-            self.write(b")")?;
-        } else if !want_lease && have_lease && want != UNKNOWN {
-            self.out.insert(mark, b"(deref ")?;
-            self.write(b")")?;
+            let ex = self.text(et);
+            let mut out = [0u8; TYPE];
+            let mut w = TextBuf::new(&mut out);
+            if case == b"Ok" {
+                put(&mut w, b"(result ");
+                put(&mut w, ex.get());
+                put(&mut w, b" _)");
+            } else {
+                put(&mut w, b"(result _ ");
+                put(&mut w, ex.get());
+                put(&mut w, b")");
+            }
+            let ol = w.len();
+            return self.tys.intern(&mut self.system, &out[..ol]);
         }
-        Ok(())
+        Ok(UNKNOWN)
+    }
+
+    fn volatile_access(
+        &mut self,
+        mark: u64,
+        pt: Ty,
+        write: bool,
+        value: u32,
+    ) -> Result<Ty, Problem> {
+        let r = self.resolve(pt)?;
+        if !self.tys.is(&mut self.system, r, b"ptr") {
+            self.outside(&[
+                b"`read_volatile`/`write_volatile` of a value that is not a raw pointer",
+            ]);
+            return Ok(UNKNOWN);
+        }
+        let t = self.tys.element(&mut self.system, r, 1)?;
+        let x = self.text(t);
+        let mut head = [0u8; TYPE + 48];
+        let mut w = TextBuf::new(&mut head);
+        put(
+            &mut w,
+            if write {
+                b"(vreset! (cast (ptr (volatile " as &[u8]
+            } else {
+                b"(deref (deref (cast (ptr (volatile "
+            },
+        );
+        put(&mut w, x.get());
+        put(&mut w, b")) ");
+        let hl = w.len();
+        self.out.insert(mark, &head[..hl])?;
+        if write {
+            self.write(b") ")?;
+            self.expression(value, t)?;
+            self.write(b")")?;
+            return Ok(self.tys.unit);
+        }
+        self.write(b")))")?;
+        Ok(t)
     }
 }
-
-const VOLATILE: [&[u8]; 2] = [b"read_volatile", b"write_volatile"];
 
 pub(super) fn library_function(name: &[u8], module: &[u8], forms: &[&[u8]]) -> Option<usize> {
     let mut k = 0;

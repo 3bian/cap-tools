@@ -6,47 +6,28 @@ use cap_common::language::Language;
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::{Bracket, NO_NODE};
 use cap_common::lisp::quote::Quote;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::tys::{TYPE, Ty, UNKNOWN, put, put_decimal};
 
 use super::{NAME, Text, Typing, nodes_error};
-use crate::problem::Problem;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer};
 
 impl Typing {
-    pub fn write(&mut self, text: &[u8]) -> Result<(), Problem> {
-        if self.exporting
-            && text.len() > 1
-            && text[text.len() - 1] == b'_'
-            && (text[0].is_ascii_alphabetic() || text[0] == b'_')
-            && identifier(text)
-            && crate::parser::is_escaped_head(&text[..text.len() - 1])
-        {
-            return self.out.token(&text[..text.len() - 1]);
+    pub(super) fn ascii(&mut self, index: u32) -> Result<bool, Problem> {
+        let n = self.node(index)?;
+        let mut i = 0;
+        while i < n.text_length {
+            let b = match self.nodes.value(&mut self.system, &n, i) {
+                Ok(b) => b,
+                Err(e) => return Err(nodes_error(e)),
+            };
+            if b >= 0x80 {
+                return Ok(false);
+            }
+            i += 1;
         }
-        self.out.token(text)
-    }
-
-    pub fn write_type(&mut self, t: Ty) -> Result<(), Problem> {
-        if t == UNKNOWN || t == self.integer {
-            return self.write(b"_");
-        }
-        let mut text = [0u8; TYPE];
-        let n = self.tys.text(&mut self.system, t, &mut text);
-        let mut q = [0u8; TYPE];
-        let ql = self.qualified(&text[..n], &mut q)?;
-        self.out.token(&q[..ql])
-    }
-
-    pub fn text(&mut self, t: Ty) -> Text {
-        let mut x = Text::new();
-        x.length = self.tys.text(&mut self.system, t, &mut x.bytes);
-        x
-    }
-
-    pub fn line(&mut self) -> Result<(), Problem> {
-        if self.inline > 0 {
-            return self.write(b" ");
-        }
-        self.out.line(self.depth)
+        Ok(true)
     }
 
     pub fn copy(&mut self, index: u32) -> Result<(), Problem> {
@@ -105,70 +86,6 @@ impl Typing {
         }
     }
 
-    pub(super) fn ascii(&mut self, index: u32) -> Result<bool, Problem> {
-        let n = self.node(index)?;
-        let mut i = 0;
-        while i < n.text_length {
-            let b = match self.nodes.value(&mut self.system, &n, i) {
-                Ok(b) => b,
-                Err(e) => return Err(nodes_error(e)),
-            };
-            if b >= 0x80 {
-                return Ok(false);
-            }
-            i += 1;
-        }
-        Ok(true)
-    }
-
-    pub(super) fn text_literal(&mut self, index: u32) -> Result<(), Problem> {
-        let n = self.node(index)?;
-        self.write(b"\"")?;
-        let mut i = 0;
-        while i < n.text_length {
-            let b = match self.nodes.value(&mut self.system, &n, i) {
-                Ok(b) => b,
-                Err(e) => return Err(nodes_error(e)),
-            };
-            self.escaped(b)?;
-            i += 1;
-        }
-        self.write(b"\"")
-    }
-
-    pub(super) fn string_literal(&mut self, bytes: &[u8]) -> Result<(), Problem> {
-        self.write(b"\"")?;
-        let mut i = 0;
-        while i < bytes.len() {
-            self.escaped(bytes[i])?;
-            i += 1;
-        }
-        self.write(b"\"")
-    }
-
-    fn escaped(&mut self, b: u8) -> Result<(), Problem> {
-        if b == b'"' || b == b'\\' {
-            self.write(&[b'\\', b])?;
-        } else if b == b'\n' {
-            self.write(b"\\n")?;
-        } else if b == b'\t' {
-            self.write(b"\\t")?;
-        } else if b == b'\r' {
-            self.write(b"\\r")?;
-        } else if b < 0x20 || b == 0x7F {
-            let mut w = [0u8; 8];
-            let mut x = Writer::new(&mut w);
-            x.put(b"\\x");
-            x.put(&[hex(b >> 4), hex(b & 15)]);
-            x.put(b";");
-            let l = x.length;
-            self.write(&w[..l])?;
-        } else {
-            self.write(&[b])?;
-        }
-        Ok(())
-    }
-
     fn copy_word(&mut self, index: u32) -> Result<(), Problem> {
         let n = self.node(index)?;
         let mut i = 0;
@@ -183,21 +100,43 @@ impl Typing {
         Ok(())
     }
 
-    pub fn number(&mut self, v: u64) -> Result<(), Problem> {
-        let mut d = [0u8; 24];
-        let mut w = Writer::new(&mut d);
-        w.number(v);
-        let l = w.length;
-        self.write(&d[..l])
+    fn escaped(&mut self, b: u8) -> Result<(), Problem> {
+        if b == b'"' || b == b'\\' {
+            self.write(&[b'\\', b])?;
+        } else if b == b'\n' {
+            self.write(b"\\n")?;
+        } else if b == b'\t' {
+            self.write(b"\\t")?;
+        } else if b == b'\r' {
+            self.write(b"\\r")?;
+        } else if b < 0x20 || b == 0x7F {
+            let mut w = [0u8; 8];
+            let mut x = TextBuf::new(&mut w);
+            put(&mut x, b"\\x");
+            put(&mut x, &[hex(b >> 4), hex(b & 15)]);
+            put(&mut x, b";");
+            let l = x.len();
+            self.write(&w[..l])?;
+        } else {
+            self.write(&[b])?;
+        }
+        Ok(())
     }
 
     pub fn fresh(&mut self, prefix: &[u8], out: &mut [u8; NAME]) -> usize {
         self.temp += 1;
-        let mut w = Writer::new(out);
-        w.put(b"_");
-        w.put(prefix);
-        w.number(self.temp as u64);
-        w.length
+        let mut w = TextBuf::new(out);
+        put(&mut w, b"_");
+        put(&mut w, prefix);
+        put_decimal(&mut w, self.temp as u64);
+        w.len()
+    }
+
+    pub fn line(&mut self) -> Result<(), Problem> {
+        if self.inline > 0 {
+            return self.write(b" ");
+        }
+        self.out.line(self.depth)
     }
 
     pub fn lowered_fact(
@@ -231,12 +170,75 @@ impl Typing {
         Ok(())
     }
 
+    pub fn number(&mut self, v: u64) -> Result<(), Problem> {
+        let mut d = [0u8; 24];
+        let mut w = TextBuf::new(&mut d);
+        put_decimal(&mut w, v);
+        let l = w.len();
+        self.write(&d[..l])
+    }
+
     pub fn outside(&mut self, parts: &[&[u8]]) {
         if self.dry > 0 || self.failed {
             return;
         }
         self.report.problem(b"X005", self.at, 0, parts);
         self.failed = true;
+    }
+
+    pub(super) fn string_literal(&mut self, bytes: &[u8]) -> Result<(), Problem> {
+        self.write(b"\"")?;
+        let mut i = 0;
+        while i < bytes.len() {
+            self.escaped(bytes[i])?;
+            i += 1;
+        }
+        self.write(b"\"")
+    }
+
+    pub fn text(&mut self, t: Ty) -> Text {
+        let mut x = Text::new();
+        x.length = self.tys.text(&mut self.system, t, &mut x.bytes);
+        x
+    }
+
+    pub(super) fn text_literal(&mut self, index: u32) -> Result<(), Problem> {
+        let n = self.node(index)?;
+        self.write(b"\"")?;
+        let mut i = 0;
+        while i < n.text_length {
+            let b = match self.nodes.value(&mut self.system, &n, i) {
+                Ok(b) => b,
+                Err(e) => return Err(nodes_error(e)),
+            };
+            self.escaped(b)?;
+            i += 1;
+        }
+        self.write(b"\"")
+    }
+
+    pub fn write(&mut self, text: &[u8]) -> Result<(), Problem> {
+        if self.exporting
+            && text.len() > 1
+            && text[text.len() - 1] == b'_'
+            && (text[0].is_ascii_alphabetic() || text[0] == b'_')
+            && identifier(text)
+            && crate::parser::is_escaped_head(&text[..text.len() - 1])
+        {
+            return self.out.token(&text[..text.len() - 1]);
+        }
+        self.out.token(text)
+    }
+
+    pub fn write_type(&mut self, t: Ty) -> Result<(), Problem> {
+        if t == UNKNOWN || t == self.integer {
+            return self.write(b"_");
+        }
+        let mut text = [0u8; TYPE];
+        let n = self.tys.text(&mut self.system, t, &mut text);
+        let mut q = [0u8; TYPE];
+        let ql = self.qualified(&text[..n], &mut q)?;
+        self.out.token(&q[..ql])
     }
 }
 

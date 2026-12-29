@@ -1,115 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::subset::{is_asm, is_offset_of};
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::parser::subset::{is_asm, is_offset_of};
+use crate::problem::Problem;
+use crate::scope::item::Item;
+use crate::tys::{TYPE, UNKNOWN, put};
 
 use super::{NAME, Typing, last_dot};
-use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{TYPE, UNKNOWN, Writer};
 
 impl Typing {
-    fn import_path(&mut self, path: u32, full: &mut [u8; 512]) -> Result<usize, Problem> {
-        let mut t = [0u8; NAME];
-        let l = self.word(path, &mut t)?;
-        if let Some(ol) = self.resolved_path(&t[..l], full) {
-            return Ok(ol);
-        }
-        let mut first_end = 0;
-        while first_end < l && t[first_end] != b'.' {
-            first_end += 1;
-        }
-        if first_end > 0 && first_end + 2 <= NAME {
-            let key = self.key(b"u/", &t[..first_end]);
-            let e = self.scope.item(&mut self.system, &key.0[..key.1])?;
-            if e.item == Item::Value && e.ty != UNKNOWN {
-                let m = self.text(e.ty);
-                let tail = &t[first_end..l];
-                if m.length + tail.len() <= full.len() {
-                    full[..m.length].copy_from_slice(m.get());
-                    full[m.length..m.length + tail.len()].copy_from_slice(tail);
-                    return Ok(m.length + tail.len());
-                }
-            }
-        }
-        full[..l].copy_from_slice(&t[..l]);
-        Ok(l)
-    }
-
-    fn import_flag(&mut self, form: u32, key: &[u8]) -> Result<bool, Problem> {
-        let mut at = self.child(form, 2)?;
-        while at != NO_NODE {
-            if self.is_map(at)? && self.flag_true(at, key)? {
-                return Ok(true);
-            }
-            at = self.next(at)?;
-        }
-        Ok(false)
-    }
-
-    pub(super) fn top_import(&mut self, form: u32, path: u32) -> Result<(), Problem> {
-        let block = self.import_flag(form, b":block")?;
-        let list = self.next(path)?;
-        if list == NO_NODE || self.node(list)?.kind != Kind::List {
-            return Ok(());
-        }
-        let mut full = [0u8; 512];
-        let fl = self.import_path(path, &mut full)?;
-        let module = self.tys.intern(&mut self.system, &full[..fl])?;
-        let mut item = self.node(list)?.first;
-        while item != NO_NODE {
-            let mut t = [0u8; NAME];
-            let l = self.word(item, &mut t)?;
-            let next = self.next(item)?;
-            let mut a = [0u8; NAME];
-            let al = self.word(next, &mut a)?;
-            let (name, nl, after) = if &a[..al] == b":as" {
-                let alias = self.next(next)?;
-                let mut y = [0u8; NAME];
-                let yl = self.word(alias, &mut y)?;
-                (y, yl, self.next(alias)?)
-            } else {
-                (t, l, next)
-            };
-            if &name[..nl] == b"*" {
-                let at = self.globs_length;
-                if at + fl < self.globs.len() {
-                    self.globs[at..at + fl].copy_from_slice(&full[..fl]);
-                    self.globs[at + fl] = b'\n';
-                    self.globs_length = at + fl + 1;
-                }
-            } else if nl > 0 && nl + 2 <= NAME {
-                let mut key = [0u8; NAME];
-                key[..2].copy_from_slice(b"L/");
-                key[2..2 + nl].copy_from_slice(&name[..nl]);
-                if !block || self.scope.item(&mut self.system, &key[..2 + nl])?.item == Item::None {
-                    self.scope
-                        .define(&mut self.system, &key[..2 + nl], Item::Value, module, 0)?;
-                }
-                if nl != l || name[..nl] != t[..l] {
-                    key[..2].copy_from_slice(b"A/");
-                    let x = self.tys.intern(&mut self.system, &t[..l])?;
-                    self.scope
-                        .define(&mut self.system, &key[..2 + nl], Item::Value, x, 0)?;
-                    if 2 + fl + 1 + l <= NAME {
-                        let mut r = [0u8; NAME];
-                        r[..2].copy_from_slice(b"R/");
-                        r[2..2 + fl].copy_from_slice(&full[..fl]);
-                        r[2 + fl] = b'.';
-                        r[3 + fl..3 + fl + l].copy_from_slice(&t[..l]);
-                        let y = self.tys.intern(&mut self.system, &name[..nl])?;
-                        self.scope
-                            .define(&mut self.system, &r[..3 + fl + l], Item::Value, y, 0)?;
-                    }
-                }
-            }
-            item = after;
-        }
-        Ok(())
-    }
-
     fn block_clash(&mut self, name: &[u8], full: &[u8]) -> Result<bool, Problem> {
         if name.is_empty() || name.len() + 2 > NAME {
             return Ok(false);
@@ -154,121 +57,133 @@ impl Typing {
                 if at + need > self.renames.len() {
                     return Err(Problem::Full);
                 }
-                let mut w = Writer::new(&mut self.renames[at..]);
-                w.put(&t[..l]);
-                w.put(b" ");
-                w.put(&full[..fl]);
-                w.put(b".");
-                w.put(&t[..l]);
-                w.put(b"\n");
-                self.renames_length = at + w.length;
+                let mut w = TextBuf::new(&mut self.renames[at..]);
+                put(&mut w, &t[..l]);
+                put(&mut w, b" ");
+                put(&mut w, &full[..fl]);
+                put(&mut w, b".");
+                put(&mut w, &t[..l]);
+                put(&mut w, b"\n");
+                self.renames_length = at + w.len();
             }
             item = next;
         }
         Ok(())
     }
 
-    pub(crate) fn imported_name(
+    pub(super) fn follow_reexport(
         &mut self,
-        name: &[u8],
+        full: &[u8],
         out: &mut [u8; NAME],
     ) -> Result<usize, Problem> {
-        let l = self.renamed(name, out);
-        if l > 0 || name.is_empty() || name.len() + 2 > NAME || name.contains(&b'.') {
-            return Ok(l);
+        if full.is_empty() || full.len() > NAME {
+            return Ok(0);
+        }
+        let mut cl = full.len();
+        out[..cl].copy_from_slice(full);
+        let mut moved = false;
+        let mut hops = 0;
+        while hops < 8 && 3 + cl <= NAME {
+            let mut rk = [0u8; NAME];
+            rk[..3].copy_from_slice(b"rx/");
+            rk[3..3 + cl].copy_from_slice(&out[..cl]);
+            let re = self.scope.item(&mut self.system, &rk[..3 + cl])?;
+            if re.item != Item::Value || re.ty == UNKNOWN {
+                break;
+            }
+            let tx = self.text(re.ty);
+            if tx.length == 0 || tx.length > NAME || tx.get() == &out[..cl] {
+                break;
+            }
+            out[..tx.length].copy_from_slice(tx.get());
+            cl = tx.length;
+            moved = true;
+            hops += 1;
+        }
+        Ok(if moved { cl } else { 0 })
+    }
+
+    fn foreign(&mut self, word: &[u8], out: &mut [u8; NAME]) -> Result<usize, Problem> {
+        if word.is_empty()
+            || word.len() + 2 > NAME
+            || word[0] == b':'
+            || self.marked(b"l/", word)?
+            || self.marked(b"d/", word)?
+        {
+            return Ok(0);
         }
         let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"L/");
-        key[2..2 + name.len()].copy_from_slice(name);
-        let e = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
-        if e.item != Item::Value || e.ty == UNKNOWN {
-            let mut i = 0;
-            while i < self.globs_length {
-                let mut end = i;
-                while end < self.globs_length && self.globs[end] != b'\n' {
-                    end += 1;
-                }
-                let mut g = [0u8; NAME];
-                let gl = end - i;
-                if gl + 1 + name.len() <= NAME {
-                    g[..gl].copy_from_slice(&self.globs[i..end]);
-                    let l = self.own_item_in(&g[..gl], name, out)?;
-                    if l > 0 {
-                        return Ok(l);
-                    }
-                }
-                i = end + 1;
-            }
+        key[..2].copy_from_slice(b"o/");
+        key[2..2 + word.len()].copy_from_slice(word);
+        let e = self.scope.item(&mut self.system, &key[..2 + word.len()])?;
+        let w = self.scope.item(&mut self.system, word)?;
+        let typeish = w.item == Item::Record
+            || w.item == Item::Variant
+            || w.item == Item::Enum
+            || w.item == Item::Alias;
+        let imported = e.extra == 1 && w.item == Item::None;
+        if e.item != Item::Value || e.ty == UNKNOWN || !(typeish || imported) {
             return Ok(0);
         }
         let m = self.text(e.ty);
-        let module = m.get();
-        let mut g = [0u8; NAME];
-        if module.len() > NAME {
+        let ml = m.length;
+        if ml > out.len() {
             return Ok(0);
         }
-        g[..module.len()].copy_from_slice(module);
-        key[..2].copy_from_slice(b"A/");
-        let a = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
-        if a.item == Item::Value && a.ty != UNKNOWN {
-            let x = self.text(a.ty);
-            let mut original = [0u8; NAME];
-            original[..x.length].copy_from_slice(x.get());
-            return self.own_item_in(&g[..module.len()], &original[..x.length], out);
-        }
-        self.own_item_in(&g[..module.len()], name, out)
+        out[..ml].copy_from_slice(m.get());
+        Ok(ml)
     }
 
-    fn own_item_in(
-        &mut self,
-        module: &[u8],
-        name: &[u8],
-        out: &mut [u8; NAME],
-    ) -> Result<usize, Problem> {
-        let mut module = module;
-        let ml = self.module_length;
-        if ml > 0
-            && module.len() > ml + 1
-            && module[..ml] == self.module[..ml]
-            && module[ml] == b'.'
-        {
-            module = &module[ml + 1..];
+    pub(super) fn hold_import(&mut self, from: u64) -> Result<(), Problem> {
+        let since = self.out.since(from);
+        if since.is_empty() {
+            return Ok(());
         }
-        if module.is_empty() || module.len() + 1 + name.len() > NAME {
-            return Ok(0);
+        let at = self.imports_length;
+        if at + 1 + since.len() > self.imports.len() {
+            return Err(Problem::Full);
         }
-        let mut c = [0u8; NAME];
-        c[..module.len()].copy_from_slice(module);
-        c[module.len()] = b'.';
-        c[module.len() + 1..module.len() + 1 + name.len()].copy_from_slice(name);
-        let cl = module.len() + 1 + name.len();
-        if !self.marked(b"d/", &c[..cl])? {
-            return Ok(0);
-        }
-        out[..cl].copy_from_slice(&c[..cl]);
-        Ok(cl)
+        self.imports[at] = if self.public_import { b'p' } else { b' ' };
+        self.imports[at + 1..at + 1 + since.len()].copy_from_slice(since);
+        self.imports_length = at + 1 + since.len();
+        self.public_import = false;
+        Ok(())
     }
 
-    fn renamed(&self, name: &[u8], out: &mut [u8; NAME]) -> usize {
-        let r = &self.renames[..self.renames_length];
+    pub(super) fn hold_qualifying(&mut self) -> Result<(), Problem> {
         let mut i = 0;
-        while i < r.len() {
-            let mut sp = i;
-            while sp < r.len() && r[sp] != b' ' {
-                sp += 1;
+        while i < self.qualifying_length {
+            let start = i;
+            while i < self.qualifying_length && self.qualifying[i] != b'\n' {
+                i += 1;
             }
-            let mut end = sp;
-            while end < r.len() && r[end] != b'\n' {
-                end += 1;
+            if i < self.qualifying_length {
+                i += 1;
             }
-            if &r[i..sp] == name && end - sp - 1 <= NAME {
-                let l = end - sp - 1;
-                out[..l].copy_from_slice(&r[sp + 1..end]);
-                return l;
+            let len = i - start;
+            if len == 0 {
+                continue;
             }
-            i = end + 1;
+            let at = self.imports_length;
+            if at + 1 + len > self.imports.len() {
+                return Err(Problem::Full);
+            }
+            self.imports[at] = b' ';
+            self.imports[at + 1..at + 1 + len].copy_from_slice(&self.qualifying[start..i]);
+            self.imports_length = at + 1 + len;
         }
-        0
+        Ok(())
+    }
+
+    fn import_flag(&mut self, form: u32, key: &[u8]) -> Result<bool, Problem> {
+        let mut at = self.child(form, 2)?;
+        while at != NO_NODE {
+            if self.is_map(at)? && self.flag_true(at, key)? {
+                return Ok(true);
+            }
+            at = self.next(at)?;
+        }
+        Ok(false)
     }
 
     pub(super) fn import_form(&mut self, form: u32) -> Result<(), Problem> {
@@ -447,186 +362,31 @@ impl Typing {
         self.write(b")")
     }
 
-    pub fn split_uses(
-        &mut self,
-        index: u32,
-        lo: &[u8],
-        hi: &[u8],
-        depth: u32,
-    ) -> Result<bool, Problem> {
-        if index == NO_NODE || depth > 200 {
-            return Ok(true);
+    fn import_path(&mut self, path: u32, full: &mut [u8; 512]) -> Result<usize, Problem> {
+        let mut t = [0u8; NAME];
+        let l = self.word(path, &mut t)?;
+        if let Some(ol) = self.resolved_path(&t[..l], full) {
+            return Ok(ol);
         }
-        let n = self.node(index)?;
-        let mut w = [0u8; NAME];
-        if n.kind == Kind::Symbol {
-            let wl = self.word(index, &mut w)?;
-            return Ok(&w[..wl] != lo && &w[..wl] != hi);
+        let mut first_end = 0;
+        while first_end < l && t[first_end] != b'.' {
+            first_end += 1;
         }
-        if n.kind != Kind::List {
-            return Ok(true);
-        }
-        let hl = self.head(index, &mut w)?;
-        if &w[..hl] == b"index" {
-            let a = self.child(index, 1)?;
-            let i = self.next(a)?;
-            let mut x = [0u8; NAME];
-            let xl = if self.node(a)?.kind == Kind::Symbol {
-                self.word(a, &mut x)?
-            } else {
-                0
-            };
-            if &x[..xl] == hi {
-                let mut z = [0u8; NAME];
-                let zl = self.word(i, &mut z)?;
-                return Ok(&z[..zl] == b"0" && self.next(i)? == NO_NODE);
-            }
-            if &x[..xl] == lo {
-                return self.split_uses(i, lo, hi, depth + 1);
-            }
-        }
-        let mut at = n.first;
-        while at != NO_NODE {
-            if !self.split_uses(at, lo, hi, depth + 1)? {
-                return Ok(false);
-            }
-            at = self.next(at)?;
-        }
-        Ok(true)
-    }
-
-    pub(super) fn mark_prefixes(&mut self, index: u32, depth: u32) -> Result<(), Problem> {
-        if index == NO_NODE || depth > 200 {
-            return Ok(());
-        }
-        let n = self.node(index)?;
-        if n.kind == Kind::Symbol {
-            let mut t = [0u8; NAME];
-            let l = self.word(index, &mut t)?;
-            let mut i = 0;
-            while i < l && t[i] != b'.' {
-                i += 1;
-            }
-            if i > 0 && i < l && t[0].is_ascii_lowercase() {
-                self.mark_name(b"p/", &t[..i])?;
-            }
-            return Ok(());
-        }
-        if n.kind != Kind::List {
-            return Ok(());
-        }
-        let mut at = n.first;
-        while at != NO_NODE {
-            self.mark_prefixes(at, depth + 1)?;
-            at = self.next(at)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn through_module(
-        &mut self,
-        name: &[u8],
-        out: &mut [u8; NAME],
-    ) -> Result<usize, Problem> {
-        self.through_foreign = false;
-        let l = name.len();
-        let mut i = 0;
-        while i < l && name[i] != b'.' {
-            i += 1;
-        }
-        if i == 0 || i == l || i + 2 > NAME {
-            return Ok(0);
-        }
-        let first = &name[..i];
-        if first == b"crate" || first == b"self" || first == b"super" {
-            let mut full = [0u8; 512];
-            if let Some(fl) = self.resolved_path(name, &mut full) {
-                let ml = self.module_length;
-                let own =
-                    ml > 0 && fl > ml + 1 && full[..ml] == self.module[..ml] && full[ml] == b'.';
-                let from = if own { ml + 1 } else { 0 };
-                if fl - from <= NAME {
-                    out[..fl - from].copy_from_slice(&full[from..fl]);
-                    self.through_foreign = !own;
-                    return Ok(fl - from);
+        if first_end > 0 && first_end + 2 <= NAME {
+            let key = self.key(b"u/", &t[..first_end]);
+            let e = self.scope.item(&mut self.system, &key.0[..key.1])?;
+            if e.item == Item::Value && e.ty != UNKNOWN {
+                let m = self.text(e.ty);
+                let tail = &t[first_end..l];
+                if m.length + tail.len() <= full.len() {
+                    full[..m.length].copy_from_slice(m.get());
+                    full[m.length..m.length + tail.len()].copy_from_slice(tail);
+                    return Ok(m.length + tail.len());
                 }
             }
-            return Ok(0);
         }
-        let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"u/");
-        key[2..2 + i].copy_from_slice(&name[..i]);
-        let e = self.scope.item(&mut self.system, &key[..2 + i])?;
-        if e.item != Item::Value || e.ty == UNKNOWN {
-            return Ok(0);
-        }
-        let m = self.text(e.ty);
-        let ml = m.length;
-        if ml + l - i > NAME {
-            return Ok(0);
-        }
-        out[..ml].copy_from_slice(m.get());
-        out[ml..ml + l - i].copy_from_slice(&name[i..]);
-        self.through_foreign = true;
-        Ok(ml + l - i)
-    }
-
-    pub(super) fn own_path(&mut self, name: &[u8], out: &mut [u8; NAME]) -> Result<usize, Problem> {
-        let mut base = [0u8; NAME];
-        let mut bl = self.here_length;
-        base[..bl].copy_from_slice(&self.here[..bl]);
-        let mut rest = name;
-        let mut relative = false;
-        loop {
-            if rest.starts_with(b"self.") {
-                rest = &rest[5..];
-                relative = true;
-            } else if rest.starts_with(b"super.") {
-                rest = &rest[6..];
-                relative = true;
-                bl = match last_dot(&base[..bl]) {
-                    Some(d) => d,
-                    None => 0,
-                };
-            } else if rest.starts_with(b"crate.") && self.crate_length == 0 {
-                rest = &rest[6..];
-                relative = true;
-                bl = 0;
-            } else {
-                break;
-            }
-        }
-        if (bl == 0 && !relative) || rest.is_empty() || bl + 1 + rest.len() > NAME {
-            return Ok(0);
-        }
-        let mut l = 0;
-        if bl > 0 {
-            out[..bl].copy_from_slice(&base[..bl]);
-            out[bl] = b'.';
-            l = bl + 1;
-        }
-        out[l..l + rest.len()].copy_from_slice(rest);
-        l += rest.len();
-        let mut c = [0u8; NAME];
-        c[..l].copy_from_slice(&out[..l]);
-        if self.marked(b"d/", &c[..l])? {
-            return Ok(l);
-        }
-        match last_dot(&c[..l]) {
-            Some(d) => {
-                let e = &c[..d];
-                let last = match last_dot(e) {
-                    Some(k) => k + 1,
-                    None => 0,
-                };
-                if e[last].is_ascii_uppercase() && self.marked(b"d/", e)? {
-                    Ok(l)
-                } else {
-                    Ok(0)
-                }
-            }
-            None => Ok(0),
-        }
+        full[..l].copy_from_slice(&t[..l]);
+        Ok(l)
     }
 
     pub(crate) fn import_qualified(&mut self, full: &[u8]) -> Result<(), Problem> {
@@ -696,255 +456,15 @@ impl Typing {
         if at + need > self.qualifying.len() {
             return Err(Problem::Full);
         }
-        let mut w = Writer::new(&mut self.qualifying[at..]);
-        w.put(b"(import ");
-        w.put(module);
-        w.put(b" [");
-        w.put(item);
-        w.put(b" :as ");
-        w.put(alias);
-        w.put(b"])\n");
-        self.qualifying_length = at + w.length;
-        Ok(())
-    }
-
-    pub(super) fn mark_name(&mut self, prefix: &[u8], name: &[u8]) -> Result<(), Problem> {
-        if name.is_empty() || name.len() + prefix.len() > NAME {
-            return Ok(());
-        }
-        let mut key = [0u8; NAME];
-        key[..prefix.len()].copy_from_slice(prefix);
-        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
-        self.scope.define(
-            &mut self.system,
-            &key[..prefix.len() + name.len()],
-            Item::Value,
-            UNKNOWN,
-            0,
-        )
-    }
-
-    pub(super) fn set_mark(&mut self, prefix: &[u8], name: &[u8]) -> Result<(), Problem> {
-        if name.is_empty() || name.len() + prefix.len() > NAME {
-            return Ok(());
-        }
-        let mut key = [0u8; NAME];
-        key[..prefix.len()].copy_from_slice(prefix);
-        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
-        self.scope.define(
-            &mut self.system,
-            &key[..prefix.len() + name.len()],
-            Item::Value,
-            0,
-            0,
-        )
-    }
-
-    pub(super) fn marked(&mut self, prefix: &[u8], name: &[u8]) -> Result<bool, Problem> {
-        if name.is_empty() || name.len() + prefix.len() > NAME {
-            return Ok(false);
-        }
-        let mut key = [0u8; NAME];
-        key[..prefix.len()].copy_from_slice(prefix);
-        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
-        let e = self
-            .scope
-            .item(&mut self.system, &key[..prefix.len() + name.len()])?;
-        Ok(e.item == Item::Value)
-    }
-
-    fn foreign(&mut self, word: &[u8], out: &mut [u8; NAME]) -> Result<usize, Problem> {
-        if word.is_empty()
-            || word.len() + 2 > NAME
-            || word[0] == b':'
-            || self.marked(b"l/", word)?
-            || self.marked(b"d/", word)?
-        {
-            return Ok(0);
-        }
-        let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"o/");
-        key[2..2 + word.len()].copy_from_slice(word);
-        let e = self.scope.item(&mut self.system, &key[..2 + word.len()])?;
-        let w = self.scope.item(&mut self.system, word)?;
-        let typeish = w.item == Item::Record
-            || w.item == Item::Variant
-            || w.item == Item::Enum
-            || w.item == Item::Alias;
-        let imported = e.extra == 1 && w.item == Item::None;
-        if e.item != Item::Value || e.ty == UNKNOWN || !(typeish || imported) {
-            return Ok(0);
-        }
-        let m = self.text(e.ty);
-        let ml = m.length;
-        if ml > out.len() {
-            return Ok(0);
-        }
-        out[..ml].copy_from_slice(m.get());
-        Ok(ml)
-    }
-
-    pub(super) fn qualify_method_type(
-        &mut self,
-        t: &[u8],
-        out: &mut [u8; NAME],
-    ) -> Result<usize, Problem> {
-        let mut module = [0u8; NAME];
-        let ml = self.foreign(t, &mut module)?;
-        if ml == 0 || ml + 1 + t.len() > NAME {
-            return Ok(0);
-        }
-        out[..ml].copy_from_slice(&module[..ml]);
-        out[ml] = b'.';
-        out[ml + 1..ml + 1 + t.len()].copy_from_slice(t);
-        let ql = ml + 1 + t.len();
-        if self.dry == 0 && !self.marked(b"q/", &out[..ql])? {
-            self.mark_name(b"q/", &out[..ql])?;
-            let at = self.qualifying_length;
-            let need = 8 + ml + 2 + t.len() + 5 + ql + 3;
-            if at + need > self.qualifying.len() {
-                return Err(Problem::Full);
-            }
-            let mut w = Writer::new(&mut self.qualifying[at..]);
-            w.put(b"(import ");
-            w.put(&module[..ml]);
-            w.put(b" [");
-            w.put(t);
-            w.put(b" :as ");
-            w.put(&out[..ql]);
-            w.put(b"])\n");
-            self.qualifying_length = at + w.length;
-        }
-        Ok(ql)
-    }
-
-    pub fn qualified(&mut self, text: &[u8], out: &mut [u8; TYPE]) -> Result<usize, Problem> {
-        let mut ol = 0;
-        let mut i = 0;
-        while i < text.len() {
-            if b"()[] ,{}".contains(&text[i]) {
-                if ol >= TYPE {
-                    return Err(Problem::Full);
-                }
-                out[ol] = text[i];
-                ol += 1;
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < text.len() && !b"()[] ,{}".contains(&text[i]) {
-                i += 1;
-            }
-            let own = self.own_prefix(&text[start..i]);
-            let mut word = &text[start + own..i];
-            let short = if own == 0 && word.contains(&b'.') && word[0].is_ascii_lowercase() {
-                self.unqualified(word)?
-            } else {
-                UNKNOWN
-            };
-            let s = self.text(short);
-            if short != UNKNOWN {
-                word = s.get();
-            }
-            let mut module = [0u8; NAME];
-            let ml = self.foreign(word, &mut module)?;
-            if ml > 0 {
-                if ol + ml + 1 + word.len() > TYPE {
-                    return Err(Problem::Full);
-                }
-                out[ol..ol + ml].copy_from_slice(&module[..ml]);
-                out[ol + ml] = b'.';
-                out[ol + ml + 1..ol + ml + 1 + word.len()].copy_from_slice(word);
-                if self.dry == 0 && ml + 1 + word.len() <= NAME {
-                    let mut full = [0u8; NAME];
-                    full[..ml].copy_from_slice(&module[..ml]);
-                    full[ml] = b'.';
-                    full[ml + 1..ml + 1 + word.len()].copy_from_slice(word);
-                    self.import_qualified(&full[..ml + 1 + word.len()])?;
-                }
-                ol += ml + 1 + word.len();
-            } else if !word.is_empty()
-                && word[0].is_ascii_uppercase()
-                && !word.contains(&b'.')
-                && word.len() + 3 <= NAME
-                && !self.marked(b"l/", word)?
-                && !self.marked(b"d/", word)?
-            {
-                let mut key = [0u8; NAME];
-                key[..3].copy_from_slice(b"oa/");
-                key[3..3 + word.len()].copy_from_slice(word);
-                let oa = self.scope.item(&mut self.system, &key[..3 + word.len()])?;
-                if oa.item == Item::Value && oa.ty != UNKNOWN {
-                    let target = self.text(oa.ty);
-                    if ol + target.length > TYPE {
-                        return Err(Problem::Full);
-                    }
-                    out[ol..ol + target.length].copy_from_slice(target.get());
-                    ol += target.length;
-                    if self.dry == 0 && target.length <= NAME {
-                        let mut full = [0u8; NAME];
-                        full[..target.length].copy_from_slice(target.get());
-                        self.import_qualified(&full[..target.length])?;
-                    }
-                } else {
-                    if ol + word.len() > TYPE {
-                        return Err(Problem::Full);
-                    }
-                    out[ol..ol + word.len()].copy_from_slice(word);
-                    ol += word.len();
-                }
-            } else {
-                if ol + word.len() > TYPE {
-                    return Err(Problem::Full);
-                }
-                out[ol..ol + word.len()].copy_from_slice(word);
-                ol += word.len();
-            }
-        }
-        Ok(ol)
-    }
-
-    pub(super) fn own_prefix(&self, name: &[u8]) -> usize {
-        let ml = self.module_length;
-        if ml > 0
-            && name.len() > ml + 1
-            && name[..ml] == self.module[..ml]
-            && name[ml] == b'.'
-            && !name[ml + 1..].contains(&b'.')
-        {
-            ml + 1
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn words_used(&mut self, from: u64) -> Result<(), Problem> {
-        let mut text = [0u8; 4096];
-        let since = self.out.since(from);
-        let n = if since.len() > text.len() {
-            text.len()
-        } else {
-            since.len()
-        };
-        text[..n].copy_from_slice(&since[..n]);
-        let mut i = 0;
-        while i < n {
-            while i < n && b"()[]{} ,\n\"".contains(&text[i]) {
-                i += 1;
-            }
-            let start = i;
-            while i < n && !b"()[]{} ,\n\"".contains(&text[i]) {
-                i += 1;
-            }
-            let l = i - start;
-            if l > 0 && l + 2 <= NAME && text[start] != b':' && !text[start].is_ascii_digit() {
-                let mut key = [0u8; NAME];
-                key[..2].copy_from_slice(b"w/");
-                key[2..2 + l].copy_from_slice(&text[start..i]);
-                self.scope
-                    .define(&mut self.system, &key[..2 + l], Item::Value, UNKNOWN, 0)?;
-            }
-        }
+        let mut w = TextBuf::new(&mut self.qualifying[at..]);
+        put(&mut w, b"(import ");
+        put(&mut w, module);
+        put(&mut w, b" [");
+        put(&mut w, item);
+        put(&mut w, b" :as ");
+        put(&mut w, alias);
+        put(&mut w, b"])\n");
+        self.qualifying_length = at + w.len();
         Ok(())
     }
 
@@ -963,45 +483,55 @@ impl Typing {
         Ok(())
     }
 
-    pub(super) fn hold_qualifying(&mut self) -> Result<(), Problem> {
-        let mut i = 0;
-        while i < self.qualifying_length {
-            let start = i;
-            while i < self.qualifying_length && self.qualifying[i] != b'\n' {
-                i += 1;
-            }
-            if i < self.qualifying_length {
-                i += 1;
-            }
-            let len = i - start;
-            if len == 0 {
-                continue;
-            }
-            let at = self.imports_length;
-            if at + 1 + len > self.imports.len() {
-                return Err(Problem::Full);
-            }
-            self.imports[at] = b' ';
-            self.imports[at + 1..at + 1 + len].copy_from_slice(&self.qualifying[start..i]);
-            self.imports_length = at + 1 + len;
+    pub(crate) fn imported_name(
+        &mut self,
+        name: &[u8],
+        out: &mut [u8; NAME],
+    ) -> Result<usize, Problem> {
+        let l = self.renamed(name, out);
+        if l > 0 || name.is_empty() || name.len() + 2 > NAME || name.contains(&b'.') {
+            return Ok(l);
         }
-        Ok(())
-    }
-
-    pub(super) fn hold_import(&mut self, from: u64) -> Result<(), Problem> {
-        let since = self.out.since(from);
-        if since.is_empty() {
-            return Ok(());
+        let mut key = [0u8; NAME];
+        key[..2].copy_from_slice(b"L/");
+        key[2..2 + name.len()].copy_from_slice(name);
+        let e = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
+        if e.item != Item::Value || e.ty == UNKNOWN {
+            let mut i = 0;
+            while i < self.globs_length {
+                let mut end = i;
+                while end < self.globs_length && self.globs[end] != b'\n' {
+                    end += 1;
+                }
+                let mut g = [0u8; NAME];
+                let gl = end - i;
+                if gl + 1 + name.len() <= NAME {
+                    g[..gl].copy_from_slice(&self.globs[i..end]);
+                    let l = self.own_item_in(&g[..gl], name, out)?;
+                    if l > 0 {
+                        return Ok(l);
+                    }
+                }
+                i = end + 1;
+            }
+            return Ok(0);
         }
-        let at = self.imports_length;
-        if at + 1 + since.len() > self.imports.len() {
-            return Err(Problem::Full);
+        let m = self.text(e.ty);
+        let module = m.get();
+        let mut g = [0u8; NAME];
+        if module.len() > NAME {
+            return Ok(0);
         }
-        self.imports[at] = if self.public_import { b'p' } else { b' ' };
-        self.imports[at + 1..at + 1 + since.len()].copy_from_slice(since);
-        self.imports_length = at + 1 + since.len();
-        self.public_import = false;
-        Ok(())
+        g[..module.len()].copy_from_slice(module);
+        key[..2].copy_from_slice(b"A/");
+        let a = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
+        if a.item == Item::Value && a.ty != UNKNOWN {
+            let x = self.text(a.ty);
+            let mut original = [0u8; NAME];
+            original[..x.length].copy_from_slice(x.get());
+            return self.own_item_in(&g[..module.len()], &original[..x.length], out);
+        }
+        self.own_item_in(&g[..module.len()], name, out)
     }
 
     pub(super) fn interface_imports(&mut self) -> Result<(), Problem> {
@@ -1116,16 +646,305 @@ impl Typing {
         Ok(ol + 3)
     }
 
-    pub fn resolved_path(&self, t: &[u8], out: &mut [u8; 512]) -> Option<usize> {
-        if self.crate_length == 0 {
-            return None;
+    pub(super) fn mark_name(&mut self, prefix: &[u8], name: &[u8]) -> Result<(), Problem> {
+        if name.is_empty() || name.len() + prefix.len() > NAME {
+            return Ok(());
         }
-        resolve_path_in(
-            &self.module[..self.module_length],
-            self.crate_length,
-            t,
-            out,
+        let mut key = [0u8; NAME];
+        key[..prefix.len()].copy_from_slice(prefix);
+        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+        self.scope.define(
+            &mut self.system,
+            &key[..prefix.len() + name.len()],
+            Item::Value,
+            UNKNOWN,
+            0,
         )
+    }
+
+    pub(super) fn mark_prefixes(&mut self, index: u32, depth: u32) -> Result<(), Problem> {
+        if index == NO_NODE || depth > 200 {
+            return Ok(());
+        }
+        let n = self.node(index)?;
+        if n.kind == Kind::Symbol {
+            let mut t = [0u8; NAME];
+            let l = self.word(index, &mut t)?;
+            let mut i = 0;
+            while i < l && t[i] != b'.' {
+                i += 1;
+            }
+            if i > 0 && i < l && t[0].is_ascii_lowercase() {
+                self.mark_name(b"p/", &t[..i])?;
+            }
+            return Ok(());
+        }
+        if n.kind != Kind::List {
+            return Ok(());
+        }
+        let mut at = n.first;
+        while at != NO_NODE {
+            self.mark_prefixes(at, depth + 1)?;
+            at = self.next(at)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn marked(&mut self, prefix: &[u8], name: &[u8]) -> Result<bool, Problem> {
+        if name.is_empty() || name.len() + prefix.len() > NAME {
+            return Ok(false);
+        }
+        let mut key = [0u8; NAME];
+        key[..prefix.len()].copy_from_slice(prefix);
+        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+        let e = self
+            .scope
+            .item(&mut self.system, &key[..prefix.len() + name.len()])?;
+        Ok(e.item == Item::Value)
+    }
+
+    fn own_item_in(
+        &mut self,
+        module: &[u8],
+        name: &[u8],
+        out: &mut [u8; NAME],
+    ) -> Result<usize, Problem> {
+        let mut module = module;
+        let ml = self.module_length;
+        if ml > 0
+            && module.len() > ml + 1
+            && module[..ml] == self.module[..ml]
+            && module[ml] == b'.'
+        {
+            module = &module[ml + 1..];
+        }
+        if module.is_empty() || module.len() + 1 + name.len() > NAME {
+            return Ok(0);
+        }
+        let mut c = [0u8; NAME];
+        c[..module.len()].copy_from_slice(module);
+        c[module.len()] = b'.';
+        c[module.len() + 1..module.len() + 1 + name.len()].copy_from_slice(name);
+        let cl = module.len() + 1 + name.len();
+        if !self.marked(b"d/", &c[..cl])? {
+            return Ok(0);
+        }
+        out[..cl].copy_from_slice(&c[..cl]);
+        Ok(cl)
+    }
+
+    pub(super) fn own_path(&mut self, name: &[u8], out: &mut [u8; NAME]) -> Result<usize, Problem> {
+        let mut base = [0u8; NAME];
+        let mut bl = self.here_length;
+        base[..bl].copy_from_slice(&self.here[..bl]);
+        let mut rest = name;
+        let mut relative = false;
+        loop {
+            if rest.starts_with(b"self.") {
+                rest = &rest[5..];
+                relative = true;
+            } else if rest.starts_with(b"super.") {
+                rest = &rest[6..];
+                relative = true;
+                bl = match last_dot(&base[..bl]) {
+                    Some(d) => d,
+                    None => 0,
+                };
+            } else if rest.starts_with(b"crate.") && self.crate_length == 0 {
+                rest = &rest[6..];
+                relative = true;
+                bl = 0;
+            } else {
+                break;
+            }
+        }
+        if (bl == 0 && !relative) || rest.is_empty() || bl + 1 + rest.len() > NAME {
+            return Ok(0);
+        }
+        let mut l = 0;
+        if bl > 0 {
+            out[..bl].copy_from_slice(&base[..bl]);
+            out[bl] = b'.';
+            l = bl + 1;
+        }
+        out[l..l + rest.len()].copy_from_slice(rest);
+        l += rest.len();
+        let mut c = [0u8; NAME];
+        c[..l].copy_from_slice(&out[..l]);
+        if self.marked(b"d/", &c[..l])? {
+            return Ok(l);
+        }
+        match last_dot(&c[..l]) {
+            Some(d) => {
+                let e = &c[..d];
+                let last = match last_dot(e) {
+                    Some(k) => k + 1,
+                    None => 0,
+                };
+                if e[last].is_ascii_uppercase() && self.marked(b"d/", e)? {
+                    Ok(l)
+                } else {
+                    Ok(0)
+                }
+            }
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn own_prefix(&self, name: &[u8]) -> usize {
+        let ml = self.module_length;
+        if ml > 0
+            && name.len() > ml + 1
+            && name[..ml] == self.module[..ml]
+            && name[ml] == b'.'
+            && !name[ml + 1..].contains(&b'.')
+        {
+            ml + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn qualified(&mut self, text: &[u8], out: &mut [u8; TYPE]) -> Result<usize, Problem> {
+        let mut ol = 0;
+        let mut i = 0;
+        while i < text.len() {
+            if b"()[] ,{}".contains(&text[i]) {
+                if ol >= TYPE {
+                    return Err(Problem::Full);
+                }
+                out[ol] = text[i];
+                ol += 1;
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < text.len() && !b"()[] ,{}".contains(&text[i]) {
+                i += 1;
+            }
+            let own = self.own_prefix(&text[start..i]);
+            let mut word = &text[start + own..i];
+            let short = if own == 0 && word.contains(&b'.') && word[0].is_ascii_lowercase() {
+                self.unqualified(word)?
+            } else {
+                UNKNOWN
+            };
+            let s = self.text(short);
+            if short != UNKNOWN {
+                word = s.get();
+            }
+            let mut module = [0u8; NAME];
+            let ml = self.foreign(word, &mut module)?;
+            if ml > 0 {
+                if ol + ml + 1 + word.len() > TYPE {
+                    return Err(Problem::Full);
+                }
+                out[ol..ol + ml].copy_from_slice(&module[..ml]);
+                out[ol + ml] = b'.';
+                out[ol + ml + 1..ol + ml + 1 + word.len()].copy_from_slice(word);
+                if self.dry == 0 && ml + 1 + word.len() <= NAME {
+                    let mut full = [0u8; NAME];
+                    full[..ml].copy_from_slice(&module[..ml]);
+                    full[ml] = b'.';
+                    full[ml + 1..ml + 1 + word.len()].copy_from_slice(word);
+                    self.import_qualified(&full[..ml + 1 + word.len()])?;
+                }
+                ol += ml + 1 + word.len();
+            } else if !word.is_empty()
+                && word[0].is_ascii_uppercase()
+                && !word.contains(&b'.')
+                && word.len() + 3 <= NAME
+                && !self.marked(b"l/", word)?
+                && !self.marked(b"d/", word)?
+            {
+                let mut key = [0u8; NAME];
+                key[..3].copy_from_slice(b"oa/");
+                key[3..3 + word.len()].copy_from_slice(word);
+                let oa = self.scope.item(&mut self.system, &key[..3 + word.len()])?;
+                if oa.item == Item::Value && oa.ty != UNKNOWN {
+                    let target = self.text(oa.ty);
+                    if ol + target.length > TYPE {
+                        return Err(Problem::Full);
+                    }
+                    out[ol..ol + target.length].copy_from_slice(target.get());
+                    ol += target.length;
+                    if self.dry == 0 && target.length <= NAME {
+                        let mut full = [0u8; NAME];
+                        full[..target.length].copy_from_slice(target.get());
+                        self.import_qualified(&full[..target.length])?;
+                    }
+                } else {
+                    if ol + word.len() > TYPE {
+                        return Err(Problem::Full);
+                    }
+                    out[ol..ol + word.len()].copy_from_slice(word);
+                    ol += word.len();
+                }
+            } else {
+                if ol + word.len() > TYPE {
+                    return Err(Problem::Full);
+                }
+                out[ol..ol + word.len()].copy_from_slice(word);
+                ol += word.len();
+            }
+        }
+        Ok(ol)
+    }
+
+    pub(super) fn qualify_method_type(
+        &mut self,
+        t: &[u8],
+        out: &mut [u8; NAME],
+    ) -> Result<usize, Problem> {
+        let mut module = [0u8; NAME];
+        let ml = self.foreign(t, &mut module)?;
+        if ml == 0 || ml + 1 + t.len() > NAME {
+            return Ok(0);
+        }
+        out[..ml].copy_from_slice(&module[..ml]);
+        out[ml] = b'.';
+        out[ml + 1..ml + 1 + t.len()].copy_from_slice(t);
+        let ql = ml + 1 + t.len();
+        if self.dry == 0 && !self.marked(b"q/", &out[..ql])? {
+            self.mark_name(b"q/", &out[..ql])?;
+            let at = self.qualifying_length;
+            let need = 8 + ml + 2 + t.len() + 5 + ql + 3;
+            if at + need > self.qualifying.len() {
+                return Err(Problem::Full);
+            }
+            let mut w = TextBuf::new(&mut self.qualifying[at..]);
+            put(&mut w, b"(import ");
+            put(&mut w, &module[..ml]);
+            put(&mut w, b" [");
+            put(&mut w, t);
+            put(&mut w, b" :as ");
+            put(&mut w, &out[..ql]);
+            put(&mut w, b"])\n");
+            self.qualifying_length = at + w.len();
+        }
+        Ok(ql)
+    }
+
+    fn renamed(&self, name: &[u8], out: &mut [u8; NAME]) -> usize {
+        let r = &self.renames[..self.renames_length];
+        let mut i = 0;
+        while i < r.len() {
+            let mut sp = i;
+            while sp < r.len() && r[sp] != b' ' {
+                sp += 1;
+            }
+            let mut end = sp;
+            while end < r.len() && r[end] != b'\n' {
+                end += 1;
+            }
+            if &r[i..sp] == name && end - sp - 1 <= NAME {
+                let l = end - sp - 1;
+                out[..l].copy_from_slice(&r[sp + 1..end]);
+                return l;
+            }
+            i = end + 1;
+        }
+        0
     }
 
     pub(super) fn resolved_in_module(
@@ -1144,6 +963,237 @@ impl Typing {
             return None;
         }
         resolve_path_in(module, crate_length, t, out)
+    }
+
+    pub fn resolved_path(&self, t: &[u8], out: &mut [u8; 512]) -> Option<usize> {
+        if self.crate_length == 0 {
+            return None;
+        }
+        resolve_path_in(
+            &self.module[..self.module_length],
+            self.crate_length,
+            t,
+            out,
+        )
+    }
+
+    pub(super) fn set_mark(&mut self, prefix: &[u8], name: &[u8]) -> Result<(), Problem> {
+        if name.is_empty() || name.len() + prefix.len() > NAME {
+            return Ok(());
+        }
+        let mut key = [0u8; NAME];
+        key[..prefix.len()].copy_from_slice(prefix);
+        key[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+        self.scope.define(
+            &mut self.system,
+            &key[..prefix.len() + name.len()],
+            Item::Value,
+            0,
+            0,
+        )
+    }
+
+    pub fn split_uses(
+        &mut self,
+        index: u32,
+        lo: &[u8],
+        hi: &[u8],
+        depth: u32,
+    ) -> Result<bool, Problem> {
+        if index == NO_NODE || depth > 200 {
+            return Ok(true);
+        }
+        let n = self.node(index)?;
+        let mut w = [0u8; NAME];
+        if n.kind == Kind::Symbol {
+            let wl = self.word(index, &mut w)?;
+            return Ok(&w[..wl] != lo && &w[..wl] != hi);
+        }
+        if n.kind != Kind::List {
+            return Ok(true);
+        }
+        let hl = self.head(index, &mut w)?;
+        if &w[..hl] == b"index" {
+            let a = self.child(index, 1)?;
+            let i = self.next(a)?;
+            let mut x = [0u8; NAME];
+            let xl = if self.node(a)?.kind == Kind::Symbol {
+                self.word(a, &mut x)?
+            } else {
+                0
+            };
+            if &x[..xl] == hi {
+                let mut z = [0u8; NAME];
+                let zl = self.word(i, &mut z)?;
+                return Ok(&z[..zl] == b"0" && self.next(i)? == NO_NODE);
+            }
+            if &x[..xl] == lo {
+                return self.split_uses(i, lo, hi, depth + 1);
+            }
+        }
+        let mut at = n.first;
+        while at != NO_NODE {
+            if !self.split_uses(at, lo, hi, depth + 1)? {
+                return Ok(false);
+            }
+            at = self.next(at)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn through_module(
+        &mut self,
+        name: &[u8],
+        out: &mut [u8; NAME],
+    ) -> Result<usize, Problem> {
+        self.through_foreign = false;
+        let l = name.len();
+        let mut i = 0;
+        while i < l && name[i] != b'.' {
+            i += 1;
+        }
+        if i == 0 || i == l || i + 2 > NAME {
+            return Ok(0);
+        }
+        let first = &name[..i];
+        if first == b"crate" || first == b"self" || first == b"super" {
+            let mut full = [0u8; 512];
+            if let Some(fl) = self.resolved_path(name, &mut full) {
+                let ml = self.module_length;
+                let own =
+                    ml > 0 && fl > ml + 1 && full[..ml] == self.module[..ml] && full[ml] == b'.';
+                let from = if own { ml + 1 } else { 0 };
+                if fl - from <= NAME {
+                    out[..fl - from].copy_from_slice(&full[from..fl]);
+                    self.through_foreign = !own;
+                    return Ok(fl - from);
+                }
+            }
+            return Ok(0);
+        }
+        let mut key = [0u8; NAME];
+        key[..2].copy_from_slice(b"u/");
+        key[2..2 + i].copy_from_slice(&name[..i]);
+        let e = self.scope.item(&mut self.system, &key[..2 + i])?;
+        if e.item != Item::Value || e.ty == UNKNOWN {
+            return Ok(0);
+        }
+        let m = self.text(e.ty);
+        let ml = m.length;
+        if ml + l - i > NAME {
+            return Ok(0);
+        }
+        out[..ml].copy_from_slice(m.get());
+        out[ml..ml + l - i].copy_from_slice(&name[i..]);
+        self.through_foreign = true;
+        Ok(ml + l - i)
+    }
+
+    pub(super) fn top_import(&mut self, form: u32, path: u32) -> Result<(), Problem> {
+        let block = self.import_flag(form, b":block")?;
+        let list = self.next(path)?;
+        if list == NO_NODE || self.node(list)?.kind != Kind::List {
+            return Ok(());
+        }
+        let mut full = [0u8; 512];
+        let fl = self.import_path(path, &mut full)?;
+        let module = self.tys.intern(&mut self.system, &full[..fl])?;
+        let mut item = self.node(list)?.first;
+        while item != NO_NODE {
+            let mut t = [0u8; NAME];
+            let l = self.word(item, &mut t)?;
+            let next = self.next(item)?;
+            let mut a = [0u8; NAME];
+            let al = self.word(next, &mut a)?;
+            let (name, nl, after) = if &a[..al] == b":as" {
+                let alias = self.next(next)?;
+                let mut y = [0u8; NAME];
+                let yl = self.word(alias, &mut y)?;
+                (y, yl, self.next(alias)?)
+            } else {
+                (t, l, next)
+            };
+            if &name[..nl] == b"*" {
+                let at = self.globs_length;
+                if at + fl < self.globs.len() {
+                    self.globs[at..at + fl].copy_from_slice(&full[..fl]);
+                    self.globs[at + fl] = b'\n';
+                    self.globs_length = at + fl + 1;
+                }
+            } else if nl > 0 && nl + 2 <= NAME {
+                let mut key = [0u8; NAME];
+                key[..2].copy_from_slice(b"L/");
+                key[2..2 + nl].copy_from_slice(&name[..nl]);
+                if !block || self.scope.item(&mut self.system, &key[..2 + nl])?.item == Item::None {
+                    self.scope
+                        .define(&mut self.system, &key[..2 + nl], Item::Value, module, 0)?;
+                }
+                if nl != l || name[..nl] != t[..l] {
+                    key[..2].copy_from_slice(b"A/");
+                    let x = self.tys.intern(&mut self.system, &t[..l])?;
+                    self.scope
+                        .define(&mut self.system, &key[..2 + nl], Item::Value, x, 0)?;
+                    if 2 + fl + 1 + l <= NAME {
+                        let mut r = [0u8; NAME];
+                        r[..2].copy_from_slice(b"R/");
+                        r[2..2 + fl].copy_from_slice(&full[..fl]);
+                        r[2 + fl] = b'.';
+                        r[3 + fl..3 + fl + l].copy_from_slice(&t[..l]);
+                        let y = self.tys.intern(&mut self.system, &name[..nl])?;
+                        self.scope
+                            .define(&mut self.system, &r[..3 + fl + l], Item::Value, y, 0)?;
+                    }
+                }
+                if fl + 1 + l <= NAME {
+                    let mut src = [0u8; NAME];
+                    src[..fl].copy_from_slice(&full[..fl]);
+                    src[fl] = b'.';
+                    src[fl + 1..fl + 1 + l].copy_from_slice(&t[..l]);
+                    let mut target = [0u8; NAME];
+                    let tl = self.follow_reexport(&src[..fl + 1 + l], &mut target)?;
+                    if tl > 0 && 2 + tl <= NAME {
+                        let mut r = [0u8; NAME];
+                        r[..2].copy_from_slice(b"R/");
+                        r[2..2 + tl].copy_from_slice(&target[..tl]);
+                        let y = self.tys.intern(&mut self.system, &name[..nl])?;
+                        self.scope
+                            .define(&mut self.system, &r[..2 + tl], Item::Value, y, 0)?;
+                    }
+                }
+            }
+            item = after;
+        }
+        Ok(())
+    }
+
+    pub(super) fn words_used(&mut self, from: u64) -> Result<(), Problem> {
+        let mut text = [0u8; 4096];
+        let since = self.out.since(from);
+        let n = if since.len() > text.len() {
+            text.len()
+        } else {
+            since.len()
+        };
+        text[..n].copy_from_slice(&since[..n]);
+        let mut i = 0;
+        while i < n {
+            while i < n && b"()[]{} ,\n\"".contains(&text[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < n && !b"()[]{} ,\n\"".contains(&text[i]) {
+                i += 1;
+            }
+            let l = i - start;
+            if l > 0 && l + 2 <= NAME && text[start] != b':' && !text[start].is_ascii_digit() {
+                let mut key = [0u8; NAME];
+                key[..2].copy_from_slice(b"w/");
+                key[2..2 + l].copy_from_slice(&text[start..i]);
+                self.scope
+                    .define(&mut self.system, &key[..2 + l], Item::Value, UNKNOWN, 0)?;
+            }
+        }
+        Ok(())
     }
 }
 

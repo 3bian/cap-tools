@@ -1,9 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::problem::Problem;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
+
+use crate::problem::Problem;
 
 pub const SIZE: usize = 524288;
 
@@ -15,23 +16,42 @@ pub struct Printer {
     pub silent: bool,
 }
 
-fn full() -> Problem {
-    Problem::Full
-}
-
 impl Printer {
-    pub fn new(output: Output) -> Printer {
-        Printer {
-            output,
-            bytes: [0; SIZE],
-            length: 0,
-            base: 0,
-            silent: false,
-        }
+    pub fn byte(&self, at: u64) -> u8 {
+        self.bytes[self.index(at)]
     }
 
-    pub fn mark(&self) -> u64 {
-        self.base + self.length as u64
+    pub fn copy(&mut self, from: u64, to: u64) -> Result<(), Problem> {
+        let (a, b) = (self.index(from), self.index(to));
+        if self.length + (b - a) > SIZE {
+            return Err(full());
+        }
+        let mut i = a;
+        while i < b {
+            self.bytes[self.length] = self.bytes[i];
+            self.length += 1;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub fn flush(&mut self, system: &mut System, keep: bool) -> Result<(), Problem> {
+        if keep
+            && !self.silent
+            && self
+                .output
+                .write(system, &self.bytes[..self.length])
+                .is_err()
+        {
+            return Err(Problem::Unwritten);
+        }
+        self.base += self.length as u64;
+        self.length = 0;
+        Ok(())
     }
 
     fn index(&self, at: u64) -> usize {
@@ -40,32 +60,6 @@ impl Printer {
         } else {
             (at - self.base) as usize
         }
-    }
-
-    pub fn token(&mut self, text: &[u8]) -> Result<(), Problem> {
-        if self.length + text.len() > SIZE {
-            return Err(full());
-        }
-        let mut i = 0;
-        while i < text.len() {
-            self.bytes[self.length + i] = text[i];
-            i += 1;
-        }
-        self.length += text.len();
-        Ok(())
-    }
-
-    pub fn line(&mut self, depth: u32) -> Result<(), Problem> {
-        while self.length > 0 && self.bytes[self.length - 1] == b' ' {
-            self.length -= 1;
-        }
-        self.token(b"\n")?;
-        let mut i = 0;
-        while i < depth {
-            self.token(b"  ")?;
-            i += 1;
-        }
-        Ok(())
     }
 
     pub fn insert(&mut self, at: u64, text: &[u8]) -> Result<(), Problem> {
@@ -87,6 +81,43 @@ impl Printer {
         Ok(())
     }
 
+    pub fn line(&mut self, depth: u32) -> Result<(), Problem> {
+        while self.length > 0 && self.bytes[self.length - 1] == b' ' {
+            self.length -= 1;
+        }
+        self.token(b"\n")?;
+        let mut i = 0;
+        while i < depth {
+            self.token(b"  ")?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn mark(&self) -> u64 {
+        self.base + self.length as u64
+    }
+
+    pub fn new(output: Output) -> Printer {
+        Printer {
+            output,
+            bytes: [0; SIZE],
+            length: 0,
+            base: 0,
+            silent: false,
+        }
+    }
+
+    pub fn remove(&mut self, at: u64, n: usize) {
+        let at = self.index(at);
+        let mut i = at;
+        while i + n < self.length {
+            self.bytes[i] = self.bytes[i + n];
+            i += 1;
+        }
+        self.length -= n;
+    }
+
     fn reverse(&mut self, from: usize, to: usize) {
         let (mut a, mut b) = (from, to);
         while a + 1 < b {
@@ -105,58 +136,28 @@ impl Printer {
         self.reverse(a, e);
     }
 
-    pub fn copy(&mut self, from: u64, to: u64) -> Result<(), Problem> {
-        let (a, b) = (self.index(from), self.index(to));
-        if self.length + (b - a) > SIZE {
-            return Err(full());
-        }
-        let mut i = a;
-        while i < b {
-            self.bytes[self.length] = self.bytes[i];
-            self.length += 1;
-            i += 1;
-        }
-        Ok(())
-    }
-
     pub fn since(&self, at: u64) -> &[u8] {
         &self.bytes[self.index(at)..self.length]
     }
 
-    pub fn empty(&self) -> bool {
-        self.length == 0
-    }
-
-    pub fn byte(&self, at: u64) -> u8 {
-        self.bytes[self.index(at)]
-    }
-
-    pub fn remove(&mut self, at: u64, n: usize) {
-        let at = self.index(at);
-        let mut i = at;
-        while i + n < self.length {
-            self.bytes[i] = self.bytes[i + n];
+    pub fn token(&mut self, text: &[u8]) -> Result<(), Problem> {
+        if self.length + text.len() > SIZE {
+            return Err(full());
+        }
+        let mut i = 0;
+        while i < text.len() {
+            self.bytes[self.length + i] = text[i];
             i += 1;
         }
-        self.length -= n;
+        self.length += text.len();
+        Ok(())
     }
 
     pub fn truncate(&mut self, at: u64) {
         self.length = self.index(at);
     }
+}
 
-    pub fn flush(&mut self, system: &mut System, keep: bool) -> Result<(), Problem> {
-        if keep
-            && !self.silent
-            && self
-                .output
-                .write(system, &self.bytes[..self.length])
-                .is_err()
-        {
-            return Err(Problem::Unwritten);
-        }
-        self.base += self.length as u64;
-        self.length = 0;
-        Ok(())
-    }
+fn full() -> Problem {
+    Problem::Full
 }

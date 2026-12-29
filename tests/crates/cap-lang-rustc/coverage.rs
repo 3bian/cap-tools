@@ -97,6 +97,7 @@ fn sample(name: &str) -> String {
 #[test]
 fn flag_cases() {
     let dir = scratch_dir("coverage-flags");
+    std::fs::write(dir.join("sample"), "").unwrap();
     let mut failures = Vec::new();
     for (item, verb, flag, value) in cases("generated/flag.lisp") {
         let mut args = vec![flag.clone()];

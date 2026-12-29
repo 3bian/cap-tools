@@ -1,23 +1,25 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub fn holds(text: &[u8], set: &[u8]) -> bool {
-    let mut at = 0;
-    spaces(text, &mut at);
-    if at >= text.len() || text[at] != b'[' {
-        return false;
-    }
-    at += 1;
-    let r = predicate(text, &mut at, set);
-    spaces(text, &mut at);
-    r && at < text.len() && text[at] == b']'
-}
+use cap_common::text::byte_stream::ByteStream;
 
 pub fn first_end(text: &[u8]) -> usize {
-    let mut at = 1;
-    spaces(text, &mut at);
-    skip(text, &mut at);
-    at
+    let mut s = ByteStream::new(text);
+    s.advance(1);
+    skip_spaces(&mut s);
+    skip(&mut s);
+    s.offset()
+}
+
+pub fn holds(text: &[u8], set: &[u8]) -> bool {
+    let mut s = ByteStream::new(text);
+    skip_spaces(&mut s);
+    if !s.eat_byte(b'[') {
+        return false;
+    }
+    let r = predicate(&mut s, set);
+    skip_spaces(&mut s);
+    r && s.peek() == Some(b']')
 }
 
 pub fn is_set(set: &[u8], name: &[u8], value: Option<&[u8]>) -> bool {
@@ -46,100 +48,45 @@ pub fn is_set(set: &[u8], name: &[u8], value: Option<&[u8]>) -> bool {
     false
 }
 
-fn spaces(text: &[u8], at: &mut usize) {
-    while *at < text.len() && (text[*at] == b' ' || text[*at] == b'\n') {
-        *at += 1;
-    }
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\n'
 }
 
-fn word<'a>(text: &'a [u8], at: &mut usize) -> &'a [u8] {
-    if *at < text.len() && text[*at] == b':' {
-        *at += 1;
-    }
-    let start = *at;
-    while *at < text.len() && text[*at] != b' ' && text[*at] != b']' && text[*at] != b'[' {
-        *at += 1;
-    }
-    &text[start..*at]
+fn is_word_byte(b: u8) -> bool {
+    b != b' ' && b != b']' && b != b'['
 }
 
-fn string<'a>(text: &'a [u8], at: &mut usize) -> &'a [u8] {
-    *at += 1;
-    let start = *at;
-    while *at < text.len() && text[*at] != b'"' {
-        if text[*at] == b'\\' {
-            *at += 1;
-        }
-        *at += 1;
-    }
-    let end = if *at > text.len() { text.len() } else { *at };
-    *at += 1;
-    &text[start..end]
-}
-
-fn skip(text: &[u8], at: &mut usize) {
-    if *at >= text.len() {
-        return;
-    }
-    if text[*at] == b'"' {
-        string(text, at);
-        return;
-    }
-    if text[*at] != b'[' {
-        word(text, at);
-        return;
-    }
-    let mut depth = 0u32;
-    while *at < text.len() {
-        let c = text[*at];
-        if c == b'"' {
-            string(text, at);
-            continue;
-        }
-        *at += 1;
-        if c == b'[' {
-            depth += 1;
-        } else if c == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return;
-            }
-        }
-    }
-}
-
-fn predicate(text: &[u8], at: &mut usize, set: &[u8]) -> bool {
-    spaces(text, at);
-    if *at >= text.len() {
+fn predicate(s: &mut ByteStream, set: &[u8]) -> bool {
+    skip_spaces(s);
+    if s.is_empty() {
         return false;
     }
-    if text[*at] != b'[' {
-        let name = word(text, at);
+    if s.peek() != Some(b'[') {
+        let name = word(s);
         return !name.is_empty() && is_set(set, name, None);
     }
-    *at += 1;
-    spaces(text, at);
-    let name = word(text, at);
-    spaces(text, at);
+    let _ = s.next();
+    skip_spaces(s);
+    let name = word(s);
+    skip_spaces(s);
     let mut result = false;
-    if *at < text.len() && text[*at] == b'"' {
-        let value = string(text, at);
+    if s.peek() == Some(b'"') {
+        let value = string(s);
         result = is_set(set, name, Some(value));
-    } else if *at < text.len() && text[*at] == b'[' {
-        *at += 1;
+    } else if s.eat_byte(b'[') {
         let mut all = true;
         let mut any = false;
         let mut count = 0u32;
         let mut first = false;
         loop {
-            spaces(text, at);
-            if *at >= text.len() || text[*at] == b']' {
+            skip_spaces(s);
+            if s.is_empty() || s.peek() == Some(b']') {
                 break;
             }
-            let before = *at;
-            let v = predicate(text, at, set);
-            if *at == before {
-                skip(text, at);
+            let before = s.offset();
+            let v = predicate(s, set);
+            if s.offset() == before {
+                skip(s);
             }
             if count == 0 {
                 first = v;
@@ -148,7 +95,7 @@ fn predicate(text: &[u8], at: &mut usize, set: &[u8]) -> bool {
             any = any || v;
             count += 1;
         }
-        *at += 1;
+        let _ = s.next();
         result = match name {
             b"all" => all,
             b"any" => any,
@@ -157,15 +104,70 @@ fn predicate(text: &[u8], at: &mut usize, set: &[u8]) -> bool {
         };
     }
     loop {
-        spaces(text, at);
-        if *at >= text.len() {
+        skip_spaces(s);
+        if s.is_empty() {
             break;
         }
-        if text[*at] == b']' {
-            *at += 1;
+        if s.eat_byte(b']') {
             break;
         }
-        skip(text, at);
+        skip(s);
     }
     result
+}
+
+fn skip(s: &mut ByteStream) {
+    match s.peek() {
+        None => {}
+        Some(b'"') => {
+            let _ = string(s);
+        }
+        Some(b'[') => {
+            let mut depth = 0u32;
+            while let Some(c) = s.peek() {
+                if c == b'"' {
+                    let _ = string(s);
+                    continue;
+                }
+                let _ = s.next();
+                if c == b'[' {
+                    depth += 1;
+                } else if c == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            let _ = word(s);
+        }
+    }
+}
+
+fn skip_spaces(s: &mut ByteStream) {
+    s.skip_while(is_space);
+}
+
+fn string<'a>(s: &mut ByteStream<'a>) -> &'a [u8] {
+    let _ = s.next();
+    let start = s.offset();
+    while let Some(b) = s.peek() {
+        if b == b'"' {
+            break;
+        }
+        let _ = s.next();
+        if b == b'\\' {
+            let _ = s.next();
+        }
+    }
+    let slice = s.slice_from(start);
+    let _ = s.next();
+    slice
+}
+
+fn word<'a>(s: &mut ByteStream<'a>) -> &'a [u8] {
+    let _ = s.eat_byte(b':');
+    s.take_while(is_word_byte)
 }

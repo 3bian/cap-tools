@@ -7,10 +7,49 @@ use cap_common::lisp::reader::Reader;
 use cap_common::system::access::Access;
 use cap_common::text::words::one_of;
 
-use super::{NAME, Typing, line_of, nodes_error};
 use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{Ty, UNKNOWN};
+use crate::scope::item::Item;
+use crate::tys::{Ty, UNKNOWN};
+
+use super::{NAME, Typing, line_of, nodes_error};
+
+const CRATE_VISIBLE: [&[u8]; 8] = [
+    b"declare",
+    b"defn",
+    b"defconst",
+    b"defglobal",
+    b"record",
+    b"union",
+    b"variant",
+    b"enum",
+];
+
+const INTERFACE: [&[u8]; 12] = [
+    b"defglobal",
+    b"ns",
+    b"declare",
+    b"extern",
+    b"union",
+    b"record",
+    b"variant",
+    b"enum",
+    b"deftype",
+    b"defconst",
+    b"trait",
+    b"defmacro-rules",
+];
+
+const ORDERED: [&[u8]; 9] = [
+    b"defconst",
+    b"declare",
+    b"defn",
+    b"defglobal",
+    b"record",
+    b"union",
+    b"variant",
+    b"enum",
+    b"deftype",
+];
 
 impl Typing {
     pub fn contracts(&mut self, directory: &[u8], bytes: &[u8]) -> Result<(), Problem> {
@@ -74,14 +113,40 @@ impl Typing {
         }
     }
 
-    fn gather_all(&mut self, reader: &mut Reader) -> Result<(), Problem> {
-        loop {
-            match reader.run(&mut self.system, &mut self.nodes) {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(e) => return Err(nodes_error(e)),
+    fn crate_visible(&mut self, mark: u64) -> Result<(), Problem> {
+        let key: &[u8] = b":private true";
+        let found = {
+            let text = self.out.since(mark);
+            let mut i = 0;
+            let mut spaces = 0;
+            if text.starts_with(b"(def ^{") {
+                i = 6;
+                spaces = 2;
             }
-            self.gather(0)?;
+            while i < text.len() && spaces < 2 {
+                if text[i] == b' ' {
+                    spaces += 1;
+                }
+                i += 1;
+            }
+            let mut found = None;
+            if spaces == 2 && i < text.len() && text[i] == b'{' {
+                let end = match cap_common::text::words::find(&text[i..], b"}") {
+                    Some(e) => i + e,
+                    None => text.len(),
+                };
+                if let Some(j) = cap_common::text::words::find(&text[i..end], key) {
+                    found = Some((i + j) as u64);
+                }
+            }
+            found
+        };
+        match found {
+            Some(at) => {
+                self.out.remove(mark + at, key.len());
+                self.out.insert(mark + at, b":rust/pub :crate")
+            }
+            None => Ok(()),
         }
     }
 
@@ -93,6 +158,179 @@ impl Typing {
         self.own = false;
         r?;
         self.refix_contracts()
+    }
+
+    fn gather_all(&mut self, reader: &mut Reader) -> Result<(), Problem> {
+        loop {
+            match reader.run(&mut self.system, &mut self.nodes) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(e) => return Err(nodes_error(e)),
+            }
+            self.gather(0)?;
+        }
+    }
+
+    fn hold_interface_at(&mut self, text: &[u8], at: usize) -> Result<(), Problem> {
+        let l = self.iface_hold_length;
+        if l + text.len() > self.iface_hold.len() {
+            self.release_interface()?;
+            return self.write_interface(text);
+        }
+        let at = at.min(l);
+        if at < l {
+            let mut i = l;
+            while i > at {
+                self.iface_hold[i - 1 + text.len()] = self.iface_hold[i - 1];
+                i -= 1;
+            }
+        }
+        self.iface_hold[at..at + text.len()].copy_from_slice(text);
+        self.iface_hold_length = l + text.len();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn order_constant(
+        &mut self,
+        mark: u64,
+        defines: bool,
+        constant: bool,
+        declare: bool,
+        waiting: &mut Option<u64>,
+        waiting_front: &mut u64,
+        waiting_declare: &mut bool,
+        waits: &mut [u8; 4096],
+        waits_length: &mut usize,
+        front_waits: &mut [u8; 4096],
+        front_waits_length: &mut usize,
+    ) -> Result<u8, Problem> {
+        let name_node = self.child(0, 1)?;
+        let mut name = [0u8; NAME];
+        let nl = self.word(name_node, &mut name)?;
+        let value = self.node(name_node)?.next;
+        let held = *waiting;
+        let in_front =
+            defines && held.is_some() && remove_line(front_waits, front_waits_length, &name[..nl]);
+        let removed_main =
+            defines && held.is_some() && remove_line(waits, waits_length, &name[..nl]);
+        let mut in_main = removed_main
+            || (defines
+                && !declare
+                && !name[..nl].contains(&b'.')
+                && held.is_some()
+                && *waiting_declare
+                && !in_front);
+        if in_main && !in_front && self.waits_on_seen(value, constant)? {
+            in_main = false;
+        }
+        let mut moved = 0u8;
+        if in_front || in_main {
+            self.set_mark(b"W/", &name[..nl])?;
+            self.set_mark(b"S/", &name[..nl])?;
+            let mut text = [0u8; 32768];
+            let l = {
+                let t = self.out.since(mark);
+                if t.len() <= text.len() {
+                    text[..t.len()].copy_from_slice(t);
+                    t.len()
+                } else {
+                    0
+                }
+            };
+            if l > 0 {
+                self.out.truncate(mark);
+                let mut waits_too =
+                    self.unwritten_constants(value, constant, front_waits, front_waits_length)?;
+                if constant {
+                    waits_too |=
+                        self.unwritten_const_fns(&text[..l], front_waits, front_waits_length)?;
+                }
+                if in_front {
+                    self.out.insert(*waiting_front, &text[..l])?;
+                    if !waits_too {
+                        *waiting_front += l as u64;
+                        moved = 2;
+                    } else {
+                        moved = 3;
+                    }
+                    if let Some(w) = *waiting {
+                        *waiting = Some(w + l as u64);
+                    }
+                } else if let Some(w) = *waiting {
+                    self.out.insert(w, &text[..l])?;
+                    let next_w = w + l as u64;
+                    *waiting = Some(next_w);
+                    if !waits_too && *front_waits_length == 0 {
+                        *waiting_front = next_w;
+                        moved = 4;
+                    } else {
+                        moved = 1;
+                    }
+                }
+            }
+        } else {
+            let before = *waits_length;
+            let mut waits_too = self.unwritten_constants(value, constant, waits, waits_length)?;
+            if constant {
+                let mut text = [0u8; 32768];
+                let l = {
+                    let t = self.out.since(mark);
+                    if t.len() <= text.len() {
+                        text[..t.len()].copy_from_slice(t);
+                        t.len()
+                    } else {
+                        0
+                    }
+                };
+                if l > 0 {
+                    waits_too |= self.unwritten_const_fns(&text[..l], waits, waits_length)?;
+                }
+            }
+            if declare && self.local_types_length > 0 {
+                let mut i = 0;
+                while i < self.local_types_length {
+                    let mut end = i;
+                    while end < self.local_types_length && self.local_types[end] != b'\n' {
+                        end += 1;
+                    }
+                    let mut tn = [0u8; NAME];
+                    let tl = (end - i).min(NAME);
+                    tn[..tl].copy_from_slice(&self.local_types[i..i + tl]);
+                    if tl > 0
+                        && !self.marked(b"W/", &tn[..tl])?
+                        && !self.marked(b"S/", &tn[..tl])?
+                    {
+                        waits_too = true;
+                        if !line_of(&waits[..*waits_length], &tn[..tl])
+                            && *waits_length + tl < waits.len()
+                        {
+                            waits[*waits_length..*waits_length + tl].copy_from_slice(&tn[..tl]);
+                            waits[*waits_length + tl] = b'\n';
+                            *waits_length += tl + 1;
+                        }
+                    }
+                    i = end + 1;
+                }
+            }
+            if (*waits_length > before || waits_too) && waiting.is_none() {
+                *waiting = Some(mark);
+                *waiting_front = mark;
+                *waiting_declare = declare;
+            }
+            if defines {
+                self.set_mark(b"S/", &name[..nl])?;
+                if waiting.is_none() {
+                    self.set_mark(b"W/", &name[..nl])?;
+                }
+            }
+        }
+        if *waits_length == 0 && *front_waits_length == 0 {
+            *waiting = None;
+            *waiting_front = 0;
+            *waiting_declare = false;
+        }
+        Ok(moved)
     }
 
     fn refix_contracts(&mut self) -> Result<(), Problem> {
@@ -155,6 +393,22 @@ impl Typing {
         }
         out[..name.len()].copy_from_slice(name);
         Ok(name.len())
+    }
+
+    fn release_interface(&mut self) -> Result<(), Problem> {
+        let l = self.iface_hold_length;
+        if l > 0 {
+            self.iface_hold_length = 0;
+            let mut i = 0;
+            while i < l {
+                let end = if i + 4096 < l { i + 4096 } else { l };
+                let mut chunk = [0u8; 4096];
+                chunk[..end - i].copy_from_slice(&self.iface_hold[i..end]);
+                self.write_interface(&chunk[..end - i])?;
+                i = end;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn renamed_from_origin(&mut self, n: &[u8]) -> Result<Ty, Problem> {
@@ -346,251 +600,6 @@ impl Typing {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn order_constant(
-        &mut self,
-        mark: u64,
-        defines: bool,
-        constant: bool,
-        declare: bool,
-        waiting: &mut Option<u64>,
-        waiting_front: &mut u64,
-        waiting_declare: &mut bool,
-        waits: &mut [u8; 4096],
-        waits_length: &mut usize,
-        front_waits: &mut [u8; 4096],
-        front_waits_length: &mut usize,
-    ) -> Result<u8, Problem> {
-        let name_node = self.child(0, 1)?;
-        let mut name = [0u8; NAME];
-        let nl = self.word(name_node, &mut name)?;
-        let value = self.node(name_node)?.next;
-        let held = *waiting;
-        let in_front =
-            defines && held.is_some() && remove_line(front_waits, front_waits_length, &name[..nl]);
-        let removed_main =
-            defines && held.is_some() && remove_line(waits, waits_length, &name[..nl]);
-        let mut in_main = removed_main
-            || (defines
-                && !declare
-                && !name[..nl].contains(&b'.')
-                && held.is_some()
-                && *waiting_declare
-                && !in_front);
-        if in_main && !in_front && self.waits_on_seen(value, constant)? {
-            in_main = false;
-        }
-        let mut moved = 0u8;
-        if in_front || in_main {
-            self.set_mark(b"W/", &name[..nl])?;
-            self.set_mark(b"S/", &name[..nl])?;
-            let mut text = [0u8; 32768];
-            let l = {
-                let t = self.out.since(mark);
-                if t.len() <= text.len() {
-                    text[..t.len()].copy_from_slice(t);
-                    t.len()
-                } else {
-                    0
-                }
-            };
-            if l > 0 {
-                self.out.truncate(mark);
-                let mut waits_too =
-                    self.unwritten_constants(value, constant, front_waits, front_waits_length)?;
-                if constant {
-                    waits_too |=
-                        self.unwritten_const_fns(&text[..l], front_waits, front_waits_length)?;
-                }
-                if in_front {
-                    self.out.insert(*waiting_front, &text[..l])?;
-                    if !waits_too {
-                        *waiting_front += l as u64;
-                        moved = 2;
-                    } else {
-                        moved = 3;
-                    }
-                    if let Some(w) = *waiting {
-                        *waiting = Some(w + l as u64);
-                    }
-                } else if let Some(w) = *waiting {
-                    self.out.insert(w, &text[..l])?;
-                    let next_w = w + l as u64;
-                    *waiting = Some(next_w);
-                    if !waits_too && *front_waits_length == 0 {
-                        *waiting_front = next_w;
-                        moved = 4;
-                    } else {
-                        moved = 1;
-                    }
-                }
-            }
-        } else {
-            let before = *waits_length;
-            let mut waits_too = self.unwritten_constants(value, constant, waits, waits_length)?;
-            if constant {
-                let mut text = [0u8; 32768];
-                let l = {
-                    let t = self.out.since(mark);
-                    if t.len() <= text.len() {
-                        text[..t.len()].copy_from_slice(t);
-                        t.len()
-                    } else {
-                        0
-                    }
-                };
-                if l > 0 {
-                    waits_too |= self.unwritten_const_fns(&text[..l], waits, waits_length)?;
-                }
-            }
-            if declare && self.local_types_length > 0 {
-                let mut i = 0;
-                while i < self.local_types_length {
-                    let mut end = i;
-                    while end < self.local_types_length && self.local_types[end] != b'\n' {
-                        end += 1;
-                    }
-                    let mut tn = [0u8; NAME];
-                    let tl = (end - i).min(NAME);
-                    tn[..tl].copy_from_slice(&self.local_types[i..i + tl]);
-                    if tl > 0
-                        && !self.marked(b"W/", &tn[..tl])?
-                        && !self.marked(b"S/", &tn[..tl])?
-                    {
-                        waits_too = true;
-                        if !line_of(&waits[..*waits_length], &tn[..tl])
-                            && *waits_length + tl < waits.len()
-                        {
-                            waits[*waits_length..*waits_length + tl].copy_from_slice(&tn[..tl]);
-                            waits[*waits_length + tl] = b'\n';
-                            *waits_length += tl + 1;
-                        }
-                    }
-                    i = end + 1;
-                }
-            }
-            if (*waits_length > before || waits_too) && waiting.is_none() {
-                *waiting = Some(mark);
-                *waiting_front = mark;
-                *waiting_declare = declare;
-            }
-            if defines {
-                self.set_mark(b"S/", &name[..nl])?;
-                if waiting.is_none() {
-                    self.set_mark(b"W/", &name[..nl])?;
-                }
-            }
-        }
-        if *waits_length == 0 && *front_waits_length == 0 {
-            *waiting = None;
-            *waiting_front = 0;
-            *waiting_declare = false;
-        }
-        Ok(moved)
-    }
-
-    fn write_interface(&mut self, text: &[u8]) -> Result<(), Problem> {
-        if let Some(o) = self.interface.as_mut()
-            && o.write(&mut self.system, text).is_err()
-        {
-            return Err(Problem::Full);
-        }
-        Ok(())
-    }
-
-    fn hold_interface_at(&mut self, text: &[u8], at: usize) -> Result<(), Problem> {
-        let l = self.iface_hold_length;
-        if l + text.len() > self.iface_hold.len() {
-            self.release_interface()?;
-            return self.write_interface(text);
-        }
-        let at = at.min(l);
-        if at < l {
-            let mut i = l;
-            while i > at {
-                self.iface_hold[i - 1 + text.len()] = self.iface_hold[i - 1];
-                i -= 1;
-            }
-        }
-        self.iface_hold[at..at + text.len()].copy_from_slice(text);
-        self.iface_hold_length = l + text.len();
-        Ok(())
-    }
-
-    fn release_interface(&mut self) -> Result<(), Problem> {
-        let l = self.iface_hold_length;
-        if l > 0 {
-            self.iface_hold_length = 0;
-            let mut i = 0;
-            while i < l {
-                let end = if i + 4096 < l { i + 4096 } else { l };
-                let mut chunk = [0u8; 4096];
-                chunk[..end - i].copy_from_slice(&self.iface_hold[i..end]);
-                self.write_interface(&chunk[..end - i])?;
-                i = end;
-            }
-        }
-        Ok(())
-    }
-
-    fn waits_on_seen(&mut self, first: u32, include_const_fns: bool) -> Result<bool, Problem> {
-        let mut at = first;
-        while at != NO_NODE {
-            let n = self.node(at)?;
-            if n.kind == Kind::Symbol {
-                let mut w = [0u8; NAME];
-                let wl = self.word(at, &mut w)?;
-                if (self.marked(b"C/", &w[..wl])?
-                    || (include_const_fns && self.marked(b"F/", &w[..wl])?))
-                    && !self.marked(b"W/", &w[..wl])?
-                    && self.marked(b"S/", &w[..wl])?
-                {
-                    return Ok(true);
-                }
-            } else if n.first != NO_NODE && self.waits_on_seen(n.first, include_const_fns)? {
-                return Ok(true);
-            }
-            at = self.next(at)?;
-        }
-        Ok(false)
-    }
-
-    fn unwritten_constants(
-        &mut self,
-        first: u32,
-        include_const_fns: bool,
-        waits: &mut [u8; 4096],
-        waits_length: &mut usize,
-    ) -> Result<bool, Problem> {
-        let mut any = false;
-        let mut at = first;
-        while at != NO_NODE {
-            let n = self.node(at)?;
-            if n.kind == Kind::Symbol {
-                let mut w = [0u8; NAME];
-                let wl = self.word(at, &mut w)?;
-                let mut unwritten = (self.marked(b"C/", &w[..wl])?
-                    || (include_const_fns && self.marked(b"F/", &w[..wl])?))
-                    && !self.marked(b"W/", &w[..wl])?
-                    && !self.marked(b"S/", &w[..wl])?;
-                let _ = &mut unwritten;
-                any |= unwritten;
-                if unwritten
-                    && !line_of(&waits[..*waits_length], &w[..wl])
-                    && *waits_length + wl < waits.len()
-                {
-                    waits[*waits_length..*waits_length + wl].copy_from_slice(&w[..wl]);
-                    waits[*waits_length + wl] = b'\n';
-                    *waits_length += wl + 1;
-                }
-            } else if n.first != NO_NODE {
-                any |= self.unwritten_constants(n.first, include_const_fns, waits, waits_length)?;
-            }
-            at = self.next(at)?;
-        }
-        Ok(any)
-    }
-
     fn unwritten_const_fns(
         &mut self,
         text: &[u8],
@@ -646,81 +655,73 @@ impl Typing {
         Ok(any)
     }
 
-    fn crate_visible(&mut self, mark: u64) -> Result<(), Problem> {
-        let key: &[u8] = b":private true";
-        let found = {
-            let text = self.out.since(mark);
-            let mut i = 0;
-            let mut spaces = 0;
-            if text.starts_with(b"(def ^{") {
-                i = 6;
-                spaces = 2;
-            }
-            while i < text.len() && spaces < 2 {
-                if text[i] == b' ' {
-                    spaces += 1;
+    fn unwritten_constants(
+        &mut self,
+        first: u32,
+        include_const_fns: bool,
+        waits: &mut [u8; 4096],
+        waits_length: &mut usize,
+    ) -> Result<bool, Problem> {
+        let mut any = false;
+        let mut at = first;
+        while at != NO_NODE {
+            let n = self.node(at)?;
+            if n.kind == Kind::Symbol {
+                let mut w = [0u8; NAME];
+                let wl = self.word(at, &mut w)?;
+                let mut unwritten = (self.marked(b"C/", &w[..wl])?
+                    || (include_const_fns && self.marked(b"F/", &w[..wl])?))
+                    && !self.marked(b"W/", &w[..wl])?
+                    && !self.marked(b"S/", &w[..wl])?;
+                let _ = &mut unwritten;
+                any |= unwritten;
+                if unwritten
+                    && !line_of(&waits[..*waits_length], &w[..wl])
+                    && *waits_length + wl < waits.len()
+                {
+                    waits[*waits_length..*waits_length + wl].copy_from_slice(&w[..wl]);
+                    waits[*waits_length + wl] = b'\n';
+                    *waits_length += wl + 1;
                 }
-                i += 1;
+            } else if n.first != NO_NODE {
+                any |= self.unwritten_constants(n.first, include_const_fns, waits, waits_length)?;
             }
-            let mut found = None;
-            if spaces == 2 && i < text.len() && text[i] == b'{' {
-                let end = match cap_common::text::words::find(&text[i..], b"}") {
-                    Some(e) => i + e,
-                    None => text.len(),
-                };
-                if let Some(j) = cap_common::text::words::find(&text[i..end], key) {
-                    found = Some((i + j) as u64);
-                }
-            }
-            found
-        };
-        match found {
-            Some(at) => {
-                self.out.remove(mark + at, key.len());
-                self.out.insert(mark + at, b":rust/pub :crate")
-            }
-            None => Ok(()),
+            at = self.next(at)?;
         }
+        Ok(any)
+    }
+
+    fn waits_on_seen(&mut self, first: u32, include_const_fns: bool) -> Result<bool, Problem> {
+        let mut at = first;
+        while at != NO_NODE {
+            let n = self.node(at)?;
+            if n.kind == Kind::Symbol {
+                let mut w = [0u8; NAME];
+                let wl = self.word(at, &mut w)?;
+                if (self.marked(b"C/", &w[..wl])?
+                    || (include_const_fns && self.marked(b"F/", &w[..wl])?))
+                    && !self.marked(b"W/", &w[..wl])?
+                    && self.marked(b"S/", &w[..wl])?
+                {
+                    return Ok(true);
+                }
+            } else if n.first != NO_NODE && self.waits_on_seen(n.first, include_const_fns)? {
+                return Ok(true);
+            }
+            at = self.next(at)?;
+        }
+        Ok(false)
+    }
+
+    fn write_interface(&mut self, text: &[u8]) -> Result<(), Problem> {
+        if let Some(o) = self.interface.as_mut()
+            && o.write(&mut self.system, text).is_err()
+        {
+            return Err(Problem::Full);
+        }
+        Ok(())
     }
 }
-
-const ORDERED: [&[u8]; 9] = [
-    b"defconst",
-    b"declare",
-    b"defn",
-    b"defglobal",
-    b"record",
-    b"union",
-    b"variant",
-    b"enum",
-    b"deftype",
-];
-
-const CRATE_VISIBLE: [&[u8]; 8] = [
-    b"declare",
-    b"defn",
-    b"defconst",
-    b"defglobal",
-    b"record",
-    b"union",
-    b"variant",
-    b"enum",
-];
-
-const INTERFACE: [&[u8]; 12] = [
-    b"defglobal",
-    b"ns",
-    b"declare",
-    b"extern",
-    b"union",
-    b"record",
-    b"variant",
-    b"enum",
-    b"deftype",
-    b"defconst",
-    b"trait",
-    b"defmacro-rules",
-];
 
 fn remove_line(lines: &mut [u8; 4096], length: &mut usize, name: &[u8]) -> bool {
     let mut i = 0;

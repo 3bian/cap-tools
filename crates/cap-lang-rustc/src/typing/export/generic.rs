@@ -3,17 +3,41 @@
 
 use cap_common::lisp::node::NO_NODE;
 
-use super::Placing;
 use crate::problem::Problem;
-use crate::typing::{NAME, Text, Typing};
+use crate::typing::text::Text;
+use crate::typing::{NAME, Typing};
 
-fn push(t: &mut Text, text: &[u8]) {
-    let n = text.len().min(t.bytes.len() - t.length);
-    t.bytes[t.length..t.length + n].copy_from_slice(&text[..n]);
-    t.length += n;
-}
+use super::Placing;
 
 impl Typing {
+    pub(super) fn angled(&mut self, a: &[u8], b: &[u8]) -> Result<(), Problem> {
+        if a.is_empty() && b.is_empty() {
+            return Ok(());
+        }
+        self.write(b"<")?;
+        self.write(a)?;
+        if !a.is_empty() && !b.is_empty() {
+            self.write(b", ")?;
+        }
+        self.write(b)?;
+        self.write(b">")
+    }
+
+    pub(super) fn bounds_rust(&mut self, bounds: u32, lead: &[u8]) -> Result<(), Problem> {
+        if bounds == NO_NODE {
+            return Ok(());
+        }
+        let mut at = self.node(bounds)?.first;
+        let mut first = true;
+        while at != NO_NODE {
+            self.write(if first { lead } else { b" + " })?;
+            first = false;
+            self.bound_item_rust(at)?;
+            at = self.next(at)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn export_template(&mut self, placing: &mut Placing) -> Result<(), Problem> {
         let name = self.child(0, 1)?;
         let map = self.next(name)?;
@@ -128,50 +152,9 @@ impl Typing {
         t
     }
 
-    pub(super) fn bounds_rust(&mut self, bounds: u32, lead: &[u8]) -> Result<(), Problem> {
-        if bounds == NO_NODE {
-            return Ok(());
-        }
-        let mut at = self.node(bounds)?.first;
-        let mut first = true;
-        while at != NO_NODE {
-            self.write(if first { lead } else { b" + " })?;
-            first = false;
-            self.bound_item_rust(at)?;
-            at = self.next(at)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_where(&mut self, impl_block: bool) -> Result<(), Problem> {
-        let t = if impl_block {
-            self.generic_impl_where
-        } else {
-            self.generic_where
-        };
-        if t.length == 0 {
-            return Ok(());
-        }
-        self.write(b" where ")?;
-        self.write(t.get())
-    }
-
     pub(super) fn write_generics(&mut self, regions: &[u8]) -> Result<(), Problem> {
         let own = self.generic_own;
         self.angled(regions, own.get())
-    }
-
-    pub(super) fn angled(&mut self, a: &[u8], b: &[u8]) -> Result<(), Problem> {
-        if a.is_empty() && b.is_empty() {
-            return Ok(());
-        }
-        self.write(b"<")?;
-        self.write(a)?;
-        if !a.is_empty() && !b.is_empty() {
-            self.write(b", ")?;
-        }
-        self.write(b)?;
-        self.write(b">")
     }
 
     pub(super) fn write_param_list(&mut self, params: u32) -> Result<(), Problem> {
@@ -226,4 +209,23 @@ impl Typing {
         }
         self.write(b">")
     }
+
+    pub(super) fn write_where(&mut self, impl_block: bool) -> Result<(), Problem> {
+        let t = if impl_block {
+            self.generic_impl_where
+        } else {
+            self.generic_where
+        };
+        if t.length == 0 {
+            return Ok(());
+        }
+        self.write(b" where ")?;
+        self.write(t.get())
+    }
+}
+
+fn push(t: &mut Text, text: &[u8]) {
+    let n = text.len().min(t.bytes.len() - t.length);
+    t.bytes[t.length..t.length + n].copy_from_slice(&text[..n]);
+    t.length += n;
 }

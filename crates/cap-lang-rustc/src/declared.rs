@@ -7,21 +7,11 @@ use crate::problem::Problem;
 pub struct Declared;
 
 impl Declared {
-    pub fn run(parser: &mut Parser) -> Result<(), Problem> {
-        parser.first = true;
-        parser.take()?;
-        parser.file()?;
-        if parser.has_deferred {
-            parser.lexer.report.copy(&parser.deferred);
-            return Err(Problem::Reported);
-        }
-        Ok(())
+    pub fn replay(parser: &mut Parser) -> Result<(), Problem> {
+        parser.replay_pass()
     }
 
-    pub fn replay(parser: &mut Parser) -> Result<(), Problem> {
-        parser.lexer.replay();
-        parser.first = false;
-        parser.take()?;
-        parser.file()
+    pub fn run(parser: &mut Parser) -> Result<(), Problem> {
+        parser.run_first_pass()
     }
 }

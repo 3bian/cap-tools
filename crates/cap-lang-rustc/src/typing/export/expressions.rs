@@ -13,70 +13,187 @@ use cap_common::language::Language;
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::{Bracket, NO_NODE};
 use cap_common::lisp::shape;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::scope::item::Item;
+use crate::typing::{NAME, Typing, last_dot, nodes_error};
+use crate::tys::put;
 
 use super::{Pattern, is_temporary};
-use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::Writer;
-use crate::typing::{NAME, Typing, last_dot, nodes_error};
 
 impl Typing {
-    pub fn expression_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let n = self.node(index)?;
-        match n.kind {
-            Kind::Boolean => self.write(if n.value != 0 { b"true" } else { b"false" }),
-            Kind::Integer | Kind::Decimal => self.number_rust(index),
-            Kind::Character => self.character(index),
-            Kind::Text => self.copy(index),
-            Kind::Bytes => self.byte_string(index),
-            Kind::Symbol => {
-                let mut t = [0u8; NAME];
-                let l = self.word(index, &mut t)?;
-                if &t[..l] == b"unit" {
-                    return self.write(b"()");
-                }
-                self.item_path(&t[..l])
+    fn arguments_rust(&mut self, first: u32) -> Result<(), Problem> {
+        self.write(b"(")?;
+        let mut at = first;
+        let mut k = 0;
+        while at != NO_NODE {
+            if k > 0 {
+                self.write(b", ")?;
             }
-            Kind::List => self.list_rust(index),
+            self.expression_rust(at)?;
+            at = self.next(at)?;
+            k += 1;
         }
+        self.write(b")")
     }
 
-    fn volatile_pointer(&mut self, index: u32) -> Result<u32, Problem> {
-        if !self.headed(index, b"cast")? {
-            return Ok(NO_NODE);
+    fn async_or_gen_block_rust(&mut self, index: u32, kw: &[u8]) -> Result<(), Problem> {
+        let mut at = self.child(index, 1)?;
+        let mut is_move = false;
+        if at != NO_NODE && self.is_map(at)? {
+            if self.map_value(at, b":move")? != NO_NODE {
+                is_move = true;
+            }
+            at = self.next(at)?;
         }
-        let t = self.child(index, 1)?;
-        if !self.headed(t, b"ptr")? {
-            return Ok(NO_NODE);
+        self.write(kw)?;
+        if is_move {
+            self.write(b"move ")?;
         }
-        let inner = self.child(t, 1)?;
-        if !self.headed(inner, b"volatile")? {
-            return Ok(NO_NODE);
-        }
-        self.next(t)
+        self.write(b"{")?;
+        self.depth += 1;
+        self.statements(at, kw == b"async ")?;
+        self.depth -= 1;
+        self.item_line()?;
+        self.write(b"}")
     }
 
-    pub(super) fn headed(&mut self, index: u32, word: &[u8]) -> Result<bool, Problem> {
-        let mut h = [0u8; NAME];
-        let l = self.head(index, &mut h)?;
-        Ok(&h[..l] == word)
+    fn binary(&mut self, a: u32, op: &[u8], b: u32) -> Result<(), Problem> {
+        self.write(b"(")?;
+        self.expression_rust(a)?;
+        self.write(op)?;
+        self.expression_rust(b)?;
+        self.write(b")")
     }
 
-    pub(super) fn number_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let mut t = [0u8; NAME];
-        let l = self.word(index, &mut t)?;
-        let raw = &t[..l];
-        let num = cap_common::lisp::atom::Atom::number_part(raw);
-        let num = if num.len() > 1 && num[num.len() - 1] == b'N' {
-            &num[..num.len() - 1]
+    fn byte_string(&mut self, index: u32) -> Result<(), Problem> {
+        let n = self.node(index)?;
+        self.write(b"b\"")?;
+        let mut i = 0;
+        while i < n.text_length {
+            let b = match self.nodes.value(&mut self.system, &n, i) {
+                Ok(b) => b,
+                Err(e) => return Err(nodes_error(e)),
+            };
+            self.rust_escaped(b)?;
+            i += 1;
+        }
+        self.write(b"\"")
+    }
+
+    fn call_rust(&mut self, index: u32, head: &[u8]) -> Result<(), Problem> {
+        let f = self.child(index, 0)?;
+        let first = self.next(f)?;
+        if let Some((Language::Rust, path)) = names::foreign(head) {
+            let m = match last_dot(path) {
+                Some(d) => &path[d + 1..],
+                None => path,
+            };
+            let mut mm = [0u8; NAME];
+            mm[..m.len()].copy_from_slice(m);
+            let rest = self.next(first)?;
+            let mut first = first;
+            let mut bh = [0u8; NAME];
+            let bl = self.head(first, &mut bh)?;
+            if &bh[..bl] == b"borrow" || &bh[..bl] == b"borrow-mut" {
+                first = self.child(first, 1)?;
+            }
+            if m == b"copy_within" {
+                return self.copy_within_rust(first, rest);
+            }
+            return self.method_rust(first, &mm[..m.len()], rest);
+        }
+        if head.len() > 1 && head[0] == b'.' {
+            let mut mm = [0u8; NAME];
+            mm[..head.len() - 1].copy_from_slice(&head[1..]);
+            let rest = self.next(first)?;
+            return self.method_rust(first, &mm[..head.len() - 1], rest);
+        }
+        if first != NO_NODE && (head.starts_with(b"dyn.") || head.starts_with(b"instance.")) {
+            let off = if head.starts_with(b"dyn.") { 4 } else { 9 };
+            let m = &head[off..];
+            if !m.is_empty() && m.len() <= NAME {
+                let mut mm = [0u8; NAME];
+                mm[..m.len()].copy_from_slice(m);
+                let rest = self.next(first)?;
+                return self.method_rust(first, &mm[..m.len()], rest);
+            }
+        }
+        if first != NO_NODE
+            && let Some(d) = last_dot(head)
+            && d + 1 < head.len()
+            && head[d + 1].is_ascii_lowercase()
+        {
+            let owner = &head[..d];
+            let m = &head[d + 1..];
+            let tk = self.key(b"t/", owner);
+            let t = self.scope.item(&mut self.system, &tk.0[..tk.1])?;
+            let fk = self.key(b"f/", head);
+            let fitem = self.scope.item(&mut self.system, &fk.0[..fk.1])?;
+            if t.item != Item::None && fitem.item != Item::Function && m.len() <= NAME {
+                let mut mm = [0u8; NAME];
+                mm[..m.len()].copy_from_slice(m);
+                let rest = self.next(first)?;
+                return self.method_rust(first, &mm[..m.len()], rest);
+            }
+        }
+        if !head.is_empty() && self.split_call(head, first)? {
+            return Ok(());
+        }
+        let mut spelled = [0u8; NAME];
+        let mut w = TextBuf::new(&mut spelled);
+        if crate::instance::demangle(head, true, &mut w) {
+            let l = w.len();
+            let mut i = 0;
+            while i < l {
+                if i + 3 <= l && &spelled[i..i + 3] == b"::<" {
+                    i += 3;
+                    let mut depth = 1usize;
+                    while i < l && depth > 0 {
+                        if spelled[i] == b'<' {
+                            depth += 1;
+                        } else if spelled[i] == b'>' {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    self.write(&spelled[i..i + 1])?;
+                    i += 1;
+                }
+            }
+            return self.arguments_rust(first);
+        }
+        let mut fh = [0u8; NAME];
+        let fl = if head.is_empty() {
+            self.head(f, &mut fh)?
         } else {
-            num
+            0
         };
-        self.write(num)?;
-        if let Some(tag) = cap_common::lisp::atom::Atom::suffix(raw) {
-            self.write(tag)?;
+        if &fh[..fl] == b"instance" {
+            let g = self.child(f, 1)?;
+            self.expression_rust(g)?;
+            self.write(b"::<")?;
+            let mut a = self.next(g)?;
+            let mut k = 0;
+            while a != NO_NODE {
+                if k > 0 {
+                    self.write(b", ")?;
+                }
+                self.rust_type(a)?;
+                a = self.next(a)?;
+                k += 1;
+            }
+            self.write(b">")?;
+        } else if head.is_empty() {
+            self.write(b"(")?;
+            self.expression_rust(f)?;
+            self.write(b")")?;
+        } else {
+            self.item_path(head)?;
         }
-        Ok(())
+        self.arguments_rust(first)
     }
 
     fn character(&mut self, index: u32) -> Result<(), Problem> {
@@ -108,154 +225,6 @@ impl Typing {
             _ => self.write(s)?,
         }
         self.write(b"'")
-    }
-
-    fn byte_string(&mut self, index: u32) -> Result<(), Problem> {
-        let n = self.node(index)?;
-        self.write(b"b\"")?;
-        let mut i = 0;
-        while i < n.text_length {
-            let b = match self.nodes.value(&mut self.system, &n, i) {
-                Ok(b) => b,
-                Err(e) => return Err(nodes_error(e)),
-            };
-            self.rust_escaped(b)?;
-            i += 1;
-        }
-        self.write(b"\"")
-    }
-
-    pub(super) fn rust_escaped(&mut self, b: u8) -> Result<(), Problem> {
-        let mut e = [0u8; 4];
-        let n = string_byte(Language::Rust, b, &mut e);
-        self.write(&e[..n])
-    }
-
-    fn origin_rust(&mut self, index: u32) -> Result<bool, Problem> {
-        let (from, form) = match nodes::origin(&mut self.system, &mut self.nodes, index) {
-            Ok(Some(o)) => o,
-            Ok(None) => return Ok(false),
-            Err(e) => return Err(nodes_error(e)),
-        };
-        let mut h = [0u8; NAME];
-        let hl = self.word(form, &mut h)?;
-        self.note_rust(index, from, &h[..hl])?;
-        let inner = match shape::form_inner(&mut self.system, &mut self.nodes, index) {
-            Ok(i) => i,
-            Err(e) => return Err(nodes_error(e)),
-        };
-        self.write(b"(")?;
-        self.expression_rust(inner)?;
-        self.write(b")")?;
-        Ok(true)
-    }
-
-    fn note_rust(&mut self, index: u32, from: Language, head: &[u8]) -> Result<(), Problem> {
-        let mut note = [0u8; lower::NOTE_LENGTH];
-        let n = lower::note(Language::Rust, from, head, &mut note);
-        self.write(&note[..n])?;
-        self.lowered_fact(index, None, from, head)?;
-        self.write(b" ")
-    }
-
-    pub(super) fn keyword_rust(
-        &mut self,
-        head: &'static [u8],
-        after: &[u8],
-    ) -> Result<(), Problem> {
-        self.write(spelled(head, Language::Rust))?;
-        self.write(after)
-    }
-
-    pub(super) fn other_keyword_rust(
-        &mut self,
-        head: &'static [u8],
-        role: &'static [u8],
-        before: &[u8],
-        after: &[u8],
-    ) -> Result<(), Problem> {
-        self.write(before)?;
-        self.write(keyword(head, role, Language::Rust))?;
-        self.write(after)
-    }
-
-    fn binary(&mut self, a: u32, op: &[u8], b: u32) -> Result<(), Problem> {
-        self.write(b"(")?;
-        self.expression_rust(a)?;
-        self.write(op)?;
-        self.expression_rust(b)?;
-        self.write(b")")
-    }
-
-    fn method_rust(&mut self, receiver: u32, m: &[u8], first: u32) -> Result<(), Problem> {
-        self.receiver_rust(receiver)?;
-        self.write(b".")?;
-        self.write(m)?;
-        self.arguments_rust(first)
-    }
-
-    fn wrapping_shift_rust(&mut self, x: u32, method: &[u8], y: u32) -> Result<(), Problem> {
-        self.receiver_rust(x)?;
-        self.write(b".")?;
-        self.write(method)?;
-        self.write(b"(")?;
-        let mut t = [0u8; place::TYPE];
-        let l = match place::type_of(&mut self.system, &mut self.nodes, &self.places, y, &mut t) {
-            Ok(l) => l,
-            Err(e) => return Err(nodes_error(e)),
-        };
-        let literal = self.node(y)?.kind == Kind::Integer;
-        self.expression_rust(y)?;
-        if !literal && &t[..l] != b"u32" {
-            self.other_keyword_rust(b"cast", b"as", b"", b"u32")?;
-        }
-        self.write(b")")
-    }
-
-    fn receiver_rust(&mut self, receiver: u32) -> Result<(), Problem> {
-        let mut h = [0u8; NAME];
-        let hl = self.head(receiver, &mut h)?;
-        let r = if &h[..hl] == b"subslice" && self.node(receiver)?.children == 3 && {
-            let z = self.child(receiver, 2)?;
-            self.is_zero(z)?
-        } {
-            self.child(receiver, 1)?
-        } else {
-            receiver
-        };
-        let mut rh = [0u8; NAME];
-        let rl = self.head(r, &mut rh)?;
-        if &rh[..rl] == b"subslice" {
-            self.slice_place(r)?;
-        } else {
-            self.write(b"(")?;
-            self.expression_rust(r)?;
-            self.write(b")")?;
-        }
-        Ok(())
-    }
-
-    fn slice_place(&mut self, index: u32) -> Result<(), Problem> {
-        let a = self.child(index, 1)?;
-        let b = self.next(a)?;
-        let c = self.next(b)?;
-        let mut sh = [0u8; NAME];
-        let sl = self.head(a, &mut sh)?;
-        if &sh[..sl] == b"borrow-mut" {
-            let x = self.child(a, 1)?;
-            self.expression_rust(x)?;
-        } else {
-            self.expression_rust(a)?;
-        }
-        self.write(b"[")?;
-        if !(c != NO_NODE && self.is_zero(b)?) {
-            self.expression_rust(b)?;
-        }
-        self.write(b"..")?;
-        if c != NO_NODE {
-            self.expression_rust(c)?;
-        }
-        self.write(b"]")
     }
 
     fn copy_within_rust(&mut self, receiver: u32, low: u32) -> Result<(), Problem> {
@@ -293,25 +262,327 @@ impl Typing {
         self.write(b")")
     }
 
+    fn element_lease(&mut self, arg: u32) -> Result<Option<(u32, u32)>, Problem> {
+        let mut h = [0u8; NAME];
+        let hl = self.head(arg, &mut h)?;
+        if &h[..hl] != b"borrow-mut" {
+            return Ok(None);
+        }
+        let place = self.child(arg, 1)?;
+        let hl = self.head(place, &mut h)?;
+        if &h[..hl] != b"index" {
+            return Ok(None);
+        }
+        let x = self.child(place, 1)?;
+        if self.node(x)?.kind != Kind::Symbol {
+            return Ok(None);
+        }
+        Ok(Some((x, self.next(x)?)))
+    }
+
+    fn emit_rust_transition(&mut self, state_idx: u32) -> Result<(), Problem> {
+        let mut ibuf = [0u8; 64];
+        let ilen = Self::rust_indent_bytes(self.depth, &mut ibuf);
+        self.write(b"\n")?;
+        if !self.out.silent {
+            self.out.flush(&mut self.system, true)?;
+            if adapt::emit_rust_go_transition(
+                &mut self.system,
+                &mut self.out.output,
+                &ibuf[..ilen],
+                state_idx,
+            )
+            .is_err()
+            {
+                return Err(Problem::Unwritten);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ends_unreachable(&mut self, index: u32) -> Result<bool, Problem> {
+        let mut at = index;
+        loop {
+            let mut h = [0u8; NAME];
+            let hl = self.head(at, &mut h)?;
+            if &h[..hl] == b"unreachable" {
+                return Ok(true);
+            }
+            if &h[..hl] != b"if" {
+                return Ok(false);
+            }
+            at = self.child(at, 3)?;
+            if at == NO_NODE {
+                return Ok(false);
+            }
+        }
+    }
+
+    pub fn expression_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let n = self.node(index)?;
+        match n.kind {
+            Kind::Boolean => self.write(if n.value != 0 { b"true" } else { b"false" }),
+            Kind::Integer | Kind::Decimal => self.number_rust(index),
+            Kind::Character => self.character(index),
+            Kind::Text => self.copy(index),
+            Kind::Bytes => self.byte_string(index),
+            Kind::Symbol => {
+                let mut t = [0u8; NAME];
+                let l = self.word(index, &mut t)?;
+                if &t[..l] == b"unit" {
+                    return self.write(b"()");
+                }
+                self.item_path(&t[..l])
+            }
+            Kind::List => self.list_rust(index),
+        }
+    }
+
+    fn for_iter_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let pat = self.child(index, 1)?;
+        let iter_expr = self.next(pat)?;
+        let body = self.next(iter_expr)?;
+        self.write(b"for ")?;
+        self.pat_expr_rust(pat)?;
+        self.write(b" in ")?;
+        self.expression_rust(iter_expr)?;
+        self.write(b" {")?;
+        self.depth += 1;
+        self.statements(body, false)?;
+        self.depth -= 1;
+        self.item_line()?;
+        self.write(b"}")
+    }
+
+    fn go_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let label = self.child(index, 1)?;
+        let mut lname = [0u8; NAME];
+        let ll = self.word(label, &mut lname)?;
+        let key = self.key(b"L/", &lname[..ll]);
+        let idx = match self
+            .scope
+            .lookup(&mut self.system, &mut self.tys, &key.0[..key.1])?
+        {
+            Some(v) => v,
+            None => 0,
+        };
+        self.write(b"{")?;
+        self.depth += 1;
+        self.emit_rust_transition(idx)?;
+        self.depth -= 1;
+        let mut ibuf = [0u8; 64];
+        let ilen = Self::rust_indent_bytes(self.depth, &mut ibuf);
+        self.write(&ibuf[..ilen])?;
+        self.write(b"}")
+    }
+
+    pub(super) fn headed(&mut self, index: u32, word: &[u8]) -> Result<bool, Problem> {
+        let mut h = [0u8; NAME];
+        let l = self.head(index, &mut h)?;
+        Ok(&h[..l] == word)
+    }
+
+    fn if_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let c = self.child(index, 1)?;
+        let then = self.next(c)?;
+        let otherwise = self.next(then)?;
+        if self.is_and_or(index)? {
+            if self.truth(otherwise, false)? {
+                return self.binary(c, b" && ", then);
+            }
+            return self.binary(c, b" || ", otherwise);
+        }
+        let mut p = Pattern::new();
+        if self.tests(c, &mut p)?
+            && (p.has_pattern_test() || self.peels(then, &p)? || self.ends_unreachable(index)?)
+        {
+            return self.chain_rust(index, NO_NODE);
+        }
+        self.keyword_rust(b"if", b" ")?;
+        self.expression_rust(c)?;
+        self.write(b" ")?;
+        self.block_one(then)?;
+        if otherwise != NO_NODE {
+            self.other_keyword_rust(b"if", b"else", b" ", b" ")?;
+            self.else_rust(otherwise)?;
+        }
+        Ok(())
+    }
+
+    fn index_parts(&mut self, mut i: u32) -> Result<Option<(u32, u64)>, Problem> {
+        let mut h = [0u8; NAME];
+        let mut hl = self.head(i, &mut h)?;
+        while &h[..hl] == b"the" {
+            let t = self.child(i, 1)?;
+            i = self.next(t)?;
+            hl = self.head(i, &mut h)?;
+        }
+        let n = self.node(i)?;
+        if n.kind == Kind::Symbol {
+            return Ok(Some((i, 0)));
+        }
+        if n.kind == Kind::Integer {
+            if let Some(k) = self.literal(i)? {
+                return Ok(Some((NO_NODE, k)));
+            }
+            return Ok(None);
+        }
+        if &h[..hl] != b"add.trap" {
+            return Ok(None);
+        }
+        let a = self.child(i, 1)?;
+        let b = self.next(a)?;
+        let (name, k) = if self.node(a)?.kind == Kind::Symbol {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if self.node(name)?.kind != Kind::Symbol || self.node(k)?.kind != Kind::Integer {
+            return Ok(None);
+        }
+        if let Some(v) = self.literal(k)? {
+            return Ok(Some((name, v)));
+        }
+        Ok(None)
+    }
+
     fn is_zero(&mut self, index: u32) -> Result<bool, Problem> {
         let mut t = [0u8; NAME];
         let l = self.word(index, &mut t)?;
         Ok(&t[..l] == b"0")
     }
 
-    fn arguments_rust(&mut self, first: u32) -> Result<(), Problem> {
-        self.write(b"(")?;
-        let mut at = first;
-        let mut k = 0;
-        while at != NO_NODE {
-            if k > 0 {
-                self.write(b", ")?;
+    pub(super) fn keyword_rust(
+        &mut self,
+        head: &'static [u8],
+        after: &[u8],
+    ) -> Result<(), Problem> {
+        self.write(spelled(head, Language::Rust))?;
+        self.write(after)
+    }
+
+    fn lambda_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let mut cur = self.child(index, 1)?;
+        let mut is_move = false;
+        let mut is_async = false;
+        if cur != NO_NODE && self.is_map(cur)? {
+            if self.map_value(cur, b":move")? != NO_NODE {
+                is_move = true;
             }
-            self.expression_rust(at)?;
-            at = self.next(at)?;
-            k += 1;
+            if self.map_value(cur, b":async")? != NO_NODE {
+                is_async = true;
+            }
+            cur = self.next(cur)?;
         }
-        self.write(b")")
+        let mut params = cur;
+        let second = if cur != NO_NODE {
+            self.next(cur)?
+        } else {
+            NO_NODE
+        };
+        if second != NO_NODE
+            && self.node(cur)?.kind == Kind::List
+            && self.node(cur)?.bracket == Bracket::Square
+            && self.node(second)?.kind == Kind::List
+            && self.node(second)?.bracket == Bracket::Square
+        {
+            let mut cap = self.node(cur)?.first;
+            while cap != NO_NODE {
+                if self.is(cap, b":move")?
+                    || (self.is_map(cap)? && self.map_value(cap, b":move")? != NO_NODE)
+                {
+                    is_move = true;
+                }
+                cap = self.next(cap)?;
+            }
+            params = second;
+        }
+        let ret = if params != NO_NODE {
+            self.next(params)?
+        } else {
+            NO_NODE
+        };
+        let body = if ret != NO_NODE {
+            self.next(ret)?
+        } else {
+            NO_NODE
+        };
+        if is_async {
+            self.write(b"async ")?;
+        }
+        if is_move {
+            self.write(b"move ")?;
+        }
+        self.write(b"|")?;
+        if params != NO_NODE {
+            let mut p = self.node(params)?.first;
+            let mut first = true;
+            while p != NO_NODE {
+                let pt = self.next(p)?;
+                if !first {
+                    self.write(b", ")?;
+                }
+                first = false;
+                self.pat_expr_rust(p)?;
+                if pt != NO_NODE && !self.is(pt, b"_")? {
+                    self.write(b": ")?;
+                    self.rust_type(pt)?;
+                }
+                p = if pt != NO_NODE {
+                    let mut after = self.next(pt)?;
+                    if after != NO_NODE && self.is_map(after)? {
+                        after = self.next(after)?;
+                    }
+                    after
+                } else {
+                    NO_NODE
+                };
+            }
+        }
+        self.write(b"|")?;
+        let has_ret = ret != NO_NODE && !self.is(ret, b"_")?;
+        if has_ret {
+            self.write(b" -> ")?;
+            self.rust_type(ret)?;
+        }
+        self.write(b" ")?;
+        if body != NO_NODE {
+            if has_ret && !self.headed(body, b"begin")? {
+                self.write(b"{ ")?;
+                self.expression_rust(body)?;
+                self.write(b" }")
+            } else {
+                self.expression_rust(body)
+            }
+        } else {
+            self.write(b"{}")
+        }
+    }
+
+    pub(super) fn let_pat_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let pat = self.child(index, 1)?;
+        let val = self.next(pat)?;
+        let else_blk = self.next(val)?;
+        self.write(b"let ")?;
+        self.pat_expr_rust(pat)?;
+        if self.headed(val, b"the")? {
+            let ty = self.child(val, 1)?;
+            let inner = self.next(ty)?;
+            if !self.is(ty, b"_")? {
+                self.write(b": ")?;
+                self.rust_type(ty)?;
+            }
+            self.write(b" = ")?;
+            self.expression_rust(inner)?;
+        } else {
+            self.write(b" = ")?;
+            self.expression_rust(val)?;
+        }
+        if else_blk != NO_NODE {
+            self.write(b" else ")?;
+            self.block_one(else_blk)?;
+        }
+        Ok(())
     }
 
     fn list_rust(&mut self, index: u32) -> Result<(), Problem> {
@@ -356,14 +627,14 @@ impl Typing {
             }
             b"add.wrap" | b"sub.wrap" | b"mul.wrap" | b"add.sat" | b"sub.sat" | b"mul.sat" => {
                 let mut m = [0u8; 24];
-                let mut w = Writer::new(&mut m);
-                w.put(if head.ends_with(b"wrap") {
+                let mut w = TextBuf::new(&mut m);
+                put(&mut w, if head.ends_with(b"wrap") {
                     b"wrapping_"
                 } else {
                     b"saturating_"
                 });
-                w.put(&head[..3]);
-                let ml = w.length;
+                put(&mut w, &head[..3]);
+                let ml = w.len();
                 self.method_rust(a, &m[..ml], b)
             }
             b"not" => {
@@ -757,56 +1028,19 @@ impl Typing {
         }
     }
 
-    fn if_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let c = self.child(index, 1)?;
-        let then = self.next(c)?;
-        let otherwise = self.next(then)?;
-        if self.is_and_or(index)? {
-            if self.truth(otherwise, false)? {
-                return self.binary(c, b" && ", then);
+    fn literal(&mut self, index: u32) -> Result<Option<u64>, Problem> {
+        let mut t = [0u8; NAME];
+        let l = self.word(index, &mut t)?;
+        let mut v: u64 = 0;
+        let mut i = 0;
+        while i < l && t[i].is_ascii_digit() {
+            if v > (u64::MAX - 9) / 10 {
+                return Ok(None);
             }
-            return self.binary(c, b" || ", otherwise);
+            v = v * 10 + (t[i] - b'0') as u64;
+            i += 1;
         }
-        let mut p = Pattern::new();
-        if self.tests(c, &mut p)?
-            && (p.has_pattern_test() || self.peels(then, &p)? || self.ends_unreachable(index)?)
-        {
-            return self.chain_rust(index, NO_NODE);
-        }
-        self.keyword_rust(b"if", b" ")?;
-        self.expression_rust(c)?;
-        self.write(b" ")?;
-        self.block_one(then)?;
-        if otherwise != NO_NODE {
-            self.other_keyword_rust(b"if", b"else", b" ", b" ")?;
-            self.else_rust(otherwise)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn ends_unreachable(&mut self, index: u32) -> Result<bool, Problem> {
-        let mut at = index;
-        loop {
-            let mut h = [0u8; NAME];
-            let hl = self.head(at, &mut h)?;
-            if &h[..hl] == b"unreachable" {
-                return Ok(true);
-            }
-            if &h[..hl] != b"if" {
-                return Ok(false);
-            }
-            at = self.child(at, 3)?;
-            if at == NO_NODE {
-                return Ok(false);
-            }
-        }
-    }
-
-    fn peels(&mut self, then: u32, p: &Pattern) -> Result<bool, Problem> {
-        let mut q = Pattern::new();
-        q.rooted(p.root());
-        let (rest, _) = self.peel(then, &mut q)?;
-        Ok(rest != then)
+        Ok(if i == 0 { None } else { Some(v) })
     }
 
     fn loop_rust(&mut self, index: u32) -> Result<(), Problem> {
@@ -836,8 +1070,7 @@ impl Typing {
                     self.write_pattern(&p, &start, NO_NODE, under)?;
                     self.write(b" = ")?;
                     let root = p.root;
-                    let rl = p.root_length;
-                    self.path_text(&root[..rl])?;
+                    self.path_text(root.as_slice())?;
                     self.bind_names(&p)?;
                     self.write(b" ")?;
                     let mut gh = [0u8; NAME];
@@ -869,126 +1102,6 @@ impl Typing {
         self.depth -= 1;
         self.item_line()?;
         self.write(b"}")
-    }
-
-    pub(super) fn turbofish_call(&mut self, index: u32) -> Result<bool, Problem> {
-        if self.form_key(index, b":rust/turbofish")? == NO_NODE {
-            return Ok(false);
-        }
-        let map = self.child(index, 1)?;
-        let value = self.next(map)?;
-        let call = self.the_value(value)?;
-        let f = self.child(call, 0)?;
-        let mut head = [0u8; NAME];
-        let hl = self.word(f, &mut head)?;
-        let mut spelled = [0u8; NAME];
-        let mut w = Writer::new(&mut spelled);
-        if !crate::instance::demangle(&head[..hl], true, &mut w) {
-            return Ok(false);
-        }
-        let l = w.length;
-        self.write(&spelled[..l])?;
-        let first = self.next(f)?;
-        self.arguments_rust(first)?;
-        Ok(true)
-    }
-
-    fn std_let(&mut self, index: u32) -> Result<Option<()>, Problem> {
-        let vector = self.child(index, 1)?;
-        let body = self.next(vector)?;
-        let first = self.node(vector)?.first;
-        let value = self.next(first)?;
-        let mut t = [0u8; NAME];
-        let l = self.word(first, &mut t)?;
-        let name = &t[..l];
-        let inner = self.the_value(value)?;
-        if is_temporary(name, b'c') {
-            self.compare_exchange_rust(inner)?;
-            return Ok(Some(()));
-        }
-        if is_temporary(name, b't') {
-            self.method_rust(inner, b"take", NO_NODE)?;
-            return Ok(Some(()));
-        }
-        if is_temporary(name, b'r') {
-            let if_ = body;
-            let c = self.child(if_, 1)?;
-            let then = self.next(c)?;
-            let otherwise = self.next(then)?;
-            let mut th = [0u8; NAME];
-            let thl = self.head(then, &mut th)?;
-            if &th[..thl] == b"field" {
-                self.method_rust(inner, b"unwrap_or", otherwise)?;
-                return Ok(Some(()));
-            }
-            let mut h = [0u8; NAME];
-            let hl = self.head(otherwise, &mut h)?;
-            let ol = self.node(otherwise)?.children;
-            if &h[..hl] == b"make" && ol == 2 {
-                let k = self.child(c, 2)?;
-                let m: &[u8] = if self.is(k, b":err")? { b"err" } else { b"ok" };
-                self.method_rust(inner, m, NO_NODE)?;
-                return Ok(Some(()));
-            }
-            let tagged = self.child(otherwise, 2)?;
-            let f = self.child(tagged, 1)?;
-            let mut fh = [0u8; NAME];
-            let fl = self.head(f, &mut fh)?;
-            self.write(b"(")?;
-            self.expression_rust(inner)?;
-            self.write(b").map_err(")?;
-            if &fh[..fl] == b"make" {
-                let ty = self.child(f, 1)?;
-                let case_vector = self.next(ty)?;
-                let case = self.child(case_vector, 0)?;
-                self.path(ty)?;
-                self.write(b"::")?;
-                self.keyword_name(case)?;
-            } else {
-                self.path_text(&fh[..fl])?;
-            }
-            self.write(b")")?;
-            return Ok(Some(()));
-        }
-        if is_temporary(name, b's') {
-            let j_name = self.next(value)?;
-            let j_value = self.next(j_name)?;
-            let t_name = self.next(j_value)?;
-            let t_value = self.next(t_name)?;
-            let t_inner = self.the_value(t_value)?;
-            let s = self.child(t_inner, 1)?;
-            let mut h = [0u8; NAME];
-            let hl = self.head(s, &mut h)?;
-            let _ = hl;
-            let i = self.the_value(value)?;
-            let j = self.the_value(j_value)?;
-            self.write(b"(")?;
-            self.expression_rust(s)?;
-            self.write(b").swap(")?;
-            self.expression_rust(i)?;
-            self.write(b", ")?;
-            self.expression_rust(j)?;
-            self.write(b")")?;
-            return Ok(Some(()));
-        }
-        if is_temporary(name, b'x') {
-            let arg = self.child(inner, 1)?;
-            let c = self.child(body, 1)?;
-            let low = self.child(c, 2)?;
-            let upper = self.child(body, 2)?;
-            let mut uh = [0u8; NAME];
-            let ul = self.head(upper, &mut uh)?;
-            let high = self.child(upper, 2)?;
-            self.write(b"(")?;
-            self.expression_rust(low)?;
-            self.write(if &uh[..ul] == b"le" { b"..=" } else { b".." })?;
-            self.expression_rust(high)?;
-            self.write(b").contains(")?;
-            self.expression_rust(arg)?;
-            self.write(b")")?;
-            return Ok(Some(()));
-        }
-        Ok(None)
     }
 
     fn make_rust(&mut self, index: u32) -> Result<(), Problem> {
@@ -1094,6 +1207,231 @@ impl Typing {
         Ok(())
     }
 
+    fn method_rust(&mut self, receiver: u32, m: &[u8], first: u32) -> Result<(), Problem> {
+        self.receiver_rust(receiver)?;
+        self.write(b".")?;
+        self.write(m)?;
+        self.arguments_rust(first)
+    }
+
+    fn note_rust(&mut self, index: u32, from: Language, head: &[u8]) -> Result<(), Problem> {
+        let mut note = [0u8; lower::NOTE_LENGTH];
+        let n = lower::note(Language::Rust, from, head, &mut note);
+        self.write(&note[..n])?;
+        self.lowered_fact(index, None, from, head)?;
+        self.write(b" ")
+    }
+
+    pub(super) fn number_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let mut t = [0u8; NAME];
+        let l = self.word(index, &mut t)?;
+        let raw = &t[..l];
+        let num = cap_common::lisp::atom::Atom::number_part(raw);
+        let num = if num.len() > 1 && num[num.len() - 1] == b'N' {
+            &num[..num.len() - 1]
+        } else {
+            num
+        };
+        self.write(num)?;
+        if let Some(tag) = cap_common::lisp::atom::Atom::suffix(raw) {
+            self.write(tag)?;
+        }
+        Ok(())
+    }
+
+    fn origin_rust(&mut self, index: u32) -> Result<bool, Problem> {
+        let (from, form) = match nodes::origin(&mut self.system, &mut self.nodes, index) {
+            Ok(Some(o)) => o,
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(nodes_error(e)),
+        };
+        let mut h = [0u8; NAME];
+        let hl = self.word(form, &mut h)?;
+        self.note_rust(index, from, &h[..hl])?;
+        let inner = match shape::form_inner(&mut self.system, &mut self.nodes, index) {
+            Ok(i) => i,
+            Err(e) => return Err(nodes_error(e)),
+        };
+        self.write(b"(")?;
+        self.expression_rust(inner)?;
+        self.write(b")")?;
+        Ok(true)
+    }
+
+    pub(super) fn other_keyword_rust(
+        &mut self,
+        head: &'static [u8],
+        role: &'static [u8],
+        before: &[u8],
+        after: &[u8],
+    ) -> Result<(), Problem> {
+        self.write(before)?;
+        self.write(keyword(head, role, Language::Rust))?;
+        self.write(after)
+    }
+
+    fn panic_rust(&mut self, index: u32) -> Result<(), Problem> {
+        let mut arg = self.child(index, 1)?;
+        if arg != NO_NODE && self.is_map(arg)? {
+            arg = self.next(arg)?;
+        }
+        self.write(b"panic!(")?;
+        let mut k = 0;
+        while arg != NO_NODE {
+            if k > 0 {
+                self.write(b", ")?;
+            }
+            if self.node(arg)?.kind == Kind::Text {
+                self.copy(arg)?;
+            } else {
+                self.expression_rust(arg)?;
+            }
+            arg = self.next(arg)?;
+            k += 1;
+        }
+        self.write(b")")
+    }
+
+    fn pat_expr_rust(&mut self, pat: u32) -> Result<(), Problem> {
+        let n = self.node(pat)?;
+        if n.kind != Kind::List {
+            return self.copy(pat);
+        }
+        if n.bracket == Bracket::Square {
+            let tag = n.first;
+            if tag != NO_NODE {
+                let mut t = [0u8; NAME];
+                let tl = self.word(tag, &mut t)?;
+                let rest = self.next(tag)?;
+                match &t[..tl] {
+                    b":ok" => {
+                        self.write(b"Ok(")?;
+                        if rest != NO_NODE {
+                            self.pat_expr_rust(rest)?;
+                        }
+                        return self.write(b")");
+                    }
+                    b":err" => {
+                        self.write(b"Err(")?;
+                        if rest != NO_NODE {
+                            self.pat_expr_rust(rest)?;
+                        }
+                        return self.write(b")");
+                    }
+                    b":some" => {
+                        self.write(b"Some(")?;
+                        if rest != NO_NODE {
+                            self.pat_expr_rust(rest)?;
+                        }
+                        return self.write(b")");
+                    }
+                    b":none" => return self.write(b"None"),
+                    _ if tl > 1 && t[0] == b':' => {
+                        self.write(&t[1..tl])?;
+                        if rest != NO_NODE {
+                            self.write(b"(")?;
+                            let mut at = rest;
+                            let mut first = true;
+                            while at != NO_NODE {
+                                if !first {
+                                    self.write(b", ")?;
+                                }
+                                first = false;
+                                self.pat_expr_rust(at)?;
+                                at = self.next(at)?;
+                            }
+                            self.write(b")")?;
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut h = [0u8; NAME];
+        let hl = self.head(pat, &mut h)?;
+        let a = self.child(pat, 1)?;
+        match &h[..hl] {
+            b"mut" => {
+                self.write(b"mut ")?;
+                self.pat_expr_rust(a)
+            }
+            b"borrow" => {
+                self.write(b"&")?;
+                self.pat_expr_rust(a)
+            }
+            b"borrow-mut" => {
+                self.write(b"&mut ")?;
+                self.pat_expr_rust(a)
+            }
+            b"tuple" => {
+                self.write(b"(")?;
+                let mut at = a;
+                let mut k = 0;
+                while at != NO_NODE {
+                    if k > 0 {
+                        self.write(b", ")?;
+                    }
+                    self.pat_expr_rust(at)?;
+                    at = self.next(at)?;
+                    k += 1;
+                }
+                if k == 1 {
+                    self.write(b",")?;
+                }
+                self.write(b")")
+            }
+            _ => {
+                self.path_text(&h[..hl])?;
+                if a != NO_NODE {
+                    self.write(b"(")?;
+                    let mut at = a;
+                    let mut first = true;
+                    while at != NO_NODE {
+                        if !first {
+                            self.write(b", ")?;
+                        }
+                        first = false;
+                        self.pat_expr_rust(at)?;
+                        at = self.next(at)?;
+                    }
+                    self.write(b")")?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn peels(&mut self, then: u32, p: &Pattern) -> Result<bool, Problem> {
+        let mut q = Pattern::new();
+        q.rooted(p.root());
+        let (rest, _) = self.peel(then, &mut q)?;
+        Ok(rest != then)
+    }
+
+    fn receiver_rust(&mut self, receiver: u32) -> Result<(), Problem> {
+        let mut h = [0u8; NAME];
+        let hl = self.head(receiver, &mut h)?;
+        let r = if &h[..hl] == b"subslice" && self.node(receiver)?.children == 3 && {
+            let z = self.child(receiver, 2)?;
+            self.is_zero(z)?
+        } {
+            self.child(receiver, 1)?
+        } else {
+            receiver
+        };
+        let mut rh = [0u8; NAME];
+        let rl = self.head(r, &mut rh)?;
+        if &rh[..rl] == b"subslice" {
+            self.slice_place(r)?;
+        } else {
+            self.write(b"(")?;
+            self.expression_rust(r)?;
+            self.write(b")")?;
+        }
+        Ok(())
+    }
+
     fn record_values(&mut self, map: u32, record: &[u8]) -> Result<(), Problem> {
         let first = self.node(map)?.first;
         if first == NO_NODE {
@@ -1123,188 +1461,46 @@ impl Typing {
         self.write(if numbered { b")" } else { b" }" })
     }
 
-    fn call_rust(&mut self, index: u32, head: &[u8]) -> Result<(), Problem> {
-        let f = self.child(index, 0)?;
-        let first = self.next(f)?;
-        if let Some((Language::Rust, path)) = names::foreign(head) {
-            let m = match last_dot(path) {
-                Some(d) => &path[d + 1..],
-                None => path,
-            };
-            let mut mm = [0u8; NAME];
-            mm[..m.len()].copy_from_slice(m);
-            let rest = self.next(first)?;
-            let mut first = first;
-            let mut bh = [0u8; NAME];
-            let bl = self.head(first, &mut bh)?;
-            if &bh[..bl] == b"borrow" || &bh[..bl] == b"borrow-mut" {
-                first = self.child(first, 1)?;
-            }
-            if m == b"copy_within" {
-                return self.copy_within_rust(first, rest);
-            }
-            return self.method_rust(first, &mm[..m.len()], rest);
-        }
-        if head.len() > 1 && head[0] == b'.' {
-            let mut mm = [0u8; NAME];
-            mm[..head.len() - 1].copy_from_slice(&head[1..]);
-            let rest = self.next(first)?;
-            return self.method_rust(first, &mm[..head.len() - 1], rest);
-        }
-        if first != NO_NODE && (head.starts_with(b"dyn.") || head.starts_with(b"instance.")) {
-            let off = if head.starts_with(b"dyn.") { 4 } else { 9 };
-            let m = &head[off..];
-            if !m.is_empty() && m.len() <= NAME {
-                let mut mm = [0u8; NAME];
-                mm[..m.len()].copy_from_slice(m);
-                let rest = self.next(first)?;
-                return self.method_rust(first, &mm[..m.len()], rest);
-            }
-        }
-        if first != NO_NODE
-            && let Some(d) = last_dot(head)
-            && d + 1 < head.len()
-            && head[d + 1].is_ascii_lowercase()
-        {
-            let owner = &head[..d];
-            let m = &head[d + 1..];
-            let tk = self.key(b"t/", owner);
-            let t = self.scope.item(&mut self.system, &tk.0[..tk.1])?;
-            let fk = self.key(b"f/", head);
-            let fitem = self.scope.item(&mut self.system, &fk.0[..fk.1])?;
-            if t.item != Item::None && fitem.item != Item::Function && m.len() <= NAME {
-                let mut mm = [0u8; NAME];
-                mm[..m.len()].copy_from_slice(m);
-                let rest = self.next(first)?;
-                return self.method_rust(first, &mm[..m.len()], rest);
-            }
-        }
-        if !head.is_empty() && self.split_call(head, first)? {
-            return Ok(());
-        }
-        let mut spelled = [0u8; NAME];
-        let mut w = Writer::new(&mut spelled);
-        if crate::instance::demangle(head, true, &mut w) {
-            let l = w.length;
-            let mut i = 0;
-            while i < l {
-                if i + 3 <= l && &spelled[i..i + 3] == b"::<" {
-                    i += 3;
-                    let mut depth = 1usize;
-                    while i < l && depth > 0 {
-                        if spelled[i] == b'<' {
-                            depth += 1;
-                        } else if spelled[i] == b'>' {
-                            depth -= 1;
-                        }
-                        i += 1;
-                    }
-                } else {
-                    self.write(&spelled[i..i + 1])?;
-                    i += 1;
-                }
-            }
-            return self.arguments_rust(first);
-        }
-        let mut fh = [0u8; NAME];
-        let fl = if head.is_empty() {
-            self.head(f, &mut fh)?
-        } else {
-            0
-        };
-        if &fh[..fl] == b"instance" {
-            let g = self.child(f, 1)?;
-            self.expression_rust(g)?;
-            self.write(b"::<")?;
-            let mut a = self.next(g)?;
-            let mut k = 0;
-            while a != NO_NODE {
-                if k > 0 {
-                    self.write(b", ")?;
-                }
-                self.rust_type(a)?;
-                a = self.next(a)?;
-                k += 1;
-            }
-            self.write(b">")?;
-        } else if head.is_empty() {
-            self.write(b"(")?;
-            self.expression_rust(f)?;
-            self.write(b")")?;
-        } else {
-            self.item_path(head)?;
-        }
-        self.arguments_rust(first)
+    pub(super) fn rust_escaped(&mut self, b: u8) -> Result<(), Problem> {
+        let mut e = [0u8; 4];
+        let n = string_byte(Language::Rust, b, &mut e);
+        self.write(&e[..n])
     }
 
-    fn element_lease(&mut self, arg: u32) -> Result<Option<(u32, u32)>, Problem> {
-        let mut h = [0u8; NAME];
-        let hl = self.head(arg, &mut h)?;
-        if &h[..hl] != b"borrow-mut" {
-            return Ok(None);
+    fn rust_indent_bytes(depth: u32, buf: &mut [u8; 64]) -> usize {
+        let mut n = (depth as usize) * 4;
+        if n > buf.len() {
+            n = buf.len();
         }
-        let place = self.child(arg, 1)?;
-        let hl = self.head(place, &mut h)?;
-        if &h[..hl] != b"index" {
-            return Ok(None);
-        }
-        let x = self.child(place, 1)?;
-        if self.node(x)?.kind != Kind::Symbol {
-            return Ok(None);
-        }
-        Ok(Some((x, self.next(x)?)))
-    }
-
-    fn index_parts(&mut self, mut i: u32) -> Result<Option<(u32, u64)>, Problem> {
-        let mut h = [0u8; NAME];
-        let mut hl = self.head(i, &mut h)?;
-        while &h[..hl] == b"the" {
-            let t = self.child(i, 1)?;
-            i = self.next(t)?;
-            hl = self.head(i, &mut h)?;
-        }
-        let n = self.node(i)?;
-        if n.kind == Kind::Symbol {
-            return Ok(Some((i, 0)));
-        }
-        if n.kind == Kind::Integer {
-            if let Some(k) = self.literal(i)? {
-                return Ok(Some((NO_NODE, k)));
-            }
-            return Ok(None);
-        }
-        if &h[..hl] != b"add.trap" {
-            return Ok(None);
-        }
-        let a = self.child(i, 1)?;
-        let b = self.next(a)?;
-        let (name, k) = if self.node(a)?.kind == Kind::Symbol {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        if self.node(name)?.kind != Kind::Symbol || self.node(k)?.kind != Kind::Integer {
-            return Ok(None);
-        }
-        if let Some(v) = self.literal(k)? {
-            return Ok(Some((name, v)));
-        }
-        Ok(None)
-    }
-
-    fn literal(&mut self, index: u32) -> Result<Option<u64>, Problem> {
-        let mut t = [0u8; NAME];
-        let l = self.word(index, &mut t)?;
-        let mut v: u64 = 0;
         let mut i = 0;
-        while i < l && t[i].is_ascii_digit() {
-            if v > (u64::MAX - 9) / 10 {
-                return Ok(None);
-            }
-            v = v * 10 + (t[i] - b'0') as u64;
+        while i < n {
+            buf[i] = b' ';
             i += 1;
         }
-        Ok(if i == 0 { None } else { Some(v) })
+        n
+    }
+
+    fn slice_place(&mut self, index: u32) -> Result<(), Problem> {
+        let a = self.child(index, 1)?;
+        let b = self.next(a)?;
+        let c = self.next(b)?;
+        let mut sh = [0u8; NAME];
+        let sl = self.head(a, &mut sh)?;
+        if &sh[..sl] == b"borrow-mut" {
+            let x = self.child(a, 1)?;
+            self.expression_rust(x)?;
+        } else {
+            self.expression_rust(a)?;
+        }
+        self.write(b"[")?;
+        if !(c != NO_NODE && self.is_zero(b)?) {
+            self.expression_rust(b)?;
+        }
+        self.write(b"..")?;
+        if c != NO_NODE {
+            self.expression_rust(c)?;
+        }
+        self.write(b"]")
     }
 
     fn split_call(&mut self, head: &[u8], first: u32) -> Result<bool, Problem> {
@@ -1401,17 +1597,102 @@ impl Typing {
         Ok(true)
     }
 
-    fn rust_indent_bytes(depth: u32, buf: &mut [u8; 64]) -> usize {
-        let mut n = (depth as usize) * 4;
-        if n > buf.len() {
-            n = buf.len();
+    fn std_let(&mut self, index: u32) -> Result<Option<()>, Problem> {
+        let vector = self.child(index, 1)?;
+        let body = self.next(vector)?;
+        let first = self.node(vector)?.first;
+        let value = self.next(first)?;
+        let mut t = [0u8; NAME];
+        let l = self.word(first, &mut t)?;
+        let name = &t[..l];
+        let inner = self.the_value(value)?;
+        if is_temporary(name, b'c') {
+            self.compare_exchange_rust(inner)?;
+            return Ok(Some(()));
         }
-        let mut i = 0;
-        while i < n {
-            buf[i] = b' ';
-            i += 1;
+        if is_temporary(name, b't') {
+            self.method_rust(inner, b"take", NO_NODE)?;
+            return Ok(Some(()));
         }
-        n
+        if is_temporary(name, b'r') {
+            let if_ = body;
+            let c = self.child(if_, 1)?;
+            let then = self.next(c)?;
+            let otherwise = self.next(then)?;
+            let mut th = [0u8; NAME];
+            let thl = self.head(then, &mut th)?;
+            if &th[..thl] == b"field" {
+                self.method_rust(inner, b"unwrap_or", otherwise)?;
+                return Ok(Some(()));
+            }
+            let mut h = [0u8; NAME];
+            let hl = self.head(otherwise, &mut h)?;
+            let ol = self.node(otherwise)?.children;
+            if &h[..hl] == b"make" && ol == 2 {
+                let k = self.child(c, 2)?;
+                let m: &[u8] = if self.is(k, b":err")? { b"err" } else { b"ok" };
+                self.method_rust(inner, m, NO_NODE)?;
+                return Ok(Some(()));
+            }
+            let tagged = self.child(otherwise, 2)?;
+            let f = self.child(tagged, 1)?;
+            let mut fh = [0u8; NAME];
+            let fl = self.head(f, &mut fh)?;
+            self.write(b"(")?;
+            self.expression_rust(inner)?;
+            self.write(b").map_err(")?;
+            if &fh[..fl] == b"make" {
+                let ty = self.child(f, 1)?;
+                let case_vector = self.next(ty)?;
+                let case = self.child(case_vector, 0)?;
+                self.path(ty)?;
+                self.write(b"::")?;
+                self.keyword_name(case)?;
+            } else {
+                self.path_text(&fh[..fl])?;
+            }
+            self.write(b")")?;
+            return Ok(Some(()));
+        }
+        if is_temporary(name, b's') {
+            let j_name = self.next(value)?;
+            let j_value = self.next(j_name)?;
+            let t_name = self.next(j_value)?;
+            let t_value = self.next(t_name)?;
+            let t_inner = self.the_value(t_value)?;
+            let s = self.child(t_inner, 1)?;
+            let mut h = [0u8; NAME];
+            let hl = self.head(s, &mut h)?;
+            let _ = hl;
+            let i = self.the_value(value)?;
+            let j = self.the_value(j_value)?;
+            self.write(b"(")?;
+            self.expression_rust(s)?;
+            self.write(b").swap(")?;
+            self.expression_rust(i)?;
+            self.write(b", ")?;
+            self.expression_rust(j)?;
+            self.write(b")")?;
+            return Ok(Some(()));
+        }
+        if is_temporary(name, b'x') {
+            let arg = self.child(inner, 1)?;
+            let c = self.child(body, 1)?;
+            let low = self.child(c, 2)?;
+            let upper = self.child(body, 2)?;
+            let mut uh = [0u8; NAME];
+            let ul = self.head(upper, &mut uh)?;
+            let high = self.child(upper, 2)?;
+            self.write(b"(")?;
+            self.expression_rust(low)?;
+            self.write(if &uh[..ul] == b"le" { b"..=" } else { b".." })?;
+            self.expression_rust(high)?;
+            self.write(b").contains(")?;
+            self.expression_rust(arg)?;
+            self.write(b")")?;
+            return Ok(Some(()));
+        }
+        Ok(None)
     }
 
     pub(super) fn tagbody_rust(&mut self, index: u32) -> Result<(), Problem> {
@@ -1571,338 +1852,58 @@ impl Typing {
         self.write(b"}")
     }
 
-    fn emit_rust_transition(&mut self, state_idx: u32) -> Result<(), Problem> {
-        let mut ibuf = [0u8; 64];
-        let ilen = Self::rust_indent_bytes(self.depth, &mut ibuf);
-        self.write(b"\n")?;
-        if !self.out.silent {
-            self.out.flush(&mut self.system, true)?;
-            if adapt::emit_rust_go_transition(
-                &mut self.system,
-                &mut self.out.output,
-                &ibuf[..ilen],
-                state_idx,
-            )
-            .is_err()
-            {
-                return Err(Problem::Unwritten);
-            }
+    pub(super) fn turbofish_call(&mut self, index: u32) -> Result<bool, Problem> {
+        if self.form_key(index, b":rust/turbofish")? == NO_NODE {
+            return Ok(false);
         }
-        Ok(())
+        let map = self.child(index, 1)?;
+        let value = self.next(map)?;
+        let call = self.the_value(value)?;
+        let f = self.child(call, 0)?;
+        let mut head = [0u8; NAME];
+        let hl = self.word(f, &mut head)?;
+        let mut spelled = [0u8; NAME];
+        let mut w = TextBuf::new(&mut spelled);
+        if !crate::instance::demangle(&head[..hl], true, &mut w) {
+            return Ok(false);
+        }
+        let l = w.len();
+        self.write(&spelled[..l])?;
+        let first = self.next(f)?;
+        self.arguments_rust(first)?;
+        Ok(true)
     }
 
-    fn go_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let label = self.child(index, 1)?;
-        let mut lname = [0u8; NAME];
-        let ll = self.word(label, &mut lname)?;
-        let key = self.key(b"L/", &lname[..ll]);
-        let idx = match self
-            .scope
-            .lookup(&mut self.system, &mut self.tys, &key.0[..key.1])?
-        {
-            Some(v) => v,
-            None => 0,
+    fn volatile_pointer(&mut self, index: u32) -> Result<u32, Problem> {
+        if !self.headed(index, b"cast")? {
+            return Ok(NO_NODE);
+        }
+        let t = self.child(index, 1)?;
+        if !self.headed(t, b"ptr")? {
+            return Ok(NO_NODE);
+        }
+        let inner = self.child(t, 1)?;
+        if !self.headed(inner, b"volatile")? {
+            return Ok(NO_NODE);
+        }
+        self.next(t)
+    }
+
+    fn wrapping_shift_rust(&mut self, x: u32, method: &[u8], y: u32) -> Result<(), Problem> {
+        self.receiver_rust(x)?;
+        self.write(b".")?;
+        self.write(method)?;
+        self.write(b"(")?;
+        let mut t = [0u8; place::TYPE];
+        let l = match place::type_of(&mut self.system, &mut self.nodes, &self.places, y, &mut t) {
+            Ok(l) => l,
+            Err(e) => return Err(nodes_error(e)),
         };
-        self.write(b"{")?;
-        self.depth += 1;
-        self.emit_rust_transition(idx)?;
-        self.depth -= 1;
-        let mut ibuf = [0u8; 64];
-        let ilen = Self::rust_indent_bytes(self.depth, &mut ibuf);
-        self.write(&ibuf[..ilen])?;
-        self.write(b"}")
-    }
-
-    fn lambda_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let mut cur = self.child(index, 1)?;
-        let mut is_move = false;
-        let mut is_async = false;
-        if cur != NO_NODE && self.is_map(cur)? {
-            if self.map_value(cur, b":move")? != NO_NODE {
-                is_move = true;
-            }
-            if self.map_value(cur, b":async")? != NO_NODE {
-                is_async = true;
-            }
-            cur = self.next(cur)?;
-        }
-        let mut params = cur;
-        let second = if cur != NO_NODE {
-            self.next(cur)?
-        } else {
-            NO_NODE
-        };
-        if second != NO_NODE
-            && self.node(cur)?.kind == Kind::List
-            && self.node(cur)?.bracket == Bracket::Square
-            && self.node(second)?.kind == Kind::List
-            && self.node(second)?.bracket == Bracket::Square
-        {
-            let mut cap = self.node(cur)?.first;
-            while cap != NO_NODE {
-                if self.is(cap, b":move")?
-                    || (self.is_map(cap)? && self.map_value(cap, b":move")? != NO_NODE)
-                {
-                    is_move = true;
-                }
-                cap = self.next(cap)?;
-            }
-            params = second;
-        }
-        let ret = if params != NO_NODE {
-            self.next(params)?
-        } else {
-            NO_NODE
-        };
-        let body = if ret != NO_NODE {
-            self.next(ret)?
-        } else {
-            NO_NODE
-        };
-        if is_async {
-            self.write(b"async ")?;
-        }
-        if is_move {
-            self.write(b"move ")?;
-        }
-        self.write(b"|")?;
-        if params != NO_NODE {
-            let mut p = self.node(params)?.first;
-            let mut first = true;
-            while p != NO_NODE {
-                let pt = self.next(p)?;
-                if !first {
-                    self.write(b", ")?;
-                }
-                first = false;
-                self.pat_expr_rust(p)?;
-                if pt != NO_NODE && !self.is(pt, b"_")? {
-                    self.write(b": ")?;
-                    self.rust_type(pt)?;
-                }
-                p = if pt != NO_NODE {
-                    let mut after = self.next(pt)?;
-                    if after != NO_NODE && self.is_map(after)? {
-                        after = self.next(after)?;
-                    }
-                    after
-                } else {
-                    NO_NODE
-                };
-            }
-        }
-        self.write(b"|")?;
-        let has_ret = ret != NO_NODE && !self.is(ret, b"_")?;
-        if has_ret {
-            self.write(b" -> ")?;
-            self.rust_type(ret)?;
-        }
-        self.write(b" ")?;
-        if body != NO_NODE {
-            if has_ret && !self.headed(body, b"begin")? {
-                self.write(b"{ ")?;
-                self.expression_rust(body)?;
-                self.write(b" }")
-            } else {
-                self.expression_rust(body)
-            }
-        } else {
-            self.write(b"{}")
-        }
-    }
-
-    fn for_iter_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let pat = self.child(index, 1)?;
-        let iter_expr = self.next(pat)?;
-        let body = self.next(iter_expr)?;
-        self.write(b"for ")?;
-        self.pat_expr_rust(pat)?;
-        self.write(b" in ")?;
-        self.expression_rust(iter_expr)?;
-        self.write(b" {")?;
-        self.depth += 1;
-        self.statements(body, false)?;
-        self.depth -= 1;
-        self.item_line()?;
-        self.write(b"}")
-    }
-
-    fn async_or_gen_block_rust(&mut self, index: u32, kw: &[u8]) -> Result<(), Problem> {
-        let mut at = self.child(index, 1)?;
-        let mut is_move = false;
-        if at != NO_NODE && self.is_map(at)? {
-            if self.map_value(at, b":move")? != NO_NODE {
-                is_move = true;
-            }
-            at = self.next(at)?;
-        }
-        self.write(kw)?;
-        if is_move {
-            self.write(b"move ")?;
-        }
-        self.write(b"{")?;
-        self.depth += 1;
-        self.statements(at, kw == b"async ")?;
-        self.depth -= 1;
-        self.item_line()?;
-        self.write(b"}")
-    }
-
-    pub(super) fn let_pat_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let pat = self.child(index, 1)?;
-        let val = self.next(pat)?;
-        let else_blk = self.next(val)?;
-        self.write(b"let ")?;
-        self.pat_expr_rust(pat)?;
-        if self.headed(val, b"the")? {
-            let ty = self.child(val, 1)?;
-            let inner = self.next(ty)?;
-            if !self.is(ty, b"_")? {
-                self.write(b": ")?;
-                self.rust_type(ty)?;
-            }
-            self.write(b" = ")?;
-            self.expression_rust(inner)?;
-        } else {
-            self.write(b" = ")?;
-            self.expression_rust(val)?;
-        }
-        if else_blk != NO_NODE {
-            self.write(b" else ")?;
-            self.block_one(else_blk)?;
-        }
-        Ok(())
-    }
-
-    fn panic_rust(&mut self, index: u32) -> Result<(), Problem> {
-        let mut arg = self.child(index, 1)?;
-        if arg != NO_NODE && self.is_map(arg)? {
-            arg = self.next(arg)?;
-        }
-        self.write(b"panic!(")?;
-        let mut k = 0;
-        while arg != NO_NODE {
-            if k > 0 {
-                self.write(b", ")?;
-            }
-            if self.node(arg)?.kind == Kind::Text {
-                self.copy(arg)?;
-            } else {
-                self.expression_rust(arg)?;
-            }
-            arg = self.next(arg)?;
-            k += 1;
+        let literal = self.node(y)?.kind == Kind::Integer;
+        self.expression_rust(y)?;
+        if !literal && &t[..l] != b"u32" {
+            self.other_keyword_rust(b"cast", b"as", b"", b"u32")?;
         }
         self.write(b")")
-    }
-
-    fn pat_expr_rust(&mut self, pat: u32) -> Result<(), Problem> {
-        let n = self.node(pat)?;
-        if n.kind != Kind::List {
-            return self.copy(pat);
-        }
-        if n.bracket == Bracket::Square {
-            let tag = n.first;
-            if tag != NO_NODE {
-                let mut t = [0u8; NAME];
-                let tl = self.word(tag, &mut t)?;
-                let rest = self.next(tag)?;
-                match &t[..tl] {
-                    b":ok" => {
-                        self.write(b"Ok(")?;
-                        if rest != NO_NODE {
-                            self.pat_expr_rust(rest)?;
-                        }
-                        return self.write(b")");
-                    }
-                    b":err" => {
-                        self.write(b"Err(")?;
-                        if rest != NO_NODE {
-                            self.pat_expr_rust(rest)?;
-                        }
-                        return self.write(b")");
-                    }
-                    b":some" => {
-                        self.write(b"Some(")?;
-                        if rest != NO_NODE {
-                            self.pat_expr_rust(rest)?;
-                        }
-                        return self.write(b")");
-                    }
-                    b":none" => return self.write(b"None"),
-                    _ if tl > 1 && t[0] == b':' => {
-                        self.write(&t[1..tl])?;
-                        if rest != NO_NODE {
-                            self.write(b"(")?;
-                            let mut at = rest;
-                            let mut first = true;
-                            while at != NO_NODE {
-                                if !first {
-                                    self.write(b", ")?;
-                                }
-                                first = false;
-                                self.pat_expr_rust(at)?;
-                                at = self.next(at)?;
-                            }
-                            self.write(b")")?;
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut h = [0u8; NAME];
-        let hl = self.head(pat, &mut h)?;
-        let a = self.child(pat, 1)?;
-        match &h[..hl] {
-            b"mut" => {
-                self.write(b"mut ")?;
-                self.pat_expr_rust(a)
-            }
-            b"borrow" => {
-                self.write(b"&")?;
-                self.pat_expr_rust(a)
-            }
-            b"borrow-mut" => {
-                self.write(b"&mut ")?;
-                self.pat_expr_rust(a)
-            }
-            b"tuple" => {
-                self.write(b"(")?;
-                let mut at = a;
-                let mut k = 0;
-                while at != NO_NODE {
-                    if k > 0 {
-                        self.write(b", ")?;
-                    }
-                    self.pat_expr_rust(at)?;
-                    at = self.next(at)?;
-                    k += 1;
-                }
-                if k == 1 {
-                    self.write(b",")?;
-                }
-                self.write(b")")
-            }
-            _ => {
-                self.path_text(&h[..hl])?;
-                if a != NO_NODE {
-                    self.write(b"(")?;
-                    let mut at = a;
-                    let mut first = true;
-                    while at != NO_NODE {
-                        if !first {
-                            self.write(b", ")?;
-                        }
-                        first = false;
-                        self.pat_expr_rust(at)?;
-                        at = self.next(at)?;
-                    }
-                    self.write(b")")?;
-                }
-                Ok(())
-            }
-        }
     }
 }

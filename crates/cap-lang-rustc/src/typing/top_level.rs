@@ -6,9 +6,10 @@ use cap_common::lisp::node::{Bracket, NO_NODE};
 use cap_common::lisp::position::Position;
 use cap_common::text::words::one_of;
 
-use super::{NAME, Typing};
 use crate::problem::Problem;
-use crate::ty::{TYPE, Ty, UNKNOWN, count, element};
+use crate::tys::{TYPE, Ty, UNKNOWN, count, element};
+
+use super::{NAME, Typing};
 
 const VALUE_ITEMS: [&[u8]; 7] = [
     b"record",
@@ -21,153 +22,6 @@ const VALUE_ITEMS: [&[u8]; 7] = [
 ];
 
 impl Typing {
-    pub(super) fn form(&mut self, form: u32) -> Result<(), Problem> {
-        let mut h = [0u8; NAME];
-        let hl = self.head(form, &mut h)?;
-        let word = &h[..hl];
-        if one_of(word, &VALUE_ITEMS) {
-            self.enter_item_module(form)?;
-        }
-        match word {
-            b"loc" => {
-                let file = self.child(form, 1)?;
-                let line = self.child(form, 2)?;
-                let column = self.child(form, 3)?;
-                let mut fn_buf = [0u8; NAME];
-                let fl = self.word(file, &mut fn_buf)?;
-                let take = fl.min(self.file_name.len());
-                self.file_name[..take].copy_from_slice(&fn_buf[..take]);
-                self.file_name_length = take;
-                self.at = Position::new();
-                self.at.line = self.integer_of(line)? as u32;
-                self.at.column = self.integer_of(column)? as u32;
-                self.copy(form)
-            }
-            b"declare" | b"defn" | b"extern" => self.function(form, word == b"defn"),
-            b"record" | b"union" | b"variant" => self.record(form),
-            b"trait" => self.trait_form(form),
-            b"impl" => self.impl_form(form),
-            b"template" => self.template_form(form),
-            b"enum" => self.enumeration(form),
-            b"deftype" => {
-                let name = self.child(form, 1)?;
-                let t = self.next(name)?;
-                self.write(b"(deftype ")?;
-                self.copy(name)?;
-                self.write(b" ")?;
-                let ty = self.type_of_type(t)?;
-                self.write_type(ty)?;
-                self.write(b")")
-            }
-            b"defconst" => {
-                let name = self.child(form, 1)?;
-                let t = self.next(name)?;
-                let e = self.next(t)?;
-                self.write(b"(def ^:const ")?;
-                self.copy(name)?;
-                self.write(b" ")?;
-                let ty = self.type_of_type(t)?;
-                self.write_type(ty)?;
-                self.write(b" ")?;
-                self.start_function(UNKNOWN);
-                self.enter_item_module(form)?;
-                self.in_constant = true;
-                let r = self.expression(e, ty);
-                self.in_constant = false;
-                r?;
-                self.write(b")")
-            }
-            b"defglobal" => {
-                let name = self.child(form, 1)?;
-                let mut t = self.next(name)?;
-                self.write(b"(def ")?;
-                if self.is_map(t)? {
-                    self.write(b"^")?;
-                    self.copy(t)?;
-                    self.write(b" ")?;
-                    t = self.next(t)?;
-                }
-                self.copy(name)?;
-                self.write(b" ")?;
-                let e = self.next(t)?;
-                let ty = match self.included(e)? {
-                    Some(n) => self.byte_array(n, false)?,
-                    None => self.type_of_type(t)?,
-                };
-                self.write_type(ty)?;
-                self.write(b" ")?;
-                self.start_function(UNKNOWN);
-                self.enter_item_module(form)?;
-                self.in_constant = true;
-                let r = self.expression(e, ty);
-                self.in_constant = false;
-                r?;
-                self.write(b")")
-            }
-            b"import" => self.import_form(form),
-            b"ns" => {
-                let name = self.child(form, 1)?;
-                let map = self.next(name)?;
-                if !self.is_map(map)? {
-                    return self.copy(form);
-                }
-                self.write(b"(ns ")?;
-                self.copy(name)?;
-                self.write(b" ")?;
-                self.attributes(map)?;
-                self.write(b")")
-            }
-            _ => self.copy(form),
-        }
-    }
-
-    fn integer_of(&mut self, index: u32) -> Result<u64, Problem> {
-        let mut t = [0u8; NAME];
-        let n = self.word(index, &mut t)?;
-        let mut v = 0u64;
-        let mut i = 0;
-        while i < n && t[i].is_ascii_digit() {
-            v = v * 10 + (t[i] - b'0') as u64;
-            i += 1;
-        }
-        Ok(v)
-    }
-
-    pub(super) fn enter_module_of(&mut self, name: &[u8]) -> Result<(), Problem> {
-        self.here_length = 0;
-        let mut start = 0;
-        let mut d = 0;
-        while d < name.len() {
-            if name[d] == b'.' {
-                if d == start || !self.marked(b"n/", &name[start..d])? {
-                    break;
-                }
-                self.here_length = d;
-                start = d + 1;
-            }
-            d += 1;
-        }
-        let hl = self.here_length;
-        self.here[..hl].copy_from_slice(&name[..hl]);
-        Ok(())
-    }
-
-    fn enter_item_module(&mut self, form: u32) -> Result<(), Problem> {
-        let name = self.child(form, 1)?;
-        let mut n = [0u8; NAME];
-        let nl = self.word(name, &mut n)?;
-        self.enter_module_of(&n[..nl])
-    }
-
-    fn start_function(&mut self, result: Ty) {
-        self.here_length = 0;
-        self.renames_length = 0;
-        self.result = result;
-        self.temp = 0;
-        self.depth = 0;
-        self.scope.leave(0);
-    }
-
     fn attributes(&mut self, map: u32) -> Result<(), Problem> {
         let n = self.node(map)?;
         self.write(b"{")?;
@@ -322,18 +176,6 @@ impl Typing {
         self.write(b"}")
     }
 
-    fn earlier_key(&mut self, first: u32, at: u32) -> Result<bool, Problem> {
-        let mut k = first;
-        while k != NO_NODE && k != at {
-            if self.same_word(k, at)? {
-                return Ok(true);
-            }
-            let v = self.next(k)?;
-            k = if v == NO_NODE { NO_NODE } else { self.next(v)? };
-        }
-        Ok(false)
-    }
-
     fn earlier_contract_group(
         &mut self,
         first: u32,
@@ -356,12 +198,202 @@ impl Typing {
         Ok(false)
     }
 
-    fn same_word(&mut self, a: u32, b: u32) -> Result<bool, Problem> {
-        let mut x = [0u8; NAME];
-        let xl = self.word(a, &mut x)?;
-        let mut y = [0u8; NAME];
-        let yl = self.word(b, &mut y)?;
-        Ok(x[..xl] == y[..yl])
+    fn earlier_key(&mut self, first: u32, at: u32) -> Result<bool, Problem> {
+        let mut k = first;
+        while k != NO_NODE && k != at {
+            if self.same_word(k, at)? {
+                return Ok(true);
+            }
+            let v = self.next(k)?;
+            k = if v == NO_NODE { NO_NODE } else { self.next(v)? };
+        }
+        Ok(false)
+    }
+
+    fn enter_item_module(&mut self, form: u32) -> Result<(), Problem> {
+        let name = self.child(form, 1)?;
+        let mut n = [0u8; NAME];
+        let nl = self.word(name, &mut n)?;
+        self.enter_module_of(&n[..nl])
+    }
+
+    pub(super) fn enter_module_of(&mut self, name: &[u8]) -> Result<(), Problem> {
+        self.here_length = 0;
+        let mut start = 0;
+        let mut d = 0;
+        while d < name.len() {
+            if name[d] == b'.' {
+                if d == start || !self.marked(b"n/", &name[start..d])? {
+                    break;
+                }
+                self.here_length = d;
+                start = d + 1;
+            }
+            d += 1;
+        }
+        let hl = self.here_length;
+        self.here[..hl].copy_from_slice(&name[..hl]);
+        Ok(())
+    }
+
+    fn enumeration(&mut self, form: u32) -> Result<(), Problem> {
+        let head = self.child(form, 0)?;
+        let name = self.next(head)?;
+        let mut rest = self.next(name)?;
+        self.write(b"(enum ")?;
+        self.copy(name)?;
+        self.write(b" ")?;
+        if self.is_map(rest)? {
+            self.attributes(rest)?;
+            self.write(b" ")?;
+            rest = self.next(rest)?;
+        }
+        self.copy(rest)?;
+        self.write(b" ")?;
+        let cases = self.next(rest)?;
+        let n = self.node(cases)?;
+        self.write(b"[")?;
+        let mut at = n.first;
+        let mut k = 0;
+        while at != NO_NODE {
+            if k > 0 {
+                self.write(if k % 2 == 0 { b", " } else { b" " })?;
+            }
+            self.copy(at)?;
+            at = self.next(at)?;
+            k += 1;
+        }
+        self.write(b"])")
+    }
+
+    fn field_vector(&mut self, vector: u32, cases: bool) -> Result<(), Problem> {
+        self.write(b"[")?;
+        let mut at = self.node(vector)?.first;
+        let mut first = true;
+        while at != NO_NODE {
+            if !first {
+                self.write(b", ")?;
+            }
+            first = false;
+            let mut name = [0u8; NAME];
+            let nl = self.word(at, &mut name)?;
+            self.write(&name[..nl])?;
+            self.write(b" ")?;
+            let t = self.next(at)?;
+            if cases {
+                self.field_vector(t, false)?;
+            } else {
+                let ty = self.type_of_type(t)?;
+                self.write_type(ty)?;
+            }
+            at = self.next(t)?;
+            if self.is_map(at)? {
+                self.write(b" ")?;
+                self.copy(at)?;
+                at = self.next(at)?;
+            }
+        }
+        self.write(b"]")
+    }
+
+    pub(super) fn form(&mut self, form: u32) -> Result<(), Problem> {
+        let mut h = [0u8; NAME];
+        let hl = self.head(form, &mut h)?;
+        let word = &h[..hl];
+        if one_of(word, &VALUE_ITEMS) {
+            self.enter_item_module(form)?;
+        }
+        match word {
+            b"loc" => {
+                let file = self.child(form, 1)?;
+                let line = self.child(form, 2)?;
+                let column = self.child(form, 3)?;
+                let mut fn_buf = [0u8; NAME];
+                let fl = self.word(file, &mut fn_buf)?;
+                let take = fl.min(self.file_name.len());
+                self.file_name[..take].copy_from_slice(&fn_buf[..take]);
+                self.file_name_length = take;
+                self.at = Position::new();
+                self.at.line = self.integer_of(line)? as u32;
+                self.at.column = self.integer_of(column)? as u32;
+                self.copy(form)
+            }
+            b"declare" | b"defn" | b"extern" => self.function(form, word == b"defn"),
+            b"record" | b"union" | b"variant" => self.record(form),
+            b"trait" => self.trait_form(form),
+            b"impl" => self.impl_form(form),
+            b"template" => self.template_form(form),
+            b"enum" => self.enumeration(form),
+            b"deftype" => {
+                let name = self.child(form, 1)?;
+                let t = self.next(name)?;
+                self.write(b"(deftype ")?;
+                self.copy(name)?;
+                self.write(b" ")?;
+                let ty = self.type_of_type(t)?;
+                self.write_type(ty)?;
+                self.write(b")")
+            }
+            b"defconst" => {
+                let name = self.child(form, 1)?;
+                let t = self.next(name)?;
+                let e = self.next(t)?;
+                self.write(b"(def ^:const ")?;
+                self.copy(name)?;
+                self.write(b" ")?;
+                let ty = self.type_of_type(t)?;
+                self.write_type(ty)?;
+                self.write(b" ")?;
+                self.start_function(UNKNOWN);
+                self.enter_item_module(form)?;
+                self.in_constant = true;
+                let r = self.expression(e, ty);
+                self.in_constant = false;
+                r?;
+                self.write(b")")
+            }
+            b"defglobal" => {
+                let name = self.child(form, 1)?;
+                let mut t = self.next(name)?;
+                self.write(b"(def ")?;
+                if self.is_map(t)? {
+                    self.write(b"^")?;
+                    self.copy(t)?;
+                    self.write(b" ")?;
+                    t = self.next(t)?;
+                }
+                self.copy(name)?;
+                self.write(b" ")?;
+                let e = self.next(t)?;
+                let ty = match self.included(e)? {
+                    Some(n) => self.byte_array(n, false)?,
+                    None => self.type_of_type(t)?,
+                };
+                self.write_type(ty)?;
+                self.write(b" ")?;
+                self.start_function(UNKNOWN);
+                self.enter_item_module(form)?;
+                self.in_constant = true;
+                let r = self.expression(e, ty);
+                self.in_constant = false;
+                r?;
+                self.write(b")")
+            }
+            b"import" => self.import_form(form),
+            b"ns" => {
+                let name = self.child(form, 1)?;
+                let map = self.next(name)?;
+                if !self.is_map(map)? {
+                    return self.copy(form);
+                }
+                self.write(b"(ns ")?;
+                self.copy(name)?;
+                self.write(b" ")?;
+                self.attributes(map)?;
+                self.write(b")")
+            }
+            _ => self.copy(form),
+        }
     }
 
     pub(super) fn function(&mut self, form: u32, body: bool) -> Result<(), Problem> {
@@ -448,6 +480,18 @@ impl Typing {
         self.write(b")")
     }
 
+    fn integer_of(&mut self, index: u32) -> Result<u64, Problem> {
+        let mut t = [0u8; NAME];
+        let n = self.word(index, &mut t)?;
+        let mut v = 0u64;
+        let mut i = 0;
+        while i < n && t[i].is_ascii_digit() {
+            v = v * 10 + (t[i] - b'0') as u64;
+            i += 1;
+        }
+        Ok(v)
+    }
+
     fn record(&mut self, form: u32) -> Result<(), Problem> {
         let head = self.child(form, 0)?;
         let variant = self.is(head, b"variant")?;
@@ -484,63 +528,20 @@ impl Typing {
         self.write(b")")
     }
 
-    fn field_vector(&mut self, vector: u32, cases: bool) -> Result<(), Problem> {
-        self.write(b"[")?;
-        let mut at = self.node(vector)?.first;
-        let mut first = true;
-        while at != NO_NODE {
-            if !first {
-                self.write(b", ")?;
-            }
-            first = false;
-            let mut name = [0u8; NAME];
-            let nl = self.word(at, &mut name)?;
-            self.write(&name[..nl])?;
-            self.write(b" ")?;
-            let t = self.next(at)?;
-            if cases {
-                self.field_vector(t, false)?;
-            } else {
-                let ty = self.type_of_type(t)?;
-                self.write_type(ty)?;
-            }
-            at = self.next(t)?;
-            if self.is_map(at)? {
-                self.write(b" ")?;
-                self.copy(at)?;
-                at = self.next(at)?;
-            }
-        }
-        self.write(b"]")
+    fn same_word(&mut self, a: u32, b: u32) -> Result<bool, Problem> {
+        let mut x = [0u8; NAME];
+        let xl = self.word(a, &mut x)?;
+        let mut y = [0u8; NAME];
+        let yl = self.word(b, &mut y)?;
+        Ok(x[..xl] == y[..yl])
     }
 
-    fn enumeration(&mut self, form: u32) -> Result<(), Problem> {
-        let head = self.child(form, 0)?;
-        let name = self.next(head)?;
-        let mut rest = self.next(name)?;
-        self.write(b"(enum ")?;
-        self.copy(name)?;
-        self.write(b" ")?;
-        if self.is_map(rest)? {
-            self.attributes(rest)?;
-            self.write(b" ")?;
-            rest = self.next(rest)?;
-        }
-        self.copy(rest)?;
-        self.write(b" ")?;
-        let cases = self.next(rest)?;
-        let n = self.node(cases)?;
-        self.write(b"[")?;
-        let mut at = n.first;
-        let mut k = 0;
-        while at != NO_NODE {
-            if k > 0 {
-                self.write(if k % 2 == 0 { b", " } else { b" " })?;
-            }
-            self.copy(at)?;
-            at = self.next(at)?;
-            k += 1;
-        }
-        self.write(b"])")
+    fn start_function(&mut self, result: Ty) {
+        self.here_length = 0;
+        self.renames_length = 0;
+        self.result = result;
+        self.temp = 0;
+        self.depth = 0;
+        self.scope.leave(0);
     }
 }

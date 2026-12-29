@@ -1,8 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::kind::Kind;
 use cap_common::lisp::position::Position;
+
+use crate::kind::Kind;
 
 #[derive(Clone, Copy)]
 pub struct Token {

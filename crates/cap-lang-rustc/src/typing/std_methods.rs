@@ -3,11 +3,25 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::scope::item::Item;
+use crate::tys::{TYPE, Ty, UNKNOWN, element, put};
 
 use super::{NAME, Typing, last_dot, library_signature};
-use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer, element};
+
+enum Std {
+    Same,
+    Bool,
+    Usize,
+    U32,
+    OptionSame,
+    Element,
+    Unsigned,
+    Lease,
+    Unknown,
+}
 
 impl Typing {
     pub(super) fn std_form(
@@ -30,15 +44,15 @@ impl Typing {
         }
         copy[..wl].copy_from_slice(self.out.since(mark));
         let written = &copy[..wl];
-        let mut w = Writer::new(&mut place);
+        let mut w = TextBuf::new(&mut place);
         if lease {
-            w.put(b"(deref ");
+            put(&mut w, b"(deref ");
         }
-        w.put(written);
+        put(&mut w, written);
         if lease {
-            w.put(b")");
+            put(&mut w, b")");
         }
-        let pl = w.length;
+        let pl = w.len();
         let p = &place[..pl];
         let bool_ = self.tys.bool_;
         match (head, m) {
@@ -109,15 +123,15 @@ impl Typing {
                 let opt = self.tys.wrap(&mut self.system, b"option", out_ty, b"")?;
                 let ox = self.text(opt);
                 let mut lead = [0u8; TYPE + 8];
-                let mut lw = Writer::new(&mut lead);
-                lw.put(b"(make ");
-                lw.put(if ox.length == 0 {
+                let mut lw = TextBuf::new(&mut lead);
+                put(&mut lw, b"(make ");
+                put(&mut lw, if ox.length == 0 {
                     b"(option _)"
                 } else {
                     ox.get()
                 });
-                lw.put(b" ");
-                let ll = lw.length;
+                put(&mut lw, b" ");
+                let ll = lw.len();
                 self.out.insert(cm, &lead[..ll])?;
                 self.write(b") (make ")?;
                 self.write(if ox.length == 0 {
@@ -368,26 +382,26 @@ impl Typing {
                 let t = self.text(element);
                 let et = self.text(e);
                 let mut rt = [0u8; TYPE];
-                let mut w = Writer::new(&mut rt);
-                w.put(b"(result ");
-                w.put(t.get());
-                w.put(b" ");
-                w.put(et.get());
-                w.put(b")");
-                let rl = w.length;
+                let mut w = TextBuf::new(&mut rt);
+                put(&mut w, b"(result ");
+                put(&mut w, t.get());
+                put(&mut w, b" ");
+                put(&mut w, et.get());
+                put(&mut w, b")");
+                let rl = w.len();
                 let result = self.tys.intern(&mut self.system, &rt[..rl])?;
                 let mut q = [0u8; TYPE];
                 let ql = self.qualified(&rt[..rl], &mut q)?;
                 let mut head = [0u8; 2 * TYPE + NAME + 32];
-                let mut w = Writer::new(&mut head);
-                w.put(b"(make ");
-                w.put(&q[..ql]);
-                w.put(b" [:ok ");
-                w.put(&v[..vl]);
-                w.put(b"]) (make ");
-                w.put(&q[..ql]);
-                w.put(b" [:err ");
-                let hl = w.length;
+                let mut w = TextBuf::new(&mut head);
+                put(&mut w, b"(make ");
+                put(&mut w, &q[..ql]);
+                put(&mut w, b" [:ok ");
+                put(&mut w, &v[..vl]);
+                put(&mut w, b"]) (make ");
+                put(&mut w, &q[..ql]);
+                put(&mut w, b" [:err ");
+                let hl = w.len();
                 self.out.insert(at, &head[..hl])?;
                 self.write(b"]))")?;
                 Ok(Some(result))
@@ -399,16 +413,16 @@ impl Typing {
                 self.write(p)?;
                 self.write(b")")?;
                 let mut t = [0u8; TYPE];
-                let mut w = Writer::new(&mut t);
-                w.put(if is_mut {
+                let mut w = TextBuf::new(&mut t);
+                put(&mut w, if is_mut {
                     b"(lease write "
                 } else {
                     b"(lease read "
                 });
                 let bt = self.text(b);
-                w.put(bt.get());
-                w.put(b")");
-                let tl = w.length;
+                put(&mut w, bt.get());
+                put(&mut w, b")");
+                let tl = w.len();
                 Ok(Some(self.tys.intern(&mut self.system, &t[..tl])?))
             }
             (b"option", b"take") => {
@@ -856,13 +870,13 @@ impl Typing {
                 let x = self.text(ok);
                 let y = self.text(to);
                 let mut rt_text = [0u8; TYPE];
-                let mut w = Writer::new(&mut rt_text);
-                w.put(b"(result ");
-                w.put(x.get());
-                w.put(b" ");
-                w.put(y.get());
-                w.put(b")");
-                let rl = w.length;
+                let mut w = TextBuf::new(&mut rt_text);
+                put(&mut w, b"(result ");
+                put(&mut w, x.get());
+                put(&mut w, b" ");
+                put(&mut w, y.get());
+                put(&mut w, b")");
+                let rl = w.len();
                 let result = self.tys.intern(&mut self.system, &rt_text[..rl])?;
                 let mut v = [0u8; NAME];
                 let vl = self.fresh(b"r", &mut v);
@@ -981,12 +995,12 @@ impl Typing {
             b""
         };
         let mut head = [0u8; NAME + 16];
-        let mut hw = Writer::new(&mut head);
-        hw.put(b"(");
+        let mut hw = TextBuf::new(&mut head);
+        put(&mut hw, b"(");
         if !form.is_empty() {
-            hw.put(form);
+            put(&mut hw, form);
         } else {
-            hw.put(b"rust/");
+            put(&mut hw, b"rust/");
             let hn: &[u8] = if h.get() == b"slice-mut" {
                 b"slice"
             } else if h.length == 0 {
@@ -994,12 +1008,12 @@ impl Typing {
             } else {
                 h.get()
             };
-            hw.put(hn);
+            put(&mut hw, hn);
             if hn == b"slice" {
                 let e = self.tys.element(&mut self.system, b, 1)?;
                 let x = self.text(e);
                 if x.get() != b"u8" {
-                    hw.put(b".");
+                    put(&mut hw, b".");
                     let t = x.get();
                     let mut i = 0;
                     let mut gap = false;
@@ -1009,24 +1023,24 @@ impl Typing {
                             gap = true;
                         } else {
                             if gap && written {
-                                hw.put(b"-");
+                                put(&mut hw, b"-");
                             }
                             gap = false;
                             written = true;
-                            hw.put(&t[i..i + 1]);
+                            put(&mut hw, &t[i..i + 1]);
                         }
                         i += 1;
                     }
                 }
             }
-            hw.put(b".");
-            hw.put(m);
+            put(&mut hw, b".");
+            put(&mut hw, m);
         }
-        let name_end = hw.length;
-        hw.put(b" ");
+        let name_end = hw.len();
+        put(&mut hw, b" ");
         let library = form.is_empty();
         let _ = value;
-        let hl = hw.length;
+        let hl = hw.len();
         self.out.insert(mark, &head[..hl])?;
         if library {
             self.library_use(&head[1..name_end])?;
@@ -1122,18 +1136,6 @@ impl Typing {
     }
 }
 
-enum Std {
-    Same,
-    Bool,
-    Usize,
-    U32,
-    OptionSame,
-    Element,
-    Unsigned,
-    Lease,
-    Unknown,
-}
-
 pub(super) fn integer_form(m: &[u8], signed: bool) -> &'static [u8] {
     match m {
         b"wrapping_add" => b"add.wrap",
@@ -1147,6 +1149,30 @@ pub(super) fn integer_form(m: &[u8], signed: bool) -> &'static [u8] {
         b"wrapping_shr" => b"shr.mask",
         _ => b"",
     }
+}
+
+pub(super) fn mutating_slice_method(m: &[u8]) -> bool {
+    cap_common::text::words::one_of(
+        m,
+        &[
+            b"copy_from_slice",
+            b"copy_within",
+            b"fill",
+            b"reverse",
+            b"rotate_left",
+            b"rotate_right",
+            b"swap",
+            b"sort",
+            b"sort_unstable",
+            b"split_at_mut",
+            b"get_mut",
+            b"first_mut",
+            b"last_mut",
+            b"iter_mut",
+            b"chunks_mut",
+            b"chunks_exact_mut",
+        ],
+    )
 }
 
 fn std_result(m: &[u8]) -> Std {
@@ -1208,28 +1234,4 @@ fn std_result(m: &[u8]) -> Std {
         b"first" | b"last" | b"get" => Std::Lease,
         _ => Std::Unknown,
     }
-}
-
-pub(super) fn mutating_slice_method(m: &[u8]) -> bool {
-    cap_common::text::words::one_of(
-        m,
-        &[
-            b"copy_from_slice",
-            b"copy_within",
-            b"fill",
-            b"reverse",
-            b"rotate_left",
-            b"rotate_right",
-            b"swap",
-            b"sort",
-            b"sort_unstable",
-            b"split_at_mut",
-            b"get_mut",
-            b"first_mut",
-            b"last_mut",
-            b"iter_mut",
-            b"chunks_mut",
-            b"chunks_exact_mut",
-        ],
-    )
 }

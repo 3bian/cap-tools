@@ -3,14 +3,12 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::tys::{Ty, UNKNOWN, put, put_decimal};
 
 use super::{NAME, Typing, nodes_error};
-use crate::problem::Problem;
-use crate::ty::{Ty, UNKNOWN, Writer};
-
-const OPERANDS: usize = 32;
-
-const TEMPLATE: usize = 4096;
 
 pub const ASM_KINDS: [(&[u8], &[u8], bool); 5] = [
     (b"in", b"r", false),
@@ -19,6 +17,9 @@ pub const ASM_KINDS: [(&[u8], &[u8], bool); 5] = [
     (b"inout", b"+r", true),
     (b"inlateout", b"+r", true),
 ];
+
+const OPERANDS: usize = 32;
+const TEMPLATE: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Operand {
@@ -29,28 +30,6 @@ struct Operand {
 }
 
 impl Typing {
-    pub(super) fn offset_of(&mut self, first: u32) -> Result<Ty, Problem> {
-        let field = if first == NO_NODE {
-            NO_NODE
-        } else {
-            self.next(first)?
-        };
-        if field == NO_NODE
-            || self.node(field)?.kind != Kind::Symbol
-            || self.next(field)? != NO_NODE
-        {
-            self.outside(&[b"`offset_of!` other than of one named field"]);
-            return Ok(UNKNOWN);
-        }
-        let t = self.type_of_type(first)?;
-        self.write(b"(offsetof ")?;
-        self.write_type(t)?;
-        self.write(b" ")?;
-        self.copy(field)?;
-        self.write(b")")?;
-        Ok(self.tys.usize_)
-    }
-
     pub(super) fn asm(&mut self, first: u32) -> Result<Ty, Problem> {
         let unit = self.tys.unit;
         let mut template = [0u8; TEMPLATE];
@@ -88,7 +67,7 @@ impl Typing {
         let mut nomem = false;
         let mut pure = false;
         let mut options = [0u8; 256];
-        let mut ow = Writer::new(&mut options);
+        let mut ow = TextBuf::new(&mut options);
         while at != NO_NODE {
             let mut op = at;
             let mut name = [0u8; NAME];
@@ -114,8 +93,9 @@ impl Typing {
                             return Ok(unit);
                         }
                         _ => {
-                            ow.put(if ow.length == 0 { b":" } else { b" :" });
-                            ow.put(&w[..wl]);
+                            let sep: &[u8] = if ow.is_empty() { b":" } else { b" :" };
+                            put(&mut ow, sep);
+                            put(&mut ow, &w[..wl]);
                         }
                     }
                     o = self.next(o)?;
@@ -165,7 +145,7 @@ impl Typing {
             count += 1;
             at = self.next(at)?;
         }
-        let ol = ow.length;
+        let ol = ow.len();
         let mut gnu = [0usize; OPERANDS];
         let mut outs = 0;
         let mut k = 0;
@@ -187,23 +167,23 @@ impl Typing {
         }
         let escape = count > 0 || !nomem;
         let mut text = [0u8; TEMPLATE];
-        let mut w = Writer::new(&mut text);
+        let mut w = TextBuf::new(&mut text);
         let mut implicit = 0;
         let mut i = 0;
         while i < tl {
             let b = template[i];
             if (b == b'{' || b == b'}') && i + 1 < tl && template[i + 1] == b {
-                w.put(&[b]);
+                put(&mut w, &[b]);
                 i += 2;
                 continue;
             }
             if b == b'%' {
-                w.put(if escape { b"%%" } else { b"%" });
+                put(&mut w, if escape { b"%%" } else { b"%" });
                 i += 1;
                 continue;
             }
             if b != b'{' {
-                w.put(&[b]);
+                put(&mut w, &[b]);
                 i += 1;
                 continue;
             }
@@ -238,8 +218,8 @@ impl Typing {
                     self.outside(&[b"an `asm!` template naming an operand that is not there"]);
                     return Ok(unit);
                 }
-                w.put(b"%");
-                w.number(gnu[n] as u64);
+                put(&mut w, b"%");
+                put_decimal(&mut w, gnu[n] as u64);
             } else {
                 let mut found = false;
                 let mut k = 0;
@@ -251,13 +231,13 @@ impl Typing {
                     self.outside(&[b"an `asm!` template naming an operand that is not there"]);
                     return Ok(unit);
                 }
-                w.put(b"%[");
-                w.put(inner);
-                w.put(b"]");
+                put(&mut w, b"%[");
+                put(&mut w, inner);
+                put(&mut w, b"]");
             }
             i = end + 1;
         }
-        let xl = w.length;
+        let xl = w.len();
         self.write(b"(asm {")?;
         if !pure {
             self.write(b":volatile true")?;
@@ -311,5 +291,27 @@ impl Typing {
         let mut h = [0u8; NAME];
         let hl = self.head(index, &mut h)?;
         Ok(&h[..hl] == word)
+    }
+
+    pub(super) fn offset_of(&mut self, first: u32) -> Result<Ty, Problem> {
+        let field = if first == NO_NODE {
+            NO_NODE
+        } else {
+            self.next(first)?
+        };
+        if field == NO_NODE
+            || self.node(field)?.kind != Kind::Symbol
+            || self.next(field)? != NO_NODE
+        {
+            self.outside(&[b"`offset_of!` other than of one named field"]);
+            return Ok(UNKNOWN);
+        }
+        let t = self.type_of_type(first)?;
+        self.write(b"(offsetof ")?;
+        self.write_type(t)?;
+        self.write(b" ")?;
+        self.copy(field)?;
+        self.write(b")")?;
+        Ok(self.tys.usize_)
     }
 }

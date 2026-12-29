@@ -1,58 +1,20 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::problem::Problem;
-use crate::ty::{Ty, Tys, UNKNOWN, window};
+pub mod entry;
+pub mod item;
+
 use cap_common::system::system::System;
 use cap_common::text::field::Field;
 use cap_common::text::names::Names;
 use cap_common::window::store::Store;
 
+use crate::problem::Problem;
+use crate::scope::entry::Entry;
+use crate::scope::item::Item;
+use crate::tys::{Ty, Tys, UNKNOWN, window};
+
 pub const LOCALS: usize = 4096;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Item {
-    None,
-    Function,
-    Record,
-    Variant,
-    Enum,
-    Alias,
-    Value,
-}
-
-impl Item {
-    fn number(self) -> u8 {
-        match self {
-            Item::None => 0,
-            Item::Function => 1,
-            Item::Record => 2,
-            Item::Variant => 3,
-            Item::Enum => 4,
-            Item::Alias => 5,
-            Item::Value => 6,
-        }
-    }
-
-    fn from_number(n: u8) -> Item {
-        match n {
-            1 => Item::Function,
-            2 => Item::Record,
-            3 => Item::Variant,
-            4 => Item::Enum,
-            5 => Item::Alias,
-            6 => Item::Value,
-            _ => Item::None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Entry {
-    pub item: Item,
-    pub ty: Ty,
-    pub extra: u32,
-}
 
 const RECORD: usize = 9;
 
@@ -67,31 +29,21 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Scope, Problem> {
-        let names = match Names::new(system, directory, pages) {
-            Ok(n) => n,
-            Err(e) => return Err(window(e)),
-        };
-        let entries = match Store::new(system, directory, RECORD, pages) {
-            Ok(s) => s,
-            Err(e) => return Err(window(e)),
-        };
-        let mut d = [0u8; 1024];
-        let n = if directory.len() > 1024 {
-            1024
-        } else {
-            directory.len()
-        };
-        d[..n].copy_from_slice(&directory[..n]);
-        Ok(Scope {
-            names,
-            directory: d,
-            directory_length: n,
-            entries,
-            local_names: [0; LOCALS],
-            local_types: [UNKNOWN; LOCALS],
-            local_count: 0,
-        })
+    pub fn bind(
+        &mut self,
+        system: &mut System,
+        tys: &mut Tys,
+        name: &[u8],
+        ty: Ty,
+    ) -> Result<(), Problem> {
+        if self.local_count == LOCALS {
+            return Err(Problem::Full);
+        }
+        let n = tys.intern(system, name)?;
+        self.local_names[self.local_count] = n;
+        self.local_types[self.local_count] = ty;
+        self.local_count += 1;
+        Ok(())
     }
 
     pub fn define(
@@ -124,6 +76,15 @@ impl Scope {
         }
     }
 
+    pub fn enter(&self) -> usize {
+        self.local_count
+    }
+
+    pub fn finish(&mut self, system: &mut System) {
+        self.names.finish(system);
+        self.entries.finish(system);
+    }
+
     pub fn item(&mut self, system: &mut System, name: &[u8]) -> Result<Entry, Problem> {
         let none = Entry {
             item: Item::None,
@@ -149,27 +110,6 @@ impl Scope {
         })
     }
 
-    pub fn bind(
-        &mut self,
-        system: &mut System,
-        tys: &mut Tys,
-        name: &[u8],
-        ty: Ty,
-    ) -> Result<(), Problem> {
-        if self.local_count == LOCALS {
-            return Err(Problem::Full);
-        }
-        let n = tys.intern(system, name)?;
-        self.local_names[self.local_count] = n;
-        self.local_types[self.local_count] = ty;
-        self.local_count += 1;
-        Ok(())
-    }
-
-    pub fn enter(&self) -> usize {
-        self.local_count
-    }
-
     pub fn leave(&mut self, mark: usize) {
         self.local_count = mark;
     }
@@ -191,6 +131,33 @@ impl Scope {
         Ok(None)
     }
 
+    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Scope, Problem> {
+        let names = match Names::new(system, directory, pages) {
+            Ok(n) => n,
+            Err(e) => return Err(window(e)),
+        };
+        let entries = match Store::new(system, directory, RECORD, pages) {
+            Ok(s) => s,
+            Err(e) => return Err(window(e)),
+        };
+        let mut d = [0u8; 1024];
+        let n = if directory.len() > 1024 {
+            1024
+        } else {
+            directory.len()
+        };
+        d[..n].copy_from_slice(&directory[..n]);
+        Ok(Scope {
+            names,
+            directory: d,
+            directory_length: n,
+            entries,
+            local_names: [0; LOCALS],
+            local_types: [UNKNOWN; LOCALS],
+            local_count: 0,
+        })
+    }
+
     pub fn retype(
         &mut self,
         system: &mut System,
@@ -208,10 +175,5 @@ impl Scope {
             }
         }
         Ok(())
-    }
-
-    pub fn finish(&mut self, system: &mut System) {
-        self.names.finish(system);
-        self.entries.finish(system);
     }
 }

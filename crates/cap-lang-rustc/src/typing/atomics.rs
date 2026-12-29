@@ -3,11 +3,13 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::tys::{TYPE, Ty, UNKNOWN, put};
 
 use super::calls::library_function;
 use super::{NAME, Typing};
-use crate::problem::Problem;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer};
 
 pub const ATOMICS: [(&[u8], &[u8]); 11] = [
     (b"AtomicBool", b"bool"),
@@ -23,6 +25,14 @@ pub const ATOMICS: [(&[u8], &[u8]); 11] = [
     (b"AtomicIsize", b"isize"),
 ];
 
+const FETCHES: [(&[u8], &[u8]); 5] = [
+    (b"fetch_add", b"add.wrap"),
+    (b"fetch_sub", b"sub.wrap"),
+    (b"fetch_and", b"and"),
+    (b"fetch_or", b"or"),
+    (b"fetch_xor", b"xor"),
+];
+
 pub const ORDERINGS: [(&[u8], &[u8]); 5] = [
     (b"Relaxed", b":relaxed"),
     (b"Release", b":release"),
@@ -33,100 +43,7 @@ pub const ORDERINGS: [(&[u8], &[u8]); 5] = [
 
 pub const SEQ_CST: &[u8] = b":seq-cst";
 
-const FETCHES: [(&[u8], &[u8]); 5] = [
-    (b"fetch_add", b"add.wrap"),
-    (b"fetch_sub", b"sub.wrap"),
-    (b"fetch_and", b"and"),
-    (b"fetch_or", b"or"),
-    (b"fetch_xor", b"xor"),
-];
-
 impl Typing {
-    fn names_atomic_item(&mut self, name: &[u8], item: &[u8]) -> Result<bool, Problem> {
-        if !name.ends_with(item) {
-            return Ok(false);
-        }
-        let rest = &name[..name.len() - item.len()];
-        if rest.is_empty() {
-            return Ok(!self.marked(b"d/", name)? && self.imported_from_atomic(name, b"atomic")?);
-        }
-        if library_function(name, b"sync.atomic", &[item]).is_some() {
-            return Ok(true);
-        }
-        Ok(rest == b"atomic." && self.imported_from_atomic(b"atomic", b"sync")?)
-    }
-
-    fn imported_from_atomic(&mut self, name: &[u8], last: &[u8]) -> Result<bool, Problem> {
-        if name.len() + 2 > NAME {
-            return Ok(false);
-        }
-        let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"L/");
-        key[2..2 + name.len()].copy_from_slice(name);
-        let e = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
-        if e.ty == UNKNOWN {
-            return Ok(false);
-        }
-        let m = self.text(e.ty);
-        let m = m.get();
-        let tail = if m.starts_with(b"core.") {
-            &m[5..]
-        } else if m.starts_with(b"std.") {
-            &m[4..]
-        } else {
-            return Ok(false);
-        };
-        Ok(if last == b"atomic" {
-            tail == b"sync.atomic"
-        } else {
-            tail == b"sync"
-        })
-    }
-
-    pub(super) fn atomic_type(&mut self, name: &[u8]) -> Result<Option<&'static [u8]>, Problem> {
-        let mut k = 0;
-        while k < ATOMICS.len() {
-            if self.names_atomic_item(name, ATOMICS[k].0)? {
-                return Ok(Some(ATOMICS[k].1));
-            }
-            k += 1;
-        }
-        Ok(None)
-    }
-
-    pub(super) fn atomic_new(
-        &mut self,
-        name: &[u8],
-        first: u32,
-        want: Ty,
-    ) -> Result<Option<Ty>, Problem> {
-        if !name.ends_with(b".new") || first == NO_NODE || self.next(first)? != NO_NODE {
-            return Ok(None);
-        }
-        let held = match self.atomic_type(&name[..name.len() - 4])? {
-            Some(h) => h,
-            None => return Ok(None),
-        };
-        let mut a = [0u8; 32];
-        let mut w = Writer::new(&mut a);
-        w.put(b"(atom ");
-        w.put(held);
-        w.put(b")");
-        let al = w.length;
-        let atom = self.tys.intern(&mut self.system, &a[..al])?;
-        let t = self.tys.intern(&mut self.system, held)?;
-        if want != UNKNOWN && self.resolve(want)? != atom {
-            self.outside(&[
-                b"`",
-                name,
-                b"` other than as a `static`'s, a field's or a `let`'s value",
-            ]);
-            return Ok(Some(UNKNOWN));
-        }
-        self.expression(first, t)?;
-        Ok(Some(atom))
-    }
-
     pub(super) fn atomic_fence_call(
         &mut self,
         name: &[u8],
@@ -150,27 +67,6 @@ impl Typing {
         self.write(order)?;
         self.write(b")")?;
         Ok(Some(self.tys.unit))
-    }
-
-    fn ordering(&mut self, at: u32) -> Result<Option<&'static [u8]>, Problem> {
-        if at != NO_NODE && self.node(at)?.kind == Kind::Symbol {
-            let mut t = [0u8; NAME];
-            let l = self.word(at, &mut t)?;
-            let mut k = 0;
-            while k < ORDERINGS.len() {
-                let case = ORDERINGS[k].0;
-                if l > case.len() + 1
-                    && t[..l].ends_with(case)
-                    && t[l - case.len() - 1] == b'.'
-                    && self.names_atomic_item(&t[..l - case.len() - 1], b"Ordering")?
-                {
-                    return Ok(Some(ORDERINGS[k].1));
-                }
-                k += 1;
-            }
-        }
-        self.outside(&[b"an atomic ordering not written as `Ordering::X` of `core::sync::atomic`"]);
-        Ok(None)
     }
 
     pub(super) fn atomic_method(
@@ -233,11 +129,11 @@ impl Typing {
                 None => return Ok(Some(UNKNOWN)),
             };
             let mut lead = [0u8; 48];
-            let mut lw = Writer::new(&mut lead);
-            lw.put(b"(atomic-rmw ");
-            lw.put(rmw_op);
-            lw.put(b" ");
-            let ll = lw.length;
+            let mut lw = TextBuf::new(&mut lead);
+            put(&mut lw, b"(atomic-rmw ");
+            put(&mut lw, rmw_op);
+            put(&mut lw, b" ");
+            let ll = lw.len();
             self.out.insert(mark, &lead[..ll])?;
             self.write(b" ")?;
             self.expression(args[0], t)?;
@@ -275,7 +171,7 @@ impl Typing {
             b""
         };
         let mut meta = [0u8; 160];
-        let mut w = Writer::new(&mut meta);
+        let mut w = TextBuf::new(&mut meta);
         let mut keys = [(b"".as_slice(), b"".as_slice()); 4];
         let mut kn = 0;
         if order != SEQ_CST {
@@ -294,16 +190,16 @@ impl Typing {
         }
         let mut k = 0;
         while k < kn {
-            w.put(if k == 0 { b"^{" } else { b", " });
-            w.put(keys[k].0);
-            w.put(keys[k].1);
+            put(&mut w, if k == 0 { b"^{" } else { b", " });
+            put(&mut w, keys[k].0);
+            put(&mut w, keys[k].1);
             k += 1;
         }
         if kn > 0 {
-            w.put(b"} ");
+            put(&mut w, b"} ");
         }
-        w.put(head);
-        let ml = w.length;
+        put(&mut w, head);
+        let ml = w.len();
         let mut temp = [0u8; NAME];
         let tl = if values == 2 {
             self.fresh(b"c", &mut temp)
@@ -311,17 +207,17 @@ impl Typing {
             0
         };
         let mut lead = [0u8; NAME + 160];
-        let mut lw = Writer::new(&mut lead);
+        let mut lw = TextBuf::new(&mut lead);
         if fetch < FETCHES.len() {
-            lw.put(b"(field ");
+            put(&mut lw, b"(field ");
         }
         if tl > 0 {
-            lw.put(b"(let [");
-            lw.put(&temp[..tl]);
-            lw.put(b" ");
+            put(&mut lw, b"(let [");
+            put(&mut lw, &temp[..tl]);
+            put(&mut lw, b" ");
         }
-        lw.put(&meta[..ml]);
-        let ll = lw.length;
+        put(&mut lw, &meta[..ml]);
+        let ll = lw.len();
         self.out.insert(mark, &lead[..ll])?;
         if fetch < FETCHES.len() {
             self.write(b" ")?;
@@ -344,13 +240,13 @@ impl Typing {
             _ => {
                 let x = self.text(t);
                 let mut r = [0u8; TYPE];
-                let mut rw = Writer::new(&mut r);
-                rw.put(b"(result ");
-                rw.put(x.get());
-                rw.put(b" ");
-                rw.put(x.get());
-                rw.put(b")");
-                let rl = rw.length;
+                let mut rw = TextBuf::new(&mut r);
+                put(&mut rw, b"(result ");
+                put(&mut rw, x.get());
+                put(&mut rw, b" ");
+                put(&mut rw, x.get());
+                put(&mut rw, b")");
+                let rl = rw.len();
                 let c = &temp[..tl];
                 self.write(b"] (if (field ")?;
                 self.write(c)?;
@@ -366,5 +262,111 @@ impl Typing {
                 Ok(Some(self.tys.intern(&mut self.system, &r[..rl])?))
             }
         }
+    }
+
+    pub(super) fn atomic_new(
+        &mut self,
+        name: &[u8],
+        first: u32,
+        want: Ty,
+    ) -> Result<Option<Ty>, Problem> {
+        if !name.ends_with(b".new") || first == NO_NODE || self.next(first)? != NO_NODE {
+            return Ok(None);
+        }
+        let held = match self.atomic_type(&name[..name.len() - 4])? {
+            Some(h) => h,
+            None => return Ok(None),
+        };
+        let mut a = [0u8; 32];
+        let mut w = TextBuf::new(&mut a);
+        put(&mut w, b"(atom ");
+        put(&mut w, held);
+        put(&mut w, b")");
+        let al = w.len();
+        let atom = self.tys.intern(&mut self.system, &a[..al])?;
+        let t = self.tys.intern(&mut self.system, held)?;
+        if want != UNKNOWN && self.resolve(want)? != atom {
+            self.outside(&[
+                b"`",
+                name,
+                b"` other than as a `static`'s, a field's or a `let`'s value",
+            ]);
+            return Ok(Some(UNKNOWN));
+        }
+        self.expression(first, t)?;
+        Ok(Some(atom))
+    }
+
+    pub(super) fn atomic_type(&mut self, name: &[u8]) -> Result<Option<&'static [u8]>, Problem> {
+        let mut k = 0;
+        while k < ATOMICS.len() {
+            if self.names_atomic_item(name, ATOMICS[k].0)? {
+                return Ok(Some(ATOMICS[k].1));
+            }
+            k += 1;
+        }
+        Ok(None)
+    }
+
+    fn imported_from_atomic(&mut self, name: &[u8], last: &[u8]) -> Result<bool, Problem> {
+        if name.len() + 2 > NAME {
+            return Ok(false);
+        }
+        let mut key = [0u8; NAME];
+        key[..2].copy_from_slice(b"L/");
+        key[2..2 + name.len()].copy_from_slice(name);
+        let e = self.scope.item(&mut self.system, &key[..2 + name.len()])?;
+        if e.ty == UNKNOWN {
+            return Ok(false);
+        }
+        let m = self.text(e.ty);
+        let m = m.get();
+        let tail = if m.starts_with(b"core.") {
+            &m[5..]
+        } else if m.starts_with(b"std.") {
+            &m[4..]
+        } else {
+            return Ok(false);
+        };
+        Ok(if last == b"atomic" {
+            tail == b"sync.atomic"
+        } else {
+            tail == b"sync"
+        })
+    }
+
+    fn names_atomic_item(&mut self, name: &[u8], item: &[u8]) -> Result<bool, Problem> {
+        if !name.ends_with(item) {
+            return Ok(false);
+        }
+        let rest = &name[..name.len() - item.len()];
+        if rest.is_empty() {
+            return Ok(!self.marked(b"d/", name)? && self.imported_from_atomic(name, b"atomic")?);
+        }
+        if library_function(name, b"sync.atomic", &[item]).is_some() {
+            return Ok(true);
+        }
+        Ok(rest == b"atomic." && self.imported_from_atomic(b"atomic", b"sync")?)
+    }
+
+    fn ordering(&mut self, at: u32) -> Result<Option<&'static [u8]>, Problem> {
+        if at != NO_NODE && self.node(at)?.kind == Kind::Symbol {
+            let mut t = [0u8; NAME];
+            let l = self.word(at, &mut t)?;
+            let mut k = 0;
+            while k < ORDERINGS.len() {
+                let case = ORDERINGS[k].0;
+                if l > case.len() + 1
+                    && t[..l].ends_with(case)
+                    && t[l - case.len() - 1] == b'.'
+                    && self.names_atomic_item(&t[..l - case.len() - 1], b"Ordering")?
+                {
+                    return Ok(Some(ORDERINGS[k].1));
+                }
+                k += 1;
+            }
+        }
+        self.outside(&[b"an atomic ordering not written as `Ordering::X` of `core::sync::atomic`"]);
+        Ok(None)
     }
 }

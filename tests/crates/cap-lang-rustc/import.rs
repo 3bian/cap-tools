@@ -1984,3 +1984,66 @@ fn items_are_private_unless_pub_and_a_const_fn_is_const() {
     assert!(!out.contains(":pub "), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aliased_pub_use_reexport_resolves_methods_and_borrows() {
+    let dir = scratch_dir("pub-use-reexport-alias");
+    let a_inner_i = write(
+        &dir,
+        "a_inner.i1",
+        "(ns demo.a.inner)\n\
+         (record Item [v u32])\n\
+         (declare Item.is_a [self (lease read Item)] bool)\n",
+    );
+    let b_inner_i = write(
+        &dir,
+        "b_inner.i1",
+        "(ns demo.b.inner)\n\
+         (record Item [w u64])\n\
+         (declare Item.is_b [self (lease read Item)] bool)\n",
+    );
+    let a_i = write(
+        &dir,
+        "a.i1",
+        "(ns demo.a)\n\
+         (import demo.a.inner [Item])\n",
+    );
+    let b_i = write(
+        &dir,
+        "b.i1",
+        "(ns demo.b)\n\
+         (import demo.b.inner [Item])\n",
+    );
+    let src = write(
+        &dir,
+        "consumer.rs",
+        "use crate::a::Item as ItemA;\n\
+         use crate::b::Item as ItemB;\n\
+         pub fn check(x: ItemA, y: ItemB) -> bool {\n\
+             x.is_a() && y.is_b()\n\
+         }\n",
+    );
+    let r = rustc(
+        &dir,
+        &[
+            "import",
+            "--module",
+            "demo.consumer",
+            "--contracts",
+            &a_inner_i,
+            "--contracts",
+            &b_inner_i,
+            "--contracts",
+            &a_i,
+            "--contracts",
+            &b_i,
+            &src,
+        ],
+        "",
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let out = r.stdout;
+    assert!(out.contains("(ItemA.is_a (borrow x))"), "{out}");
+    assert!(out.contains("(ItemB.is_b (borrow y))"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

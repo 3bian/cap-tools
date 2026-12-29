@@ -4,11 +4,11 @@
 use std::path::Path;
 
 const GRAMMAR_FILES: [&str; 5] = [
-    "items.rs",
-    "types.rs",
-    "statements.rs",
-    "expressions.rs",
-    "patterns.rs",
+    "parser/items.rs",
+    "parser/types.rs",
+    "parser/statements.rs",
+    "parser/expressions.rs",
+    "parser/patterns.rs",
 ];
 
 fn source() -> std::path::PathBuf {

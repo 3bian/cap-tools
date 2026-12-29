@@ -1,27 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::ty::{Writer, count, element};
+use cap_common::text::text_buf::TextBuf;
 
-pub fn holds_lease(text: &[u8]) -> bool {
-    if text == b"str" {
-        return true;
-    }
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        if rest.starts_with(b"(lease")
-            || rest.starts_with(b"(slice")
-            || rest.starts_with(b"(str ")
-            || rest.starts_with(b":region ")
-            || rest.starts_with(b":from ")
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+use crate::tys::{count, element, put};
 
 pub fn elide(params: &[u8]) -> Option<(usize, usize)> {
     let n = count(params);
@@ -54,8 +36,24 @@ pub fn head_is(text: &[u8], word: &[u8]) -> bool {
     !text.is_empty() && text[0] == b'(' && starts(&text[1..], word)
 }
 
-fn starts(text: &[u8], word: &[u8]) -> bool {
-    text.len() > word.len() && &text[..word.len()] == word && text[word.len()] == b' '
+pub fn holds_lease(text: &[u8]) -> bool {
+    if text == b"str" {
+        return true;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with(b"(lease")
+            || rest.starts_with(b"(slice")
+            || rest.starts_with(b"(str ")
+            || rest.starts_with(b":region ")
+            || rest.starts_with(b":from ")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn lease_count(params: &[u8]) -> usize {
@@ -73,15 +71,15 @@ pub fn lease_count(params: &[u8]) -> usize {
     leases
 }
 
-pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut Writer) {
+pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut TextBuf) {
     if include_slices && text == b"str" && !from.is_empty() {
-        w.put(b"(str :from ");
-        w.put(from);
-        w.put(b")");
+        put(w, b"(str :from ");
+        put(w, from);
+        put(w, b")");
         return;
     }
     if text.is_empty() || text[0] != b'(' && text[0] != b'[' {
-        w.put(text);
+        put(w, text);
         return;
     }
     let open = text[0];
@@ -93,7 +91,7 @@ pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut Writer) {
                     || starts(&text[1..], b"slice-mut")
                     || starts(&text[1..], b"str"))));
     let mut named = false;
-    w.put(&[open]);
+    put(w, &[open]);
     let n = count(text);
     let mut k = 0;
     let mut wrote = 0;
@@ -110,10 +108,10 @@ pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut Writer) {
         {
             if !from.is_empty() {
                 if wrote > 0 {
-                    w.put(b" ");
+                    put(w, b" ");
                 }
-                w.put(b":from ");
-                w.put(from);
+                put(w, b":from ");
+                put(w, from);
                 wrote += 2;
                 named = true;
             }
@@ -121,7 +119,7 @@ pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut Writer) {
             continue;
         }
         if wrote > 0 {
-            w.put(b" ");
+            put(w, b" ");
         }
         if part == b":region" || part == b":from" {
             named = true;
@@ -131,8 +129,12 @@ pub fn region(text: &[u8], from: &[u8], include_slices: bool, w: &mut Writer) {
         k += 1;
     }
     if lease && !named && !from.is_empty() {
-        w.put(b" :from ");
-        w.put(from);
+        put(w, b" :from ");
+        put(w, from);
     }
-    w.put(&[close]);
+    put(w, &[close]);
+}
+
+fn starts(text: &[u8], word: &[u8]) -> bool {
+    text.len() > word.len() && &text[..word.len()] == word && text[word.len()] == b' '
 }

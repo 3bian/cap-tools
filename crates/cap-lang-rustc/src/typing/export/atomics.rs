@@ -5,20 +5,84 @@ use cap_common::export::place;
 use cap_common::lisp::node::NO_NODE;
 
 use crate::problem::Problem;
-use crate::ty::UNKNOWN;
 use crate::typing::atomics::{ATOMICS, ORDERINGS};
 use crate::typing::{NAME, Typing, nodes_error};
+use crate::tys::UNKNOWN;
 
 const ATOMIC: &[u8] = b"core::sync::atomic::";
 
 impl Typing {
-    pub(super) fn is_atom(&mut self, ty: u32) -> Result<bool, Problem> {
-        if ty == NO_NODE {
-            return Ok(false);
+    fn atom_method_rust(
+        &mut self,
+        meta: u32,
+        form: u32,
+        m: &[u8],
+        from: u32,
+    ) -> Result<(), Problem> {
+        let place = self.child(form, 1)?;
+        let mut ph = [0u8; NAME];
+        let pl = self.head(place, &mut ph)?;
+        if &ph[..pl] == b"deref" {
+            let r = self.child(place, 1)?;
+            self.expression_rust(r)?;
+        } else {
+            self.expression_rust(place)?;
         }
-        let mut h = [0u8; NAME];
-        let hl = self.head(ty, &mut h)?;
-        Ok(&h[..hl] == b"atom")
+        self.write(b".")?;
+        self.write(m)?;
+        self.write(b"(")?;
+        let mut at = self.child(form, from)?;
+        let mut opt_map = NO_NODE;
+        while at != NO_NODE {
+            let nxt = self.next(at)?;
+            if nxt == NO_NODE && self.is_map(at)? {
+                opt_map = at;
+                break;
+            }
+            self.expression_rust(at)?;
+            self.write(b", ")?;
+            at = nxt;
+        }
+        if opt_map != NO_NODE {
+            self.explicit_ordering_rust(meta, opt_map)?;
+        } else {
+            self.ordering_rust(meta, b":rust/ordering")?;
+        }
+        if m.starts_with(b"compare_exchange") {
+            self.write(b", ")?;
+            if opt_map != NO_NODE {
+                let fail = self.map_value(opt_map, b":failure")?;
+                if fail != NO_NODE {
+                    self.ordering_keyword_rust(fail)?;
+                } else {
+                    self.explicit_ordering_rust(meta, opt_map)?;
+                }
+            } else {
+                self.ordering_rust(meta, b":rust/failure")?;
+            }
+        }
+        self.write(b")")
+    }
+
+    fn atom_place(&mut self, x: u32) -> Result<bool, Problem> {
+        let mut t = [0u8; place::TYPE];
+        let l = match place::type_of(&mut self.system, &mut self.nodes, &self.places, x, &mut t) {
+            Ok(l) => l,
+            Err(e) => return Err(nodes_error(e)),
+        };
+        let (a, b) = cap_common::text::datum::head(&t[..l]);
+        Ok(&t[a..b] == b"atom")
+    }
+
+    fn atom_place_write(&mut self, place: u32) -> Result<(), Problem> {
+        let mut ph = [0u8; NAME];
+        let pl = self.head(place, &mut ph)?;
+        if &ph[..pl] == b"deref" {
+            let r = self.child(place, 1)?;
+            self.expression_rust(r)
+        } else {
+            self.expression_rust(place)
+        }
     }
 
     pub(super) fn atom_type_rust(&mut self, ty: u32) -> Result<(), Problem> {
@@ -51,48 +115,6 @@ impl Typing {
         self.write(b"::new(")?;
         self.expression_rust(value)?;
         self.write(b")")
-    }
-
-    pub(super) fn value_of_type(&mut self, ty: u32, value: u32) -> Result<(), Problem> {
-        if !self.is_atom(ty)? {
-            return self.expression_rust(value);
-        }
-        let held = self.child(ty, 1)?;
-        let mut t = [0u8; NAME];
-        let l = self.word(held, &mut t)?;
-        self.atomic_new_rust(&t[..l], value)
-    }
-
-    pub(super) fn record_value(
-        &mut self,
-        record: &[u8],
-        field: &[u8],
-        value: u32,
-    ) -> Result<(), Problem> {
-        let t = match self.places.field(record, field) {
-            Some(text) if !record.is_empty() => {
-                let mut copy = [0u8; place::TYPE];
-                copy[..text.len()].copy_from_slice(text);
-                self.tys.intern(&mut self.system, &copy[..text.len()])?
-            }
-            _ => UNKNOWN,
-        };
-        if t != UNKNOWN && self.tys.is(&mut self.system, t, b"atom") {
-            let held = self.tys.element(&mut self.system, t, 1)?;
-            let held = self.text(held);
-            return self.atomic_new_rust(held.get(), value);
-        }
-        self.expression_rust(value)
-    }
-
-    fn atom_place(&mut self, x: u32) -> Result<bool, Problem> {
-        let mut t = [0u8; place::TYPE];
-        let l = match place::type_of(&mut self.system, &mut self.nodes, &self.places, x, &mut t) {
-            Ok(l) => l,
-            Err(e) => return Err(nodes_error(e)),
-        };
-        let (a, b) = cap_common::text::datum::head(&t[..l]);
-        Ok(&t[a..b] == b"atom")
     }
 
     pub(super) fn atomic_rust(&mut self, index: u32) -> Result<bool, Problem> {
@@ -204,6 +226,29 @@ impl Typing {
         Ok(true)
     }
 
+    pub(super) fn compare_exchange_rust(&mut self, value: u32) -> Result<(), Problem> {
+        if !self.atomic_rust(value)? {
+            self.outside(&[b"a compare-exchange `let` that is not one"]);
+        }
+        Ok(())
+    }
+
+    fn explicit_ordering_rust(&mut self, meta: u32, opt_map: u32) -> Result<(), Problem> {
+        if opt_map != NO_NODE && self.is_map(opt_map)? {
+            let ord = self.map_value(opt_map, b":order")?;
+            if ord != NO_NODE {
+                return self.ordering_keyword_rust(ord);
+            }
+        }
+        if meta != NO_NODE {
+            let ord = self.form_key(meta, b":order")?;
+            if ord != NO_NODE {
+                return self.ordering_keyword_rust(ord);
+            }
+        }
+        self.ordering_rust(meta, b":rust/ordering")
+    }
+
     pub(super) fn fetch_rust(&mut self, object: u32, slot: u32) -> Result<bool, Problem> {
         let mut z = [0u8; NAME];
         let zl = self.word(slot, &mut z)?;
@@ -244,83 +289,13 @@ impl Typing {
         Ok(true)
     }
 
-    fn atom_method_rust(
-        &mut self,
-        meta: u32,
-        form: u32,
-        m: &[u8],
-        from: u32,
-    ) -> Result<(), Problem> {
-        let place = self.child(form, 1)?;
-        let mut ph = [0u8; NAME];
-        let pl = self.head(place, &mut ph)?;
-        if &ph[..pl] == b"deref" {
-            let r = self.child(place, 1)?;
-            self.expression_rust(r)?;
-        } else {
-            self.expression_rust(place)?;
+    pub(super) fn is_atom(&mut self, ty: u32) -> Result<bool, Problem> {
+        if ty == NO_NODE {
+            return Ok(false);
         }
-        self.write(b".")?;
-        self.write(m)?;
-        self.write(b"(")?;
-        let mut at = self.child(form, from)?;
-        let mut opt_map = NO_NODE;
-        while at != NO_NODE {
-            let nxt = self.next(at)?;
-            if nxt == NO_NODE && self.is_map(at)? {
-                opt_map = at;
-                break;
-            }
-            self.expression_rust(at)?;
-            self.write(b", ")?;
-            at = nxt;
-        }
-        if opt_map != NO_NODE {
-            self.explicit_ordering_rust(meta, opt_map)?;
-        } else {
-            self.ordering_rust(meta, b":rust/ordering")?;
-        }
-        if m.starts_with(b"compare_exchange") {
-            self.write(b", ")?;
-            if opt_map != NO_NODE {
-                let fail = self.map_value(opt_map, b":failure")?;
-                if fail != NO_NODE {
-                    self.ordering_keyword_rust(fail)?;
-                } else {
-                    self.explicit_ordering_rust(meta, opt_map)?;
-                }
-            } else {
-                self.ordering_rust(meta, b":rust/failure")?;
-            }
-        }
-        self.write(b")")
-    }
-
-    fn atom_place_write(&mut self, place: u32) -> Result<(), Problem> {
-        let mut ph = [0u8; NAME];
-        let pl = self.head(place, &mut ph)?;
-        if &ph[..pl] == b"deref" {
-            let r = self.child(place, 1)?;
-            self.expression_rust(r)
-        } else {
-            self.expression_rust(place)
-        }
-    }
-
-    fn explicit_ordering_rust(&mut self, meta: u32, opt_map: u32) -> Result<(), Problem> {
-        if opt_map != NO_NODE && self.is_map(opt_map)? {
-            let ord = self.map_value(opt_map, b":order")?;
-            if ord != NO_NODE {
-                return self.ordering_keyword_rust(ord);
-            }
-        }
-        if meta != NO_NODE {
-            let ord = self.form_key(meta, b":order")?;
-            if ord != NO_NODE {
-                return self.ordering_keyword_rust(ord);
-            }
-        }
-        self.ordering_rust(meta, b":rust/ordering")
+        let mut h = [0u8; NAME];
+        let hl = self.head(ty, &mut h)?;
+        Ok(&h[..hl] == b"atom")
     }
 
     fn ordering_keyword_rust(&mut self, node: u32) -> Result<(), Problem> {
@@ -375,10 +350,35 @@ impl Typing {
         self.write(case)
     }
 
-    pub(super) fn compare_exchange_rust(&mut self, value: u32) -> Result<(), Problem> {
-        if !self.atomic_rust(value)? {
-            self.outside(&[b"a compare-exchange `let` that is not one"]);
+    pub(super) fn record_value(
+        &mut self,
+        record: &[u8],
+        field: &[u8],
+        value: u32,
+    ) -> Result<(), Problem> {
+        let t = match self.places.field(record, field) {
+            Some(text) if !record.is_empty() => {
+                let mut copy = [0u8; place::TYPE];
+                copy[..text.len()].copy_from_slice(text);
+                self.tys.intern(&mut self.system, &copy[..text.len()])?
+            }
+            _ => UNKNOWN,
+        };
+        if t != UNKNOWN && self.tys.is(&mut self.system, t, b"atom") {
+            let held = self.tys.element(&mut self.system, t, 1)?;
+            let held = self.text(held);
+            return self.atomic_new_rust(held.get(), value);
         }
-        Ok(())
+        self.expression_rust(value)
+    }
+
+    pub(super) fn value_of_type(&mut self, ty: u32, value: u32) -> Result<(), Problem> {
+        if !self.is_atom(ty)? {
+            return self.expression_rust(value);
+        }
+        let held = self.child(ty, 1)?;
+        let mut t = [0u8; NAME];
+        let l = self.word(held, &mut t)?;
+        self.atomic_new_rust(&t[..l], value)
     }
 }

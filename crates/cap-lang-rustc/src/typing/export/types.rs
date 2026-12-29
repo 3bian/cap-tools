@@ -3,28 +3,101 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
+use cap_common::text::text_buf::TextBuf;
 
 use crate::problem::Problem;
 use crate::typing::{NAME, Typing};
 
 impl Typing {
-    pub(super) fn region_tick(&mut self, lease: u32) -> Result<(), Problem> {
-        let mut at = self.node(lease)?.first;
-        while at != NO_NODE {
-            if self.is(at, b":region")? {
-                let r = self.next(at)?;
-                self.write(b"'")?;
-                self.copy(r)?;
-                self.write(b" ")?;
-                return Ok(());
-            }
-            at = self.next(at)?;
+    pub(super) fn bound_item_rust(&mut self, at: u32) -> Result<(), Problem> {
+        if self.node(at)?.kind != Kind::List {
+            return self.rust_type(at);
         }
-        Ok(())
+        let mut h = [0u8; NAME];
+        let hl = self.head(at, &mut h)?;
+        if &h[..hl] == b"hrtb" || &h[..hl] == b"instance" || &h[..hl] == b"assoc-type" {
+            return self.rust_type(at);
+        }
+        if hl > 0 && h[0] == b'?' {
+            self.write(&h[..hl])?;
+            return Ok(());
+        }
+        let tr = self.child(at, 0)?;
+        self.rust_type(tr)?;
+        let arg0 = self.next(tr)?;
+        if arg0 == NO_NODE {
+            return Ok(());
+        }
+        if self.node(arg0)?.kind == Kind::List
+            && self.node(arg0)?.bracket == cap_common::lisp::node::Bracket::Square
+        {
+            self.write(b"(")?;
+            let mut p = self.node(arg0)?.first;
+            let mut first = true;
+            while p != NO_NODE {
+                if !first {
+                    self.write(b", ")?;
+                }
+                first = false;
+                self.rust_type(p)?;
+                p = self.next(p)?;
+            }
+            self.write(b")")?;
+            let ret = self.next(arg0)?;
+            if ret != NO_NODE {
+                self.result_type(ret)?;
+            }
+            return Ok(());
+        }
+        self.write(b"<")?;
+        let mut arg = arg0;
+        let mut k = 0;
+        while arg != NO_NODE {
+            if k > 0 {
+                self.write(b", ")?;
+            }
+            if self.is_map(arg)? {
+                let mut e = self.node(arg)?.first;
+                let mut j = 0;
+                while e != NO_NODE {
+                    let v = self.next(e)?;
+                    let mut kw = [0u8; NAME];
+                    let kl = self.word(e, &mut kw)?;
+                    if j > 0 {
+                        self.write(b", ")?;
+                    }
+                    let start = if kl > 0 && kw[0] == b':' { 1 } else { 0 };
+                    self.write(&kw[start..kl])?;
+                    self.write(b" = ")?;
+                    self.rust_type(v)?;
+                    e = self.next(v)?;
+                    j += 1;
+                }
+            } else {
+                self.rust_type(arg)?;
+            }
+            arg = self.next(arg)?;
+            k += 1;
+        }
+        self.write(b">")
     }
 
-    pub(super) fn value_type(&mut self, index: u32) -> Result<(), Problem> {
-        self.rust_type(index)
+    pub(super) fn instance_type(&mut self, name: &[u8], bare: bool) -> Result<bool, Problem> {
+        let mut spelled = [0u8; NAME];
+        let mut w = TextBuf::new(&mut spelled);
+        if !crate::instance::demangle(name, false, &mut w) {
+            return Ok(false);
+        }
+        let mut l = w.len();
+        if bare {
+            let mut k = 0;
+            while k < l && spelled[k] != b'<' {
+                k += 1;
+            }
+            l = k;
+        }
+        self.write(&spelled[..l])?;
+        Ok(true)
     }
 
     pub(super) fn is_own(&mut self, index: u32) -> Result<bool, Problem> {
@@ -45,22 +118,19 @@ impl Typing {
         self.value_type(index)
     }
 
-    pub(super) fn instance_type(&mut self, name: &[u8], bare: bool) -> Result<bool, Problem> {
-        let mut spelled = [0u8; NAME];
-        let mut w = crate::ty::Writer::new(&mut spelled);
-        if !crate::instance::demangle(name, false, &mut w) {
-            return Ok(false);
-        }
-        let mut l = w.length;
-        if bare {
-            let mut k = 0;
-            while k < l && spelled[k] != b'<' {
-                k += 1;
+    pub(super) fn region_tick(&mut self, lease: u32) -> Result<(), Problem> {
+        let mut at = self.node(lease)?.first;
+        while at != NO_NODE {
+            if self.is(at, b":region")? {
+                let r = self.next(at)?;
+                self.write(b"'")?;
+                self.copy(r)?;
+                self.write(b" ")?;
+                return Ok(());
             }
-            l = k;
+            at = self.next(at)?;
         }
-        self.write(&spelled[..l])?;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn rust_type(&mut self, index: u32) -> Result<(), Problem> {
@@ -415,76 +485,7 @@ impl Typing {
         Ok(())
     }
 
-    pub(super) fn bound_item_rust(&mut self, at: u32) -> Result<(), Problem> {
-        if self.node(at)?.kind != Kind::List {
-            return self.rust_type(at);
-        }
-        let mut h = [0u8; NAME];
-        let hl = self.head(at, &mut h)?;
-        if &h[..hl] == b"hrtb" || &h[..hl] == b"instance" || &h[..hl] == b"assoc-type" {
-            return self.rust_type(at);
-        }
-        if hl > 0 && h[0] == b'?' {
-            self.write(&h[..hl])?;
-            return Ok(());
-        }
-        let tr = self.child(at, 0)?;
-        self.rust_type(tr)?;
-        let arg0 = self.next(tr)?;
-        if arg0 == NO_NODE {
-            return Ok(());
-        }
-        if self.node(arg0)?.kind == Kind::List
-            && self.node(arg0)?.bracket == cap_common::lisp::node::Bracket::Square
-        {
-            self.write(b"(")?;
-            let mut p = self.node(arg0)?.first;
-            let mut first = true;
-            while p != NO_NODE {
-                if !first {
-                    self.write(b", ")?;
-                }
-                first = false;
-                self.rust_type(p)?;
-                p = self.next(p)?;
-            }
-            self.write(b")")?;
-            let ret = self.next(arg0)?;
-            if ret != NO_NODE {
-                self.result_type(ret)?;
-            }
-            return Ok(());
-        }
-        self.write(b"<")?;
-        let mut arg = arg0;
-        let mut k = 0;
-        while arg != NO_NODE {
-            if k > 0 {
-                self.write(b", ")?;
-            }
-            if self.is_map(arg)? {
-                let mut e = self.node(arg)?.first;
-                let mut j = 0;
-                while e != NO_NODE {
-                    let v = self.next(e)?;
-                    let mut kw = [0u8; NAME];
-                    let kl = self.word(e, &mut kw)?;
-                    if j > 0 {
-                        self.write(b", ")?;
-                    }
-                    let start = if kl > 0 && kw[0] == b':' { 1 } else { 0 };
-                    self.write(&kw[start..kl])?;
-                    self.write(b" = ")?;
-                    self.rust_type(v)?;
-                    e = self.next(v)?;
-                    j += 1;
-                }
-            } else {
-                self.rust_type(arg)?;
-            }
-            arg = self.next(arg)?;
-            k += 1;
-        }
-        self.write(b">")
+    pub(super) fn value_type(&mut self, index: u32) -> Result<(), Problem> {
+        self.rust_type(index)
     }
 }

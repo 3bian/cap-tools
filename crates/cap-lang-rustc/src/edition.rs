@@ -8,18 +8,18 @@ pub enum Edition {
 }
 
 impl Edition {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Edition::Rust2021 => b"2021",
+            Edition::Rust2024 => b"2024",
+        }
+    }
+
     pub fn parse(text: &[u8]) -> Option<Edition> {
         match text {
             b"2021" => Some(Edition::Rust2021),
             b"2024" => Some(Edition::Rust2024),
             _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static [u8] {
-        match self {
-            Edition::Rust2021 => b"2021",
-            Edition::Rust2024 => b"2024",
         }
     }
 }

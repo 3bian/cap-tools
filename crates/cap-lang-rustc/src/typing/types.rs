@@ -3,25 +3,22 @@
 
 use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::{Bracket, NO_NODE};
+use cap_common::text::text_buf::TextBuf;
+
+use crate::problem::Problem;
+use crate::scope::item::Item;
+use crate::tys::{TYPE, Ty, UNKNOWN, put, put_decimal};
 
 use super::{NAME, Text, Typing, first_dot};
-use crate::problem::Problem;
-use crate::scope::Item;
-use crate::ty::{TYPE, Ty, UNKNOWN, Writer};
 
 impl Typing {
-    pub fn type_of_type(&mut self, index: u32) -> Result<Ty, Problem> {
-        if index == NO_NODE {
-            return Ok(UNKNOWN);
-        }
-        let mut text = [0u8; TYPE];
-        let mut w = Writer::new(&mut text);
-        self.canon_type(index, &mut w)?;
-        let l = w.length;
-        self.tys.intern(&mut self.system, &text[..l])
+    pub fn base(&mut self, t: Ty) -> Result<Ty, Problem> {
+        let t = self.resolve(t)?;
+        let t = self.tys.through(&mut self.system, t)?;
+        self.resolve(t)
     }
 
-    fn canon_type(&mut self, index: u32, w: &mut Writer) -> Result<(), Problem> {
+    fn canon_type(&mut self, index: u32, w: &mut TextBuf) -> Result<(), Problem> {
         let n = self.node(index)?;
         if n.kind != Kind::List {
             let mut t = [0u8; NAME];
@@ -31,16 +28,16 @@ impl Typing {
                 0
             };
             if &t[..tl] == b"str" {
-                w.put(b"str");
+                put(w, b"str");
                 return Ok(());
             }
             if tl > 0 {
                 let mut tt = [0u8; NAME];
                 tt[..tl].copy_from_slice(&t[..tl]);
                 if let Some(held) = self.atomic_type(&tt[..tl])? {
-                    w.put(b"(atom ");
-                    w.put(held);
-                    w.put(b")");
+                    put(w, b"(atom ");
+                    put(w, held);
+                    put(w, b")");
                     return Ok(());
                 }
             }
@@ -50,7 +47,7 @@ impl Typing {
                 let y = self.renamed_from_origin(&tt[..tl])?;
                 if y != UNKNOWN {
                     let x = self.text(y);
-                    w.put(x.get());
+                    put(w, x.get());
                     return Ok(());
                 }
             }
@@ -66,7 +63,7 @@ impl Typing {
                 let ae = self.scope.item(&mut self.system, &ca[..3 + tl])?;
                 if ae.item == Item::Value && ae.extra == self.contract_index && ae.ty != UNKNOWN {
                     let full = self.text(ae.ty);
-                    w.put(full.get());
+                    put(w, full.get());
                     return Ok(());
                 }
                 let mut c = [0u8; NAME];
@@ -75,9 +72,9 @@ impl Typing {
                 let e = self.scope.item(&mut self.system, &c[..2 + tl])?;
                 if e.item == Item::Value && e.extra == self.contract_index && e.ty != UNKNOWN {
                     let m = self.text(e.ty);
-                    w.put(m.get());
-                    w.put(b".");
-                    w.put(&t[..tl]);
+                    put(w, m.get());
+                    put(w, b".");
+                    put(w, &t[..tl]);
                     return Ok(());
                 }
                 c[..2].copy_from_slice(b"k/");
@@ -85,9 +82,9 @@ impl Typing {
                 if k.item == Item::Value && k.extra == self.contract_index && self.origin != UNKNOWN
                 {
                     let m = self.text(self.origin);
-                    w.put(m.get());
-                    w.put(b".");
-                    w.put(&t[..tl]);
+                    put(w, m.get());
+                    put(w, b".");
+                    put(w, &t[..tl]);
                     return Ok(());
                 }
             }
@@ -100,7 +97,7 @@ impl Typing {
                 0
             };
             if ql > 0 {
-                w.put(&q[..ql]);
+                put(w, &q[..ql]);
                 return Ok(());
             }
             let last = match super::last_dot(&t[..tl]) {
@@ -115,14 +112,14 @@ impl Typing {
                 0
             };
             if ql > 0 {
-                w.put(&q[..ql]);
+                put(w, &q[..ql]);
                 return Ok(());
             }
             let mut out = [0u8; 512];
             if tl > 0
                 && let Some(ol) = self.resolved_path(&t[..tl], &mut out)
             {
-                w.put(&out[..ol]);
+                put(w, &out[..ol]);
                 return Ok(());
             }
             return self.canon(index, w);
@@ -139,13 +136,13 @@ impl Typing {
                 let mapped: &[u8] = std_wrapper_type(&t[..tl]);
                 if !mapped.is_empty() {
                     let arg = self.next(at)?;
-                    w.put(b"(");
-                    w.put(mapped);
+                    put(w, b"(");
+                    put(w, mapped);
                     if arg != NO_NODE {
-                        w.put(b" ");
+                        put(w, b" ");
                         self.canon_type(arg, w)?;
                     }
-                    w.put(b")");
+                    put(w, b")");
                     return Ok(());
                 }
             }
@@ -160,15 +157,15 @@ impl Typing {
             let mut q = [0u8; NAME];
             let ql = self.generic_struct(&t[..tl], &mut q)?;
             if ql > 0 && q[..ql] != t[..tl] {
-                w.put(b"(instance ");
-                w.put(&q[..ql]);
+                put(w, b"(instance ");
+                put(w, &q[..ql]);
                 let mut a = self.next(at)?;
                 while a != NO_NODE {
-                    w.put(b" ");
+                    put(w, b" ");
                     self.canon_type(a, w)?;
                     a = self.next(a)?;
                 }
-                w.put(b")");
+                put(w, b")");
                 return Ok(());
             }
         }
@@ -206,17 +203,17 @@ impl Typing {
                 }
             }
             if all && pairs > 0 {
-                w.put(b"(");
+                put(w, b"(");
                 self.canon_type(n.first, w)?;
                 let mut at = self.node(n.first)?.next;
                 while at != NO_NODE {
                     let mut k = [0u8; NAME];
                     let kl = self.word(at, &mut k)?;
-                    w.put(b" ");
-                    w.put(&k[..kl]);
+                    put(w, b" ");
+                    put(w, &k[..kl]);
                     at = self.node(at)?.next;
                 }
-                w.put(b")");
+                put(w, b")");
                 return Ok(());
             }
         }
@@ -238,26 +235,26 @@ impl Typing {
         if !keep_keywords && args > 0 && args == keywords && n.bracket == Bracket::Round {
             return self.canon_type(n.first, w);
         }
-        w.put(&[n.bracket.open()]);
+        put(w, &[n.bracket.open()]);
         let mut at = n.first;
         let mut first = true;
         while at != NO_NODE {
             if !first {
-                w.put(b" ");
+                put(w, b" ");
             }
             if first && &h[..hl] == b"Result" {
-                w.put(b"result");
+                put(w, b"result");
             } else if &h[..hl] == b"array"
                 && at == n.last
                 && at != n.first
                 && (self.node(at)?.kind == Kind::Symbol || self.node(at)?.kind == Kind::List)
             {
                 if let Some(num) = self.eval_const_int(at, 0)? {
-                    w.number(num);
+                    put_decimal(w, num);
                 } else {
-                    let start = w.length;
+                    let start = w.len();
                     self.canon_type(at, w)?;
-                    let seg = &w.out[start..w.length];
+                    let seg = &w.as_slice()[start..];
                     if self.dry == 0
                         && self.gathering == 0
                         && seg.len() > 2
@@ -278,8 +275,84 @@ impl Typing {
             first = false;
             at = self.node(at)?.next;
         }
-        w.put(&[n.bracket.close()]);
+        put(w, &[n.bracket.close()]);
         Ok(())
+    }
+
+    fn constant(&mut self, at: u32) -> Result<Option<Ty>, Problem> {
+        let mut t = [0u8; NAME];
+        let mut l = self.word(at, &mut t)?;
+        if l == 0 || l + 2 > NAME {
+            return Ok(None);
+        }
+        let mut full = [0u8; 512];
+        if let Some(fl) = self.resolved_path(&t[..l], &mut full)
+            && fl + 2 <= NAME
+        {
+            t[..fl].copy_from_slice(&full[..fl]);
+            l = fl;
+        } else {
+            let mut q = [0u8; NAME];
+            let ql = self.through_module(&t[..l], &mut q)?;
+            if ql > 0 && ql + 2 <= NAME {
+                t[..ql].copy_from_slice(&q[..ql]);
+                l = ql;
+            }
+        }
+        if t[..l].contains(&b'.') {
+            let mut key = [0u8; NAME];
+            key[..2].copy_from_slice(b"v/");
+            key[2..2 + l].copy_from_slice(&t[..l]);
+            let e = self.scope.item(&mut self.system, &key[..2 + l])?;
+            if e.item == Item::Value && e.ty != UNKNOWN {
+                return Ok(Some(e.ty));
+            }
+            let mut target = [0u8; NAME];
+            let tl = self.follow_reexport(&t[..l], &mut target)?;
+            if tl > 0 && tl + 2 <= NAME {
+                key[..2].copy_from_slice(b"v/");
+                key[2..2 + tl].copy_from_slice(&target[..tl]);
+                let re = self.scope.item(&mut self.system, &key[..2 + tl])?;
+                if re.item == Item::Value && re.ty != UNKNOWN {
+                    return Ok(Some(re.ty));
+                }
+            }
+        }
+        if self.in_contract {
+            if self.origin != UNKNOWN {
+                let o = self.text(self.origin);
+                let ol = o.length;
+                if 2 + ol + 1 + l <= NAME {
+                    let mut ok = [0u8; NAME];
+                    ok[..2].copy_from_slice(b"v/");
+                    ok[2..2 + ol].copy_from_slice(o.get());
+                    ok[2 + ol] = b'.';
+                    ok[3 + ol..3 + ol + l].copy_from_slice(&t[..l]);
+                    let oe = self.scope.item(&mut self.system, &ok[..3 + ol + l])?;
+                    if oe.item == Item::Value {
+                        return Ok(if oe.ty != UNKNOWN { Some(oe.ty) } else { None });
+                    }
+                }
+            }
+            if !self.refixing {
+                let ck = self.contract_key(b"v/", &t[..l]);
+                let ce = self.scope.item(&mut self.system, &ck.0[..ck.1])?;
+                return Ok(if ce.item == Item::Value && ce.ty != UNKNOWN {
+                    Some(ce.ty)
+                } else {
+                    None
+                });
+            }
+        }
+        let mut key = [0u8; NAME];
+        key[..2].copy_from_slice(b"v/");
+        key[2..2 + l].copy_from_slice(&t[..l]);
+        let e = self.scope.item(&mut self.system, &key[..2 + l])?;
+        Ok(if e.item == Item::Value && e.ty != UNKNOWN {
+            Some(e.ty)
+        } else {
+            None
+        })
     }
 
     pub(crate) fn eval_const_int(
@@ -429,70 +502,23 @@ impl Typing {
         }
     }
 
-    fn constant(&mut self, at: u32) -> Result<Option<Ty>, Problem> {
-        let mut t = [0u8; NAME];
-        let mut l = self.word(at, &mut t)?;
-        if l == 0 || l + 2 > NAME {
-            return Ok(None);
+    pub fn head_of(&mut self, t: Ty) -> Text {
+        let mut x = Text::new();
+        let mut h = [0u8; 64];
+        let mut n = self.tys.head(&mut self.system, t, &mut h);
+        if &h[..n] == b"slice-mut" {
+            n = 5;
         }
-        let mut full = [0u8; 512];
-        if let Some(fl) = self.resolved_path(&t[..l], &mut full)
-            && fl + 2 <= NAME
-        {
-            t[..fl].copy_from_slice(&full[..fl]);
-            l = fl;
-        } else {
-            let mut q = [0u8; NAME];
-            let ql = self.through_module(&t[..l], &mut q)?;
-            if ql > 0 && ql + 2 <= NAME {
-                t[..ql].copy_from_slice(&q[..ql]);
-                l = ql;
-            }
+        x.bytes[..n].copy_from_slice(&h[..n]);
+        x.length = n;
+        x
+    }
+
+    pub fn is_integer(&mut self, t: Ty) -> bool {
+        if t == self.integer {
+            return true;
         }
-        if t[..l].contains(&b'.') {
-            let mut key = [0u8; NAME];
-            key[..2].copy_from_slice(b"v/");
-            key[2..2 + l].copy_from_slice(&t[..l]);
-            let e = self.scope.item(&mut self.system, &key[..2 + l])?;
-            if e.item == Item::Value && e.ty != UNKNOWN {
-                return Ok(Some(e.ty));
-            }
-        }
-        if self.in_contract {
-            if self.origin != UNKNOWN {
-                let o = self.text(self.origin);
-                let ol = o.length;
-                if 2 + ol + 1 + l <= NAME {
-                    let mut ok = [0u8; NAME];
-                    ok[..2].copy_from_slice(b"v/");
-                    ok[2..2 + ol].copy_from_slice(o.get());
-                    ok[2 + ol] = b'.';
-                    ok[3 + ol..3 + ol + l].copy_from_slice(&t[..l]);
-                    let oe = self.scope.item(&mut self.system, &ok[..3 + ol + l])?;
-                    if oe.item == Item::Value {
-                        return Ok(if oe.ty != UNKNOWN { Some(oe.ty) } else { None });
-                    }
-                }
-            }
-            if !self.refixing {
-                let ck = self.contract_key(b"v/", &t[..l]);
-                let ce = self.scope.item(&mut self.system, &ck.0[..ck.1])?;
-                return Ok(if ce.item == Item::Value && ce.ty != UNKNOWN {
-                    Some(ce.ty)
-                } else {
-                    None
-                });
-            }
-        }
-        let mut key = [0u8; NAME];
-        key[..2].copy_from_slice(b"v/");
-        key[2..2 + l].copy_from_slice(&t[..l]);
-        let e = self.scope.item(&mut self.system, &key[..2 + l])?;
-        Ok(if e.item == Item::Value && e.ty != UNKNOWN {
-            Some(e.ty)
-        } else {
-            None
-        })
+        self.tys.integer(&mut self.system, t).0
     }
 
     pub fn resolve(&mut self, mut t: Ty) -> Result<Ty, Problem> {
@@ -517,12 +543,34 @@ impl Typing {
             }
             let e = self.scope.item(&mut self.system, x.get())?;
             if e.item != Item::Alias {
+                if e.item == Item::None && x.length + 3 <= NAME {
+                    let mut rk = [0u8; NAME];
+                    rk[..3].copy_from_slice(b"rx/");
+                    rk[3..3 + x.length].copy_from_slice(x.get());
+                    let re = self.scope.item(&mut self.system, &rk[..3 + x.length])?;
+                    if re.item == Item::Value && re.ty != UNKNOWN && re.ty != t {
+                        t = re.ty;
+                        i += 1;
+                        continue;
+                    }
+                }
                 return Ok(t);
             }
             t = e.ty;
             i += 1;
         }
         Ok(t)
+    }
+
+    pub fn type_of_type(&mut self, index: u32) -> Result<Ty, Problem> {
+        if index == NO_NODE {
+            return Ok(UNKNOWN);
+        }
+        let mut text = [0u8; TYPE];
+        let mut w = TextBuf::new(&mut text);
+        self.canon_type(index, &mut w)?;
+        let l = w.len();
+        self.tys.intern(&mut self.system, &text[..l])
     }
 
     pub(super) fn unqualified(&mut self, name: &[u8]) -> Result<Ty, Problem> {
@@ -574,31 +622,6 @@ impl Typing {
             return Ok(UNKNOWN);
         }
         self.tys.intern(&mut self.system, t)
-    }
-
-    pub fn base(&mut self, t: Ty) -> Result<Ty, Problem> {
-        let t = self.resolve(t)?;
-        let t = self.tys.through(&mut self.system, t)?;
-        self.resolve(t)
-    }
-
-    pub fn head_of(&mut self, t: Ty) -> Text {
-        let mut x = Text::new();
-        let mut h = [0u8; 64];
-        let mut n = self.tys.head(&mut self.system, t, &mut h);
-        if &h[..n] == b"slice-mut" {
-            n = 5;
-        }
-        x.bytes[..n].copy_from_slice(&h[..n]);
-        x.length = n;
-        x
-    }
-
-    pub fn is_integer(&mut self, t: Ty) -> bool {
-        if t == self.integer {
-            return true;
-        }
-        self.tys.integer(&mut self.system, t).0
     }
 }
 
