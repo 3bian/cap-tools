@@ -9,35 +9,104 @@ use cap_common::text::number::decimal;
 use cap_common::text::path::{basename, concat, dirname};
 use cap_common::text::sha1::Sha1;
 use cap_common::window::input::Input;
-
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::object::Object;
 use crate::options::PATH;
 
-fn strip_obj_suffix(path: &[u8]) -> &[u8] {
-    let base = basename(path);
-    let dir_len = path.len() - base.len();
-    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
-    let mut k = 0;
-    while k < suffixes.len() {
-        let s = suffixes[k];
-        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
-            return &path[..dir_len + base.len() - s.len()];
+fn count_lisp_forms(system: &mut System, path: &[u8], dir: &[u8], pages: u32) -> Option<u64> {
+    let fd = system.open(path, Access::Read).ok()?;
+    let mut input = match Input::new(system, fd, None, pages) {
+        Ok(i) => i,
+        Err(_) => {
+            system.close(fd);
+            return None;
         }
-        k += 1;
-    }
-    path
+    };
+    let res = match FormIndex::build(system, &mut input, dir) {
+        Ok(mut idx) => {
+            let count = idx.count();
+            idx.finish(system);
+            Some(count)
+        }
+        Err(_) => None,
+    };
+    input.finish();
+    system.close(fd);
+    res
 }
 
-fn sibling_path(path: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
-    let stem = strip_obj_suffix(path);
-    let n = stem.len() + suffix.len();
-    if n > PATH {
-        return 0;
+fn file_sha1_hex(system: &mut System, path: &[u8], hex: &mut [u8; 40]) -> bool {
+    let file = match system.open(path, Access::Read) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut h = Sha1::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        match system.read(file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(_) => {
+                system.close(file);
+                return false;
+            }
+        }
     }
-    out[..stem.len()].copy_from_slice(stem);
-    out[stem.len()..n].copy_from_slice(suffix);
-    n
+    system.close(file);
+    let digest = h.finish();
+    let digits = b"0123456789abcdef";
+    let mut i = 0;
+    while i < 20 {
+        hex[i * 2] = digits[(digest[i] >> 4) as usize];
+        hex[i * 2 + 1] = digits[(digest[i] & 0x0f) as usize];
+        i += 1;
+    }
+    true
+}
+
+fn find_companion(
+    system: &mut System,
+    obj: &[u8],
+    lisp_dir: &[u8],
+    suffix: &[u8],
+    out: &mut [u8; PATH],
+) -> usize {
+    let n = sibling_path(obj, suffix, out);
+    if n > 0 && system.size(&out[..n]).is_ok() {
+        return n;
+    }
+    if !lisp_dir.is_empty() {
+        let m = mirror_path(lisp_dir, obj, suffix, out);
+        if m > 0 && system.size(&out[..m]).is_ok() {
+            return m;
+        }
+    }
+    0
+}
+
+fn inspect_cap_lisp(linker: &mut Linker, o: &Object) -> (bool, u64) {
+    let reader = match linker.reader(o) {
+        Ok(r) => r,
+        Err(_) => return (false, 0),
+    };
+    let names = match linker.elf_section(o, &reader, o.names) {
+        Ok(s) => s,
+        Err(_) => return (false, 0),
+    };
+    let mut i = 1u32;
+    while i < o.section_count {
+        if let Ok(sec) = linker.elf_section(o, &reader, i) {
+            let mut nb = [0u8; NAME];
+            if let Ok(nl) = linker.elf_name(o, &reader, &names, sec.name, &mut nb)
+                && &nb[..nl] == b".cap.lisp"
+                && sec.size > 0
+            {
+                return (true, sec.size);
+            }
+        }
+        i += 1;
+    }
+    (false, 0)
 }
 
 fn mirror_path(dir: &[u8], key: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
@@ -112,136 +181,30 @@ fn mirror_path(dir: &[u8], key: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> u
     n + suffix.len()
 }
 
-fn find_companion(
-    system: &mut System,
-    obj: &[u8],
-    lisp_dir: &[u8],
-    suffix: &[u8],
-    out: &mut [u8; PATH],
-) -> usize {
-    let n = sibling_path(obj, suffix, out);
-    if n > 0 && system.size(&out[..n]).is_ok() {
-        return n;
+fn sibling_path(path: &[u8], suffix: &[u8], out: &mut [u8; PATH]) -> usize {
+    let stem = strip_obj_suffix(path);
+    let n = stem.len() + suffix.len();
+    if n > PATH {
+        return 0;
     }
-    if !lisp_dir.is_empty() {
-        let m = mirror_path(lisp_dir, obj, suffix, out);
-        if m > 0 && system.size(&out[..m]).is_ok() {
-            return m;
-        }
-    }
-    0
+    out[..stem.len()].copy_from_slice(stem);
+    out[stem.len()..n].copy_from_slice(suffix);
+    n
 }
 
-fn file_sha1_hex(system: &mut System, path: &[u8], hex: &mut [u8; 40]) -> bool {
-    let file = match system.open(path, Access::Read) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut h = Sha1::new();
-    let mut buf = [0u8; 16384];
-    loop {
-        match system.read(file, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
-            Err(_) => {
-                system.close(file);
-                return false;
-            }
+fn strip_obj_suffix(path: &[u8]) -> &[u8] {
+    let base = basename(path);
+    let dir_len = path.len() - base.len();
+    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let s = suffixes[k];
+        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
+            return &path[..dir_len + base.len() - s.len()];
         }
+        k += 1;
     }
-    system.close(file);
-    let digest = h.finish();
-    let digits = b"0123456789abcdef";
-    let mut i = 0;
-    while i < 20 {
-        hex[i * 2] = digits[(digest[i] >> 4) as usize];
-        hex[i * 2 + 1] = digits[(digest[i] & 0x0f) as usize];
-        i += 1;
-    }
-    true
-}
-
-fn write_str(system: &mut System, f: File, s: &[u8]) -> bool {
-    if system.write(f, b"\"").is_err() {
-        return false;
-    }
-    let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
-        let res = if b == b'"' {
-            system.write(f, b"\\\"")
-        } else if b == b'\\' {
-            system.write(f, b"\\\\")
-        } else if b == b'\n' {
-            system.write(f, b"\\n")
-        } else if b == b'\r' {
-            system.write(f, b"\\r")
-        } else if b == b'\t' {
-            system.write(f, b"\\t")
-        } else {
-            system.write(f, &s[i..i + 1])
-        };
-        if res.is_err() {
-            return false;
-        }
-        i += 1;
-    }
-    system.write(f, b"\"").is_ok()
-}
-
-fn write_kv_str(system: &mut System, f: File, indent: &[u8], key: &[u8], val: &[u8]) -> bool {
-    system.write(f, indent).is_ok()
-        && system.write(f, key).is_ok()
-        && system.write(f, b" ").is_ok()
-        && write_str(system, f, val)
-        && system.write(f, b"\n").is_ok()
-}
-
-fn inspect_cap_lisp(linker: &mut Linker, o: &Object) -> (bool, u64) {
-    let reader = match linker.reader(o) {
-        Ok(r) => r,
-        Err(_) => return (false, 0),
-    };
-    let names = match linker.elf_section(o, &reader, o.names) {
-        Ok(s) => s,
-        Err(_) => return (false, 0),
-    };
-    let mut i = 1u32;
-    while i < o.section_count {
-        if let Ok(sec) = linker.elf_section(o, &reader, i) {
-            let mut nb = [0u8; NAME];
-            if let Ok(nl) = linker.elf_name(o, &reader, &names, sec.name, &mut nb)
-                && &nb[..nl] == b".cap.lisp"
-                && sec.size > 0
-            {
-                return (true, sec.size);
-            }
-        }
-        i += 1;
-    }
-    (false, 0)
-}
-
-fn count_lisp_forms(system: &mut System, path: &[u8], dir: &[u8], pages: u32) -> Option<u64> {
-    let fd = system.open(path, Access::Read).ok()?;
-    let mut input = match Input::new(system, fd, None, pages) {
-        Ok(i) => i,
-        Err(_) => {
-            system.close(fd);
-            return None;
-        }
-    };
-    let res = match FormIndex::build(system, &mut input, dir) {
-        Ok(mut idx) => {
-            let count = idx.count();
-            idx.finish(system);
-            Some(count)
-        }
-        Err(_) => None,
-    };
-    input.finish();
-    system.close(fd);
-    res
+    path
 }
 
 pub fn write_build_manifest(linker: &mut Linker, output: &[u8]) -> Result<(), Stop> {
@@ -556,4 +519,40 @@ pub fn write_build_manifest(linker: &mut Linker, output: &[u8]) -> Result<(), St
         return Err(linker.error(b"C006", &[manifest_path, b": cannot be written"]));
     }
     Ok(())
+}
+
+fn write_kv_str(system: &mut System, f: File, indent: &[u8], key: &[u8], val: &[u8]) -> bool {
+    system.write(f, indent).is_ok()
+        && system.write(f, key).is_ok()
+        && system.write(f, b" ").is_ok()
+        && write_str(system, f, val)
+        && system.write(f, b"\n").is_ok()
+}
+
+fn write_str(system: &mut System, f: File, s: &[u8]) -> bool {
+    if system.write(f, b"\"").is_err() {
+        return false;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        let res = if b == b'"' {
+            system.write(f, b"\\\"")
+        } else if b == b'\\' {
+            system.write(f, b"\\\\")
+        } else if b == b'\n' {
+            system.write(f, b"\\n")
+        } else if b == b'\r' {
+            system.write(f, b"\\r")
+        } else if b == b'\t' {
+            system.write(f, b"\\t")
+        } else {
+            system.write(f, &s[i..i + 1])
+        };
+        if res.is_err() {
+            return false;
+        }
+        i += 1;
+    }
+    system.write(f, b"\"").is_ok()
 }

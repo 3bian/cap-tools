@@ -1,0 +1,91 @@
+(* GNU linker script grammar for cap-ld (specification LD-015).
+   Every non-lexical production <rule> maps 1-to-1 to `parse_<rule>`. *)
+
+script             = { statement } ;
+statement          = ";"
+                   | output_arch
+                   | output_format
+                   | assert_stmt
+                   | search_dir
+                   | input_stmt
+                   | group_stmt
+                   | memory
+                   | phdrs
+                   | version
+                   | entry
+                   | wrapped_assignment
+                   | sections
+                   | assignment ;
+
+output_arch        = "OUTPUT_ARCH" , "(" , { ANY_TOKEN } , ")" ;
+output_format      = "OUTPUT_FORMAT" , "(" , { ANY_TOKEN } , ")" ;
+assert_stmt        = "ASSERT" , "(" , { ANY_TOKEN } , ")" , [ ";" ] ;
+search_dir         = "SEARCH_DIR" , "(" , WORD , ")" , [ ";" ] ;
+input_stmt         = "INPUT" , "(" , { input_item } , ")" , [ ";" ] ;
+group_stmt         = "GROUP" , "(" , { input_item } , ")" , [ ";" ] ;
+input_item         = "AS_NEEDED" , "(" , { input_item } , ")" | WORD | "," ;
+entry              = "ENTRY" , "(" , WORD , ")" ;
+memory             = "MEMORY" , "{" , { memory_region } , "}" ;
+memory_region      = WORD , [ "(" , { ANY_TOKEN } , ")" ] , ":" , memory_attr , { "," , memory_attr } ;
+memory_attr        = ( "ORIGIN" | "org" | "o" | "LENGTH" | "len" | "l" ) , "=" , expr ;
+phdrs              = "PHDRS" , "{" , { phdr_entry } , "}" ;
+phdr_entry         = WORD , WORD , { ANY_TOKEN } , ";" ;
+version            = "VERSION" , "{" , { ANY_TOKEN } , "}" ;
+
+sections           = "SECTIONS" , "{" , { sections_command } , "}" ;
+sections_command   = ";"
+                   | assert_stmt
+                   | wrapped_assignment
+                   | discard
+                   | assignment
+                   | output_section ;
+
+discard            = "/DISCARD/" , ":" , "{" , { discard_item } , "}" ;
+discard_item       = ";" | "KEEP" , "(" , input_spec , ")" | input_spec ;
+output_section     = WORD , { section_header } , ":" , { section_attr } , "{" , { section_command } , "}" , [ section_trailer ] ;
+section_header     = "ALIGN" , "(" , expr , ")" | "(" , WORD , ")" | NUMBER ;
+section_attr       = "AT" , "(" , expr , ")" | ( "ALIGN" | "SUBALIGN" ) , "(" , expr , ")" ;
+section_command    = ";"
+                   | "CONSTRUCTORS"
+                   | "FILL" , "(" , { ANY_TOKEN } , ")" , [ ";" ]
+                   | assert_stmt
+                   | data_stmt
+                   | wrapped_assignment
+                   | assignment
+                   | "KEEP" , "(" , input_spec , ")"
+                   | input_spec ;
+data_stmt          = ( "BYTE" | "SHORT" | "LONG" | "QUAD" ) , "(" , { ANY_TOKEN } , ")" , [ ";" ] ;
+section_trailer    = [ ">" , WORD ] , [ "AT" , ">" , WORD ] , { ":" , WORD } , [ "=" , WORD ] ;
+
+input_spec         = "*" , "(" , { input_pattern } , ")" ;
+input_pattern      = sort_spec | WORD ;
+sort_spec          = ( "SORT" | "SORT_BY_NAME" | "SORT_BY_INIT_PRIORITY" | "SORT_BY_ALIGNMENT" ) , "(" , { WORD } , ")" ;
+
+wrapped_assignment = ( "PROVIDE" | "PROVIDE_HIDDEN" | "HIDDEN" ) , "(" , WORD , "=" , expr , ")" , [ ";" ] ;
+assignment         = WORD , "=" , expr , ";" ;
+
+expr               = unary , { INFIX_OP , unary } ;
+unary              = ( "-" | "+" | "~" ) , unary | primary ;
+primary            = "(" , expr , ")"
+                   | "ABSOLUTE" , "(" , expr , ")"
+                   | "ALIGN" , "(" , expr , [ "," , expr ] , ")"
+                   | ( "ADDR" | "LOADADDR" ) , "(" , WORD , ")"
+                   | "SIZEOF" , "(" , WORD , ")"
+                   | "SIZEOF_HEADERS"
+                   | "."
+                   | NUMBER
+                   | WORD , [ "(" , { ANY_TOKEN } , ")" ] ;
+
+(* Lexical productions *)
+INFIX_OP           = "|" | "&" | "<<" | ">>" | "+" | "-" | "*" | "/" ;
+NUMBER             = [ "-" ] , ( "0x" , HEX , { HEX } | DIGIT , { DIGIT } ) , [ "K" | "k" | "M" | "m" ] ;
+WORD               = '"' , { CHAR } , '"' | "/DISCARD/" | WORD_CHAR , { WORD_CHAR } ;
+WORD_CHAR          = LETTER | DIGIT | "_" | "." | "$" | "*" | "?" | "-" | "[" | "]" | "~" ;
+HEX                = DIGIT | "a" | "b" | "c" | "d" | "e" | "f" | "A" | "B" | "C" | "D" | "E" | "F" ;
+DIGIT              = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+LETTER             = "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m"
+                   | "n" | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z"
+                   | "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K" | "L" | "M"
+                   | "N" | "O" | "P" | "Q" | "R" | "S" | "T" | "U" | "V" | "W" | "X" | "Y" | "Z" ;
+CHAR               = any - '"' ;
+ANY_TOKEN          = any - EOF ;

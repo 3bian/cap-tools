@@ -188,7 +188,7 @@ fn bad_flags_are_command_line_errors() {
         &["a.o", "--align", ".text=3"][..],
         &["a.o", "--section-start", ".text"][..],
         &["a.o", "-r", "--pie"][..],
-        &["a.o", "--script", "x.ld"][..],
+        &["a.o", "--no-such-flag", "x.ld"][..],
     ] {
         let (status, _) = link(&dir, args);
         assert_eq!(status, 2, "{args:?}");

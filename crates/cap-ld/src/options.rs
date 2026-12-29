@@ -1,6 +1,9 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod entry;
+pub mod usage;
+
 use cap_common::options::arguments::Arguments;
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
@@ -8,40 +11,22 @@ use cap_common::system::system::System;
 use cap_common::text::bytes::Bytes;
 use cap_common::window::store::Store;
 use cap_common_elf::field::Field;
-
+pub use entry::Entry;
+pub use usage::Usage;
 use crate::image::Image;
 
-pub static FLAGS: [Flag; 40] = [
+pub const ALIGN: u8 = 3;
+pub const DEFINE: u8 = 4;
+pub const DISCARD: u8 = 8;
+pub const ENTRY: usize = 40;
+pub const FACTS: u8 = 6;
+
+pub static FLAGS: [Flag; 42] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
         b"",
         b"objects and archives, linked in this order",
-    ),
-    Flag::new(b"-o", Takes::Value, b"FILE", b"the output (default a.out)"),
-    Flag::new(
-        b"--entry",
-        Takes::Value,
-        b"SYM",
-        b"the entry point (default _start)",
-    ),
-    Flag::new(
-        b"--text-start",
-        Takes::Value,
-        b"ADDR",
-        b"the address of .text",
-    ),
-    Flag::new(
-        b"--section-start",
-        Takes::Value,
-        b"NAME=ADDR",
-        b"the address of output section NAME",
-    ),
-    Flag::new(
-        b"--order",
-        Takes::Value,
-        b"NAME,...",
-        b"output sections first, in this order",
     ),
     Flag::new(
         b"--align",
@@ -50,65 +35,22 @@ pub static FLAGS: [Flag; 40] = [
         b"align output section NAME to N bytes",
     ),
     Flag::new(
+        b"--build-id",
+        Takes::Nothing,
+        b"",
+        b"add a .note.gnu.build-id: the SHA-1 of the written file",
+    ),
+    Flag::new(
+        b"--compartment",
+        Takes::Nothing,
+        b"",
+        b"write a CHERIoT compartment: a relocatable object laid out as the RTOS's compartment.ldscript (export table, import table, .text, .init_array, .rodata, .data, .bss, .sealed_objects), every relocation kept for the RTOS's firmware link",
+    ),
+    Flag::new(
         b"--define",
         Takes::Value,
         b"SYM=VALUE",
         b"define SYM as a number or another symbol",
-    ),
-    Flag::new(
-        b"--keep",
-        Takes::Value,
-        b"NAME",
-        b"with --gc, keep sections called NAME",
-    ),
-    Flag::new(
-        b"--gc",
-        Takes::Nothing,
-        b"",
-        b"drop sections unreachable from the entry",
-    ),
-    Flag::new(b"-r", Takes::Nothing, b"", b"write a relocatable object"),
-    Flag::new(
-        b"--raw",
-        Takes::Nothing,
-        b"",
-        b"write only the loadable bytes",
-    ),
-    Flag::new(
-        b"--pie",
-        Takes::Nothing,
-        b"",
-        b"write a position-independent executable",
-    ),
-    Flag::new(
-        b"-shared",
-        Takes::Nothing,
-        b"",
-        b"write a shared object; its default-visibility symbols may be interposed unless -Bsymbolic",
-    ),
-    Flag::new(
-        b"-Bsymbolic",
-        Takes::Nothing,
-        b"",
-        b"bind every symbol inside the shared object",
-    ),
-    Flag::new(
-        b"--facts",
-        Takes::Value,
-        b"FILE",
-        b"write the --insn streams and addr_of facts to FILE",
-    ),
-    Flag::new(
-        b"--insn",
-        Takes::Value,
-        b"FILE",
-        b"read the assembler's insn facts from FILE (repeatable)",
-    ),
-    Flag::new(
-        b"--no-symbols",
-        Takes::Nothing,
-        b"",
-        b"leave out .symtab and .strtab",
     ),
     Flag::new(
         b"--discard",
@@ -117,10 +59,70 @@ pub static FLAGS: [Flag; 40] = [
         b"drop input sections called PATTERN (a trailing * matches any rest), as a script's /DISCARD/",
     ),
     Flag::new(
-        b"--sort-by-name",
+        b"--dynamic-linker",
         Takes::Value,
-        b"PATTERN",
-        b"put the input sections called PATTERN in name order within their output section, as SORT",
+        b"PATH",
+        b"write a dynamic ELF executable with PT_INTERP set to PATH and DT_NEEDED entries for input shared libraries",
+    ),
+    Flag::new(
+        b"--emit-build-manifest",
+        Takes::Value,
+        b"FILE",
+        b"write an entry-point LISP build manifest to FILE",
+    ),
+    Flag::new(
+        b"--emit-verdict-axioms",
+        Takes::Value,
+        b"FILE",
+        b"write compositional .verdict.axioms manifest to FILE",
+    ),
+    Flag::new(
+        b"--entry",
+        Takes::Value,
+        b"SYM",
+        b"the entry point (default _start)",
+    ),
+    Flag::new(
+        b"--facts",
+        Takes::Value,
+        b"FILE",
+        b"write the --insn streams and addr_of facts to FILE",
+    ),
+    Flag::new(
+        b"--firmware",
+        Takes::Value,
+        b"FILE",
+        b"link CHERIoT firmware from compartments, as the project resolved in FILE (cap-make's resolved.lisp) describes: the board's layout, the stacks, trusted stacks and shared objects, and the RTOS loader's header",
+    ),
+    Flag::new(
+        b"--gc",
+        Takes::Nothing,
+        b"",
+        b"drop sections unreachable from the entry",
+    ),
+    Flag::new(
+        b"--group",
+        Takes::Value,
+        b"OUT=PATTERN",
+        b"place input sections matching PATTERN (*, ? and [...] wildcards) into output section OUT, in rule order",
+    ),
+    Flag::new(
+        b"--insn",
+        Takes::Value,
+        b"FILE",
+        b"read the assembler's insn facts from FILE (repeatable)",
+    ),
+    Flag::new(
+        b"--keep",
+        Takes::Value,
+        b"NAME",
+        b"with --gc, keep sections called NAME",
+    ),
+    Flag::new(
+        b"--lisp-dir",
+        Takes::Value,
+        b"DIR",
+        b"search DIR for mirrored .lisp/.opt.lisp/.s.lisp/.s.opt.lisp files",
     ),
     Flag::new(
         b"--load-address",
@@ -129,10 +131,28 @@ pub static FLAGS: [Flag; 40] = [
         b"load output section NAME at ADDR (its segment's physical address), as AT(ADDR)",
     ),
     Flag::new(
-        b"--build-id",
+        b"--load-offset",
+        Takes::Value,
+        b"OFFSET",
+        b"subtract OFFSET from every PT_LOAD segment virtual address to compute its physical load address",
+    ),
+    Flag::new(
+        b"--lto",
         Takes::Nothing,
         b"",
-        b"add a .note.gnu.build-id: the SHA-1 of the written file",
+        b"run strictly intra-compartment LISP LTO over linked units",
+    ),
+    Flag::new(
+        b"--min-size",
+        Takes::Value,
+        b"SEC=SIZE",
+        b"ensure output section SEC exists and is at least SIZE bytes long (zero-padded)",
+    ),
+    Flag::new(
+        b"--no-lisp",
+        Takes::Nothing,
+        b"",
+        b"do not emit automatic <output>.build.lisp manifest",
     ),
     Flag::new(
         b"--no-relax",
@@ -147,16 +167,10 @@ pub static FLAGS: [Flag; 40] = [
         b"relax, but never to gp-relative addressing",
     ),
     Flag::new(
-        b"--page-size",
-        Takes::Value,
-        b"N",
-        b"the segments' alignment in the file and in memory (a power of two, default 4096)",
-    ),
-    Flag::new(
-        b"--whole-archive",
+        b"--no-symbols",
         Takes::Nothing,
         b"",
-        b"load every member of the archives that follow, needed or not",
+        b"leave out .symtab and .strtab",
     ),
     Flag::new(
         b"--no-whole-archive",
@@ -165,40 +179,40 @@ pub static FLAGS: [Flag; 40] = [
         b"load only needed members of the archives that follow (the default)",
     ),
     Flag::new(
-        b"--compartment",
+        b"--order",
+        Takes::Value,
+        b"NAME,...",
+        b"output sections first, in this order",
+    ),
+    Flag::new(
+        b"--page-size",
+        Takes::Value,
+        b"N",
+        b"the segments' alignment in the file and in memory (a power of two, default 4096)",
+    ),
+    Flag::new(
+        b"--pie",
         Takes::Nothing,
         b"",
-        b"write a CHERIoT compartment: a relocatable object laid out as the RTOS's compartment.ldscript (export table, import table, .text, .init_array, .rodata, .data, .bss, .sealed_objects), every relocation kept for the RTOS's firmware link",
+        b"write a position-independent executable",
     ),
     Flag::new(
-        b"--firmware",
+        b"--raw",
+        Takes::Nothing,
+        b"",
+        b"write only the loadable bytes",
+    ),
+    Flag::new(
+        b"--script",
         Takes::Value,
         b"FILE",
-        b"link CHERIoT firmware from compartments, as the project resolved in FILE (cap-make's resolved.lisp) describes: the board's layout, the stacks, trusted stacks and shared objects, and the RTOS loader's header",
+        b"read GNU linker script FILE",
     ),
     Flag::new(
-        b"--dynamic-linker",
+        b"--section-start",
         Takes::Value,
-        b"PATH",
-        b"write a dynamic ELF executable with PT_INTERP set to PATH and DT_NEEDED entries for input shared libraries",
-    ),
-    Flag::new(
-        b"--group",
-        Takes::Value,
-        b"OUT=PATTERN",
-        b"place input sections matching PATTERN (*, ? and [...] wildcards) into output section OUT, in rule order",
-    ),
-    Flag::new(
-        b"--load-offset",
-        Takes::Value,
-        b"OFFSET",
-        b"subtract OFFSET from every PT_LOAD segment virtual address to compute its physical load address",
-    ),
-    Flag::new(
-        b"--min-size",
-        Takes::Value,
-        b"SEC=SIZE",
-        b"ensure output section SEC exists and is at least SIZE bytes long (zero-padded)",
+        b"NAME=ADDR",
+        b"the address of output section NAME",
     ),
     Flag::new(
         b"--single-load",
@@ -207,28 +221,34 @@ pub static FLAGS: [Flag; 40] = [
         b"place all allocated sections into a single RX PT_LOAD segment starting with ELF headers",
     ),
     Flag::new(
-        b"--emit-build-manifest",
+        b"--sort-by-name",
+        Takes::Value,
+        b"PATTERN",
+        b"put the input sections called PATTERN in name order within their output section, as SORT",
+    ),
+    Flag::new(
+        b"--text-start",
+        Takes::Value,
+        b"ADDR",
+        b"the address of .text",
+    ),
+    Flag::new(
+        b"--whole-archive",
+        Takes::Nothing,
+        b"",
+        b"load every member of the archives that follow, needed or not",
+    ),
+    Flag::new(
+        b"-Bsymbolic",
+        Takes::Nothing,
+        b"",
+        b"bind every symbol inside the shared object",
+    ),
+    Flag::new(
+        b"-T",
         Takes::Value,
         b"FILE",
-        b"write an entry-point LISP build manifest to FILE",
-    ),
-    Flag::new(
-        b"--lisp-dir",
-        Takes::Value,
-        b"DIR",
-        b"search DIR for mirrored .lisp/.opt.lisp/.s.lisp/.s.opt.lisp files",
-    ),
-    Flag::new(
-        b"--no-lisp",
-        Takes::Nothing,
-        b"",
-        b"do not emit automatic <output>.build.lisp manifest",
-    ),
-    Flag::new(
-        b"--lto",
-        Takes::Nothing,
-        b"",
-        b"run strictly intra-compartment LISP LTO over linked units",
+        b"read GNU linker script FILE",
     ),
     Flag::new(
         b"-flto",
@@ -236,99 +256,27 @@ pub static FLAGS: [Flag; 40] = [
         b"",
         b"alias for --lto",
     ),
+    Flag::new(b"-o", Takes::Value, b"FILE", b"the output (default a.out)"),
+    Flag::new(b"-r", Takes::Nothing, b"", b"write a relocatable object"),
     Flag::new(
-        b"--emit-verdict-axioms",
-        Takes::Value,
-        b"FILE",
-        b"write compositional .verdict.axioms manifest to FILE",
+        b"-shared",
+        Takes::Nothing,
+        b"",
+        b"write a shared object; its default-visibility symbols may be interposed unless -Bsymbolic",
     ),
 ];
 
-const WHOLE: u64 = 1 << 31;
-
-pub const PATH: usize = 1024;
-pub const NAME: usize = 256;
-
-pub const SECTION_START: u8 = 1;
-pub const ORDER: u8 = 2;
-pub const ALIGN: u8 = 3;
-pub const DEFINE: u8 = 4;
-pub const KEEP: u8 = 5;
-pub const FACTS: u8 = 6;
-pub const INSN: u8 = 7;
-pub const DISCARD: u8 = 8;
-pub const SORT: u8 = 9;
-pub const LOAD: u8 = 10;
 pub const GROUP: u8 = 11;
+pub const INSN: u8 = 7;
+pub const KEEP: u8 = 5;
+pub const LOAD: u8 = 10;
 pub const MIN_SIZE: u8 = 12;
-
-pub const ENTRY: usize = 40;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Entry {
-    pub kind: u8,
-    pub name: u64,
-    pub name_length: u32,
-    pub value: u64,
-    pub text: u64,
-    pub text_length: u32,
-    pub numeric: bool,
-}
-
-impl Entry {
-    pub fn read(b: &[u8]) -> Entry {
-        Entry {
-            kind: b[0],
-            name: Field::get(b, 1, 8),
-            name_length: Field::get(b, 9, 4) as u32,
-            value: Field::get(b, 13, 8),
-            text: Field::get(b, 21, 8),
-            text_length: Field::get(b, 29, 4) as u32,
-            numeric: b[33] != 0,
-        }
-    }
-
-    pub fn write(&self, b: &mut [u8]) {
-        b[0] = self.kind;
-        Field::set(b, 1, 8, self.name);
-        Field::set(b, 9, 4, self.name_length as u64);
-        Field::set(b, 13, 8, self.value);
-        Field::set(b, 21, 8, self.text);
-        Field::set(b, 29, 4, self.text_length as u64);
-        b[33] = self.numeric as u8;
-    }
-}
-
-pub fn number(text: &[u8]) -> Option<u64> {
-    let (digits, base) = if text.len() > 2 && (&text[..2] == b"0x" || &text[..2] == b"0X") {
-        (&text[2..], 16u64)
-    } else {
-        (text, 10u64)
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    let mut i = 0;
-    while i < digits.len() {
-        let c = digits[i];
-        let d = if c.is_ascii_digit() {
-            (c - b'0') as u64
-        } else if base == 16 && (b'a'..=b'f').contains(&c) {
-            (c - b'a' + 10) as u64
-        } else if base == 16 && (b'A'..=b'F').contains(&c) {
-            (c - b'A' + 10) as u64
-        } else if c == b'_' {
-            i += 1;
-            continue;
-        } else {
-            return None;
-        };
-        value = value.checked_mul(base)?.checked_add(d)?;
-        i += 1;
-    }
-    Some(value)
-}
+pub const NAME: usize = 256;
+pub const ORDER: u8 = 2;
+pub const PATH: usize = 1024;
+pub const SECTION_START: u8 = 1;
+pub const SORT: u8 = 9;
+const WHOLE: u64 = 1 << 31;
 
 pub struct Options {
     pub image: Image,
@@ -361,45 +309,164 @@ pub struct Options {
     pub lto: bool,
     pub verdict_axioms: [u8; PATH],
     pub verdict_axioms_length: usize,
+    pub script: [u8; PATH],
+    pub script_length: usize,
     pub inputs: Store,
     pub list: Store,
     pub texts: Bytes,
 }
 
-pub struct Usage {
-    pub code: &'static [u8],
-    pub detail: [u8; NAME],
-    pub detail_length: usize,
-}
-
-impl Usage {
-    pub fn new(code: &'static [u8], text: &[u8]) -> Usage {
-        let mut u = Usage {
-            code,
-            detail: [0; NAME],
-            detail_length: 0,
-        };
-        u.detail_length = if text.len() > NAME { NAME } else { text.len() };
-        u.detail[..u.detail_length].copy_from_slice(&text[..u.detail_length]);
-        u
-    }
-}
-
-fn split(text: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == b'=' {
-            if i == 0 || i + 1 == text.len() {
-                return None;
-            }
-            return Some((&text[..i], &text[i + 1..]));
-        }
-        i += 1;
-    }
-    None
-}
-
 impl Options {
+    pub fn add_input(&mut self, system: &mut System, path: &[u8], whole: bool) -> Option<u32> {
+        let at = self.text(system, path).ok()?;
+        let mut record = [0u8; 12];
+        Field::set(&mut record, 0, 8, at);
+        Field::set(
+            &mut record,
+            8,
+            4,
+            path.len() as u64 | if whole { WHOLE } else { 0 },
+        );
+        let index = self.inputs.length() as u32;
+        self.inputs.add(system, &record).ok()?;
+        Some(index)
+    }
+
+    fn compartment(&mut self, system: &mut System) -> Result<(), Usage> {
+        if self.compartment {
+            return Ok(());
+        }
+        self.image(Image::Relocatable)?;
+        self.compartment = true;
+        let mut i = 0;
+        while i < crate::cheriot::SECTIONS.len() {
+            self.entry(system, ORDER, crate::cheriot::SECTIONS[i], 0, b"", true)?;
+            i += 1;
+        }
+        let imports: &[u8] = b"__start_.compartment_import_table";
+        self.entry(
+            system,
+            DEFINE,
+            b"__compartment_pcc_start",
+            0,
+            imports,
+            false,
+        )?;
+        self.entry(system, DEFINE, b".compartment_switcher", 0, imports, false)?;
+        self.entry(
+            system,
+            DEFINE,
+            b"__compartment_code_start",
+            0,
+            b"__start_.text",
+            false,
+        )?;
+        self.entry(system, DISCARD, b".comment", 0, b"", true)
+    }
+
+    pub fn copy(&mut self, system: &mut System, at: u64, length: u32, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < length as usize && n < out.len() {
+            match self.texts.get(system, at + n as u64) {
+                Ok(b) => out[n] = b,
+                Err(_) => break,
+            }
+            n += 1;
+        }
+        n
+    }
+
+    pub fn entry(
+        &mut self,
+        system: &mut System,
+        kind: u8,
+        name: &[u8],
+        value: u64,
+        text: &[u8],
+        numeric: bool,
+    ) -> Result<(), Usage> {
+        let name_at = self.text(system, name)?;
+        let text_at = self.text(system, text)?;
+        let e = Entry {
+            kind,
+            name: name_at,
+            name_length: name.len() as u32,
+            value,
+            text: text_at,
+            text_length: text.len() as u32,
+            numeric,
+        };
+        let mut b = [0u8; ENTRY];
+        e.write(&mut b);
+        if self.list.add(system, &b).is_err() {
+            return Err(Usage::new(b"C006", b"a table window"));
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<(), Usage> {
+        if self.firmware_length > 0 && (self.compartment || self.image != Image::Executable) {
+            return Err(Usage::new(
+                b"C002",
+                b"--firmware links an executable: not with --compartment, -r, --raw, --pie or -shared",
+            ));
+        }
+        if self.dynamic_linker_length > 0
+            && (self.compartment
+                || self.firmware_length > 0
+                || self.image == Image::Relocatable
+                || self.image == Image::Raw
+                || self.image == Image::Shared)
+        {
+            return Err(Usage::new(
+                b"C002",
+                b"--dynamic-linker is for executables only: not with -r, --raw, -shared, --compartment or --firmware",
+            ));
+        }
+        if self.symbolic && self.image != Image::Shared {
+            return Err(Usage::new(b"C002", b"-Bsymbolic needs -shared"));
+        }
+        if self.inputs.length() == 0 {
+            return Err(Usage::new(b"C002", b"no input files"));
+        }
+        Ok(())
+    }
+
+    pub fn finish_windows(&mut self, system: &mut System) {
+        self.inputs.finish(system);
+        self.list.finish(system);
+        self.texts.finish(system);
+    }
+
+    pub fn get(&mut self, system: &mut System, index: u64) -> Option<Entry> {
+        let mut b = [0u8; ENTRY];
+        if self.list.get(system, index, &mut b).is_err() {
+            return None;
+        }
+        Some(Entry::read(&b))
+    }
+
+    fn image(&mut self, image: Image) -> Result<(), Usage> {
+        if self.image != Image::Executable && self.image != image {
+            return Err(Usage::new(
+                b"C002",
+                b"choose one of -r, --raw, --pie and -shared",
+            ));
+        }
+        self.image = image;
+        Ok(())
+    }
+
+    pub fn input(&mut self, system: &mut System, index: u32, out: &mut [u8]) -> usize {
+        let mut record = [0u8; 12];
+        if self.inputs.get(system, index as u64, &mut record).is_err() {
+            return 0;
+        }
+        let at = Field::get(&record, 0, 8);
+        let length = (Field::get(&record, 8, 4) & !WHOLE) as u32;
+        self.copy(system, at, length, out)
+    }
+
     pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Option<Options> {
         let inputs = match Store::new(system, directory, 12, pages) {
             Ok(s) => s,
@@ -444,6 +511,8 @@ impl Options {
             lto: false,
             verdict_axioms: [0; PATH],
             verdict_axioms_length: 0,
+            script: [0; PATH],
+            script_length: 0,
             inputs,
             list,
             texts,
@@ -451,6 +520,14 @@ impl Options {
         options.output[..5].copy_from_slice(b"a.out");
         options.entry[..6].copy_from_slice(b"_start");
         Some(options)
+    }
+
+    pub fn set_entry(&mut self, name: &[u8]) {
+        if !name.is_empty() && name.len() <= NAME {
+            self.entry[..name.len()].copy_from_slice(name);
+            self.entry_length = name.len();
+            self.entry_given = true;
+        }
     }
 
     pub fn take(&mut self, system: &mut System, arguments: &Arguments) -> Result<(), Usage> {
@@ -592,6 +669,15 @@ impl Options {
             }
             self.verdict_axioms[..v.len()].copy_from_slice(v);
             self.verdict_axioms_length = v.len();
+        } else if arguments.is(b"-T") || arguments.is(b"--script") {
+            if v.is_empty() || v.len() > PATH {
+                return Err(Usage::new(b"C002", v));
+            }
+            if self.script_length > 0 {
+                return Err(Usage::new(b"C002", b"more than one linker script"));
+            }
+            self.script[..v.len()].copy_from_slice(v);
+            self.script_length = v.len();
         } else if arguments.is(b"--order") {
             let mut start = 0;
             let mut i = 0;
@@ -654,140 +740,11 @@ impl Options {
         Ok(())
     }
 
-    fn compartment(&mut self, system: &mut System) -> Result<(), Usage> {
-        if self.compartment {
-            return Ok(());
-        }
-        self.image(Image::Relocatable)?;
-        self.compartment = true;
-        let mut i = 0;
-        while i < crate::cheriot::SECTIONS.len() {
-            self.entry(system, ORDER, crate::cheriot::SECTIONS[i], 0, b"", true)?;
-            i += 1;
-        }
-        let imports: &[u8] = b"__start_.compartment_import_table";
-        self.entry(
-            system,
-            DEFINE,
-            b"__compartment_pcc_start",
-            0,
-            imports,
-            false,
-        )?;
-        self.entry(system, DEFINE, b".compartment_switcher", 0, imports, false)?;
-        self.entry(
-            system,
-            DEFINE,
-            b"__compartment_code_start",
-            0,
-            b"__start_.text",
-            false,
-        )?;
-        self.entry(system, DISCARD, b".comment", 0, b"", true)
-    }
-
-    fn image(&mut self, image: Image) -> Result<(), Usage> {
-        if self.image != Image::Executable && self.image != image {
-            return Err(Usage::new(
-                b"C002",
-                b"choose one of -r, --raw, --pie and -shared",
-            ));
-        }
-        self.image = image;
-        Ok(())
-    }
-
-    pub fn finish(&self) -> Result<(), Usage> {
-        if self.firmware_length > 0 && (self.compartment || self.image != Image::Executable) {
-            return Err(Usage::new(
-                b"C002",
-                b"--firmware links an executable: not with --compartment, -r, --raw, --pie or -shared",
-            ));
-        }
-        if self.dynamic_linker_length > 0
-            && (self.compartment
-                || self.firmware_length > 0
-                || self.image == Image::Relocatable
-                || self.image == Image::Raw
-                || self.image == Image::Shared)
-        {
-            return Err(Usage::new(
-                b"C002",
-                b"--dynamic-linker is for executables only: not with -r, --raw, -shared, --compartment or --firmware",
-            ));
-        }
-        if self.symbolic && self.image != Image::Shared {
-            return Err(Usage::new(b"C002", b"-Bsymbolic needs -shared"));
-        }
-        if self.inputs.length() == 0 {
-            return Err(Usage::new(b"C002", b"no input files"));
-        }
-        Ok(())
-    }
-
     fn text(&mut self, system: &mut System, text: &[u8]) -> Result<u64, Usage> {
         match self.texts.add(system, text) {
             Ok(at) => Ok(at),
             Err(_) => Err(Usage::new(b"C006", b"a table window")),
         }
-    }
-
-    pub fn entry(
-        &mut self,
-        system: &mut System,
-        kind: u8,
-        name: &[u8],
-        value: u64,
-        text: &[u8],
-        numeric: bool,
-    ) -> Result<(), Usage> {
-        let name_at = self.text(system, name)?;
-        let text_at = self.text(system, text)?;
-        let e = Entry {
-            kind,
-            name: name_at,
-            name_length: name.len() as u32,
-            value,
-            text: text_at,
-            text_length: text.len() as u32,
-            numeric,
-        };
-        let mut b = [0u8; ENTRY];
-        e.write(&mut b);
-        if self.list.add(system, &b).is_err() {
-            return Err(Usage::new(b"C006", b"a table window"));
-        }
-        Ok(())
-    }
-
-    pub fn get(&mut self, system: &mut System, index: u64) -> Option<Entry> {
-        let mut b = [0u8; ENTRY];
-        if self.list.get(system, index, &mut b).is_err() {
-            return None;
-        }
-        Some(Entry::read(&b))
-    }
-
-    pub fn copy(&mut self, system: &mut System, at: u64, length: u32, out: &mut [u8]) -> usize {
-        let mut n = 0;
-        while n < length as usize && n < out.len() {
-            match self.texts.get(system, at + n as u64) {
-                Ok(b) => out[n] = b,
-                Err(_) => break,
-            }
-            n += 1;
-        }
-        n
-    }
-
-    pub fn input(&mut self, system: &mut System, index: u32, out: &mut [u8]) -> usize {
-        let mut record = [0u8; 12];
-        if self.inputs.get(system, index as u64, &mut record).is_err() {
-            return 0;
-        }
-        let at = Field::get(&record, 0, 8);
-        let length = (Field::get(&record, 8, 4) & !WHOLE) as u32;
-        self.copy(system, at, length, out)
     }
 
     pub fn whole_archive(&mut self, system: &mut System, index: u32) -> bool {
@@ -796,27 +753,6 @@ impl Options {
             return false;
         }
         Field::get(&record, 8, 4) & WHOLE != 0
-    }
-
-    pub fn add_input(&mut self, system: &mut System, path: &[u8], whole: bool) -> Option<u32> {
-        let at = self.text(system, path).ok()?;
-        let mut record = [0u8; 12];
-        Field::set(&mut record, 0, 8, at);
-        Field::set(
-            &mut record,
-            8,
-            4,
-            path.len() as u64 | if whole { WHOLE } else { 0 },
-        );
-        let index = self.inputs.length() as u32;
-        self.inputs.add(system, &record).ok()?;
-        Some(index)
-    }
-
-    pub fn finish_windows(&mut self, system: &mut System) {
-        self.inputs.finish(system);
-        self.list.finish(system);
-        self.texts.finish(system);
     }
 }
 
@@ -889,4 +825,49 @@ pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
         pi += 1;
     }
     pi == pattern.len()
+}
+
+pub fn number(text: &[u8]) -> Option<u64> {
+    let (digits, base) = if text.len() > 2 && (&text[..2] == b"0x" || &text[..2] == b"0X") {
+        (&text[2..], 16u64)
+    } else {
+        (text, 10u64)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        let d = if c.is_ascii_digit() {
+            (c - b'0') as u64
+        } else if base == 16 && (b'a'..=b'f').contains(&c) {
+            (c - b'a' + 10) as u64
+        } else if base == 16 && (b'A'..=b'F').contains(&c) {
+            (c - b'A' + 10) as u64
+        } else if c == b'_' {
+            i += 1;
+            continue;
+        } else {
+            return None;
+        };
+        value = value.checked_mul(base)?.checked_add(d)?;
+        i += 1;
+    }
+    Some(value)
+}
+
+fn split(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'=' {
+            if i == 0 || i + 1 == text.len() {
+                return None;
+            }
+            return Some((&text[..i], &text[i + 1..]));
+        }
+        i += 1;
+    }
+    None
 }

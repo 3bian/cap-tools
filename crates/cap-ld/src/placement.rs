@@ -1,6 +1,8 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod layout;
+
 use cap_common::text::number::{align_up, hex};
 use cap_common::text::words::{append, copy};
 use cap_common::window::store::Store;
@@ -12,9 +14,8 @@ use cap_common_elf::relocation::Relocation;
 use cap_common_elf::section_names::grouped;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::segment::Segment;
-use cap_common_elf::strings::Strings;
 use cap_common_elf::symbol::Symbol;
-
+pub use layout::Layout;
 use crate::image::Image;
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::options::{ALIGN, DEFINE, ORDER, SECTION_START};
@@ -26,198 +27,325 @@ use crate::section::{
 use crate::slots::Slots;
 use crate::symbols::{ABSOLUTE, COMMON, IN_SECTION, LINKER, UNDEFINED};
 
-pub const START: u32 = 0;
-pub const END: u32 = 1;
-pub const GP: u32 = 2;
 pub const ALIAS: u32 = 3;
-pub const ZERO: u32 = 4;
-pub const DATA_END: u32 = 5;
 pub const ALL_END: u32 = 6;
 pub const BSS_START: u32 = 7;
-pub const TLS_START: u32 = 8;
+pub const DATA_END: u32 = 5;
 pub const DIFF: u32 = 9;
-
-pub const PAGE: u64 = 0x1000;
+pub const END: u32 = 1;
 pub const EXECUTABLE_BASE: u64 = 0x10000;
+pub const GP: u32 = 2;
+pub const PAGE: u64 = 0x1000;
 pub const SEGMENTS: usize = 64;
-
-pub fn group(name: &[u8], image: Image, out: &mut [u8]) -> usize {
-    let mut chosen = name;
-    if image != Image::Relocatable
-        && let Some(g) = grouped(name)
-    {
-        chosen = g;
-    }
-    copy(out, chosen)
-}
-
-pub struct Layout {
-    pub order: Store,
-    pub segments: [Segment; SEGMENTS],
-    pub segment_count: usize,
-    pub headers: bool,
-    pub tls_start: u64,
-    pub tls_end: u64,
-    pub entry: u64,
-    pub got: u32,
-    pub plt: u32,
-    pub got_plt: u32,
-    pub rela_dyn: u32,
-    pub rela_plt: u32,
-    pub dynamic: u32,
-    pub dynsym: u32,
-    pub dynstr: u32,
-    pub hash: u32,
-    pub interp: u32,
-    pub eh_frame_hdr: u32,
-    pub eh_frame_fdes: u32,
-    pub needed: [u32; 64],
-    pub needed_names: [[u8; 128]; 64],
-    pub needed_lengths: [u8; 64],
-    pub needed_files: [u32; 64],
-    pub needed_count: usize,
-    pub resolver: u32,
-    pub dynsym_count: u32,
-    pub buckets: u32,
-    pub dynamic_entries: u32,
-    pub dynstr_table: Strings,
-    pub strtab: Strings,
-    pub shstrtab: Strings,
-    pub symtab_count: u32,
-    pub symtab_locals: u32,
-    pub symtab_index: u32,
-    pub strtab_index: u32,
-    pub shstrtab_index: u32,
-    pub section_count: u32,
-    pub note_taken: bool,
-    pub build_id: u32,
-    pub attributes_taken: bool,
-    pub relaxations: Store,
-    pub relaxed: Store,
-}
-
-impl Layout {
-    pub fn new(
-        system: &mut cap_common::system::system::System,
-        directory: &[u8],
-        pages: u32,
-    ) -> Option<Layout> {
-        let order = match Store::new(system, directory, 4, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        let dynstr_table = match Strings::new(system, directory, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        let strtab = match Strings::new(system, directory, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        let shstrtab = match Strings::new(system, directory, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        let relaxations = match Store::new(system, directory, crate::relax::RECORD, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        let relaxed = match Store::new(system, directory, 8, pages) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        Some(Layout {
-            order,
-            segments: [Segment::new(0, 0); SEGMENTS],
-            segment_count: 0,
-            headers: false,
-            tls_start: 0,
-            tls_end: 0,
-            entry: 0,
-            got: NONE,
-            plt: NONE,
-            got_plt: NONE,
-            rela_dyn: NONE,
-            rela_plt: NONE,
-            dynamic: NONE,
-            dynsym: NONE,
-            dynstr: NONE,
-            hash: NONE,
-            interp: NONE,
-            eh_frame_hdr: NONE,
-            eh_frame_fdes: 0,
-            needed: [0; 64],
-            needed_names: [[0; 128]; 64],
-            needed_lengths: [0; 64],
-            needed_files: [NONE; 64],
-            needed_count: 0,
-            resolver: NONE,
-            dynsym_count: 0,
-            buckets: 0,
-            dynamic_entries: 0,
-            dynstr_table,
-            strtab,
-            shstrtab,
-            symtab_count: 0,
-            symtab_locals: 0,
-            symtab_index: 0,
-            strtab_index: 0,
-            shstrtab_index: 0,
-            section_count: 0,
-            note_taken: false,
-            build_id: NONE,
-            attributes_taken: false,
-            relaxations,
-            relaxed,
-        })
-    }
-
-    pub fn finish(&mut self, system: &mut cap_common::system::system::System) {
-        self.order.finish(system);
-        self.dynstr_table.finish(system);
-        self.strtab.finish(system);
-        self.shstrtab.finish(system);
-        self.relaxations.finish(system);
-        self.relaxed.finish(system);
-    }
-}
-
-pub fn elf_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0;
-    let mut i = 0;
-    while i < name.len() {
-        h = (h << 4).wrapping_add(name[i] as u32);
-        let g = h & 0xf000_0000;
-        if g != 0 {
-            h ^= g >> 24;
-        }
-        h &= !g;
-        i += 1;
-    }
-    h
-}
-
-fn class(s: &Section) -> u32 {
-    if !s.alloc() {
-        return 6;
-    }
-    let tls = s.flags & Flags::TLS != 0;
-    if s.flags & Flags::EXECUTE != 0 {
-        0
-    } else if s.flags & Flags::WRITE == 0 {
-        1
-    } else if tls && !s.nobits() {
-        2
-    } else if tls {
-        3
-    } else if !s.nobits() {
-        4
-    } else {
-        5
-    }
-}
+pub const START: u32 = 0;
+pub const TLS_START: u32 = 8;
+pub const ZERO: u32 = 4;
 
 impl Linker {
+    pub fn addresses(&mut self) -> Result<(), Stop> {
+        let image = self.options.image;
+        if image == Image::Relocatable {
+            return Ok(());
+        }
+        let mut wanted = 1;
+        let mut tries = 0;
+        loop {
+            let used = self.assign(wanted)?;
+            if used == wanted || tries == 4 {
+                break;
+            }
+            wanted = used;
+            tries += 1;
+        }
+        self.check_overlap()
+    }
+
+    fn assign(&mut self, phnum: usize) -> Result<usize, Stop> {
+        let image = self.options.image;
+        let bits = self.bits;
+        let headers = if image == Image::Raw {
+            0
+        } else {
+            Header::size(bits) as u64 + phnum as u64 * Segment::size(bits) as u64
+        };
+        let base = if image.dynamic() { 0 } else { EXECUTABLE_BASE };
+        let count = self.layout.order.length();
+        let mut fixed_first = false;
+        let mut k = 0;
+        while k < count {
+            let id = self.get_order(k)?;
+            let s = self.section(id)?;
+            if s.alloc() {
+                fixed_first = s.fixed;
+                break;
+            }
+            k += 1;
+        }
+        self.layout.headers = image != Image::Raw && !fixed_first;
+        self.layout.segment_count = 0;
+        self.layout.tls_start = 0;
+        self.layout.tls_end = 0;
+        let mut tls_align = 1u64;
+        let mut tls_file_end = 0u64;
+        let mut tls_seen = false;
+        let mut address = base;
+        let mut offset = headers;
+        let mut open = false;
+        let mut seg = Segment::new(Segment::LOAD, 0);
+        let mut seg_nobits = false;
+        if self.layout.headers {
+            address = base + headers;
+            open = true;
+            let seg_flags = if self.options.single_load {
+                Segment::READ | Segment::EXECUTE
+            } else {
+                Segment::READ
+            };
+            seg = Segment::new(Segment::LOAD, seg_flags);
+            seg.address = base;
+            seg.physical = base.wrapping_sub(self.options.load_offset);
+            seg.offset = 0;
+            seg.align = self.options.page_size;
+            seg.file_size = headers;
+            seg.memory_size = headers;
+        }
+        let mut first_alloc = true;
+        k = 0;
+        while k < count {
+            let id = self.get_order(k)?;
+            k += 1;
+            let mut s = self.section(id)?;
+            if !s.alloc() {
+                continue;
+            }
+            let mut perm = Segment::READ;
+            if s.flags & Flags::WRITE != 0 {
+                perm |= Segment::WRITE;
+            }
+            if s.flags & Flags::EXECUTE != 0 {
+                perm |= Segment::EXECUTE;
+            }
+            let tbss = s.nobits() && s.flags & Flags::TLS != 0;
+            if s.size == 0 && !s.fixed {
+                if open && self.grouped_output_section_id(id)? {
+                    let mut nk = k;
+                    while nk < count {
+                        let nid = self.get_order(nk)?;
+                        nk += 1;
+                        let ns = self.section(nid)?;
+                        if !ns.alloc() || (ns.size == 0 && !ns.fixed) {
+                            continue;
+                        }
+                        let mut nperm = Segment::READ;
+                        if ns.flags & Flags::WRITE != 0 {
+                            nperm |= Segment::WRITE;
+                        }
+                        if ns.flags & Flags::EXECUTE != 0 {
+                            nperm |= Segment::EXECUTE;
+                        }
+                        if !ns.fixed && nperm != seg.flags {
+                            address = align_up(address, self.options.page_size);
+                        }
+                        break;
+                    }
+                }
+                address = align_up(address, s.align);
+                s.address = address;
+                s.offset = if open && !s.nobits() && !seg_nobits {
+                    seg.offset + (address - seg.address)
+                } else {
+                    offset
+                };
+                if !s.nobits() && s.offset > offset {
+                    offset = s.offset;
+                }
+                s.segment = NONE;
+                self.set_section(id, &s)?;
+                continue;
+            }
+            let load = self.load_address(id)?;
+            let mut fresh = !self.options.single_load && load.is_some() && !first_alloc;
+            if self.options.single_load {
+                address = align_up(address, s.align);
+            } else if s.fixed {
+                let at = align_up(address, s.align);
+                if !open || s.start != at || (perm != seg.flags && !first_alloc) {
+                    fresh = true;
+                }
+                address = s.start;
+            } else if !open {
+                fresh = true;
+                address = align_up(address, s.align);
+            } else if first_alloc && self.layout.headers {
+                address = align_up(address, s.align);
+            } else if perm != seg.flags || (seg_nobits && !s.nobits()) {
+                fresh = true;
+                address = align_up(align_up(address, self.options.page_size), s.align);
+            } else {
+                address = align_up(address, s.align);
+            }
+            if first_alloc && self.layout.headers && !fresh && !self.options.single_load {
+                seg.flags = perm;
+            }
+            first_alloc = false;
+            if fresh {
+                if open {
+                    self.push_segment(&seg)?;
+                }
+                offset += address.wrapping_sub(offset) & (self.options.page_size - 1);
+                seg = Segment::new(Segment::LOAD, perm);
+                seg.address = address;
+                seg.physical = match load {
+                    Some(at) => at,
+                    None => address.wrapping_sub(self.options.load_offset),
+                };
+                seg.offset = offset;
+                seg.align = self.options.page_size;
+                open = true;
+                seg_nobits = false;
+            } else {
+                offset = seg.offset + (address - seg.address);
+            }
+            s.address = address;
+            s.offset = if s.nobits() {
+                let f = seg.offset + seg.file_size;
+                if f > offset { f } else { offset }
+            } else {
+                offset
+            };
+            s.segment = self.layout.segment_count as u32;
+            if s.flags & Flags::TLS != 0 {
+                if !tls_seen {
+                    self.layout.tls_start = address;
+                    tls_seen = true;
+                }
+                if address + s.size > self.layout.tls_end {
+                    self.layout.tls_end = address + s.size;
+                }
+                if !s.nobits() {
+                    tls_file_end = address + s.size;
+                }
+                if s.align > tls_align {
+                    tls_align = s.align;
+                }
+            }
+            if !tbss {
+                let end = address.checked_add(s.size);
+                address = match end {
+                    Some(e) => e,
+                    None => return Err(self.too_far(id)),
+                };
+                if s.nobits() {
+                    seg_nobits = true;
+                } else {
+                    seg.file_size = address - seg.address;
+                    offset = seg.offset + seg.file_size;
+                }
+                seg.memory_size = address - seg.address;
+            }
+            if bits == 32 && address > 0x1_0000_0000 {
+                return Err(self.too_far(id));
+            }
+            self.set_section(id, &s)?;
+        }
+        if open {
+            self.push_segment(&seg)?;
+        }
+        if self.layout.interp != NONE {
+            let s = self.section(self.layout.interp)?;
+            let mut it = Segment::new(Segment::INTERP, Segment::READ);
+            it.address = s.address;
+            it.physical = s.address;
+            it.offset = s.offset;
+            it.file_size = s.size;
+            it.memory_size = s.size;
+            it.align = 1;
+            self.push_segment(&it)?;
+        }
+        if tls_seen {
+            let min_tls_align = if self.capabilities() {
+                (self.bits as u64 / 8) * 2
+            } else {
+                1
+            };
+            let mut t = Segment::new(Segment::TLS, Segment::READ);
+            t.address = self.layout.tls_start;
+            t.physical = t.address;
+            t.memory_size = self.layout.tls_end - t.address;
+            t.file_size = tls_file_end.saturating_sub(t.address);
+            t.align = if tls_align < min_tls_align {
+                min_tls_align
+            } else {
+                tls_align
+            };
+            let first_tls = self.first_with(Flags::TLS)?;
+            t.offset = match first_tls {
+                Some(s) => s.offset,
+                None => 0,
+            };
+            self.push_segment(&t)?;
+        }
+        if self.has_dynamic() && self.layout.dynamic != NONE {
+            let s = self.section(self.layout.dynamic)?;
+            let mut d = Segment::new(Segment::DYNAMIC, Segment::READ | Segment::WRITE);
+            d.address = s.address;
+            d.physical = s.address;
+            d.offset = s.offset;
+            d.file_size = s.size;
+            d.memory_size = s.size;
+            d.align = s.align;
+            self.push_segment(&d)?;
+        }
+        if self.layout.eh_frame_hdr != NONE {
+            let s = self.section(self.layout.eh_frame_hdr)?;
+            let mut eh = Segment::new(Segment::GNU_EH_FRAME, Segment::READ);
+            eh.address = s.address;
+            eh.physical = s.address;
+            eh.offset = s.offset;
+            eh.file_size = s.size;
+            eh.memory_size = s.size;
+            eh.align = s.align;
+            self.push_segment(&eh)?;
+        }
+        if image != Image::Raw && !self.options.single_load {
+            let mut st = Segment::new(Segment::GNU_STACK, Segment::READ | Segment::WRITE);
+            st.align = 16;
+            self.push_segment(&st)?;
+        }
+        Ok(self.layout.segment_count)
+    }
+
+    fn check_overlap(&mut self) -> Result<(), Stop> {
+        let n = self.layout.segment_count;
+        let mut i = 0;
+        while i < n {
+            let a = self.layout.segments[i];
+            let mut j = i + 1;
+            while j < n {
+                let b = self.layout.segments[j];
+                let both = a.kind == Segment::LOAD && b.kind == Segment::LOAD;
+                if both
+                    && a.memory_size > 0
+                    && b.memory_size > 0
+                    && a.address < b.address + b.memory_size
+                    && b.address < a.address + a.memory_size
+                {
+                    let mut x = [0u8; 18];
+                    let xn = hex(a.address, b"0x", &mut x);
+                    let mut y = [0u8; 18];
+                    let yn = hex(b.address, b"0x", &mut y);
+                    return Err(self.error(
+                        b"K003",
+                        &[b"segments at ", &x[..xn], b" and ", &y[..yn], b" overlap"],
+                    ));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn command_line_order(&mut self, out: &mut Store) -> Result<(), Stop> {
         let files = self.options.inputs.length() as u32;
         let objects = self.objects.length() as u32;
@@ -263,13 +391,298 @@ impl Linker {
         Ok(())
     }
 
-    pub fn push_u32(&mut self, out: &mut Store, value: u32) -> Result<(), Stop> {
+    fn count_eh_fdes(&mut self, eh_id: u32) -> Result<u32, Stop> {
+        let s = self.section(eh_id)?;
+        let mut count = 0u32;
+        let mut index = s.first;
+        while index != NONE {
+            let p = self.part(index)?;
+            index = p.next;
+            if p.object == NONE || p.size < 8 {
+                continue;
+            }
+            let o = self.object(p.object)?;
+            let reader = self.reader(&o)?;
+            let mut pos = 0u64;
+            while pos + 8 <= p.size {
+                let mut hdr = [0u8; 8];
+                self.elf_bytes(&o, &reader, p.offset + pos, &mut hdr)?;
+                let len = Field::get32(&hdr, 0) as u64;
+                if len == 0 || pos + 4 + len > p.size {
+                    break;
+                }
+                let cie_ptr = Field::get32(&hdr, 4);
+                if cie_ptr != 0 {
+                    count += 1;
+                }
+                pos += 4 + len;
+            }
+        }
+        Ok(count)
+    }
+
+    fn count_relocations(&mut self, s: &Section) -> Result<u64, Stop> {
+        let mut total = 0u64;
+        let mut p = s.first;
+        while p != NONE {
+            let part = self.part(p)?;
+            total += part.relocations as u64;
+            p = part.next;
+        }
+        Ok(total)
+    }
+
+    fn declared_output_section(&mut self, sec: &[u8]) -> Result<bool, Stop> {
+        let mut e = 0;
+        while e < self.options.list.length() {
+            let entry = match self.options.get(&mut self.system, e) {
+                Some(x) => x,
+                None => return Err(self.window()),
+            };
+            e += 1;
+            if entry.kind == ORDER {
+                let mut want = [0u8; NAME];
+                let l =
+                    self.options
+                        .copy(&mut self.system, entry.name, entry.name_length, &mut want);
+                if &want[..l] == sec {
+                    return Ok(true);
+                }
+            } else if entry.kind == crate::options::GROUP {
+                let mut want = [0u8; NAME];
+                let l =
+                    self.options
+                        .copy(&mut self.system, entry.text, entry.text_length, &mut want);
+                if &want[..l] == sec {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn define(&mut self) -> Result<(), Stop> {
+        let mut failed = false;
+        let mut pass = 0u8;
+        while pass < 2 {
+            let mut e = 0;
+            while e < self.options.list.length() {
+                let entry = match self.options.get(&mut self.system, e) {
+                    Some(x) => x,
+                    None => return Err(self.window()),
+                };
+                e += 1;
+                if entry.kind != DEFINE {
+                    continue;
+                }
+                let mut name = [0u8; NAME];
+                let n =
+                    self.options
+                        .copy(&mut self.system, entry.name, entry.name_length, &mut name);
+                let dir = self.dir();
+                let id = match self.symbols.add(
+                    &mut self.system,
+                    &dir[..self.directory_length],
+                    &name[..n],
+                ) {
+                    Some(id) => id,
+                    None => return Err(self.window()),
+                };
+                let mut g = self.global(id)?;
+                if pass == 1 && g.def != UNDEFINED {
+                    continue;
+                }
+                g.binding = 1;
+                g.object = NONE;
+                if entry.numeric {
+                    g.def = ABSOLUTE;
+                    g.value = entry.value;
+                    g.section = Symbol::ABSOLUTE;
+                } else {
+                    let mut other = [0u8; NAME];
+                    let mut l = self.options.copy(
+                        &mut self.system,
+                        entry.text,
+                        entry.text_length,
+                        &mut other,
+                    );
+                    if self.options.compartment && &name[..n] == b"__compartment_pcc_start" {
+                        let has_keys = match self
+                            .section_names
+                            .find(&mut self.system, b".compartment_sealing_keys")
+                        {
+                            Ok(Some(_)) => true,
+                            _ => false,
+                        };
+                        if has_keys {
+                            let alt = b"__start_.compartment_sealing_keys";
+                            other[..alt.len()].copy_from_slice(alt);
+                            l = alt.len();
+                        }
+                    }
+                    if name[..n] == other[..l] {
+                        if let Some(at) = self.provided(&name[..n])? {
+                            g.def = LINKER;
+                            g.at = at;
+                            g.binding = 1;
+                            g.visibility = 2;
+                            self.set_global(id, &g)?;
+                        }
+                        continue;
+                    }
+                    let mut minus_at = None;
+                    let mut plus_at = None;
+                    let mut si = 1usize;
+                    while si + 1 < l {
+                        if other[si] == b'-' && minus_at.is_none() {
+                            minus_at = Some(si);
+                        } else if other[si] == b'+' && plus_at.is_none() {
+                            plus_at = Some(si);
+                        }
+                        si += 1;
+                    }
+                    if let Some(mi) = minus_at
+                        && let Some(off) = crate::options::number(&other[mi + 1..l])
+                        && let Some(lhs) = self.resolve_define_target(&other[..mi])?
+                    {
+                        g.def = LINKER;
+                        g.at = ALIAS;
+                        g.section = lhs;
+                        g.value = 0u64.wrapping_sub(off);
+                    } else if let Some(mi) = minus_at
+                        && let Some(lhs) = self.resolve_define_target(&other[..mi])?
+                        && let Some(rhs) = self.resolve_define_target(&other[mi + 1..l])?
+                    {
+                        g.def = LINKER;
+                        g.at = DIFF;
+                        g.section = lhs;
+                        g.value = rhs as u64;
+                    } else if let Some(pi) = plus_at
+                        && let Some(off) = crate::options::number(&other[pi + 1..l])
+                        && let Some(lhs) = self.resolve_define_target(&other[..pi])?
+                    {
+                        g.def = LINKER;
+                        g.at = ALIAS;
+                        g.section = lhs;
+                        g.value = off;
+                    } else if let Some(target) = self.resolve_define_target(&other[..l])? {
+                        g.def = LINKER;
+                        g.at = ALIAS;
+                        g.section = target;
+                        g.value = 0;
+                    } else if pass == 0 {
+                        continue;
+                    } else if g.refs != 0 {
+                        self.error(
+                            b"K001",
+                            &[b"`", &other[..l], b"`, named by --define ", &name[..n]],
+                        );
+                        failed = true;
+                    } else {
+                        continue;
+                    }
+                }
+                self.set_global(id, &g)?;
+            }
+            pass += 1;
+        }
+        if self.options.image == Image::Relocatable {
+            if self.options.compartment {
+                let mut id = 0;
+                while id < self.symbols.length() {
+                    let mut g = self.global(id)?;
+                    if g.def == UNDEFINED && g.refs != 0 {
+                        let mut name = [0u8; NAME];
+                        let n = self.symbols.name(&mut self.system, id, &mut name);
+                        let s = &name[..n];
+                        if (s == b"__init_array_start" || s == b"__init_array_end")
+                            && let Some(at) = self.provided(s)?
+                        {
+                            g.def = LINKER;
+                            g.at = at;
+                            g.binding = 1;
+                            g.visibility = 2;
+                            self.set_global(id, &g)?;
+                        }
+                    }
+                    id += 1;
+                }
+            }
+            return if failed { Err(Stop) } else { Ok(()) };
+        }
+        let mut id = 0;
+        while id < self.symbols.length() {
+            let mut g = self.global(id)?;
+            if g.def == UNDEFINED && g.refs != 0 {
+                let mut name = [0u8; NAME];
+                let n = self.symbols.name(&mut self.system, id, &mut name);
+                if let Some(at) = self.provided(&name[..n])? {
+                    g.def = LINKER;
+                    g.at = at;
+                    g.binding = 1;
+                    g.visibility = 2;
+                    self.set_global(id, &g)?;
+                }
+            }
+            id += 1;
+        }
+        if failed { Err(Stop) } else { Ok(()) }
+    }
+
+    fn edge(&mut self, at: u32) -> Result<u64, Stop> {
+        let count = self.layout.order.length();
+        let mut data_end = 0u64;
+        let mut all_end = 0u64;
+        let mut bss = None;
+        let mut k = 0;
+        while k < count {
+            let id = self.get_order(k)?;
+            k += 1;
+            let s = self.section(id)?;
+            if !s.alloc() || (s.nobits() && s.flags & Flags::TLS != 0) {
+                continue;
+            }
+            let end = s.address + s.size;
+            if end > all_end {
+                all_end = end;
+            }
+            if !s.nobits() && end > data_end {
+                data_end = end;
+            }
+            if s.nobits() && bss.is_none() {
+                bss = Some(s.address);
+            }
+        }
+        Ok(match at {
+            DATA_END => data_end,
+            ALL_END => all_end,
+            _ => match bss {
+                Some(b) => b,
+                None => data_end,
+            },
+        })
+    }
+
+    fn first_with(&mut self, flag: u64) -> Result<Option<Section>, Stop> {
+        let count = self.layout.order.length();
+        let mut k = 0;
+        while k < count {
+            let id = self.get_order(k)?;
+            let s = self.section(id)?;
+            if s.alloc() && s.flags & flag != 0 {
+                return Ok(Some(s));
+            }
+            k += 1;
+        }
+        Ok(None)
+    }
+
+    pub fn get_order(&mut self, k: u64) -> Result<u32, Stop> {
         let mut b = [0u8; 4];
-        Field::set(&mut b, 0, 4, value as u64);
-        if out.add(&mut self.system, &b).is_err() {
+        if self.layout.order.get(&mut self.system, k, &mut b).is_err() {
             return Err(self.window());
         }
-        Ok(())
+        Ok(Field::get(&b, 0, 4) as u32)
     }
 
     pub fn get_u32(&mut self, from: &mut Store, index: u64) -> Result<u32, Stop> {
@@ -280,22 +693,51 @@ impl Linker {
         Ok(Field::get(&b, 0, 4) as u32)
     }
 
-    pub fn group_sections(&mut self) -> Result<(), Stop> {
-        let dir = self.dir();
-        let mut order = match Store::new(
-            &mut self.system,
-            &dir[..self.directory_length],
-            4,
-            self.pages,
-        ) {
-            Ok(s) => s,
-            Err(_) => return Err(self.window()),
-        };
-        let result = self.group_in(&mut order);
-        order.finish(&mut self.system);
-        result?;
-        if self.options.image != Image::Relocatable {
-            self.place_commons()?;
+    fn group_explicit(&mut self, order: &mut Store) -> Result<(), Stop> {
+        let mut e = 0;
+        while e < self.options.list.length() {
+            let entry = match self.options.get(&mut self.system, e) {
+                Some(x) => x,
+                None => return Err(self.window()),
+            };
+            e += 1;
+            if entry.kind != crate::options::GROUP {
+                continue;
+            }
+            let mut pat = [0u8; NAME];
+            let pl = self
+                .options
+                .copy(&mut self.system, entry.name, entry.name_length, &mut pat);
+            let mut k = 0;
+            while k < order.length() {
+                let index = self.get_u32(order, k)?;
+                k += 1;
+                let o = self.object(index)?;
+                let reader = self.reader(&o)?;
+                let names = self.elf_section(&o, &reader, o.names)?;
+                let mut i = 1;
+                while i < o.section_count {
+                    let part_index = o.parts as u32 + i;
+                    i += 1;
+                    let p = self.part(part_index)?;
+                    if p.special() || !p.live() || p.output != NONE {
+                        continue;
+                    }
+                    let mut name = [0u8; NAME];
+                    let n = self.elf_name(&o, &reader, &names, p.name, &mut name)?;
+                    if !crate::options::matches(&pat[..pl], &name[..n])
+                        || self.listed(crate::options::DISCARD, &name[..n])?
+                        || self.listed(crate::options::SORT, &name[..n])?
+                    {
+                        continue;
+                    }
+                    self.group_one(part_index, &name[..n])?;
+                }
+            }
+            if !self.listed_any(crate::options::SORT)? {
+                continue;
+            }
+            self.group_sorted(order, Some(&pat[..pl]), false)?;
         }
         Ok(())
     }
@@ -428,89 +870,22 @@ impl Linker {
         self.add_to_section(id, part_index)
     }
 
-    fn sort_item_get(
-        system: &mut cap_common::system::system::System,
-        items: &mut Store,
-        idx: u64,
-    ) -> Result<(u64, usize, u32), ()> {
-        let mut b = [0u8; 16];
-        if items.get(system, idx, &mut b).is_err() {
-            return Err(());
-        }
-        let off = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let len = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
-        let part = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
-        Ok((off, len, part))
-    }
-
-    fn sort_item_set(
-        system: &mut cap_common::system::system::System,
-        items: &mut Store,
-        idx: u64,
-        off: u64,
-        len: usize,
-        part: u32,
-    ) -> Result<(), ()> {
-        let mut b = [0u8; 16];
-        b[0..8].copy_from_slice(&off.to_le_bytes());
-        b[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-        b[12..16].copy_from_slice(&part.to_le_bytes());
-        match items.set(system, idx, &b) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(()),
-        }
-    }
-
-    fn sort_item_gt(
-        system: &mut cap_common::system::system::System,
-        items: &mut Store,
-        names: &mut cap_common::text::bytes::Bytes,
-        i: u64,
-        j: u64,
-    ) -> Result<bool, ()> {
-        let (oa, la, pa) = Linker::sort_item_get(system, items, i)?;
-        let (ob, lb, pb) = Linker::sort_item_get(system, items, j)?;
-        let mut ba = [0u8; NAME];
-        let mut bb = [0u8; NAME];
-        let na = match names.copy(system, oa, &mut ba[..la]) {
-            Ok(v) => v,
-            Err(_) => return Err(()),
+    pub fn group_sections(&mut self) -> Result<(), Stop> {
+        let dir = self.dir();
+        let mut order = match Store::new(
+            &mut self.system,
+            &dir[..self.directory_length],
+            4,
+            self.pages,
+        ) {
+            Ok(s) => s,
+            Err(_) => return Err(self.window()),
         };
-        let nb = match names.copy(system, ob, &mut bb[..lb]) {
-            Ok(v) => v,
-            Err(_) => return Err(()),
-        };
-        Ok(after(&ba[..na], pa, &bb[..nb], pb))
-    }
-
-    fn sort_sift_down(
-        system: &mut cap_common::system::system::System,
-        items: &mut Store,
-        names: &mut cap_common::text::bytes::Bytes,
-        mut root: u64,
-        end: u64,
-    ) -> Result<(), ()> {
-        loop {
-            let left = root * 2 + 1;
-            if left >= end {
-                break;
-            }
-            let mut swap = root;
-            if Linker::sort_item_gt(system, items, names, left, swap)? {
-                swap = left;
-            }
-            let right = left + 1;
-            if right < end && Linker::sort_item_gt(system, items, names, right, swap)? {
-                swap = right;
-            }
-            if swap == root {
-                break;
-            }
-            let a = Linker::sort_item_get(system, items, root)?;
-            let b = Linker::sort_item_get(system, items, swap)?;
-            Linker::sort_item_set(system, items, root, b.0, b.1, b.2)?;
-            Linker::sort_item_set(system, items, swap, a.0, a.1, a.2)?;
-            root = swap;
+        let result = self.group_in(&mut order);
+        order.finish(&mut self.system);
+        result?;
+        if self.options.image != Image::Relocatable {
+            self.place_commons()?;
         }
         Ok(())
     }
@@ -851,7 +1226,7 @@ impl Linker {
         Ok(None)
     }
 
-    fn group_explicit(&mut self, order: &mut Store) -> Result<(), Stop> {
+    fn grouped_output_section_id(&mut self, id: u32) -> Result<bool, Stop> {
         let mut e = 0;
         while e < self.options.list.length() {
             let entry = match self.options.get(&mut self.system, e) {
@@ -859,45 +1234,98 @@ impl Linker {
                 None => return Err(self.window()),
             };
             e += 1;
-            if entry.kind != crate::options::GROUP {
-                continue;
-            }
-            let mut pat = [0u8; NAME];
-            let pl = self
-                .options
-                .copy(&mut self.system, entry.name, entry.name_length, &mut pat);
-            let mut k = 0;
-            while k < order.length() {
-                let index = self.get_u32(order, k)?;
-                k += 1;
-                let o = self.object(index)?;
-                let reader = self.reader(&o)?;
-                let names = self.elf_section(&o, &reader, o.names)?;
-                let mut i = 1;
-                while i < o.section_count {
-                    let part_index = o.parts as u32 + i;
-                    i += 1;
-                    let p = self.part(part_index)?;
-                    if p.special() || !p.live() || p.output != NONE {
-                        continue;
-                    }
-                    let mut name = [0u8; NAME];
-                    let n = self.elf_name(&o, &reader, &names, p.name, &mut name)?;
-                    if !crate::options::matches(&pat[..pl], &name[..n])
-                        || self.listed(crate::options::DISCARD, &name[..n])?
-                        || self.listed(crate::options::SORT, &name[..n])?
-                    {
-                        continue;
-                    }
-                    self.group_one(part_index, &name[..n])?;
+            if entry.kind == crate::options::GROUP {
+                let mut want = [0u8; NAME];
+                let l =
+                    self.options
+                        .copy(&mut self.system, entry.text, entry.text_length, &mut want);
+                if let Ok(Some(found)) = self.section_names.find(&mut self.system, &want[..l])
+                    && found.index == id
+                {
+                    return Ok(true);
                 }
             }
-            if !self.listed_any(crate::options::SORT)? {
-                continue;
-            }
-            self.group_sorted(order, Some(&pat[..pl]), false)?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn kept_local(
+        &mut self,
+        o: &crate::object::Object,
+        s: &Symbol,
+        name: &[u8],
+    ) -> Result<bool, Stop> {
+        if s.kind == Symbol::SECTION || s.kind == Symbol::FILE {
+            return Ok(false);
+        }
+        if s.section == Symbol::ABSOLUTE {
+            return Ok(true);
+        }
+        if s.section == Symbol::UNDEFINED
+            && crate::cheriot::vendor_symbol(name)
+            && self.options.image == Image::Relocatable
+        {
+            return Ok(true);
+        }
+        if s.section == Symbol::UNDEFINED || s.section >= o.section_count {
+            return Ok(false);
+        }
+        let p = self.part(o.parts as u32 + s.section)?;
+        Ok(p.output != NONE)
+    }
+
+    pub fn linker_section(&mut self, id: u32) -> Result<Option<u32>, Stop> {
+        let mut at = id;
+        let mut g = self.global(at)?;
+        if g.def == LINKER && g.at == ALIAS {
+            at = g.section;
+            g = self.global(at)?;
+            if g.def != LINKER {
+                return Ok(Some(self.global_section(at)?));
+            }
+        }
+        if g.def != LINKER || (g.at != START && g.at != END) {
+            return Ok(None);
+        }
+        let mut name = [0u8; NAME];
+        let n = self.symbols.name(&mut self.system, at, &mut name);
+        match self.provided_section(&name[..n]) {
+            Some(s) => Ok(Some(self.section(s)?.index)),
+            None => Ok(None),
+        }
+    }
+
+    fn linker_value(&mut self, name: &[u8], at: u32) -> Result<u64, Stop> {
+        match at {
+            START | END => match self.provided_section(name) {
+                Some(id) => {
+                    let s = self.section(id)?;
+                    Ok(if at == START {
+                        s.address
+                    } else {
+                        s.address + s.size
+                    })
+                }
+                None => self.edge(DATA_END),
+            },
+            GP => {
+                let sdata = match self.section_names.find(&mut self.system, b".sdata") {
+                    Ok(Some(n)) => Some(self.section(n.index)?.address),
+                    _ => None,
+                };
+                let start = match sdata {
+                    Some(a) => a,
+                    None => match self.first_with(Flags::WRITE)? {
+                        Some(s) => s.address,
+                        None => self.edge(ALL_END)?,
+                    },
+                };
+                Ok(start + 0x800)
+            }
+            ZERO => Ok(0),
+            TLS_START => Ok(self.layout.tls_start),
+            _ => self.edge(at),
+        }
     }
 
     pub fn listed(&mut self, kind: u8, name: &[u8]) -> Result<bool, Stop> {
@@ -921,6 +1349,19 @@ impl Linker {
             if crate::options::matches(&pattern[..n], name) {
                 return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    fn listed_any(&mut self, kind: u8) -> Result<bool, Stop> {
+        let mut e = 0;
+        while e < self.options.list.length() {
+            match self.options.get(&mut self.system, e) {
+                Some(x) if x.kind == kind => return Ok(true),
+                Some(_) => {}
+                None => return Err(self.window()),
+            }
+            e += 1;
         }
         Ok(false)
     }
@@ -949,319 +1390,52 @@ impl Linker {
         Ok(None)
     }
 
-    fn listed_any(&mut self, kind: u8) -> Result<bool, Stop> {
-        let mut e = 0;
-        while e < self.options.list.length() {
-            match self.options.get(&mut self.system, e) {
-                Some(x) if x.kind == kind => return Ok(true),
-                Some(_) => {}
-                None => return Err(self.window()),
-            }
-            e += 1;
+    pub fn local_address(&mut self, o: &crate::object::Object, s: &Symbol) -> Result<u64, Stop> {
+        if s.section == Symbol::ABSOLUTE {
+            return Ok(s.value);
         }
-        Ok(false)
+        if s.section == Symbol::UNDEFINED || s.section >= o.section_count {
+            return Ok(0);
+        }
+        let part = o.parts as u32 + s.section;
+        if let Some((new_part, new_off)) =
+            self.merged
+                .lookup_offset(&mut self.system, part, s.value)
+        {
+            return Ok(self.part_address(new_part)?.wrapping_add(new_off));
+        }
+        let base = self.part_address(part)?;
+        let shift = self.shift(part, s.value)?;
+        Ok(base.wrapping_add(s.value).wrapping_sub(shift))
     }
 
-    fn place_commons(&mut self) -> Result<(), Stop> {
-        let mut size = 0u64;
-        let mut align = 1u64;
-        let mut any = false;
-        let part_index = self.parts.length() as u32;
-        let mut id = 0;
-        while id < self.symbols.length() {
-            let mut g = self.global(id)?;
-            if g.def == COMMON {
-                let a = if g.align == 0 { 1 } else { g.align };
-                size = align_up(size, a);
-                g.value = size;
-                g.section = part_index;
-                size += g.size;
-                if a > align {
-                    align = a;
-                }
-                any = true;
-                self.set_global(id, &g)?;
-            }
-            id += 1;
+    pub fn local_address_plus(
+        &mut self,
+        o: &crate::object::Object,
+        s: &Symbol,
+        addend: u64,
+    ) -> Result<u64, Stop> {
+        if s.kind != Symbol::SECTION
+            || s.section == Symbol::ABSOLUTE
+            || s.section == Symbol::UNDEFINED
+            || s.section >= o.section_count
+        {
+            return self.local_address(o, s);
         }
-        if !any {
-            return Ok(());
+        let part = o.parts as u32 + s.section;
+        let at = s.value.wrapping_add(addend);
+        if let Some((new_part, new_off)) = self.merged.lookup_offset(&mut self.system, part, at) {
+            return Ok(self
+                .part_address(new_part)?
+                .wrapping_add(new_off)
+                .wrapping_sub(addend));
         }
-        let mut p = Part::new(NONE);
-        p.kind = 8;
-        p.flags = 3;
-        p.size = size;
-        p.align = align;
-        p.state = LIVE;
-        p.synthetic = COMMONS;
-        let index = self.add_part(&p)?;
-        let make = Section::new(
-            SectionType::Nobits.number(),
-            Flags::ALLOC | Flags::WRITE,
-            align,
-            INPUTS,
-        );
-        let out = self.output_section(b".bss", &make)?;
-        self.add_to_section(out, index)
-    }
-
-    pub fn define(&mut self) -> Result<(), Stop> {
-        let mut failed = false;
-        let mut pass = 0u8;
-        while pass < 2 {
-            let mut e = 0;
-            while e < self.options.list.length() {
-                let entry = match self.options.get(&mut self.system, e) {
-                    Some(x) => x,
-                    None => return Err(self.window()),
-                };
-                e += 1;
-                if entry.kind != DEFINE {
-                    continue;
-                }
-                let mut name = [0u8; NAME];
-                let n =
-                    self.options
-                        .copy(&mut self.system, entry.name, entry.name_length, &mut name);
-                let dir = self.dir();
-                let id = match self.symbols.add(
-                    &mut self.system,
-                    &dir[..self.directory_length],
-                    &name[..n],
-                ) {
-                    Some(id) => id,
-                    None => return Err(self.window()),
-                };
-                let mut g = self.global(id)?;
-                if pass == 1 && g.def != UNDEFINED {
-                    continue;
-                }
-                g.binding = 1;
-                g.object = NONE;
-                if entry.numeric {
-                    g.def = ABSOLUTE;
-                    g.value = entry.value;
-                    g.section = Symbol::ABSOLUTE;
-                } else {
-                    let mut other = [0u8; NAME];
-                    let mut l = self.options.copy(
-                        &mut self.system,
-                        entry.text,
-                        entry.text_length,
-                        &mut other,
-                    );
-                    if self.options.compartment && &name[..n] == b"__compartment_pcc_start" {
-                        let has_keys = match self
-                            .section_names
-                            .find(&mut self.system, b".compartment_sealing_keys")
-                        {
-                            Ok(Some(_)) => true,
-                            _ => false,
-                        };
-                        if has_keys {
-                            let alt = b"__start_.compartment_sealing_keys";
-                            other[..alt.len()].copy_from_slice(alt);
-                            l = alt.len();
-                        }
-                    }
-                    if name[..n] == other[..l] {
-                        if let Some(at) = self.provided(&name[..n])? {
-                            g.def = LINKER;
-                            g.at = at;
-                            g.binding = 1;
-                            g.visibility = 2;
-                            self.set_global(id, &g)?;
-                        }
-                        continue;
-                    }
-                    let mut minus_at = None;
-                    let mut plus_at = None;
-                    let mut si = 1usize;
-                    while si + 1 < l {
-                        if other[si] == b'-' && minus_at.is_none() {
-                            minus_at = Some(si);
-                        } else if other[si] == b'+' && plus_at.is_none() {
-                            plus_at = Some(si);
-                        }
-                        si += 1;
-                    }
-                    if let Some(mi) = minus_at
-                        && let Some(off) = crate::options::number(&other[mi + 1..l])
-                        && let Some(lhs) = self.resolve_define_target(&other[..mi])?
-                    {
-                        g.def = LINKER;
-                        g.at = ALIAS;
-                        g.section = lhs;
-                        g.value = 0u64.wrapping_sub(off);
-                    } else if let Some(mi) = minus_at
-                        && let Some(lhs) = self.resolve_define_target(&other[..mi])?
-                        && let Some(rhs) = self.resolve_define_target(&other[mi + 1..l])?
-                    {
-                        g.def = LINKER;
-                        g.at = DIFF;
-                        g.section = lhs;
-                        g.value = rhs as u64;
-                    } else if let Some(pi) = plus_at
-                        && let Some(off) = crate::options::number(&other[pi + 1..l])
-                        && let Some(lhs) = self.resolve_define_target(&other[..pi])?
-                    {
-                        g.def = LINKER;
-                        g.at = ALIAS;
-                        g.section = lhs;
-                        g.value = off;
-                    } else if let Some(target) = self.resolve_define_target(&other[..l])? {
-                        g.def = LINKER;
-                        g.at = ALIAS;
-                        g.section = target;
-                        g.value = 0;
-                    } else if pass == 0 {
-                        continue;
-                    } else if g.refs != 0 {
-                        self.error(
-                            b"K001",
-                            &[b"`", &other[..l], b"`, named by --define ", &name[..n]],
-                        );
-                        failed = true;
-                    } else {
-                        continue;
-                    }
-                }
-                self.set_global(id, &g)?;
-            }
-            pass += 1;
-        }
-        if self.options.image == Image::Relocatable {
-            if self.options.compartment {
-                let mut id = 0;
-                while id < self.symbols.length() {
-                    let mut g = self.global(id)?;
-                    if g.def == UNDEFINED && g.refs != 0 {
-                        let mut name = [0u8; NAME];
-                        let n = self.symbols.name(&mut self.system, id, &mut name);
-                        let s = &name[..n];
-                        if (s == b"__init_array_start" || s == b"__init_array_end")
-                            && let Some(at) = self.provided(s)?
-                        {
-                            g.def = LINKER;
-                            g.at = at;
-                            g.binding = 1;
-                            g.visibility = 2;
-                            self.set_global(id, &g)?;
-                        }
-                    }
-                    id += 1;
-                }
-            }
-            return if failed { Err(Stop) } else { Ok(()) };
-        }
-        let mut id = 0;
-        while id < self.symbols.length() {
-            let mut g = self.global(id)?;
-            if g.def == UNDEFINED && g.refs != 0 {
-                let mut name = [0u8; NAME];
-                let n = self.symbols.name(&mut self.system, id, &mut name);
-                if let Some(at) = self.provided(&name[..n])? {
-                    g.def = LINKER;
-                    g.at = at;
-                    g.binding = 1;
-                    g.visibility = 2;
-                    self.set_global(id, &g)?;
-                }
-            }
-            id += 1;
-        }
-        if failed { Err(Stop) } else { Ok(()) }
-    }
-
-    pub fn linker_section(&mut self, id: u32) -> Result<Option<u32>, Stop> {
-        let mut at = id;
-        let mut g = self.global(at)?;
-        if g.def == LINKER && g.at == ALIAS {
-            at = g.section;
-            g = self.global(at)?;
-            if g.def != LINKER {
-                return Ok(Some(self.global_section(at)?));
-            }
-        }
-        if g.def != LINKER || (g.at != START && g.at != END) {
-            return Ok(None);
-        }
-        let mut name = [0u8; NAME];
-        let n = self.symbols.name(&mut self.system, at, &mut name);
-        match self.provided_section(&name[..n]) {
-            Some(s) => Ok(Some(self.section(s)?.index)),
-            None => Ok(None),
-        }
-    }
-
-    fn provided(&mut self, name: &[u8]) -> Result<Option<u32>, Stop> {
-        let dynamic = self.has_dynamic();
-        let at = match name {
-            b"__global_pointer$" => GP,
-            b"_GLOBAL_OFFSET_TABLE_" => START,
-            b"_DYNAMIC" => {
-                if dynamic {
-                    START
-                } else {
-                    ZERO
-                }
-            }
-            b"__bss_start" => BSS_START,
-            b"_edata" | b"edata" => DATA_END,
-            b"_end" | b"end" | b"__end" => ALL_END,
-            b"_etext" | b"etext" | b"__etext" => END,
-            b"__init_array_start" | b"__fini_array_start" | b"__preinit_array_start" => START,
-            b"__init_array_end" | b"__fini_array_end" | b"__preinit_array_end" => END,
-            b"__rela_iplt_start" | b"__rela_iplt_end" => ZERO,
-            b"__cap_tls_start" => TLS_START,
-            b"__start___cap_relocs" if self.capabilities() => START,
-            b"__stop___cap_relocs" if self.capabilities() => END,
-            _ => {
-                let (prefix, kind) = if name.len() > 8 && &name[..8] == b"__start_" {
-                    (8, START)
-                } else if name.len() > 7 && &name[..7] == b"__stop_" {
-                    (7, END)
-                } else {
-                    return Ok(None);
-                };
-                let sec = &name[prefix..];
-                if let Ok(Some(_)) = self.section_names.find(&mut self.system, sec) {
-                    return Ok(Some(kind));
-                }
-                if self.declared_output_section(sec)? {
-                    let make =
-                        Section::new(SectionType::Progbits.number(), Flags::ALLOC, 1, INPUTS);
-                    self.output_section(sec, &make)?;
-                    return Ok(Some(kind));
-                }
-                return Ok(None);
-            }
-        };
-        Ok(Some(at))
-    }
-
-    fn provided_section(&mut self, name: &[u8]) -> Option<u32> {
-        let sec: &[u8] = match name {
-            b"_GLOBAL_OFFSET_TABLE_" => b".got",
-            b"_DYNAMIC" => b".dynamic",
-            b"_etext" | b"etext" | b"__etext" => b".text",
-            b"__init_array_start" | b"__init_array_end" => b".init_array",
-            b"__fini_array_start" | b"__fini_array_end" => b".fini_array",
-            b"__preinit_array_start" | b"__preinit_array_end" => b".preinit_array",
-            _ => {
-                if name.len() > 8 && &name[..8] == b"__start_" {
-                    &name[8..]
-                } else if name.len() > 7 && &name[..7] == b"__stop_" {
-                    &name[7..]
-                } else {
-                    return None;
-                }
-            }
-        };
-        match self.section_names.find(&mut self.system, sec) {
-            Ok(Some(n)) => Some(n.index),
-            _ => None,
-        }
+        let base = self.part_address(part)?;
+        let shift = self.shift(part, at)?;
+        Ok(base
+            .wrapping_add(at)
+            .wrapping_sub(shift)
+            .wrapping_sub(addend))
     }
 
     pub fn make_sections(&mut self, slots: &Slots) -> Result<(), Stop> {
@@ -1417,6 +1591,149 @@ impl Linker {
         Ok(())
     }
 
+    pub fn number_sections(&mut self) -> Result<(), Stop> {
+        let image = self.options.image;
+        if image == Image::Raw {
+            return Ok(());
+        }
+        let count = self.layout.order.length();
+        let mut index = 1;
+        let mut k = 0;
+        while k < count {
+            let id = self.get_order(k)?;
+            k += 1;
+            let mut s = self.section(id)?;
+            let mut name = [0u8; NAME];
+            let n = self.section_name(id, &mut name);
+            s.name = match self.layout.shstrtab.add(&mut self.system, &name[..n]) {
+                Ok(at) => at,
+                Err(e) => return Err(self.failed(e, b".shstrtab")),
+            };
+            s.index = index;
+            index += 1;
+            self.set_section(id, &s)?;
+        }
+        if image == Image::Relocatable {
+            k = 0;
+            while k < count {
+                let id = self.get_order(k)?;
+                k += 1;
+                let mut s = self.section(id)?;
+                s.relocations = self.count_relocations(&s)?;
+                if s.relocations > 0 {
+                    let mut name = [0u8; NAME];
+                    let n0 = append(&mut name, 0, b".rela");
+                    let n = self.section_name(id, &mut name[n0..]);
+                    let at = match self.layout.shstrtab.add(&mut self.system, &name[..n0 + n]) {
+                        Ok(at) => at,
+                        Err(e) => return Err(self.failed(e, b".shstrtab")),
+                    };
+                    s.rela = index;
+                    s.rela_name = at;
+                    index += 1;
+                }
+                self.set_section(id, &s)?;
+            }
+        }
+        let symbols = self.options.symbols || image == Image::Relocatable;
+        if symbols {
+            self.layout.symtab_index = index;
+            self.layout.strtab_index = index + 1;
+            index += 2;
+        }
+        self.layout.shstrtab_index = index;
+        index += 1;
+        self.layout.section_count = index;
+        Ok(())
+    }
+
+    pub fn number_symbols(&mut self) -> Result<(), Stop> {
+        if !self.options.symbols && self.options.image != Image::Relocatable {
+            return Ok(());
+        }
+        let mut next = 1u32;
+        if self.options.image == Image::Relocatable {
+            let count = self.layout.order.length();
+            let mut k = 0;
+            while k < count {
+                let id = self.get_order(k)?;
+                let mut s = self.section(id)?;
+                s.symbol = next;
+                next += 1;
+                self.set_section(id, &s)?;
+                k += 1;
+            }
+        }
+        let objects = self.objects.length() as u32;
+        let mut index = 0;
+        while index < objects {
+            let mut o = self.object(index)?;
+            index += 1;
+            o.out_first = next;
+            if o.symtab != 0 {
+                let reader = self.reader(&o)?;
+                let table = self.elf_section(&o, &reader, o.symtab)?;
+                let strings = self.elf_section(&o, &reader, o.strtab)?;
+                let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 32];
+                let mut first = 1u64;
+                while first < o.locals as u64 {
+                    let want = if o.locals as u64 - first < 32 {
+                        (o.locals as u64 - first) as usize
+                    } else {
+                        32
+                    };
+                    let n = self.elf_symbols(&o, &reader, &table, first, &mut batch[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut k = 0;
+                    while k < n {
+                        let s = batch[k];
+                        let i = (first + k as u64) as u32;
+                        k += 1;
+                        if s.binding != Binding::Local {
+                            continue;
+                        }
+                        let mut name = [0u8; NAME];
+                        let l = self.elf_name(&o, &reader, &strings, s.name, &mut name)?;
+                        if !self.kept_local(&o, &s, &name[..l])? {
+                            continue;
+                        }
+                        let at = match self.layout.strtab.add(&mut self.system, &name[..l]) {
+                            Ok(at) => at,
+                            Err(e) => return Err(self.failed(e, b".strtab")),
+                        };
+                        self.set_mapped(&o, i, NONE, next, at)?;
+                        next += 1;
+                    }
+                    first += n as u64;
+                }
+            }
+            o.out_count = next - o.out_first;
+            self.set_object(index - 1, &o)?;
+        }
+        next = self.compartment_locals(next)?;
+        self.layout.symtab_locals = next;
+        let mut id = 0;
+        while id < self.symbols.length() {
+            let mut g = self.global(id)?;
+            if (g.defined() || g.refs != 0) && !self.removed(&g)? && !self.compartment_local(id)? {
+                let mut name = [0u8; NAME];
+                let n = self.symbols.name(&mut self.system, id, &mut name);
+                g.name_at = match self.layout.strtab.add(&mut self.system, &name[..n]) {
+                    Ok(at) => at,
+                    Err(e) => return Err(self.failed(e, b".strtab")),
+                };
+                g.symtab = next;
+                next += 1;
+                self.set_global(id, &g)?;
+            }
+            id += 1;
+        }
+        self.layout.symtab_count = next;
+        Ok(())
+    }
+
     pub fn order(&mut self) -> Result<(), Stop> {
         let mut e = 0;
         while e < self.options.list.length() {
@@ -1513,6 +1830,146 @@ impl Linker {
         Ok(())
     }
 
+    pub fn part_address(&mut self, index: u32) -> Result<u64, Stop> {
+        let p = self.part(index)?;
+        if p.output == NONE {
+            return Ok(0);
+        }
+        let s = self.section(p.output)?;
+        Ok(s.address + p.at)
+    }
+
+    fn place_commons(&mut self) -> Result<(), Stop> {
+        let mut size = 0u64;
+        let mut align = 1u64;
+        let mut any = false;
+        let part_index = self.parts.length() as u32;
+        let mut id = 0;
+        while id < self.symbols.length() {
+            let mut g = self.global(id)?;
+            if g.def == COMMON {
+                let a = if g.align == 0 { 1 } else { g.align };
+                size = align_up(size, a);
+                g.value = size;
+                g.section = part_index;
+                size += g.size;
+                if a > align {
+                    align = a;
+                }
+                any = true;
+                self.set_global(id, &g)?;
+            }
+            id += 1;
+        }
+        if !any {
+            return Ok(());
+        }
+        let mut p = Part::new(NONE);
+        p.kind = 8;
+        p.flags = 3;
+        p.size = size;
+        p.align = align;
+        p.state = LIVE;
+        p.synthetic = COMMONS;
+        let index = self.add_part(&p)?;
+        let make = Section::new(
+            SectionType::Nobits.number(),
+            Flags::ALLOC | Flags::WRITE,
+            align,
+            INPUTS,
+        );
+        let out = self.output_section(b".bss", &make)?;
+        self.add_to_section(out, index)
+    }
+
+    fn provided(&mut self, name: &[u8]) -> Result<Option<u32>, Stop> {
+        let dynamic = self.has_dynamic();
+        let at = match name {
+            b"__global_pointer$" => GP,
+            b"_GLOBAL_OFFSET_TABLE_" => START,
+            b"_DYNAMIC" => {
+                if dynamic {
+                    START
+                } else {
+                    ZERO
+                }
+            }
+            b"__bss_start" => BSS_START,
+            b"_edata" | b"edata" => DATA_END,
+            b"_end" | b"end" | b"__end" => ALL_END,
+            b"_etext" | b"etext" | b"__etext" => END,
+            b"__init_array_start" | b"__fini_array_start" | b"__preinit_array_start" => START,
+            b"__init_array_end" | b"__fini_array_end" | b"__preinit_array_end" => END,
+            b"__rela_iplt_start" | b"__rela_iplt_end" => ZERO,
+            b"__cap_tls_start" => TLS_START,
+            b"__start___cap_relocs" if self.capabilities() => START,
+            b"__stop___cap_relocs" if self.capabilities() => END,
+            _ => {
+                let (prefix, kind) = if name.len() > 8 && &name[..8] == b"__start_" {
+                    (8, START)
+                } else if name.len() > 7 && &name[..7] == b"__stop_" {
+                    (7, END)
+                } else {
+                    return Ok(None);
+                };
+                let sec = &name[prefix..];
+                if let Ok(Some(_)) = self.section_names.find(&mut self.system, sec) {
+                    return Ok(Some(kind));
+                }
+                if self.declared_output_section(sec)? {
+                    let make =
+                        Section::new(SectionType::Progbits.number(), Flags::ALLOC, 1, INPUTS);
+                    self.output_section(sec, &make)?;
+                    return Ok(Some(kind));
+                }
+                return Ok(None);
+            }
+        };
+        Ok(Some(at))
+    }
+
+    fn provided_section(&mut self, name: &[u8]) -> Option<u32> {
+        let sec: &[u8] = match name {
+            b"_GLOBAL_OFFSET_TABLE_" => b".got",
+            b"_DYNAMIC" => b".dynamic",
+            b"_etext" | b"etext" | b"__etext" => b".text",
+            b"__init_array_start" | b"__init_array_end" => b".init_array",
+            b"__fini_array_start" | b"__fini_array_end" => b".fini_array",
+            b"__preinit_array_start" | b"__preinit_array_end" => b".preinit_array",
+            _ => {
+                if name.len() > 8 && &name[..8] == b"__start_" {
+                    &name[8..]
+                } else if name.len() > 7 && &name[..7] == b"__stop_" {
+                    &name[7..]
+                } else {
+                    return None;
+                }
+            }
+        };
+        match self.section_names.find(&mut self.system, sec) {
+            Ok(Some(n)) => Some(n.index),
+            _ => None,
+        }
+    }
+
+    fn push_segment(&mut self, seg: &Segment) -> Result<(), Stop> {
+        if self.layout.segment_count == SEGMENTS {
+            return Err(self.error(b"R010", &[b"more than 64 segments"]));
+        }
+        self.layout.segments[self.layout.segment_count] = *seg;
+        self.layout.segment_count += 1;
+        Ok(())
+    }
+
+    pub fn push_u32(&mut self, out: &mut Store, value: u32) -> Result<(), Stop> {
+        let mut b = [0u8; 4];
+        Field::set(&mut b, 0, 4, value as u64);
+        if out.add(&mut self.system, &b).is_err() {
+            return Err(self.window());
+        }
+        Ok(())
+    }
+
     fn rank(&mut self, id: u32, s: &Section) -> Result<u32, Stop> {
         let mut e = 0;
         let mut position = 0;
@@ -1537,6 +1994,18 @@ impl Linker {
             position += 1;
         }
         Ok(10000 + class(s))
+    }
+
+    fn removed(&mut self, g: &crate::symbols::Global) -> Result<bool, Stop> {
+        if g.def != IN_SECTION || g.object == NONE {
+            return Ok(false);
+        }
+        let o = self.object(g.object)?;
+        if g.section >= o.section_count {
+            return Ok(false);
+        }
+        let p = self.part(o.parts as u32 + g.section)?;
+        Ok(p.output == NONE)
     }
 
     fn resolve_define_target(&mut self, sym: &[u8]) -> Result<Option<u32>, Stop> {
@@ -1567,454 +2036,95 @@ impl Linker {
         Ok(Some(target))
     }
 
-    fn grouped_output_section_id(&mut self, id: u32) -> Result<bool, Stop> {
-        let mut e = 0;
-        while e < self.options.list.length() {
-            let entry = match self.options.get(&mut self.system, e) {
-                Some(x) => x,
-                None => return Err(self.window()),
-            };
-            e += 1;
-            if entry.kind == crate::options::GROUP {
-                let mut want = [0u8; NAME];
-                let l =
-                    self.options
-                        .copy(&mut self.system, entry.text, entry.text_length, &mut want);
-                if let Ok(Some(found)) = self.section_names.find(&mut self.system, &want[..l])
-                    && found.index == id
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+    pub fn section_type(s: &Section) -> SectionType {
+        SectionType::from_number(s.kind)
     }
 
-    fn declared_output_section(&mut self, sec: &[u8]) -> Result<bool, Stop> {
-        let mut e = 0;
-        while e < self.options.list.length() {
-            let entry = match self.options.get(&mut self.system, e) {
-                Some(x) => x,
-                None => return Err(self.window()),
-            };
-            e += 1;
-            if entry.kind == ORDER {
-                let mut want = [0u8; NAME];
-                let l =
-                    self.options
-                        .copy(&mut self.system, entry.name, entry.name_length, &mut want);
-                if &want[..l] == sec {
-                    return Ok(true);
-                }
-            } else if entry.kind == crate::options::GROUP {
-                let mut want = [0u8; NAME];
-                let l =
-                    self.options
-                        .copy(&mut self.system, entry.text, entry.text_length, &mut want);
-                if &want[..l] == sec {
-                    return Ok(true);
-                }
-            }
+    fn sort_item_get(
+        system: &mut cap_common::system::system::System,
+        items: &mut Store,
+        idx: u64,
+    ) -> Result<(u64, usize, u32), ()> {
+        let mut b = [0u8; 16];
+        if items.get(system, idx, &mut b).is_err() {
+            return Err(());
         }
-        Ok(false)
+        let off = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let len = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+        let part = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        Ok((off, len, part))
     }
 
-    pub fn addresses(&mut self) -> Result<(), Stop> {
-        let image = self.options.image;
-        if image == Image::Relocatable {
-            return Ok(());
-        }
-        let mut wanted = 1;
-        let mut tries = 0;
-        loop {
-            let used = self.assign(wanted)?;
-            if used == wanted || tries == 4 {
-                break;
-            }
-            wanted = used;
-            tries += 1;
-        }
-        self.check_overlap()
-    }
-
-    fn assign(&mut self, phnum: usize) -> Result<usize, Stop> {
-        let image = self.options.image;
-        let bits = self.bits;
-        let headers = if image == Image::Raw {
-            0
-        } else {
-            Header::size(bits) as u64 + phnum as u64 * Segment::size(bits) as u64
+    fn sort_item_gt(
+        system: &mut cap_common::system::system::System,
+        items: &mut Store,
+        names: &mut cap_common::text::bytes::Bytes,
+        i: u64,
+        j: u64,
+    ) -> Result<bool, ()> {
+        let (oa, la, pa) = Linker::sort_item_get(system, items, i)?;
+        let (ob, lb, pb) = Linker::sort_item_get(system, items, j)?;
+        let mut ba = [0u8; NAME];
+        let mut bb = [0u8; NAME];
+        let na = match names.copy(system, oa, &mut ba[..la]) {
+            Ok(v) => v,
+            Err(_) => return Err(()),
         };
-        let base = if image.dynamic() { 0 } else { EXECUTABLE_BASE };
-        let count = self.layout.order.length();
-        let mut fixed_first = false;
-        let mut k = 0;
-        while k < count {
-            let id = self.get_order(k)?;
-            let s = self.section(id)?;
-            if s.alloc() {
-                fixed_first = s.fixed;
+        let nb = match names.copy(system, ob, &mut bb[..lb]) {
+            Ok(v) => v,
+            Err(_) => return Err(()),
+        };
+        Ok(after(&ba[..na], pa, &bb[..nb], pb))
+    }
+
+    fn sort_item_set(
+        system: &mut cap_common::system::system::System,
+        items: &mut Store,
+        idx: u64,
+        off: u64,
+        len: usize,
+        part: u32,
+    ) -> Result<(), ()> {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&off.to_le_bytes());
+        b[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&part.to_le_bytes());
+        match items.set(system, idx, &b) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn sort_sift_down(
+        system: &mut cap_common::system::system::System,
+        items: &mut Store,
+        names: &mut cap_common::text::bytes::Bytes,
+        mut root: u64,
+        end: u64,
+    ) -> Result<(), ()> {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
                 break;
             }
-            k += 1;
-        }
-        self.layout.headers = image != Image::Raw && !fixed_first;
-        self.layout.segment_count = 0;
-        self.layout.tls_start = 0;
-        self.layout.tls_end = 0;
-        let mut tls_align = 1u64;
-        let mut tls_file_end = 0u64;
-        let mut tls_seen = false;
-        let mut address = base;
-        let mut offset = headers;
-        let mut open = false;
-        let mut seg = Segment::new(Segment::LOAD, 0);
-        let mut seg_nobits = false;
-        if self.layout.headers {
-            address = base + headers;
-            open = true;
-            let seg_flags = if self.options.single_load {
-                Segment::READ | Segment::EXECUTE
-            } else {
-                Segment::READ
-            };
-            seg = Segment::new(Segment::LOAD, seg_flags);
-            seg.address = base;
-            seg.physical = base.wrapping_sub(self.options.load_offset);
-            seg.offset = 0;
-            seg.align = self.options.page_size;
-            seg.file_size = headers;
-            seg.memory_size = headers;
-        }
-        let mut first_alloc = true;
-        k = 0;
-        while k < count {
-            let id = self.get_order(k)?;
-            k += 1;
-            let mut s = self.section(id)?;
-            if !s.alloc() {
-                continue;
+            let mut swap = root;
+            if Linker::sort_item_gt(system, items, names, left, swap)? {
+                swap = left;
             }
-            let mut perm = Segment::READ;
-            if s.flags & Flags::WRITE != 0 {
-                perm |= Segment::WRITE;
+            let right = left + 1;
+            if right < end && Linker::sort_item_gt(system, items, names, right, swap)? {
+                swap = right;
             }
-            if s.flags & Flags::EXECUTE != 0 {
-                perm |= Segment::EXECUTE;
+            if swap == root {
+                break;
             }
-            let tbss = s.nobits() && s.flags & Flags::TLS != 0;
-            if s.size == 0 && !s.fixed {
-                if open && self.grouped_output_section_id(id)? {
-                    let mut nk = k;
-                    while nk < count {
-                        let nid = self.get_order(nk)?;
-                        nk += 1;
-                        let ns = self.section(nid)?;
-                        if !ns.alloc() || (ns.size == 0 && !ns.fixed) {
-                            continue;
-                        }
-                        let mut nperm = Segment::READ;
-                        if ns.flags & Flags::WRITE != 0 {
-                            nperm |= Segment::WRITE;
-                        }
-                        if ns.flags & Flags::EXECUTE != 0 {
-                            nperm |= Segment::EXECUTE;
-                        }
-                        if !ns.fixed && nperm != seg.flags {
-                            address = align_up(address, self.options.page_size);
-                        }
-                        break;
-                    }
-                }
-                address = align_up(address, s.align);
-                s.address = address;
-                s.offset = if open && !s.nobits() && !seg_nobits {
-                    seg.offset + (address - seg.address)
-                } else {
-                    offset
-                };
-                if !s.nobits() && s.offset > offset {
-                    offset = s.offset;
-                }
-                s.segment = NONE;
-                self.set_section(id, &s)?;
-                continue;
-            }
-            let load = self.load_address(id)?;
-            let mut fresh = !self.options.single_load && load.is_some() && !first_alloc;
-            if self.options.single_load {
-                address = align_up(address, s.align);
-            } else if s.fixed {
-                let at = align_up(address, s.align);
-                if !open || s.start != at || (perm != seg.flags && !first_alloc) {
-                    fresh = true;
-                }
-                address = s.start;
-            } else if !open {
-                fresh = true;
-                address = align_up(address, s.align);
-            } else if first_alloc && self.layout.headers {
-                address = align_up(address, s.align);
-            } else if perm != seg.flags || (seg_nobits && !s.nobits()) {
-                fresh = true;
-                address = align_up(align_up(address, self.options.page_size), s.align);
-            } else {
-                address = align_up(address, s.align);
-            }
-            if first_alloc && self.layout.headers && !fresh && !self.options.single_load {
-                seg.flags = perm;
-            }
-            first_alloc = false;
-            if fresh {
-                if open {
-                    self.push_segment(&seg)?;
-                }
-                offset += address.wrapping_sub(offset) & (self.options.page_size - 1);
-                seg = Segment::new(Segment::LOAD, perm);
-                seg.address = address;
-                seg.physical = match load {
-                    Some(at) => at,
-                    None => address.wrapping_sub(self.options.load_offset),
-                };
-                seg.offset = offset;
-                seg.align = self.options.page_size;
-                open = true;
-                seg_nobits = false;
-            } else {
-                offset = seg.offset + (address - seg.address);
-            }
-            s.address = address;
-            s.offset = if s.nobits() {
-                let f = seg.offset + seg.file_size;
-                if f > offset { f } else { offset }
-            } else {
-                offset
-            };
-            s.segment = self.layout.segment_count as u32;
-            if s.flags & Flags::TLS != 0 {
-                if !tls_seen {
-                    self.layout.tls_start = address;
-                    tls_seen = true;
-                }
-                if address + s.size > self.layout.tls_end {
-                    self.layout.tls_end = address + s.size;
-                }
-                if !s.nobits() {
-                    tls_file_end = address + s.size;
-                }
-                if s.align > tls_align {
-                    tls_align = s.align;
-                }
-            }
-            if !tbss {
-                let end = address.checked_add(s.size);
-                address = match end {
-                    Some(e) => e,
-                    None => return Err(self.too_far(id)),
-                };
-                if s.nobits() {
-                    seg_nobits = true;
-                } else {
-                    seg.file_size = address - seg.address;
-                    offset = seg.offset + seg.file_size;
-                }
-                seg.memory_size = address - seg.address;
-            }
-            if bits == 32 && address > 0x1_0000_0000 {
-                return Err(self.too_far(id));
-            }
-            self.set_section(id, &s)?;
-        }
-        if open {
-            self.push_segment(&seg)?;
-        }
-        if self.layout.interp != NONE {
-            let s = self.section(self.layout.interp)?;
-            let mut it = Segment::new(Segment::INTERP, Segment::READ);
-            it.address = s.address;
-            it.physical = s.address;
-            it.offset = s.offset;
-            it.file_size = s.size;
-            it.memory_size = s.size;
-            it.align = 1;
-            self.push_segment(&it)?;
-        }
-        if tls_seen {
-            let min_tls_align = if self.capabilities() {
-                (self.bits as u64 / 8) * 2
-            } else {
-                1
-            };
-            let mut t = Segment::new(Segment::TLS, Segment::READ);
-            t.address = self.layout.tls_start;
-            t.physical = t.address;
-            t.memory_size = self.layout.tls_end - t.address;
-            t.file_size = tls_file_end.saturating_sub(t.address);
-            t.align = if tls_align < min_tls_align {
-                min_tls_align
-            } else {
-                tls_align
-            };
-            let first_tls = self.first_with(Flags::TLS)?;
-            t.offset = match first_tls {
-                Some(s) => s.offset,
-                None => 0,
-            };
-            self.push_segment(&t)?;
-        }
-        if self.has_dynamic() && self.layout.dynamic != NONE {
-            let s = self.section(self.layout.dynamic)?;
-            let mut d = Segment::new(Segment::DYNAMIC, Segment::READ | Segment::WRITE);
-            d.address = s.address;
-            d.physical = s.address;
-            d.offset = s.offset;
-            d.file_size = s.size;
-            d.memory_size = s.size;
-            d.align = s.align;
-            self.push_segment(&d)?;
-        }
-        if self.layout.eh_frame_hdr != NONE {
-            let s = self.section(self.layout.eh_frame_hdr)?;
-            let mut eh = Segment::new(Segment::GNU_EH_FRAME, Segment::READ);
-            eh.address = s.address;
-            eh.physical = s.address;
-            eh.offset = s.offset;
-            eh.file_size = s.size;
-            eh.memory_size = s.size;
-            eh.align = s.align;
-            self.push_segment(&eh)?;
-        }
-        if image != Image::Raw && !self.options.single_load {
-            let mut st = Segment::new(Segment::GNU_STACK, Segment::READ | Segment::WRITE);
-            st.align = 16;
-            self.push_segment(&st)?;
-        }
-        Ok(self.layout.segment_count)
-    }
-
-    fn first_with(&mut self, flag: u64) -> Result<Option<Section>, Stop> {
-        let count = self.layout.order.length();
-        let mut k = 0;
-        while k < count {
-            let id = self.get_order(k)?;
-            let s = self.section(id)?;
-            if s.alloc() && s.flags & flag != 0 {
-                return Ok(Some(s));
-            }
-            k += 1;
-        }
-        Ok(None)
-    }
-
-    fn push_segment(&mut self, seg: &Segment) -> Result<(), Stop> {
-        if self.layout.segment_count == SEGMENTS {
-            return Err(self.error(b"R010", &[b"more than 64 segments"]));
-        }
-        self.layout.segments[self.layout.segment_count] = *seg;
-        self.layout.segment_count += 1;
-        Ok(())
-    }
-
-    fn too_far(&mut self, id: u32) -> Stop {
-        let mut name = [0u8; NAME];
-        let n = self.section_name(id, &mut name);
-        self.error(b"K003", &[&name[..n], b": placed beyond the address space"])
-    }
-
-    fn check_overlap(&mut self) -> Result<(), Stop> {
-        let n = self.layout.segment_count;
-        let mut i = 0;
-        while i < n {
-            let a = self.layout.segments[i];
-            let mut j = i + 1;
-            while j < n {
-                let b = self.layout.segments[j];
-                let both = a.kind == Segment::LOAD && b.kind == Segment::LOAD;
-                if both
-                    && a.memory_size > 0
-                    && b.memory_size > 0
-                    && a.address < b.address + b.memory_size
-                    && b.address < a.address + a.memory_size
-                {
-                    let mut x = [0u8; 18];
-                    let xn = hex(a.address, b"0x", &mut x);
-                    let mut y = [0u8; 18];
-                    let yn = hex(b.address, b"0x", &mut y);
-                    return Err(self.error(
-                        b"K003",
-                        &[b"segments at ", &x[..xn], b" and ", &y[..yn], b" overlap"],
-                    ));
-                }
-                j += 1;
-            }
-            i += 1;
+            let a = Linker::sort_item_get(system, items, root)?;
+            let b = Linker::sort_item_get(system, items, swap)?;
+            Linker::sort_item_set(system, items, root, b.0, b.1, b.2)?;
+            Linker::sort_item_set(system, items, swap, a.0, a.1, a.2)?;
+            root = swap;
         }
         Ok(())
-    }
-
-    pub fn get_order(&mut self, k: u64) -> Result<u32, Stop> {
-        let mut b = [0u8; 4];
-        if self.layout.order.get(&mut self.system, k, &mut b).is_err() {
-            return Err(self.window());
-        }
-        Ok(Field::get(&b, 0, 4) as u32)
-    }
-
-    pub fn part_address(&mut self, index: u32) -> Result<u64, Stop> {
-        let p = self.part(index)?;
-        if p.output == NONE {
-            return Ok(0);
-        }
-        let s = self.section(p.output)?;
-        Ok(s.address + p.at)
-    }
-
-    pub fn local_address(&mut self, o: &crate::object::Object, s: &Symbol) -> Result<u64, Stop> {
-        if s.section == Symbol::ABSOLUTE {
-            return Ok(s.value);
-        }
-        if s.section == Symbol::UNDEFINED || s.section >= o.section_count {
-            return Ok(0);
-        }
-        let part = o.parts as u32 + s.section;
-        if let Some((new_part, new_off)) =
-            self.merged
-                .lookup_offset(&mut self.system, part, s.value)
-        {
-            return Ok(self.part_address(new_part)?.wrapping_add(new_off));
-        }
-        let base = self.part_address(part)?;
-        let shift = self.shift(part, s.value)?;
-        Ok(base.wrapping_add(s.value).wrapping_sub(shift))
-    }
-
-    pub fn local_address_plus(
-        &mut self,
-        o: &crate::object::Object,
-        s: &Symbol,
-        addend: u64,
-    ) -> Result<u64, Stop> {
-        if s.kind != Symbol::SECTION
-            || s.section == Symbol::ABSOLUTE
-            || s.section == Symbol::UNDEFINED
-            || s.section >= o.section_count
-        {
-            return self.local_address(o, s);
-        }
-        let part = o.parts as u32 + s.section;
-        let at = s.value.wrapping_add(addend);
-        if let Some((new_part, new_off)) = self.merged.lookup_offset(&mut self.system, part, at) {
-            return Ok(self
-                .part_address(new_part)?
-                .wrapping_add(new_off)
-                .wrapping_sub(addend));
-        }
-        let base = self.part_address(part)?;
-        let shift = self.shift(part, at)?;
-        Ok(base
-            .wrapping_add(at)
-            .wrapping_sub(shift)
-            .wrapping_sub(addend))
     }
 
     pub fn symbol_addresses(&mut self) -> Result<(), Stop> {
@@ -2120,71 +2230,18 @@ impl Linker {
         Ok(())
     }
 
-    fn linker_value(&mut self, name: &[u8], at: u32) -> Result<u64, Stop> {
-        match at {
-            START | END => match self.provided_section(name) {
-                Some(id) => {
-                    let s = self.section(id)?;
-                    Ok(if at == START {
-                        s.address
-                    } else {
-                        s.address + s.size
-                    })
-                }
-                None => self.edge(DATA_END),
-            },
-            GP => {
-                let sdata = match self.section_names.find(&mut self.system, b".sdata") {
-                    Ok(Some(n)) => Some(self.section(n.index)?.address),
-                    _ => None,
-                };
-                let start = match sdata {
-                    Some(a) => a,
-                    None => match self.first_with(Flags::WRITE)? {
-                        Some(s) => s.address,
-                        None => self.edge(ALL_END)?,
-                    },
-                };
-                Ok(start + 0x800)
-            }
-            ZERO => Ok(0),
-            TLS_START => Ok(self.layout.tls_start),
-            _ => self.edge(at),
+    pub fn table_names(&mut self) -> Result<[u32; 3], Stop> {
+        let mut out = [0u32; 3];
+        let names: [&[u8]; 3] = [b".symtab", b".strtab", b".shstrtab"];
+        let mut i = 0;
+        while i < 3 {
+            out[i] = match self.layout.shstrtab.add(&mut self.system, names[i]) {
+                Ok(at) => at,
+                Err(e) => return Err(self.failed(e, b".shstrtab")),
+            };
+            i += 1;
         }
-    }
-
-    fn edge(&mut self, at: u32) -> Result<u64, Stop> {
-        let count = self.layout.order.length();
-        let mut data_end = 0u64;
-        let mut all_end = 0u64;
-        let mut bss = None;
-        let mut k = 0;
-        while k < count {
-            let id = self.get_order(k)?;
-            k += 1;
-            let s = self.section(id)?;
-            if !s.alloc() || (s.nobits() && s.flags & Flags::TLS != 0) {
-                continue;
-            }
-            let end = s.address + s.size;
-            if end > all_end {
-                all_end = end;
-            }
-            if !s.nobits() && end > data_end {
-                data_end = end;
-            }
-            if s.nobits() && bss.is_none() {
-                bss = Some(s.address);
-            }
-        }
-        Ok(match at {
-            DATA_END => data_end,
-            ALL_END => all_end,
-            _ => match bss {
-                Some(b) => b,
-                None => data_end,
-            },
-        })
+        Ok(out)
     }
 
     pub fn tables(&mut self) -> Result<(), Stop> {
@@ -2263,243 +2320,10 @@ impl Linker {
         Ok(())
     }
 
-    pub fn number_symbols(&mut self) -> Result<(), Stop> {
-        if !self.options.symbols && self.options.image != Image::Relocatable {
-            return Ok(());
-        }
-        let mut next = 1u32;
-        if self.options.image == Image::Relocatable {
-            let count = self.layout.order.length();
-            let mut k = 0;
-            while k < count {
-                let id = self.get_order(k)?;
-                let mut s = self.section(id)?;
-                s.symbol = next;
-                next += 1;
-                self.set_section(id, &s)?;
-                k += 1;
-            }
-        }
-        let objects = self.objects.length() as u32;
-        let mut index = 0;
-        while index < objects {
-            let mut o = self.object(index)?;
-            index += 1;
-            o.out_first = next;
-            if o.symtab != 0 {
-                let reader = self.reader(&o)?;
-                let table = self.elf_section(&o, &reader, o.symtab)?;
-                let strings = self.elf_section(&o, &reader, o.strtab)?;
-                let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 32];
-                let mut first = 1u64;
-                while first < o.locals as u64 {
-                    let want = if o.locals as u64 - first < 32 {
-                        (o.locals as u64 - first) as usize
-                    } else {
-                        32
-                    };
-                    let n = self.elf_symbols(&o, &reader, &table, first, &mut batch[..want])?;
-                    if n == 0 {
-                        break;
-                    }
-                    let mut k = 0;
-                    while k < n {
-                        let s = batch[k];
-                        let i = (first + k as u64) as u32;
-                        k += 1;
-                        if s.binding != Binding::Local {
-                            continue;
-                        }
-                        let mut name = [0u8; NAME];
-                        let l = self.elf_name(&o, &reader, &strings, s.name, &mut name)?;
-                        if !self.kept_local(&o, &s, &name[..l])? {
-                            continue;
-                        }
-                        let at = match self.layout.strtab.add(&mut self.system, &name[..l]) {
-                            Ok(at) => at,
-                            Err(e) => return Err(self.failed(e, b".strtab")),
-                        };
-                        self.set_mapped(&o, i, NONE, next, at)?;
-                        next += 1;
-                    }
-                    first += n as u64;
-                }
-            }
-            o.out_count = next - o.out_first;
-            self.set_object(index - 1, &o)?;
-        }
-        next = self.compartment_locals(next)?;
-        self.layout.symtab_locals = next;
-        let mut id = 0;
-        while id < self.symbols.length() {
-            let mut g = self.global(id)?;
-            if (g.defined() || g.refs != 0) && !self.removed(&g)? && !self.compartment_local(id)? {
-                let mut name = [0u8; NAME];
-                let n = self.symbols.name(&mut self.system, id, &mut name);
-                g.name_at = match self.layout.strtab.add(&mut self.system, &name[..n]) {
-                    Ok(at) => at,
-                    Err(e) => return Err(self.failed(e, b".strtab")),
-                };
-                g.symtab = next;
-                next += 1;
-                self.set_global(id, &g)?;
-            }
-            id += 1;
-        }
-        self.layout.symtab_count = next;
-        Ok(())
-    }
-
-    fn removed(&mut self, g: &crate::symbols::Global) -> Result<bool, Stop> {
-        if g.def != IN_SECTION || g.object == NONE {
-            return Ok(false);
-        }
-        let o = self.object(g.object)?;
-        if g.section >= o.section_count {
-            return Ok(false);
-        }
-        let p = self.part(o.parts as u32 + g.section)?;
-        Ok(p.output == NONE)
-    }
-
-    fn kept_local(
-        &mut self,
-        o: &crate::object::Object,
-        s: &Symbol,
-        name: &[u8],
-    ) -> Result<bool, Stop> {
-        if s.kind == Symbol::SECTION || s.kind == Symbol::FILE {
-            return Ok(false);
-        }
-        if s.section == Symbol::ABSOLUTE {
-            return Ok(true);
-        }
-        if s.section == Symbol::UNDEFINED
-            && crate::cheriot::vendor_symbol(name)
-            && self.options.image == Image::Relocatable
-        {
-            return Ok(true);
-        }
-        if s.section == Symbol::UNDEFINED || s.section >= o.section_count {
-            return Ok(false);
-        }
-        let p = self.part(o.parts as u32 + s.section)?;
-        Ok(p.output != NONE)
-    }
-
-    pub fn number_sections(&mut self) -> Result<(), Stop> {
-        let image = self.options.image;
-        if image == Image::Raw {
-            return Ok(());
-        }
-        let count = self.layout.order.length();
-        let mut index = 1;
-        let mut k = 0;
-        while k < count {
-            let id = self.get_order(k)?;
-            k += 1;
-            let mut s = self.section(id)?;
-            let mut name = [0u8; NAME];
-            let n = self.section_name(id, &mut name);
-            s.name = match self.layout.shstrtab.add(&mut self.system, &name[..n]) {
-                Ok(at) => at,
-                Err(e) => return Err(self.failed(e, b".shstrtab")),
-            };
-            s.index = index;
-            index += 1;
-            self.set_section(id, &s)?;
-        }
-        if image == Image::Relocatable {
-            k = 0;
-            while k < count {
-                let id = self.get_order(k)?;
-                k += 1;
-                let mut s = self.section(id)?;
-                s.relocations = self.count_relocations(&s)?;
-                if s.relocations > 0 {
-                    let mut name = [0u8; NAME];
-                    let n0 = append(&mut name, 0, b".rela");
-                    let n = self.section_name(id, &mut name[n0..]);
-                    let at = match self.layout.shstrtab.add(&mut self.system, &name[..n0 + n]) {
-                        Ok(at) => at,
-                        Err(e) => return Err(self.failed(e, b".shstrtab")),
-                    };
-                    s.rela = index;
-                    s.rela_name = at;
-                    index += 1;
-                }
-                self.set_section(id, &s)?;
-            }
-        }
-        let symbols = self.options.symbols || image == Image::Relocatable;
-        if symbols {
-            self.layout.symtab_index = index;
-            self.layout.strtab_index = index + 1;
-            index += 2;
-        }
-        self.layout.shstrtab_index = index;
-        index += 1;
-        self.layout.section_count = index;
-        Ok(())
-    }
-
-    fn count_relocations(&mut self, s: &Section) -> Result<u64, Stop> {
-        let mut total = 0u64;
-        let mut p = s.first;
-        while p != NONE {
-            let part = self.part(p)?;
-            total += part.relocations as u64;
-            p = part.next;
-        }
-        Ok(total)
-    }
-
-    pub fn table_names(&mut self) -> Result<[u32; 3], Stop> {
-        let mut out = [0u32; 3];
-        let names: [&[u8]; 3] = [b".symtab", b".strtab", b".shstrtab"];
-        let mut i = 0;
-        while i < 3 {
-            out[i] = match self.layout.shstrtab.add(&mut self.system, names[i]) {
-                Ok(at) => at,
-                Err(e) => return Err(self.failed(e, b".shstrtab")),
-            };
-            i += 1;
-        }
-        Ok(out)
-    }
-
-    fn count_eh_fdes(&mut self, eh_id: u32) -> Result<u32, Stop> {
-        let s = self.section(eh_id)?;
-        let mut count = 0u32;
-        let mut index = s.first;
-        while index != NONE {
-            let p = self.part(index)?;
-            index = p.next;
-            if p.object == NONE || p.size < 8 {
-                continue;
-            }
-            let o = self.object(p.object)?;
-            let reader = self.reader(&o)?;
-            let mut pos = 0u64;
-            while pos + 8 <= p.size {
-                let mut hdr = [0u8; 8];
-                self.elf_bytes(&o, &reader, p.offset + pos, &mut hdr)?;
-                let len = Field::get32(&hdr, 0) as u64;
-                if len == 0 || pos + 4 + len > p.size {
-                    break;
-                }
-                let cie_ptr = Field::get32(&hdr, 4);
-                if cie_ptr != 0 {
-                    count += 1;
-                }
-                pos += 4 + len;
-            }
-        }
-        Ok(count)
-    }
-
-    pub fn section_type(s: &Section) -> SectionType {
-        SectionType::from_number(s.kind)
+    fn too_far(&mut self, id: u32) -> Stop {
+        let mut name = [0u8; NAME];
+        let n = self.section_name(id, &mut name);
+        self.error(b"K003", &[&name[..n], b": placed beyond the address space"])
     }
 }
 
@@ -2515,4 +2339,49 @@ fn after(a: &[u8], pa: u32, b: &[u8], pb: u32) -> bool {
         return a.len() > b.len();
     }
     pa > pb
+}
+
+fn class(s: &Section) -> u32 {
+    if !s.alloc() {
+        return 6;
+    }
+    let tls = s.flags & Flags::TLS != 0;
+    if s.flags & Flags::EXECUTE != 0 {
+        0
+    } else if s.flags & Flags::WRITE == 0 {
+        1
+    } else if tls && !s.nobits() {
+        2
+    } else if tls {
+        3
+    } else if !s.nobits() {
+        4
+    } else {
+        5
+    }
+}
+
+pub fn elf_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h << 4).wrapping_add(name[i] as u32);
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+        i += 1;
+    }
+    h
+}
+
+pub fn group(name: &[u8], image: Image, out: &mut [u8]) -> usize {
+    let mut chosen = name;
+    if image != Image::Relocatable
+        && let Some(g) = grouped(name)
+    {
+        chosen = g;
+    }
+    copy(out, chosen)
 }

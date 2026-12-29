@@ -9,13 +9,10 @@ use cap_common_elf::header::Header;
 use cap_common_elf::note::Note;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
-
 use crate::image::Image;
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::part::{DISCARDED, Part, SPECIAL};
 use crate::symbols::{ABSOLUTE, COMMON, Global, IN_SECTION, STRONG_REF, UNDEFINED, WEAK_REF};
-
-pub const OBJECT: usize = 96;
 
 const ABI_FLAGS: u32 = Header::FLOAT_QUAD
     | Header::RVE
@@ -23,6 +20,10 @@ const ABI_FLAGS: u32 = Header::FLOAT_QUAD
     | Header::CAP_MODE
     | Header::CHERIOT
     | cap_common_riscv::flavour::EF_RISCV_RVY_V1_0;
+
+pub const CAPABILITIES: usize = 96;
+const GROUP_MEMBERS: usize = 64;
+pub const OBJECT: usize = 96;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Object {
@@ -47,151 +48,120 @@ pub struct Object {
     pub archive_file: u32,
 }
 
-impl Object {
-    pub fn read(b: &[u8]) -> Object {
-        Object {
-            file: Field::get(b, 0, 4) as u32,
-            bits: b[4] as u32,
-            member: b[5],
-            base: Field::get(b, 8, 8),
-            header: Field::get(b, 16, 8),
-            flags: Field::get(b, 24, 4) as u32,
-            section_count: Field::get(b, 28, 4) as u32,
-            symtab: Field::get(b, 32, 4) as u32,
-            symbol_count: Field::get(b, 36, 4) as u32,
-            locals: Field::get(b, 40, 4) as u32,
-            strtab: Field::get(b, 44, 4) as u32,
-            parts: Field::get(b, 48, 8),
-            map: Field::get(b, 56, 8),
-            names: Field::get(b, 64, 4) as u32,
-            name_length: Field::get(b, 68, 4) as u32,
-            name: Field::get(b, 72, 8),
-            out_first: Field::get(b, 80, 4) as u32,
-            out_count: Field::get(b, 84, 4) as u32,
-            archive_file: Field::get(b, 88, 4) as u32,
-        }
-    }
-
-    pub fn write(&self, b: &mut [u8]) {
-        Field::set(b, 0, 4, self.file as u64);
-        b[4] = self.bits as u8;
-        b[5] = self.member;
-        b[6] = 0;
-        b[7] = 0;
-        Field::set(b, 8, 8, self.base);
-        Field::set(b, 16, 8, self.header);
-        Field::set(b, 24, 4, self.flags as u64);
-        Field::set(b, 28, 4, self.section_count as u64);
-        Field::set(b, 32, 4, self.symtab as u64);
-        Field::set(b, 36, 4, self.symbol_count as u64);
-        Field::set(b, 40, 4, self.locals as u64);
-        Field::set(b, 44, 4, self.strtab as u64);
-        Field::set(b, 48, 8, self.parts);
-        Field::set(b, 56, 8, self.map);
-        Field::set(b, 64, 4, self.names as u64);
-        Field::set(b, 68, 4, self.name_length as u64);
-        Field::set(b, 72, 8, self.name);
-        Field::set(b, 80, 4, self.out_first as u64);
-        Field::set(b, 84, 4, self.out_count as u64);
-        Field::set(b, 88, 4, self.archive_file as u64);
-        Field::set(b, 92, 4, 0);
-    }
-
-    pub fn new(file: u32, base: u64, header: u64) -> Object {
-        Object {
-            file,
-            bits: 0,
-            member: (header != 0) as u8,
-            base,
-            header,
-            flags: 0,
-            section_count: 0,
-            symtab: 0,
-            strtab: 0,
-            symbol_count: 0,
-            locals: 0,
-            names: 0,
-            parts: 0,
-            map: 0,
-            name: 0,
-            name_length: 0,
-            out_first: 0,
-            out_count: 0,
-            archive_file: NONE,
-        }
-    }
-}
-
-fn default_flavour(flags: u32, out: &mut [u8; CAPABILITIES]) -> usize {
-    let text: &[u8] = if flags & Header::CHERIOT != 0 {
-        b":format :cheriot :checked :hardware :hybrid false"
-    } else if flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
-    {
-        if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
-            b":format :y :checked :hardware :hybrid false :rvy-profile :rvy-1.0"
-        } else {
-            b":format :y :checked :hardware :hybrid false"
-        }
-    } else {
-        b":format :none :checked :erased :hybrid false"
-    };
-    out[..text.len()].copy_from_slice(text);
-    text.len()
-}
-
-fn flavour(description: &[u8], out: &mut [u8; CAPABILITIES]) -> usize {
-    let key = b":capabilities {";
-    let mut i = 0;
-    while i + key.len() <= description.len() {
-        if &description[i..i + key.len()] == key {
-            let mut n = 0;
-            let mut j = i + key.len();
-            while j < description.len() && description[j] != b'}' && n < CAPABILITIES {
-                out[n] = description[j];
-                n += 1;
-                j += 1;
-            }
-            return n;
-        }
-        i += 1;
-    }
-    let none = b":format :none :checked :erased :hybrid false";
-    out[..none.len()].copy_from_slice(none);
-    none.len()
-}
-
-pub const CAPABILITIES: usize = 96;
-
-fn describe(bits: u32, flags: u32, cheri: &[u8], out: &mut [u8; 160]) -> usize {
-    let mut n = append(out, 0, if bits == 64 { b"rv64" } else { b"rv32" });
-    if flags & Header::RVE != 0 {
-        n = append(out, n, b"e");
-    }
-    n = append(
-        out,
-        n,
-        match flags & Header::FLOAT_QUAD {
-            Header::FLOAT_SINGLE => b" float-abi f",
-            Header::FLOAT_DOUBLE => b" float-abi d",
-            Header::FLOAT_QUAD => b" float-abi q",
-            _ => b" float-abi soft",
-        },
-    );
-    if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
-        n = append(out, n, b" rvy-1.0");
-    } else if flags & Header::CHERIOT == 0
-        && flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
-    {
-        n = append(out, n, b" rvy-0.9.10");
-    }
-    n = append(out, n, b" capabilities {");
-    n = append(out, n, cheri);
-    append(out, n, b"}")
-}
-
-const GROUP_MEMBERS: usize = 64;
-
 impl Linker {
+    pub fn allows_undefined(&self) -> bool {
+        self.options.image == Image::Relocatable || self.options.image == Image::Shared
+    }
+
+    fn copied(&self, kind: &SectionType, flags: u64) -> bool {
+        if flags & Flags::EXCLUDE != 0 {
+            return false;
+        }
+        match kind {
+            SectionType::Null
+            | SectionType::Symtab
+            | SectionType::Strtab
+            | SectionType::Rela
+            | SectionType::Hash
+            | SectionType::Dynamic
+            | SectionType::Rel
+            | SectionType::Dynsym
+            | SectionType::Group
+            | SectionType::SymtabShndx => false,
+            _ => true,
+        }
+    }
+
+    fn drop_repeated_groups(
+        &mut self,
+        o: &Object,
+        reader: &cap_common_elf::reader::Reader,
+    ) -> Result<(), Stop> {
+        if o.symtab == 0 {
+            return Ok(());
+        }
+        let mut i = 1;
+        while i < o.section_count {
+            let p = self.part(o.parts as u32 + i)?;
+            i += 1;
+            if p.kind != SectionType::Group.number() || p.size < 4 {
+                continue;
+            }
+            let mut words = [0u8; 4 * GROUP_MEMBERS];
+            let size = if p.size as usize > words.len() {
+                words.len()
+            } else {
+                p.size as usize
+            };
+            self.elf_bytes(o, reader, p.offset, &mut words[..size])?;
+            if words[0] & 1 == 0 {
+                continue;
+            }
+            let table = self.elf_section(o, reader, o.symtab)?;
+            let strings = self.elf_section(o, reader, o.strtab)?;
+            let mut one = [Symbol::new(0, Binding::Local, 0, 0, 0); 1];
+            if self.elf_symbols(o, reader, &table, p.info as u64, &mut one)? == 0 {
+                continue;
+            }
+            let mut name = [0u8; NAME];
+            let mut n = self.elf_name(o, reader, &strings, one[0].name, &mut name)?;
+            if n == 0 && one[0].kind == Symbol::SECTION {
+                let names = self.elf_section(o, reader, o.names)?;
+                let s = self.elf_section(o, reader, one[0].section)?;
+                n = self.elf_name(o, reader, &names, s.name, &mut name)?;
+            }
+            let found = match self.comdats.find(&mut self.system, &name[..n]) {
+                Ok(f) => f.is_some(),
+                Err(_) => return Err(self.window()),
+            };
+            if !found {
+                let dir = self.dir();
+                if self
+                    .comdats
+                    .add(&mut self.system, &dir[..self.directory_length], &name[..n])
+                    .is_err()
+                {
+                    return Err(self.window());
+                }
+                continue;
+            }
+            let mut w = 4;
+            while w + 4 <= size {
+                let member =
+                    u32::from_le_bytes([words[w], words[w + 1], words[w + 2], words[w + 3]]);
+                w += 4;
+                if member > 0 && member < o.section_count {
+                    let mut m = self.part(o.parts as u32 + member)?;
+                    m.state |= SPECIAL | DISCARDED;
+                    self.set_part(o.parts as u32 + member, &m)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate(&mut self, id: u32, g: &Global, o: &Object) -> Result<(), Stop> {
+        let mut name = [0u8; NAME];
+        let n = self.symbols.name(&mut self.system, id, &mut name);
+        let first = self.object(g.object)?;
+        let mut a = [0u8; NAME];
+        let a_length = self.object_name(&first, &mut a);
+        let mut b = [0u8; NAME];
+        let b_length = self.object_name(o, &mut b);
+        self.error(
+            b"K002",
+            &[
+                b"`",
+                &name[..n],
+                b"` in ",
+                &a[..a_length],
+                b" and ",
+                &b[..b_length],
+            ],
+        );
+        Ok(())
+    }
+
     pub fn read_object(
         &mut self,
         file: u32,
@@ -473,25 +443,6 @@ impl Linker {
         Ok(())
     }
 
-    fn copied(&self, kind: &SectionType, flags: u64) -> bool {
-        if flags & Flags::EXCLUDE != 0 {
-            return false;
-        }
-        match kind {
-            SectionType::Null
-            | SectionType::Symtab
-            | SectionType::Strtab
-            | SectionType::Rela
-            | SectionType::Hash
-            | SectionType::Dynamic
-            | SectionType::Rel
-            | SectionType::Dynsym
-            | SectionType::Group
-            | SectionType::SymtabShndx => false,
-            _ => true,
-        }
-    }
-
     fn read_symbols(
         &mut self,
         index: u32,
@@ -537,74 +488,6 @@ impl Linker {
                 k += 1;
             }
             first += n as u64;
-        }
-        Ok(())
-    }
-
-    fn drop_repeated_groups(
-        &mut self,
-        o: &Object,
-        reader: &cap_common_elf::reader::Reader,
-    ) -> Result<(), Stop> {
-        if o.symtab == 0 {
-            return Ok(());
-        }
-        let mut i = 1;
-        while i < o.section_count {
-            let p = self.part(o.parts as u32 + i)?;
-            i += 1;
-            if p.kind != SectionType::Group.number() || p.size < 4 {
-                continue;
-            }
-            let mut words = [0u8; 4 * GROUP_MEMBERS];
-            let size = if p.size as usize > words.len() {
-                words.len()
-            } else {
-                p.size as usize
-            };
-            self.elf_bytes(o, reader, p.offset, &mut words[..size])?;
-            if words[0] & 1 == 0 {
-                continue;
-            }
-            let table = self.elf_section(o, reader, o.symtab)?;
-            let strings = self.elf_section(o, reader, o.strtab)?;
-            let mut one = [Symbol::new(0, Binding::Local, 0, 0, 0); 1];
-            if self.elf_symbols(o, reader, &table, p.info as u64, &mut one)? == 0 {
-                continue;
-            }
-            let mut name = [0u8; NAME];
-            let mut n = self.elf_name(o, reader, &strings, one[0].name, &mut name)?;
-            if n == 0 && one[0].kind == Symbol::SECTION {
-                let names = self.elf_section(o, reader, o.names)?;
-                let s = self.elf_section(o, reader, one[0].section)?;
-                n = self.elf_name(o, reader, &names, s.name, &mut name)?;
-            }
-            let found = match self.comdats.find(&mut self.system, &name[..n]) {
-                Ok(f) => f.is_some(),
-                Err(_) => return Err(self.window()),
-            };
-            if !found {
-                let dir = self.dir();
-                if self
-                    .comdats
-                    .add(&mut self.system, &dir[..self.directory_length], &name[..n])
-                    .is_err()
-                {
-                    return Err(self.window());
-                }
-                continue;
-            }
-            let mut w = 4;
-            while w + 4 <= size {
-                let member =
-                    u32::from_le_bytes([words[w], words[w + 1], words[w + 2], words[w + 3]]);
-                w += 4;
-                if member > 0 && member < o.section_count {
-                    let mut m = self.part(o.parts as u32 + member)?;
-                    m.state |= SPECIAL | DISCARDED;
-                    self.set_part(o.parts as u32 + member, &m)?;
-                }
-            }
         }
         Ok(())
     }
@@ -685,30 +568,144 @@ impl Linker {
         }
         Ok(id)
     }
+}
 
-    fn duplicate(&mut self, id: u32, g: &Global, o: &Object) -> Result<(), Stop> {
-        let mut name = [0u8; NAME];
-        let n = self.symbols.name(&mut self.system, id, &mut name);
-        let first = self.object(g.object)?;
-        let mut a = [0u8; NAME];
-        let a_length = self.object_name(&first, &mut a);
-        let mut b = [0u8; NAME];
-        let b_length = self.object_name(o, &mut b);
-        self.error(
-            b"K002",
-            &[
-                b"`",
-                &name[..n],
-                b"` in ",
-                &a[..a_length],
-                b" and ",
-                &b[..b_length],
-            ],
-        );
-        Ok(())
+impl Object {
+    pub fn new(file: u32, base: u64, header: u64) -> Object {
+        Object {
+            file,
+            bits: 0,
+            member: (header != 0) as u8,
+            base,
+            header,
+            flags: 0,
+            section_count: 0,
+            symtab: 0,
+            strtab: 0,
+            symbol_count: 0,
+            locals: 0,
+            names: 0,
+            parts: 0,
+            map: 0,
+            name: 0,
+            name_length: 0,
+            out_first: 0,
+            out_count: 0,
+            archive_file: NONE,
+        }
     }
 
-    pub fn allows_undefined(&self) -> bool {
-        self.options.image == Image::Relocatable || self.options.image == Image::Shared
+    pub fn read(b: &[u8]) -> Object {
+        Object {
+            file: Field::get(b, 0, 4) as u32,
+            bits: b[4] as u32,
+            member: b[5],
+            base: Field::get(b, 8, 8),
+            header: Field::get(b, 16, 8),
+            flags: Field::get(b, 24, 4) as u32,
+            section_count: Field::get(b, 28, 4) as u32,
+            symtab: Field::get(b, 32, 4) as u32,
+            symbol_count: Field::get(b, 36, 4) as u32,
+            locals: Field::get(b, 40, 4) as u32,
+            strtab: Field::get(b, 44, 4) as u32,
+            parts: Field::get(b, 48, 8),
+            map: Field::get(b, 56, 8),
+            names: Field::get(b, 64, 4) as u32,
+            name_length: Field::get(b, 68, 4) as u32,
+            name: Field::get(b, 72, 8),
+            out_first: Field::get(b, 80, 4) as u32,
+            out_count: Field::get(b, 84, 4) as u32,
+            archive_file: Field::get(b, 88, 4) as u32,
+        }
     }
+
+    pub fn write(&self, b: &mut [u8]) {
+        Field::set(b, 0, 4, self.file as u64);
+        b[4] = self.bits as u8;
+        b[5] = self.member;
+        b[6] = 0;
+        b[7] = 0;
+        Field::set(b, 8, 8, self.base);
+        Field::set(b, 16, 8, self.header);
+        Field::set(b, 24, 4, self.flags as u64);
+        Field::set(b, 28, 4, self.section_count as u64);
+        Field::set(b, 32, 4, self.symtab as u64);
+        Field::set(b, 36, 4, self.symbol_count as u64);
+        Field::set(b, 40, 4, self.locals as u64);
+        Field::set(b, 44, 4, self.strtab as u64);
+        Field::set(b, 48, 8, self.parts);
+        Field::set(b, 56, 8, self.map);
+        Field::set(b, 64, 4, self.names as u64);
+        Field::set(b, 68, 4, self.name_length as u64);
+        Field::set(b, 72, 8, self.name);
+        Field::set(b, 80, 4, self.out_first as u64);
+        Field::set(b, 84, 4, self.out_count as u64);
+        Field::set(b, 88, 4, self.archive_file as u64);
+        Field::set(b, 92, 4, 0);
+    }
+}
+
+fn default_flavour(flags: u32, out: &mut [u8; CAPABILITIES]) -> usize {
+    let text: &[u8] = if flags & Header::CHERIOT != 0 {
+        b":format :cheriot :checked :hardware :hybrid false"
+    } else if flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
+    {
+        if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
+            b":format :y :checked :hardware :hybrid false :rvy-profile :rvy-1.0"
+        } else {
+            b":format :y :checked :hardware :hybrid false"
+        }
+    } else {
+        b":format :none :checked :erased :hybrid false"
+    };
+    out[..text.len()].copy_from_slice(text);
+    text.len()
+}
+
+fn describe(bits: u32, flags: u32, cheri: &[u8], out: &mut [u8; 160]) -> usize {
+    let mut n = append(out, 0, if bits == 64 { b"rv64" } else { b"rv32" });
+    if flags & Header::RVE != 0 {
+        n = append(out, n, b"e");
+    }
+    n = append(
+        out,
+        n,
+        match flags & Header::FLOAT_QUAD {
+            Header::FLOAT_SINGLE => b" float-abi f",
+            Header::FLOAT_DOUBLE => b" float-abi d",
+            Header::FLOAT_QUAD => b" float-abi q",
+            _ => b" float-abi soft",
+        },
+    );
+    if flags & cap_common_riscv::flavour::EF_RISCV_RVY_V1_0 != 0 {
+        n = append(out, n, b" rvy-1.0");
+    } else if flags & Header::CHERIOT == 0
+        && flags & (Header::CHERIABI | Header::CAP_MODE) == (Header::CHERIABI | Header::CAP_MODE)
+    {
+        n = append(out, n, b" rvy-0.9.10");
+    }
+    n = append(out, n, b" capabilities {");
+    n = append(out, n, cheri);
+    append(out, n, b"}")
+}
+
+fn flavour(description: &[u8], out: &mut [u8; CAPABILITIES]) -> usize {
+    let key = b":capabilities {";
+    let mut i = 0;
+    while i + key.len() <= description.len() {
+        if &description[i..i + key.len()] == key {
+            let mut n = 0;
+            let mut j = i + key.len();
+            while j < description.len() && description[j] != b'}' && n < CAPABILITIES {
+                out[n] = description[j];
+                n += 1;
+                j += 1;
+            }
+            return n;
+        }
+        i += 1;
+    }
+    let none = b":format :none :checked :erased :hybrid false";
+    out[..none.len()].copy_from_slice(none);
+    none.len()
 }

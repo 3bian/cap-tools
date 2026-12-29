@@ -8,7 +8,6 @@ use cap_common_elf::relocation::Relocation;
 use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_elf::symbol::Symbol;
 use cap_common_riscv::encoding::pack;
-
 use crate::image::Image;
 use crate::linker::{Linker, NONE, Stop};
 use crate::object::Object;
@@ -20,51 +19,12 @@ use crate::table::Family;
 
 const RECORD: usize = 24;
 
-pub fn resolver(bits: u32) -> [u8; 8] {
-    let load = if bits == 64 {
-        pack::LD_A0_8_A0
-    } else {
-        pack::LW_A0_4_A0
-    };
-    let mut out = [0u8; 8];
-    Field::put32(&mut out, 0, load);
-    Field::put32(&mut out, 4, pack::JR_T0);
-    out
-}
-
 pub struct Dynamic {
     pub relocations: Store,
     pub plt: Store,
 }
 
 impl Dynamic {
-    pub fn new(linker: &mut Linker) -> Result<Dynamic, Stop> {
-        let dir = linker.dir();
-        let d = &dir[..linker.directory_length];
-        let relocations = match Store::new(&mut linker.system, d, RECORD, linker.pages) {
-            Ok(s) => s,
-            Err(_) => return Err(linker.window()),
-        };
-        let plt = match Store::new(&mut linker.system, d, RECORD, linker.pages) {
-            Ok(s) => s,
-            Err(_) => return Err(linker.window()),
-        };
-        Ok(Dynamic { relocations, plt })
-    }
-
-    pub fn get(&mut self, linker: &mut Linker, plt: bool, index: u64) -> Result<Relocation, Stop> {
-        let mut b = [0u8; RECORD];
-        let table = if plt {
-            &mut self.plt
-        } else {
-            &mut self.relocations
-        };
-        if table.get(&mut linker.system, index, &mut b).is_err() {
-            return Err(linker.window());
-        }
-        Ok(Relocation::read(64, &b))
-    }
-
     fn add(&mut self, linker: &mut Linker, plt: bool, r: Relocation) -> Result<(), Stop> {
         let mut b = [0u8; RECORD];
         if r.write(64, &mut b).is_err() {
@@ -85,58 +45,127 @@ impl Dynamic {
         self.relocations.finish(&mut linker.system);
         self.plt.finish(&mut linker.system);
     }
+
+    pub fn get(&mut self, linker: &mut Linker, plt: bool, index: u64) -> Result<Relocation, Stop> {
+        let mut b = [0u8; RECORD];
+        let table = if plt {
+            &mut self.plt
+        } else {
+            &mut self.relocations
+        };
+        if table.get(&mut linker.system, index, &mut b).is_err() {
+            return Err(linker.window());
+        }
+        Ok(Relocation::read(64, &b))
+    }
+
+    pub fn new(linker: &mut Linker) -> Result<Dynamic, Stop> {
+        let dir = linker.dir();
+        let d = &dir[..linker.directory_length];
+        let relocations = match Store::new(&mut linker.system, d, RECORD, linker.pages) {
+            Ok(s) => s,
+            Err(_) => return Err(linker.window()),
+        };
+        let plt = match Store::new(&mut linker.system, d, RECORD, linker.pages) {
+            Ok(s) => s,
+            Err(_) => return Err(linker.window()),
+        };
+        Ok(Dynamic { relocations, plt })
+    }
 }
 
 impl Linker {
-    pub fn slot_target(&mut self, slot: &Slot) -> Result<(Target, Option<Object>), Stop> {
-        if slot.object == NONE {
-            let blank = Symbol::new(
-                0,
-                cap_common_elf::binding::Binding::Local,
-                0,
-                Symbol::ABSOLUTE,
-                0,
-            );
-            return Ok((
-                Target {
-                    global: slot.index,
-                    local: 0,
-                    symbol: blank,
-                },
-                None,
-            ));
+    pub fn dynamic_entries(
+        &mut self,
+        dynamic: &Dynamic,
+        out: &mut [(u64, u64); 84],
+    ) -> Result<usize, Stop> {
+        let rela = cap_common_elf::relocation::Relocation::size(self.bits) as u64;
+        let mut n = 0;
+        let mut needed_i = 0;
+        while needed_i < self.layout.needed_count {
+            out[n] = (Tag::NEEDED, self.layout.needed[needed_i] as u64);
+            n += 1;
+            needed_i += 1;
         }
-        let o = self.object(slot.object)?;
-        let reader = self.reader(&o)?;
-        let t = self.target(&o, &reader, slot.index)?;
-        Ok((t, Some(o)))
-    }
-
-    pub fn slot_symbol(&mut self, target: &Target, o: &Option<Object>) -> Result<u64, Stop> {
-        match o {
-            Some(object) if target.global == NONE => self.local_address(object, &target.symbol),
-            _ => Ok(self.global(target.global)?.address),
+        let hash = self.section(self.layout.hash)?;
+        let dynstr = self.section(self.layout.dynstr)?;
+        let dynsym = self.section(self.layout.dynsym)?;
+        let rela_dyn = self.section(self.layout.rela_dyn)?;
+        out[n] = (Tag::HASH, hash.address);
+        n += 1;
+        out[n] = (Tag::STRTAB, dynstr.address);
+        n += 1;
+        out[n] = (Tag::SYMTAB, dynsym.address);
+        n += 1;
+        out[n] = (Tag::STRSZ, dynstr.size);
+        n += 1;
+        out[n] = (Tag::SYMENT, Symbol::size(self.bits) as u64);
+        n += 1;
+        out[n] = (Tag::RELA, rela_dyn.address);
+        n += 1;
+        out[n] = (Tag::RELASZ, dynamic.relocations.length() * rela);
+        n += 1;
+        out[n] = (Tag::RELAENT, rela);
+        n += 1;
+        if self.layout.plt != NONE {
+            let got_plt = self.section(self.layout.got_plt)?;
+            let rela_plt = self.section(self.layout.rela_plt)?;
+            out[n] = (Tag::PLTGOT, got_plt.address);
+            n += 1;
+            out[n] = (Tag::PLTRELSZ, dynamic.plt.length() * rela);
+            n += 1;
+            out[n] = (Tag::PLTREL, Tag::RELA);
+            n += 1;
+            out[n] = (Tag::JMPREL, rela_plt.address);
+            n += 1;
         }
-    }
-
-    fn dynsym_of(&mut self, target: &Target) -> Result<u32, Stop> {
-        if target.global == NONE {
-            return Ok(0);
+        if let Ok(Some(ia)) = self.section_names.find(&mut self.system, b".init_array") {
+            let sec = self.section(ia.index)?;
+            if sec.size > 0 {
+                out[n] = (25, sec.address); // DT_INIT_ARRAY
+                n += 1;
+                out[n] = (27, sec.size); // DT_INIT_ARRAYSZ
+                n += 1;
+            }
         }
-        Ok(self.global(target.global)?.dynsym)
-    }
-
-    fn word_type(&self) -> RelocationType {
-        if self.bits == 64 {
-            RelocationType::Word64
-        } else {
-            RelocationType::Word32
+        if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array") {
+            let sec = self.section(fa.index)?;
+            if sec.size > 0 {
+                out[n] = (26, sec.address); // DT_FINI_ARRAY
+                n += 1;
+                out[n] = (28, sec.size); // DT_FINI_ARRAYSZ
+                n += 1;
+            }
         }
-    }
-
-    fn tls_type(&self, kind: u32) -> RelocationType {
-        let n = if self.bits == 64 { kind + 1 } else { kind };
-        RelocationType::from_number(n)
+        let shared = self.options.image == Image::Shared;
+        let symbolic = shared && self.options.symbolic;
+        let pie = self.options.image == Image::Pie;
+        out[n] = (
+            Tag::FLAGS,
+            if symbolic {
+                Tag::DF_SYMBOLIC | Tag::DF_BIND_NOW
+            } else {
+                Tag::DF_BIND_NOW
+            },
+        );
+        n += 1;
+        out[n] = (
+            Tag::FLAGS_1,
+            if pie {
+                Tag::DF_1_NOW | Tag::DF_1_PIE
+            } else {
+                Tag::DF_1_NOW
+            },
+        );
+        n += 1;
+        if symbolic {
+            out[n] = (Tag::SYMBOLIC, 0);
+            n += 1;
+        }
+        out[n] = (Tag::NULL, 0);
+        n += 1;
+        Ok(n)
     }
 
     pub fn dynamic_relocations(
@@ -240,272 +269,11 @@ impl Linker {
         self.word_relocations(dynamic)
     }
 
-    fn word_relocations(&mut self, dynamic: &mut Dynamic) -> Result<(), Stop> {
-        let count = self.parts.length() as u32;
-        let mut index = 0;
-        while index < count {
-            let p: Part = self.part(index)?;
-            index += 1;
-            if p.special()
-                || p.output == NONE
-                || p.object == NONE
-                || p.rela == 0
-                || p.flags & cap_common_elf::flags::Flags::ALLOC == 0
-            {
-                continue;
-            }
-            let o = self.object(p.object)?;
-            let reader = self.reader(&o)?;
-            let table = self.elf_section(&o, &reader, p.rela)?;
-            let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
-            let mut first = 0u64;
-            loop {
-                let n = self.elf_relocations(&o, &reader, &table, first, &mut batch)?;
-                if n == 0 {
-                    break;
-                }
-                let mut k = 0;
-                while k < n {
-                    let r = batch[k];
-                    k += 1;
-                    let number = r.kind.number();
-                    let word = (number == Number::WORD64 && self.bits == 64)
-                        || (number == Number::WORD32 && self.bits == 32);
-                    match self.rows.get(number) {
-                        Some(row) if row.family == Family::Absolute && word => {}
-                        _ => continue,
-                    }
-                    let target = self.target(&o, &reader, r.symbol)?;
-                    if self.absolute(&target)? {
-                        continue;
-                    }
-                    let imported = self.imported(&target)?;
-                    if !self.options.image.dynamic() && !imported {
-                        continue;
-                    }
-                    let place = self.relaxed_place(index - 1, r.offset)?;
-                    if imported {
-                        let sym = self.dynsym_of(&target)?;
-                        let rel = Relocation::new(place, sym, self.word_type(), r.addend);
-                        dynamic.add(self, false, rel)?;
-                    } else {
-                        let s = if target.global == NONE {
-                            self.local_address_plus(&o, &target.symbol, r.addend as u64)?
-                        } else {
-                            self.global(target.global)?.address
-                        };
-                        let rel = Relocation::new(
-                            place,
-                            0,
-                            RelocationType::Relative,
-                            s.wrapping_add(r.addend as u64) as i64,
-                        );
-                        dynamic.add(self, false, rel)?;
-                    }
-                }
-                first += n as u64;
-            }
+    fn dynsym_of(&mut self, target: &Target) -> Result<u32, Stop> {
+        if target.global == NONE {
+            return Ok(0);
         }
-        Ok(())
-    }
-
-    pub fn got_bytes(&mut self, slots: &mut Slots, relocator: &mut Relocator) -> Result<(), Stop> {
-        let image = self.options.image;
-        let shared = image == Image::Shared;
-        let word = self.bits as u64 / 8;
-        relocator.bytes.clear();
-        let s = self.section(self.layout.got)?;
-        let zeros = [0u8; 64];
-        let mut left = s.size;
-        while left > 0 {
-            let n = if left < 64 { left as usize } else { 64 };
-            if relocator.bytes.add(&mut self.system, &zeros[..n]).is_err() {
-                return Err(self.window());
-            }
-            left -= n as u64;
-        }
-        if self.layout.dynamic != NONE {
-            let d = self.section(self.layout.dynamic)?.address;
-            self.put_word(relocator, 0, d)?;
-        }
-        let tls = self.layout.tls_start;
-        let mut i = 0;
-        while i < slots.table.length() {
-            let slot = slots.get(self, i as u32)?;
-            i += 1;
-            if slot.kind == PROCEDURE {
-                continue;
-            }
-            let (target, o) = self.slot_target(&slot)?;
-            let imported = self.imported(&target)?;
-            let sv = self.slot_symbol(&target, &o)?;
-            let at = slot.at as u64 * word;
-            match slot.kind {
-                ADDRESS => {
-                    if !imported {
-                        self.put_word(relocator, at, sv)?;
-                    }
-                }
-                INITIAL_EXEC => {
-                    if !imported {
-                        self.put_word(relocator, at, sv.wrapping_sub(tls))?;
-                    }
-                }
-                GENERAL => {
-                    if !shared {
-                        self.put_word(relocator, at, 1)?;
-                    }
-                    if !imported {
-                        self.put_word(
-                            relocator,
-                            at + word,
-                            sv.wrapping_sub(tls).wrapping_sub(DTV),
-                        )?;
-                    }
-                }
-                _ => {
-                    if !shared {
-                        let r = self.part_address(self.layout.resolver)?;
-                        self.put_word(relocator, at, r)?;
-                        self.put_word(relocator, at + word, sv.wrapping_sub(tls))?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn put_word(&mut self, relocator: &mut Relocator, at: u64, value: u64) -> Result<(), Stop> {
-        let word = self.bits as u64 / 8;
-        let mut i = 0;
-        while i < word {
-            let b = (value >> (8 * i)) as u8;
-            if relocator.bytes.set(&mut self.system, at + i, b).is_err() {
-                return Err(self.window());
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub fn plt_entry(&mut self, index: u32) -> Result<[u8; 16], Stop> {
-        let plt = self.section(self.layout.plt)?.address + 16 * index as u64;
-        let word = self.bits as u64 / 8;
-        let slot = self.section(self.layout.got_plt)?.address + (2 + index as u64) * word;
-        let v = slot.wrapping_sub(plt);
-        let auipc = pack::with_u(pack::AUIPC_T3, pack::hi20(v));
-        let load = if self.bits == 64 {
-            pack::LD_T3_T3
-        } else {
-            pack::LW_T3_T3
-        };
-        let mut out = [0u8; 16];
-        Field::put32(&mut out, 0, auipc);
-        Field::put32(&mut out, 4, pack::with_i(load, v));
-        Field::put32(&mut out, 8, pack::JALR_T1_T3);
-        Field::put32(&mut out, 12, pack::NOP);
-        Ok(out)
-    }
-
-    pub fn got_plt_word(&mut self, slot: &Slot) -> Result<u64, Stop> {
-        let (target, o) = self.slot_target(slot)?;
-        if self.ifunc(&target)? && !self.imported(&target)? {
-            return self.slot_symbol(&target, &o);
-        }
-        Ok(0)
-    }
-
-    pub fn dynamic_entries(
-        &mut self,
-        dynamic: &Dynamic,
-        out: &mut [(u64, u64); 84],
-    ) -> Result<usize, Stop> {
-        let rela = cap_common_elf::relocation::Relocation::size(self.bits) as u64;
-        let mut n = 0;
-        let mut needed_i = 0;
-        while needed_i < self.layout.needed_count {
-            out[n] = (Tag::NEEDED, self.layout.needed[needed_i] as u64);
-            n += 1;
-            needed_i += 1;
-        }
-        let hash = self.section(self.layout.hash)?;
-        let dynstr = self.section(self.layout.dynstr)?;
-        let dynsym = self.section(self.layout.dynsym)?;
-        let rela_dyn = self.section(self.layout.rela_dyn)?;
-        out[n] = (Tag::HASH, hash.address);
-        n += 1;
-        out[n] = (Tag::STRTAB, dynstr.address);
-        n += 1;
-        out[n] = (Tag::SYMTAB, dynsym.address);
-        n += 1;
-        out[n] = (Tag::STRSZ, dynstr.size);
-        n += 1;
-        out[n] = (Tag::SYMENT, Symbol::size(self.bits) as u64);
-        n += 1;
-        out[n] = (Tag::RELA, rela_dyn.address);
-        n += 1;
-        out[n] = (Tag::RELASZ, dynamic.relocations.length() * rela);
-        n += 1;
-        out[n] = (Tag::RELAENT, rela);
-        n += 1;
-        if self.layout.plt != NONE {
-            let got_plt = self.section(self.layout.got_plt)?;
-            let rela_plt = self.section(self.layout.rela_plt)?;
-            out[n] = (Tag::PLTGOT, got_plt.address);
-            n += 1;
-            out[n] = (Tag::PLTRELSZ, dynamic.plt.length() * rela);
-            n += 1;
-            out[n] = (Tag::PLTREL, Tag::RELA);
-            n += 1;
-            out[n] = (Tag::JMPREL, rela_plt.address);
-            n += 1;
-        }
-        if let Ok(Some(ia)) = self.section_names.find(&mut self.system, b".init_array") {
-            let sec = self.section(ia.index)?;
-            if sec.size > 0 {
-                out[n] = (25, sec.address); // DT_INIT_ARRAY
-                n += 1;
-                out[n] = (27, sec.size); // DT_INIT_ARRAYSZ
-                n += 1;
-            }
-        }
-        if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array") {
-            let sec = self.section(fa.index)?;
-            if sec.size > 0 {
-                out[n] = (26, sec.address); // DT_FINI_ARRAY
-                n += 1;
-                out[n] = (28, sec.size); // DT_FINI_ARRAYSZ
-                n += 1;
-            }
-        }
-        let shared = self.options.image == Image::Shared;
-        let symbolic = shared && self.options.symbolic;
-        let pie = self.options.image == Image::Pie;
-        out[n] = (
-            Tag::FLAGS,
-            if symbolic {
-                Tag::DF_SYMBOLIC | Tag::DF_BIND_NOW
-            } else {
-                Tag::DF_BIND_NOW
-            },
-        );
-        n += 1;
-        out[n] = (
-            Tag::FLAGS_1,
-            if pie {
-                Tag::DF_1_NOW | Tag::DF_1_PIE
-            } else {
-                Tag::DF_1_NOW
-            },
-        );
-        n += 1;
-        if symbolic {
-            out[n] = (Tag::SYMBOLIC, 0);
-            n += 1;
-        }
-        out[n] = (Tag::NULL, 0);
-        n += 1;
-        Ok(n)
+        Ok(self.global(target.global)?.dynsym)
     }
 
     pub fn global_section(&mut self, id: u32) -> Result<u32, Stop> {
@@ -585,4 +353,235 @@ impl Linker {
         s.visibility = g.visibility;
         Ok(s)
     }
+
+    pub fn got_bytes(&mut self, slots: &mut Slots, relocator: &mut Relocator) -> Result<(), Stop> {
+        let image = self.options.image;
+        let shared = image == Image::Shared;
+        let word = self.bits as u64 / 8;
+        relocator.bytes.clear();
+        let s = self.section(self.layout.got)?;
+        let zeros = [0u8; 64];
+        let mut left = s.size;
+        while left > 0 {
+            let n = if left < 64 { left as usize } else { 64 };
+            if relocator.bytes.add(&mut self.system, &zeros[..n]).is_err() {
+                return Err(self.window());
+            }
+            left -= n as u64;
+        }
+        if self.layout.dynamic != NONE {
+            let d = self.section(self.layout.dynamic)?.address;
+            self.put_word(relocator, 0, d)?;
+        }
+        let tls = self.layout.tls_start;
+        let mut i = 0;
+        while i < slots.table.length() {
+            let slot = slots.get(self, i as u32)?;
+            i += 1;
+            if slot.kind == PROCEDURE {
+                continue;
+            }
+            let (target, o) = self.slot_target(&slot)?;
+            let imported = self.imported(&target)?;
+            let sv = self.slot_symbol(&target, &o)?;
+            let at = slot.at as u64 * word;
+            match slot.kind {
+                ADDRESS => {
+                    if !imported {
+                        self.put_word(relocator, at, sv)?;
+                    }
+                }
+                INITIAL_EXEC => {
+                    if !imported {
+                        self.put_word(relocator, at, sv.wrapping_sub(tls))?;
+                    }
+                }
+                GENERAL => {
+                    if !shared {
+                        self.put_word(relocator, at, 1)?;
+                    }
+                    if !imported {
+                        self.put_word(
+                            relocator,
+                            at + word,
+                            sv.wrapping_sub(tls).wrapping_sub(DTV),
+                        )?;
+                    }
+                }
+                _ => {
+                    if !shared {
+                        let r = self.part_address(self.layout.resolver)?;
+                        self.put_word(relocator, at, r)?;
+                        self.put_word(relocator, at + word, sv.wrapping_sub(tls))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn got_plt_word(&mut self, slot: &Slot) -> Result<u64, Stop> {
+        let (target, o) = self.slot_target(slot)?;
+        if self.ifunc(&target)? && !self.imported(&target)? {
+            return self.slot_symbol(&target, &o);
+        }
+        Ok(0)
+    }
+
+    pub fn plt_entry(&mut self, index: u32) -> Result<[u8; 16], Stop> {
+        let plt = self.section(self.layout.plt)?.address + 16 * index as u64;
+        let word = self.bits as u64 / 8;
+        let slot = self.section(self.layout.got_plt)?.address + (2 + index as u64) * word;
+        let v = slot.wrapping_sub(plt);
+        let auipc = pack::with_u(pack::AUIPC_T3, pack::hi20(v));
+        let load = if self.bits == 64 {
+            pack::LD_T3_T3
+        } else {
+            pack::LW_T3_T3
+        };
+        let mut out = [0u8; 16];
+        Field::put32(&mut out, 0, auipc);
+        Field::put32(&mut out, 4, pack::with_i(load, v));
+        Field::put32(&mut out, 8, pack::JALR_T1_T3);
+        Field::put32(&mut out, 12, pack::NOP);
+        Ok(out)
+    }
+
+    fn put_word(&mut self, relocator: &mut Relocator, at: u64, value: u64) -> Result<(), Stop> {
+        let word = self.bits as u64 / 8;
+        let mut i = 0;
+        while i < word {
+            let b = (value >> (8 * i)) as u8;
+            if relocator.bytes.set(&mut self.system, at + i, b).is_err() {
+                return Err(self.window());
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn slot_symbol(&mut self, target: &Target, o: &Option<Object>) -> Result<u64, Stop> {
+        match o {
+            Some(object) if target.global == NONE => self.local_address(object, &target.symbol),
+            _ => Ok(self.global(target.global)?.address),
+        }
+    }
+
+    pub fn slot_target(&mut self, slot: &Slot) -> Result<(Target, Option<Object>), Stop> {
+        if slot.object == NONE {
+            let blank = Symbol::new(
+                0,
+                cap_common_elf::binding::Binding::Local,
+                0,
+                Symbol::ABSOLUTE,
+                0,
+            );
+            return Ok((
+                Target {
+                    global: slot.index,
+                    local: 0,
+                    symbol: blank,
+                },
+                None,
+            ));
+        }
+        let o = self.object(slot.object)?;
+        let reader = self.reader(&o)?;
+        let t = self.target(&o, &reader, slot.index)?;
+        Ok((t, Some(o)))
+    }
+
+    fn tls_type(&self, kind: u32) -> RelocationType {
+        let n = if self.bits == 64 { kind + 1 } else { kind };
+        RelocationType::from_number(n)
+    }
+
+    fn word_relocations(&mut self, dynamic: &mut Dynamic) -> Result<(), Stop> {
+        let count = self.parts.length() as u32;
+        let mut index = 0;
+        while index < count {
+            let p: Part = self.part(index)?;
+            index += 1;
+            if p.special()
+                || p.output == NONE
+                || p.object == NONE
+                || p.rela == 0
+                || p.flags & cap_common_elf::flags::Flags::ALLOC == 0
+            {
+                continue;
+            }
+            let o = self.object(p.object)?;
+            let reader = self.reader(&o)?;
+            let table = self.elf_section(&o, &reader, p.rela)?;
+            let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
+            let mut first = 0u64;
+            loop {
+                let n = self.elf_relocations(&o, &reader, &table, first, &mut batch)?;
+                if n == 0 {
+                    break;
+                }
+                let mut k = 0;
+                while k < n {
+                    let r = batch[k];
+                    k += 1;
+                    let number = r.kind.number();
+                    let word = (number == Number::WORD64 && self.bits == 64)
+                        || (number == Number::WORD32 && self.bits == 32);
+                    match self.rows.get(number) {
+                        Some(row) if row.family == Family::Absolute && word => {}
+                        _ => continue,
+                    }
+                    let target = self.target(&o, &reader, r.symbol)?;
+                    if self.absolute(&target)? {
+                        continue;
+                    }
+                    let imported = self.imported(&target)?;
+                    if !self.options.image.dynamic() && !imported {
+                        continue;
+                    }
+                    let place = self.relaxed_place(index - 1, r.offset)?;
+                    if imported {
+                        let sym = self.dynsym_of(&target)?;
+                        let rel = Relocation::new(place, sym, self.word_type(), r.addend);
+                        dynamic.add(self, false, rel)?;
+                    } else {
+                        let s = if target.global == NONE {
+                            self.local_address_plus(&o, &target.symbol, r.addend as u64)?
+                        } else {
+                            self.global(target.global)?.address
+                        };
+                        let rel = Relocation::new(
+                            place,
+                            0,
+                            RelocationType::Relative,
+                            s.wrapping_add(r.addend as u64) as i64,
+                        );
+                        dynamic.add(self, false, rel)?;
+                    }
+                }
+                first += n as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn word_type(&self) -> RelocationType {
+        if self.bits == 64 {
+            RelocationType::Word64
+        } else {
+            RelocationType::Word32
+        }
+    }
+}
+
+pub fn resolver(bits: u32) -> [u8; 8] {
+    let load = if bits == 64 {
+        pack::LD_A0_8_A0
+    } else {
+        pack::LW_A0_4_A0
+    };
+    let mut out = [0u8; 8];
+    Field::put32(&mut out, 0, load);
+    Field::put32(&mut out, 4, pack::JR_T0);
+    out
 }

@@ -1,6 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod component;
+pub mod device;
+pub mod label;
+pub mod loader_field;
+pub mod loader_record;
+pub mod region;
+pub mod role;
+pub mod shared;
+pub mod thread;
+
 use cap_common::lisp::access;
 use cap_common::lisp::builtin::Builtin;
 use cap_common::lisp::error::Error as LispError;
@@ -18,7 +28,15 @@ use cap_common_elf::flags::Flags;
 use cap_common_elf::section_names::family;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
-
+pub use component::Component;
+pub use device::Device;
+pub use label::Label;
+pub use loader_field::LoaderField;
+pub use loader_record::LoaderRecord;
+pub use region::Region;
+pub use role::Role;
+pub use shared::Shared;
+pub use thread::Thread;
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::object::Object;
 use crate::options::{DISCARD, ORDER, SECTION_START};
@@ -27,194 +45,33 @@ use crate::section::{INPUTS, Section};
 use crate::slots::Target;
 use crate::symbols::{ABSOLUTE, UNDEFINED};
 
-pub const TABLE: &[u8] = include_bytes!("../../../tables/make/loader.lisp");
-
-pub const HEAD: u8 = 5;
-pub const TAIL: u8 = 6;
-pub const THREADS_TABLE: u8 = 7;
-pub const RESERVED: u8 = 8;
-
+pub const BYTES: usize = 16384;
 pub const DECLARED: u32 = 0xf1;
-
-pub const PARTS: usize = 256;
-pub const THREADS: usize = 256;
 pub const DEVICES: usize = 128;
+pub const FIELDS: usize = 128;
+const GUARD_PAGE_SIZE: u64 = 0x1000;
+pub const HEAD: u8 = 5;
+const HEAP_MAXIMUM: u64 = 512 * 1024;
+pub const LABEL: usize = 64;
+const ORDERED: usize = 3 * PARTS + 3 * THREADS + SHARED + 32;
+const PAGE: u64 = 8;
+pub const PARTS: usize = 256;
+pub const RECORDS: usize = 32;
+pub const RESERVED: u8 = 8;
 pub const SHARED: usize = 256;
 pub const SORTED: usize = 1024;
-pub const FIELDS: usize = 128;
-pub const RECORDS: usize = 32;
-pub const LABEL: usize = 64;
-pub const BYTES: usize = 16384;
-const PAGE: u64 = 8;
-const GUARD_PAGE_SIZE: u64 = 0x1000;
-const HEAP_MAXIMUM: u64 = 512 * 1024;
-const ORDERED: usize = 3 * PARTS + 3 * THREADS + SHARED + 32;
+pub const TABLE: &[u8] = include_bytes!("../../../tables/make/loader.lisp");
+pub const TAIL: u8 = 6;
+pub const THREADS: usize = 256;
+pub const THREADS_TABLE: u8 = 7;
 
-#[derive(Clone, Copy)]
-pub struct Label {
-    pub bytes: [u8; LABEL],
-    pub length: usize,
-}
-
-impl Label {
-    pub fn new() -> Label {
-        Label {
-            bytes: [0; LABEL],
-            length: 0,
-        }
-    }
-
-    pub fn of(text: &[u8]) -> Label {
-        let mut l = Label::new();
-        l.length = copy(&mut l.bytes, text);
-        l
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Ordinary,
-    Scheduler,
-    Allocator,
-    TokenLibrary,
-    SoftwareRevoker,
-    Switcher,
-    Loader,
-}
-
-impl Role {
-    fn of(keyword: &[u8]) -> Option<Role> {
-        match keyword {
-            b":scheduler" => Some(Role::Scheduler),
-            b":allocator" => Some(Role::Allocator),
-            b":token-library" => Some(Role::TokenLibrary),
-            b":software-revoker" => Some(Role::SoftwareRevoker),
-            b":switcher" => Some(Role::Switcher),
-            b":loader" => Some(Role::Loader),
-            _ => None,
-        }
-    }
-
-    fn sections(self) -> Option<(&'static [u8], &'static [u8])> {
-        match self {
-            Role::Scheduler => Some((b"scheduler_code", b".scheduler_globals")),
-            Role::Allocator => Some((b"allocator_code", b".allocator_globals")),
-            Role::TokenLibrary => Some((b"token_library_code", b"")),
-            Role::SoftwareRevoker => Some((b"software_revoker_code", b".software_revoker_globals")),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Component {
-    pub name: Label,
-    pub library: bool,
-    pub role: Role,
-    pub object: u32,
-    pub member: bool,
-    pub code: u32,
-    pub globals: u32,
-    pub imports_at: u64,
-    pub imports_size: u64,
-    pub bss_offset: u64,
-    pub export_section: u32,
-    pub export_at: u64,
-    pub export_size: u64,
-    pub sealed_section: u32,
-    pub sealed_at: u64,
-    pub sealed_size: u64,
-}
-
-impl Component {
-    fn new(name: Label, library: bool, role: Role) -> Component {
-        Component {
-            name,
-            library,
-            role,
-            object: NONE,
-            member: false,
-            code: NONE,
-            globals: NONE,
-            imports_at: 0,
-            imports_size: 0,
-            bss_offset: 0,
-            export_section: NONE,
-            export_at: 0,
-            export_size: 0,
-            sealed_section: NONE,
-            sealed_at: 0,
-            sealed_size: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Thread {
-    pub name: Label,
-    pub compartment: Label,
-    pub entry: Label,
-    pub priority: u64,
-    pub stack_size: u64,
-    pub frames: u64,
-    pub guard_page: bool,
-    pub guard: u32,
-    pub guard_label: Label,
-    pub stack: u32,
-    pub trusted: u32,
-    pub entry_symbol: u32,
-}
-
-#[derive(Clone, Copy)]
-pub struct Device {
-    pub name: Label,
-    pub address: u64,
-    pub size: u64,
-}
-
-#[derive(Clone, Copy)]
-pub struct Shared {
-    pub name: Label,
-    pub size: u64,
-    pub section: u32,
-}
-
-#[derive(Clone, Copy)]
-pub struct Region {
-    pub origin: u64,
-    pub size: u64,
-    pub given: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct LoaderField {
-    pub record: Label,
-    pub name: Label,
-    pub kind: Label,
-    pub shift: u32,
-    pub round_up: bool,
-    pub value: Label,
-    pub integer: u64,
-    pub compartment: Label,
-    pub when_revoker: bool,
-    pub library_zero: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct LoaderRecord {
-    pub name: Label,
-    pub size: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Span {
-    Whole,
-    Head,
-    Tail,
+struct Choice {
+    board: Label,
+    firmware: Label,
+    board_matched: bool,
+    firmware_matched: bool,
+    boards: u32,
+    firmwares: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +118,25 @@ pub struct Firmware {
     pub ephemeral_data: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Span {
+    Whole,
+    Head,
+    Tail,
+}
+
 impl Firmware {
+    fn find(&self, name: &[u8]) -> usize {
+        let mut i = 0;
+        while i < self.component_count {
+            if self.components[i].name.get() == name {
+                return i;
+            }
+            i += 1;
+        }
+        usize::MAX
+    }
+
     pub fn new() -> Firmware {
         let region = Region {
             origin: 0,
@@ -349,26 +224,17 @@ impl Firmware {
         }
     }
 
-    fn find(&self, name: &[u8]) -> usize {
-        let mut i = 0;
-        while i < self.component_count {
-            if self.components[i].name.get() == name {
-                return i;
-            }
-            i += 1;
+    fn privileged(&self, k: usize) -> Option<Role> {
+        let roles = [
+            Role::Scheduler,
+            Role::Allocator,
+            Role::TokenLibrary,
+            Role::SoftwareRevoker,
+        ];
+        if k >= roles.len() || (roles[k] == Role::SoftwareRevoker && !self.software_revoker) {
+            return None;
         }
-        usize::MAX
-    }
-
-    fn with_role(&self, role: Role) -> usize {
-        let mut i = 0;
-        while i < self.component_count {
-            if self.components[i].role == role && self.components[i].object != NONE {
-                return i;
-            }
-            i += 1;
-        }
-        usize::MAX
+        Some(roles[k])
     }
 
     fn record_size(&self, name: &[u8]) -> u64 {
@@ -382,302 +248,19 @@ impl Firmware {
         0
     }
 
-    fn privileged(&self, k: usize) -> Option<Role> {
-        let roles = [
-            Role::Scheduler,
-            Role::Allocator,
-            Role::TokenLibrary,
-            Role::SoftwareRevoker,
-        ];
-        if k >= roles.len() || (roles[k] == Role::SoftwareRevoker && !self.software_revoker) {
-            return None;
+    fn with_role(&self, role: Role) -> usize {
+        let mut i = 0;
+        while i < self.component_count {
+            if self.components[i].role == role && self.components[i].object != NONE {
+                return i;
+            }
+            i += 1;
         }
-        Some(roles[k])
+        usize::MAX
     }
-}
-
-fn text_of(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-    out: &mut [u8],
-) -> Result<usize, LispError> {
-    if index == NO_NODE {
-        return Ok(0);
-    }
-    let n = nodes.get(system, index)?;
-    if n.kind != Kind::Symbol && n.kind != Kind::Text {
-        return Ok(0);
-    }
-    let full = nodes.text(system, &n, out)?;
-    Ok(if full > out.len() { out.len() } else { full })
-}
-
-fn label_of(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Label, LispError> {
-    let mut l = Label::new();
-    l.length = text_of(system, nodes, index, &mut l.bytes)?;
-    Ok(l)
-}
-
-fn integer_of(
-    system: &mut System,
-    nodes: &mut Nodes,
-    index: u32,
-) -> Result<Option<u64>, LispError> {
-    if index == NO_NODE {
-        return Ok(None);
-    }
-    let n = nodes.get(system, index)?;
-    if n.kind == Kind::Integer && !n.negative && n.value <= u64::MAX as u128 {
-        return Ok(Some(n.value as u64));
-    }
-    if n.kind == Kind::Symbol {
-        let l = label_of(system, nodes, index)?;
-        return Ok(crate::options::number(l.get()));
-    }
-    Ok(None)
-}
-
-fn key_integer(
-    system: &mut System,
-    nodes: &mut Nodes,
-    map: u32,
-    key: &[u8],
-) -> Result<Option<u64>, LispError> {
-    let v = access::lookup(system, nodes, map, key)?;
-    integer_of(system, nodes, v)
-}
-
-fn key_label(
-    system: &mut System,
-    nodes: &mut Nodes,
-    map: u32,
-    key: &[u8],
-) -> Result<Label, LispError> {
-    let v = access::lookup(system, nodes, map, key)?;
-    label_of(system, nodes, v)
-}
-
-fn key_boolean(
-    system: &mut System,
-    nodes: &mut Nodes,
-    map: u32,
-    key: &[u8],
-) -> Result<Option<bool>, LispError> {
-    let v = access::lookup(system, nodes, map, key)?;
-    if v == NO_NODE {
-        return Ok(None);
-    }
-    let n = nodes.get(system, v)?;
-    if n.kind == Kind::Boolean {
-        return Ok(Some(n.value != 0));
-    }
-    Ok(None)
-}
-
-struct Choice {
-    board: Label,
-    firmware: Label,
-    board_matched: bool,
-    firmware_matched: bool,
-    boards: u32,
-    firmwares: u32,
 }
 
 impl Linker {
-    pub fn firmware_layout(&mut self) -> Result<(), Stop> {
-        if self.options.firmware_length == 0 {
-            return Ok(());
-        }
-        if !self.cheriot() {
-            return Err(self.error(
-                b"K004",
-                &[b"--firmware links CHERIoT objects (a target with xcheriot)"],
-            ));
-        }
-        let mut fw = Firmware::new();
-        self.read_project(&mut fw)?;
-        self.read_loader_table(&mut fw)?;
-        self.match_objects(&mut fw)?;
-        self.options.relax = false;
-        self.options.page_size = PAGE;
-        self.lay_out(&mut fw)?;
-        self.check_placed(&fw)?;
-        self.declare_threads(&mut fw)?;
-        self.each_symbol(&fw, false)?;
-        self.firmware = Some(fw);
-        Ok(())
-    }
-
-    fn read_project(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
-        let mut path = [0u8; crate::options::PATH];
-        let n = self.options.firmware_length;
-        path[..n].copy_from_slice(&self.options.firmware[..n]);
-        let path = &path[..n];
-        let file = match self.system.open(path, Access::Read) {
-            Ok(f) => f,
-            Err(_) => return Err(self.error(b"C006", &[path, b": cannot be opened"])),
-        };
-        let input = match Input::new(&mut self.system, file, None, self.pages) {
-            Ok(i) => i,
-            Err(_) => {
-                self.system.close(file);
-                return Err(self.error(b"C006", &[path, b": cannot be read"]));
-            }
-        };
-        let mut reader = Lisp::new(input, 0, Limits::new());
-        let dir = self.dir();
-        let mut nodes =
-            match Nodes::new(&mut self.system, &dir[..self.directory_length], self.pages) {
-                Ok(x) => x,
-                Err(_) => {
-                    reader.input.finish();
-                    self.system.close(file);
-                    return Err(self.window());
-                }
-            };
-        let mut choice = Choice {
-            board: Label::new(),
-            firmware: Label::new(),
-            board_matched: false,
-            firmware_matched: false,
-            boards: 0,
-            firmwares: 0,
-        };
-        let mut result = Ok(());
-        loop {
-            match reader.run(&mut self.system, &mut nodes) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    result = Err(false);
-                    break;
-                }
-            }
-            match self.project_form(&mut nodes, fw, &mut choice) {
-                Ok(true) => {}
-                Ok(false) => {
-                    result = Err(true);
-                    break;
-                }
-                Err(_) => {
-                    result = Err(false);
-                    break;
-                }
-            }
-        }
-        nodes.finish(&mut self.system);
-        reader.input.finish();
-        self.system.close(file);
-        match result {
-            Ok(()) => {}
-            Err(true) => return Err(Stop),
-            Err(false) => return Err(self.error(b"C006", &[path, b": not readable as Cap LISP"])),
-        }
-        if !choice.board_matched && choice.boards != 1 {
-            return Err(self.error(b"K004", &[path, b": no board form for the chosen board"]));
-        }
-        if !choice.firmware_matched && choice.firmwares != 1 {
-            return Err(self.error(
-                b"K004",
-                &[path, b": no firmware form for the chosen firmware"],
-            ));
-        }
-        if !fw.ram.given && !fw.code.given {
-            return Err(self.error(
-                b"K004",
-                &[
-                    path,
-                    b": the board has no :memory region :ram, or :code and :data",
-                ],
-            ));
-        }
-        Ok(())
-    }
-
-    fn project_form(
-        &mut self,
-        nodes: &mut Nodes,
-        fw: &mut Firmware,
-        choice: &mut Choice,
-    ) -> Result<bool, LispError> {
-        let system = &mut self.system;
-        let inner = access::child(system, nodes, 0, 0)?;
-        let head = label_of(system, nodes, inner)?;
-        let name_node = access::child(system, nodes, 0, 1)?;
-        if head.get() == b"chosen" {
-            choice.board = key_label(system, nodes, name_node, b":board")?;
-            choice.firmware = key_label(system, nodes, name_node, b":firmware")?;
-            return Ok(true);
-        }
-        let name = label_of(system, nodes, name_node)?;
-        let body = access::child(system, nodes, 0, 2)?;
-        match head.get() {
-            b"board" => {
-                choice.boards += 1;
-                if choice.board_matched {
-                    return Ok(true);
-                }
-                choice.board_matched = name.get() == choice.board.get();
-                self.board_form(nodes, fw, body)
-            }
-            b"firmware" => {
-                choice.firmwares += 1;
-                if choice.firmware_matched {
-                    return Ok(true);
-                }
-                choice.firmware_matched = name.get() == choice.firmware.get();
-                self.firmware_form(nodes, fw, body)
-            }
-            b"compartment" | b"library" => {
-                let role_text = key_label(system, nodes, body, b":role")?;
-                let role = match Role::of(role_text.get()) {
-                    Some(r) => r,
-                    None => Role::Ordinary,
-                };
-                if fw.component_count == PARTS {
-                    self.error(
-                        b"K003",
-                        &[b"--firmware: more than 256 compartments and libraries"],
-                    );
-                    return Ok(false);
-                }
-                fw.components[fw.component_count] =
-                    Component::new(name, head.get() == b"library", role);
-                fw.component_count += 1;
-                Ok(true)
-            }
-            b"shared" => {
-                let size = match key_integer(system, nodes, body, b":size")? {
-                    Some(x) => x,
-                    None => 0,
-                };
-                if fw.shared_count == SHARED {
-                    self.error(b"K003", &[b"--firmware: more than 256 shared objects"]);
-                    return Ok(false);
-                }
-                fw.shared[fw.shared_count] = Shared {
-                    name,
-                    size,
-                    section: NONE,
-                };
-                fw.shared_count += 1;
-                Ok(true)
-            }
-            b"member" => {
-                let c = fw.find(name.get());
-                if c == usize::MAX {
-                    self.error(b"K004", &[b"--firmware: resolved.lisp names a member with no compartment or library form: ", name.get()]);
-                    return Ok(false);
-                }
-                fw.components[c].member = true;
-                fw.members += 1;
-                Ok(true)
-            }
-            _ => Ok(true),
-        }
-    }
-
     fn board_form(
         &mut self,
         nodes: &mut Nodes,
@@ -749,6 +332,469 @@ impl Linker {
         Ok(true)
     }
 
+    fn check_placed(&mut self, fw: &Firmware) -> Result<(), Stop> {
+        let mut c = 0;
+        while c < fw.component_count {
+            let k = fw.components[c];
+            c += 1;
+            if k.object == NONE {
+                continue;
+            }
+            let o = self.object(k.object)?;
+            let mut i = 1;
+            while i < o.section_count {
+                let index = o.parts as u32 + i;
+                i += 1;
+                let mut p = self.part(index)?;
+                if p.special()
+                    || !p.live()
+                    || p.output != NONE
+                    || p.flags & Flags::ALLOC == 0
+                    || p.kind == SectionType::Note.number()
+                {
+                    continue;
+                }
+                let mut name = [0u8; NAME];
+                let n = self.part_name(index, &mut name)?;
+                if self.listed(DISCARD, &name[..n])? {
+                    continue;
+                }
+                if k.role == Role::Loader || k.role == Role::Switcher || p.size == 0 {
+                    p.state &= !LIVE;
+                    self.set_part(index, &p)?;
+                    continue;
+                }
+                let mut what = [0u8; NAME];
+                let w = self.object_name(&o, &mut what);
+                return Err(self.error(
+                    b"K004",
+                    &[
+                        &what[..w],
+                        b": `",
+                        &name[..n],
+                        b"` is a section the firmware layout does not place",
+                    ],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn declare_threads(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
+        let mut t = 0;
+        while t < fw.thread_count {
+            let th = fw.threads[t];
+            let mut mangled = [0u8; NAME];
+            let n = append(&mut mangled, 0, b"__export_");
+            let n = append(&mut mangled, n, th.compartment.get());
+            let n = append(&mut mangled, n, b"__Z");
+            let mut digits = [0u8; 24];
+            let d = decimal(th.entry.length as u64, &mut digits);
+            let n = append(&mut mangled, n, &digits[..d]);
+            let n = append(&mut mangled, n, th.entry.get());
+            let n = append(&mut mangled, n, b"v");
+            let mut plain = [0u8; NAME];
+            let m = append(&mut plain, 0, b"__export_");
+            let m = append(&mut plain, m, th.compartment.get());
+            let m = append(&mut plain, m, b"_");
+            let m = append(&mut plain, m, th.entry.get());
+            let mut chosen = NONE;
+            let candidates: [&[u8]; 2] = [&mangled[..n], &plain[..m]];
+            let mut i = 0;
+            while i < 2 && chosen == NONE {
+                if let Some(id) = self.symbols.find(&mut self.system, candidates[i])
+                    && self.global(id)?.def != UNDEFINED
+                {
+                    chosen = id;
+                }
+                i += 1;
+            }
+            if chosen == NONE {
+                return Err(self.error(
+                    b"K001",
+                    &[
+                        b"thread entry `",
+                        th.entry.get(),
+                        b"`: neither `",
+                        &mangled[..n],
+                        b"` nor `",
+                        &plain[..m],
+                        b"` is defined",
+                    ],
+                ));
+            }
+            fw.threads[t].entry_symbol = chosen;
+            t += 1;
+        }
+        Ok(())
+    }
+
+    fn each_symbol(&mut self, fw: &Firmware, fill: bool) -> Result<(), Stop> {
+        let mut mmio_start = u64::MAX;
+        let mut mmio_end = 0;
+        let mut d = 0;
+        while d < fw.device_count {
+            let dev = fw.devices[d];
+            d += 1;
+            self.named_symbol(b"__export_mem_", dev.name.get(), b"", dev.address, fill)?;
+            self.named_symbol(
+                b"__export_mem_",
+                dev.name.get(),
+                b"_end",
+                dev.address + dev.size,
+                fill,
+            )?;
+            mmio_start = mmio_start.min(dev.address);
+            mmio_end = mmio_end.max(dev.address + dev.size);
+        }
+        if fw.device_count == 0 {
+            mmio_start = 0;
+        }
+        self.symbol(b"__mmio_region_start", mmio_start, fill, false)?;
+        self.symbol(b"__mmio_region_end", mmio_end, fill, false)?;
+        let mut heap_start = self.section(fw.heap_start)?.address;
+        let region_end = self.heap_end(fw).0;
+        let allocator = fw.components[fw.with_role(Role::Allocator)].code;
+        let mut heap_end = if fw.heap > 0 && heap_start + fw.heap <= region_end {
+            heap_start + fw.heap
+        } else if self.section(allocator)?.size != 0
+            && region_end > heap_start
+            && region_end - heap_start > HEAP_MAXIMUM
+        {
+            heap_start + HEAP_MAXIMUM
+        } else {
+            region_end
+        };
+        if heap_end > heap_start {
+            let mask = cap_common_riscv::capability::cheriot::Capability::representable_mask(
+                (heap_end - heap_start) as u32,
+            );
+            let align = u64::from((!mask).wrapping_add(1));
+            if align > 1 {
+                let aligned_start = (heap_start + align - 1) & !(align - 1);
+                let aligned_end = heap_end & !(align - 1);
+                if aligned_end > aligned_start {
+                    heap_start = aligned_start;
+                    heap_end = aligned_end;
+                }
+            }
+        }
+        self.symbol(b"__export_mem_heap_end", heap_end, fill, false)?;
+        self.symbol(b"__export_mem_heap", heap_start, fill, false)?;
+        self.symbol(b"__export_mem_heap_maximum_size", 512 * 1024, fill, false)?;
+        let v = self.section(fw.loader_code)?.address;
+        self.symbol(b"_start", v, fill, true)?;
+        let v = self.section(fw.switcher_code)?.address;
+        self.symbol(b"__compart_pccs", v, fill, false)?;
+        let v = self.section_end(fw.last_code)?;
+        self.symbol(b"__compart_pccs_end", v, fill, false)?;
+        let v = self.section(fw.cgps_first)?.address;
+        self.symbol(b"__compart_cgps", v, fill, false)?;
+        let v = self.section_end(fw.cgps_last)?;
+        self.symbol(b"__compart_cgps_end", v, fill, false)?;
+        let v = self.section(fw.trusted_stack)?.address;
+        self.symbol(b"__revoker_scan_start", v, fill, false)?;
+        self.symbol(b"__stack_space_start", v, fill, false)?;
+        let v = self.section_end(fw.last_stack)?;
+        self.symbol(b"__stack_space_end", v, fill, false)?;
+        let (first, last) = if fw.shared_count > 0 {
+            (fw.shared[0].section, fw.shared[fw.shared_count - 1].section)
+        } else {
+            (NONE, NONE)
+        };
+        let sealed_end = self.section_end(fw.sealed)?;
+        let v = if first == NONE {
+            sealed_end
+        } else {
+            self.section(first)?.address
+        };
+        self.symbol(b"__shared_objects_start", v, fill, false)?;
+        let v = if last == NONE {
+            sealed_end
+        } else {
+            self.section_end(last)?
+        };
+        self.symbol(b"__shared_objects_end", v, fill, false)?;
+        let start = self.section(fw.headers)?.address;
+        let end = self.section_end(fw.thread_config)?;
+        self.symbol(b"__compart_headers", start, fill, false)?;
+        self.symbol(b"__compart_headers_end", end, fill, false)?;
+        self.symbol(
+            b"__compart_headers_size",
+            end.wrapping_sub(start),
+            fill,
+            false,
+        )?;
+        let v = self.section(fw.thread_config)?.address;
+        self.symbol(b"__thread_count", v, fill, false)?;
+        let s = self.section(fw.ephemeral_code)?;
+        self.symbol(b".code_ephemeral_start", s.address, fill, false)?;
+        self.symbol(b".code_ephemeral_size", s.size, fill, false)?;
+        let s = self.section(fw.ephemeral_data)?;
+        self.symbol(b".data_ephemeral_start", s.address, fill, false)?;
+        self.symbol(b".data_ephemeral_size", s.size, fill, false)?;
+        let mut i = 0;
+        while i < fw.shared_count {
+            let sh = fw.shared[i];
+            i += 1;
+            let s = self.section(sh.section)?;
+            self.named_symbol(
+                b"__cheriot_shared_object_",
+                sh.name.get(),
+                b"",
+                s.address,
+                fill,
+            )?;
+            self.named_symbol(
+                b"__cheriot_shared_object_",
+                sh.name.get(),
+                b"_end",
+                s.address + s.size,
+                fill,
+            )?;
+        }
+        let mut t = 0;
+        while t < fw.thread_count {
+            let th = fw.threads[t];
+            let pairs = [
+                (th.stack, &b"_stack"[..]),
+                (th.trusted, &b"_trusted_stack"[..]),
+            ];
+            let mut p = 0;
+            while p < 2 {
+                let (id, what) = pairs[p];
+                p += 1;
+                let s = self.section(id)?;
+                let mut name = [0u8; NAME];
+                let n = numbered(&mut name, b".thread_", t as u64, what);
+                let n2 = append(&mut name, n, b"_start");
+                self.symbol(&name[..n2], s.address, fill, false)?;
+                let n2 = append(&mut name, n, b"_end");
+                self.symbol(&name[..n2], s.address + s.size, fill, false)?;
+            }
+            if th.guard != NONE {
+                let s = self.section(th.guard)?;
+                let mut full = [0u8; NAME];
+                let n = append(&mut full, 0, b"__guard_stack_");
+                let n = append(&mut full, n, th.guard_label.get());
+                let n2 = append(&mut full, n, b"_start");
+                self.symbol(&full[..n2], s.address, fill, true)?;
+                let n2 = append(&mut full, n, b"_end");
+                self.symbol(&full[..n2], s.address + s.size, fill, true)?;
+            }
+            t += 1;
+        }
+        Ok(())
+    }
+
+    fn field_error(&mut self, who: &Label, field: &LoaderField, what: &[u8]) -> Stop {
+        self.error(
+            b"K003",
+            &[
+                who.get(),
+                b": ",
+                field.record.get(),
+                b" ",
+                field.name.get(),
+                what,
+            ],
+        )
+    }
+
+    fn field_value(
+        &mut self,
+        fw: &Firmware,
+        field: &LoaderField,
+        who: usize,
+    ) -> Result<(u64, u64), Stop> {
+        let value = field.value.get();
+        if value.is_empty() {
+            return Ok((field.integer, 0));
+        }
+        let component = if who < fw.component_count {
+            Some(fw.components[who])
+        } else {
+            None
+        };
+        if let Some(k) = component
+            && field.library_zero
+            && k.library
+        {
+            return Ok((0, 0));
+        }
+        match value {
+            b":zero" => return Ok((0, 0)),
+            b":image-cap-relocs" | b":cap-relocs" => {
+                let (address, size) =
+                    match self.section_names.find(&mut self.system, b"__cap_relocs") {
+                        Ok(Some(n)) => {
+                            let s = self.section(n.index)?;
+                            (s.address, s.size)
+                        }
+                        _ => (0, 0),
+                    };
+                return Ok((address, if value == b":cap-relocs" { 0 } else { size }));
+            }
+            b":initialisers" => return self.range(fw.initialisers),
+            b":library-count" => return Ok((fw.library_count, 0)),
+            b":compartment-count" => return Ok((fw.compartment_count, 0)),
+            b":thread-count" => return Ok((fw.thread_count as u64, 0)),
+            _ => {}
+        }
+        if record_is_thread(value) {
+            if who >= fw.thread_count {
+                return Err(self.error(b"C006", &[b"internal: a thread field outside a thread"]));
+            }
+            let th = fw.threads[who];
+            return match value {
+                b":priority" => Ok((th.priority, 0)),
+                b":entry-export-entry" => Ok((self.global(th.entry_symbol)?.address, 0)),
+                b":stack" => self.range(th.stack),
+                _ => self.range(th.trusted),
+            };
+        }
+        let k = match component {
+            Some(k) => k,
+            None => {
+                return Err(self.error(
+                    b"C006",
+                    &[
+                        b"tables/make/loader.lisp: `",
+                        value,
+                        b"` outside a compartment",
+                    ],
+                ));
+            }
+        };
+        match value {
+            b":code-bytes" | b":code" => self.range(k.code),
+            b":globals" => self.range(k.globals),
+            b":imports" => Ok((self.section(k.code)?.address + k.imports_at, k.imports_size)),
+            b":imports-end" => Ok((k.imports_at + k.imports_size, 0)),
+            b":export-table" => {
+                if k.export_section == NONE {
+                    return Ok((0, 0));
+                }
+                Ok((
+                    self.section(k.export_section)?.address + k.export_at,
+                    k.export_size,
+                ))
+            }
+            b":sealed" => {
+                if k.sealed_section == NONE {
+                    return Ok((0, 0));
+                }
+                Ok((
+                    self.section(k.sealed_section)?.address + k.sealed_at,
+                    k.sealed_size,
+                ))
+            }
+            b":bss-offset" => Ok((k.bss_offset, 0)),
+            _ => Err(self.error(
+                b"C006",
+                &[b"tables/make/loader.lisp: unknown :value `", value, b"`"],
+            )),
+        }
+    }
+
+    fn fill_and_check(&mut self, fw: &Firmware) -> Result<(), Stop> {
+        self.each_symbol(fw, true)?;
+        let (heap_end, data_region) = self.heap_end(fw);
+        if fw.code.given && fw.data.given {
+            let mut end = 0;
+            let mut k = 0;
+            while k < fw.rw_first {
+                end = end.max(self.section_end(fw.order[k])?);
+                k += 1;
+            }
+            self.region_fits(b"code", &fw.code, end)?;
+        }
+        let end = self.image_end()?;
+        self.region_fits(
+            data_region,
+            if fw.data.given { &fw.data } else { &fw.ram },
+            end,
+        )?;
+        let heap = self.section(fw.heap_start)?.address;
+        if heap >= heap_end {
+            return Err(self.error(
+                b"K003",
+                &[
+                    b"the heap has no room: the static data reaches the end of region `",
+                    data_region,
+                    b"`",
+                ],
+            ));
+        }
+        if fw.heap > heap_end - heap {
+            let mut a = [0u8; 20];
+            let an = decimal(fw.heap, &mut a);
+            let mut b = [0u8; 20];
+            let bn = decimal(heap_end - heap, &mut b);
+            return Err(self.error(
+                b"K003",
+                &[
+                    b"the firmware's :heap (",
+                    &a[..an],
+                    b" bytes) is larger than the ",
+                    &b[..bn],
+                    b" bytes left in region `",
+                    data_region,
+                    b"`",
+                ],
+            ));
+        }
+        let heap_end = if fw.heap > 0 {
+            heap + fw.heap
+        } else {
+            heap_end
+        };
+        let allocator = fw.components[fw.with_role(Role::Allocator)].code;
+        if self.section(allocator)?.size != 0 && fw.heap > 0 && heap_end - heap > HEAP_MAXIMUM {
+            return Err(self.error(
+                b"K003",
+                &[b"the heap is larger than the allocator's 512 KiB"],
+            ));
+        }
+        if let Ok(Some(n)) = self.section_names.find(&mut self.system, b"__cap_relocs")
+            && self.section(n.index)?.size % 4 != 0
+        {
+            return Err(self.error(b"K003", &[b"__cap_relocs is not a multiple of 4 bytes"]));
+        }
+        Ok(())
+    }
+
+    pub fn firmware_bytes(&mut self, kind: u8, out: &mut [u8]) -> Result<usize, Stop> {
+        let fw = match self.firmware.take() {
+            Some(f) => f,
+            None => {
+                return Err(self.error(b"C006", &[b"internal: firmware bytes without --firmware"]));
+            }
+        };
+        let r = self.write_part(&fw, kind, Some(out));
+        self.firmware = Some(fw);
+        match r {
+            Ok(n) => Ok(n as usize),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn firmware_bytes_of(&mut self, fw: &Firmware, kind: u8) -> Result<u64, Stop> {
+        self.write_part(fw, kind, None)
+    }
+
+    pub fn firmware_cgp(&mut self, o: &Object, target: &Target) -> Result<Option<u64>, Stop> {
+        if self.firmware.is_none() {
+            return Ok(None);
+        }
+        let id = self.target_output(o, target)?;
+        if id == NONE {
+            return Ok(None);
+        }
+        let s = self.section(id)?;
+        Ok(Some(s.address + s.size / 2))
+    }
+
     fn firmware_form(
         &mut self,
         nodes: &mut Nodes,
@@ -798,414 +844,38 @@ impl Linker {
         Ok(true)
     }
 
-    fn read_loader_table(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
-        let dir = self.dir();
-        let d = &dir[..self.directory_length];
-        let mut reader = match Builtin::open(&mut self.system, d, TABLE) {
-            Ok(r) => r,
-            Err(_) => return Err(self.error(b"C006", &[b"tables/make/loader.lisp cannot be read"])),
-        };
-        let mut nodes = match Nodes::new(&mut self.system, d, 4) {
-            Ok(n) => n,
-            Err(_) => {
-                reader.input.finish();
-                self.system.close(reader.input.source());
-                return Err(self.window());
-            }
-        };
-        let mut ok = true;
-        loop {
-            match reader.run(&mut self.system, &mut nodes) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-            if self.loader_form(&mut nodes, fw).is_err() {
-                ok = false;
-                break;
-            }
-        }
-        nodes.finish(&mut self.system);
-        reader.input.finish();
-        self.system.close(reader.input.source());
-        if !ok || fw.field_count == FIELDS || fw.record_count == RECORDS {
-            return Err(self.error(b"C006", &[b"tables/make/loader.lisp is malformed"]));
-        }
-        let mut r = 0;
-        while r < fw.record_count {
-            let record = fw.records[r];
-            r += 1;
-            if record.size == 0 {
-                continue;
-            }
-            let mut sum = 0u64;
-            let mut has_fields = false;
-            let mut f = 0;
-            while f < fw.field_count {
-                if fw.fields[f].record.get() == record.name.get() {
-                    has_fields = true;
-                    sum += width(fw, &fw.fields[f]);
-                }
-                f += 1;
-            }
-            if has_fields && sum != record.size {
-                return Err(self.error(
-                    b"C006",
-                    &[
-                        b"tables/make/loader.lisp: the fields of `",
-                        record.name.get(),
-                        b"` do not add up to its :size",
-                    ],
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn loader_form(&mut self, nodes: &mut Nodes, fw: &mut Firmware) -> Result<(), LispError> {
-        let system = &mut self.system;
-        let inner = access::child(system, nodes, 0, 0)?;
-        let head = label_of(system, nodes, inner)?;
-        if head.get() == b"record" && fw.record_count < RECORDS {
-            let inner = access::child(system, nodes, 0, 1)?;
-            let name = label_of(system, nodes, inner)?;
-            let map = access::child(system, nodes, 0, 2)?;
-            fw.records[fw.record_count] = LoaderRecord {
-                name,
-                size: match key_integer(system, nodes, map, b":size")? {
-                    Some(x) => x,
-                    None => 0,
-                },
-            };
-            fw.record_count += 1;
-        } else if head.get() == b"field" && fw.field_count < FIELDS {
-            let inner = access::child(system, nodes, 0, 1)?;
-            let record = label_of(system, nodes, inner)?;
-            let inner = access::child(system, nodes, 0, 2)?;
-            let name = label_of(system, nodes, inner)?;
-            let map = access::child(system, nodes, 0, 3)?;
-            let value_node = access::lookup(system, nodes, map, b":value")?;
-            let integer = integer_of(system, nodes, value_node)?;
-            fw.fields[fw.field_count] = LoaderField {
-                record,
-                name,
-                kind: key_label(system, nodes, map, b":kind")?,
-                shift: match key_integer(system, nodes, map, b":shift")? {
-                    Some(x) => x as u32,
-                    None => 0,
-                },
-                round_up: key_label(system, nodes, map, b":round")?.get() == b":up",
-                value: if integer.is_some() {
-                    Label::new()
-                } else {
-                    label_of(system, nodes, value_node)?
-                },
-                integer: match integer {
-                    Some(x) => x,
-                    None => 0,
-                },
-                compartment: key_label(system, nodes, map, b":compartment")?,
-                when_revoker: key_label(system, nodes, map, b":when")?.get()
-                    == b":software-revoker",
-                library_zero: key_label(system, nodes, map, b":library")?.get() == b":zero",
-            };
-            fw.field_count += 1;
-        }
-        Ok(())
-    }
-
-    fn match_objects(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
-        let mut index = 0;
-        while (index as u64) < self.objects.length() {
-            let o = self.object(index)?;
-            let mut path = [0u8; NAME];
-            let n = self.object_name(&o, &mut path);
-            let path = &path[..n];
-            let mut base = 0;
-            let mut i = 0;
-            while i < path.len() {
-                if path[i] == b'/' {
-                    base = i + 1;
-                }
-                i += 1;
-            }
-            let file = &path[base..];
-            let (stem, library) = if o.member == 0 && file.ends_with(b".compartment.o") {
-                (&file[..file.len() - 14], false)
-            } else if o.member == 0 && file.ends_with(b".library.o") {
-                (&file[..file.len() - 10], true)
-            } else {
-                return Err(self.error(
-                    b"K004",
-                    &[path, b": a firmware input is named NAME.compartment.o or NAME.library.o (cap-ld --compartment's output)"],
-                ));
-            };
-            let c = fw.find(stem);
-            if c == usize::MAX || fw.components[c].library != library {
-                return Err(self.error(
-                    b"K004",
-                    &[path, b": the project has no such compartment or library"],
-                ));
-            }
-            if !fw.components[c].member {
-                return Err(self.error(
-                    b"K004",
-                    &[
-                        path,
-                        b": not one of the firmware's parts (cap-make's member list)",
-                    ],
-                ));
-            }
-            if fw.components[c].object != NONE {
-                return Err(self.error(b"K004", &[path, b": a second object for the same part"]));
-            }
-            if fw.components[c].role == Role::SoftwareRevoker && !fw.software_revoker {
-                return Err(self.error(
-                    b"K004",
-                    &[
-                        path,
-                        b": the software revoker, on a board without :revoker :software",
-                    ],
-                ));
-            }
-            fw.components[c].object = index;
-            index += 1;
-        }
-        if fw.members == 0 {
-            return Err(self.error(
-                b"K004",
-                &[b"--firmware: resolved.lisp has no (member ...) rows (write it with cap-make)"],
-            ));
-        }
-        let mut m = 0;
-        while m < fw.component_count {
-            let part = &fw.components[m];
-            m += 1;
-            if part.member && part.object == NONE {
-                let name = part.name;
-                return Err(self.error(
-                    b"K004",
-                    &[
-                        b"--firmware: no object for the part ",
-                        name.get(),
-                        b" (NAME.compartment.o or NAME.library.o)",
-                    ],
-                ));
-            }
-        }
-        let required = [
-            (Role::Scheduler, &b"the scheduler"[..]),
-            (Role::Allocator, &b"the allocator"[..]),
-            (Role::TokenLibrary, &b"the token library"[..]),
-            (Role::Switcher, &b"the switcher"[..]),
-            (Role::Loader, &b"the loader"[..]),
-            (Role::SoftwareRevoker, &b"the software revoker"[..]),
-        ];
-        let mut r = 0;
-        while r < required.len() {
-            let (role, what) = required[r];
-            r += 1;
-            if role == Role::SoftwareRevoker && !fw.software_revoker {
-                continue;
-            }
-            if fw.with_role(role) == usize::MAX {
-                return Err(self.error(
-                    b"K004",
-                    &[
-                        b"--firmware: no object for ",
-                        what,
-                        b" (a part with that :role)",
-                    ],
-                ));
-            }
-        }
-        let mut pass = 0;
-        while pass < 2 {
-            let mut c = 0;
-            while c < fw.component_count {
-                let k = fw.components[c];
-                if k.role == Role::Ordinary && k.object != NONE && k.library == (pass == 0) {
-                    fw.ordinary[fw.ordinary_count] = c;
-                    fw.ordinary_count += 1;
-                    if k.library {
-                        fw.library_count += 1;
-                    } else {
-                        fw.compartment_count += 1;
-                    }
-                }
-                c += 1;
-            }
-            pass += 1;
-        }
-        Ok(())
-    }
-
-    fn ordered(
-        &mut self,
-        fw: &mut Firmware,
-        name: &[u8],
-        kind: SectionType,
-        flags: u64,
-        align: u64,
-    ) -> Result<u32, Stop> {
-        let make = Section::new(kind.number(), flags, align, INPUTS);
-        let id = self.output_section(name, &make)?;
-        self.order_name(fw, name, id)?;
-        Ok(id)
-    }
-
-    fn order_name(&mut self, fw: &mut Firmware, name: &[u8], id: u32) -> Result<(), Stop> {
-        if self
-            .options
-            .entry(&mut self.system, ORDER, name, 0, b"", false)
-            .is_err()
-        {
-            return Err(self.window());
-        }
-        if fw.order_count == ORDERED {
-            return Err(self.error(b"K003", &[b"--firmware: too many output sections"]));
-        }
-        fw.order[fw.order_count] = id;
-        fw.order_count += 1;
-        Ok(())
-    }
-
-    fn place(&mut self, object: u32, id: u32, families: &[&[u8]]) -> Result<u64, Stop> {
-        if object != NONE {
-            let o = self.object(object)?;
-            let mut i = 1;
-            while i < o.section_count {
-                let index = o.parts as u32 + i;
-                i += 1;
-                let p = self.part(index)?;
-                if p.special() || !p.live() || p.output != NONE {
-                    continue;
-                }
-                let mut name = [0u8; NAME];
-                let n = self.part_name(index, &mut name)?;
-                let mut f = 0;
-                while f < families.len() {
-                    if family(&name[..n], families[f]) {
-                        self.add_to_section(id, index)?;
-                        break;
-                    }
-                    f += 1;
-                }
-            }
-        }
-        Ok(self.section(id)?.size)
-    }
-
-    fn place_by_priority(
-        &mut self,
-        fw: &Firmware,
-        id: u32,
-        family_name: &[u8],
-    ) -> Result<(), Stop> {
-        let mut parts = [0u32; SORTED];
-        let mut priorities = [0u64; SORTED];
-        let mut count = 0;
-        let mut c = 0;
-        while c < fw.component_count {
-            let object = fw.components[c].object;
-            c += 1;
-            if object == NONE {
-                continue;
-            }
-            let o = self.object(object)?;
-            let mut i = 1;
-            while i < o.section_count {
-                let index = o.parts as u32 + i;
-                i += 1;
-                let p = self.part(index)?;
-                if p.special() || !p.live() || p.output != NONE {
-                    continue;
-                }
-                let mut name = [0u8; NAME];
-                let n = self.part_name(index, &mut name)?;
-                if !family(&name[..n], family_name) {
-                    continue;
-                }
-                if count == SORTED {
-                    self.error(b"K003", &[b"--firmware: more than 256 initialisers"]);
-                    return Err(Stop);
-                }
-                let mut priority = 65536;
-                if n > family_name.len() + 1
-                    && name[family_name.len()] == b'.'
-                    && let Some(v) = parse_decimal(&name[family_name.len() + 1..n], 65535)
-                {
-                    priority = v;
-                }
-                let mut at = count;
-                while at > 0 && priorities[at - 1] > priority {
-                    parts[at] = parts[at - 1];
-                    priorities[at] = priorities[at - 1];
-                    at -= 1;
-                }
-                parts[at] = index;
-                priorities[at] = priority;
-                count += 1;
-            }
-        }
-        let mut k = 0;
-        while k < count {
-            self.add_to_section(id, parts[k])?;
-            k += 1;
-        }
-        Ok(())
-    }
-
-    fn synthetic_part(
-        &mut self,
-        id: u32,
-        kind: u8,
-        size: u64,
-        align: u64,
-        nobits: bool,
-    ) -> Result<(), Stop> {
-        let mut p = Part::new(NONE);
-        p.kind = if nobits {
-            SectionType::Nobits.number()
-        } else {
-            SectionType::Progbits.number()
-        };
-        p.flags = if nobits {
-            Flags::ALLOC | Flags::WRITE
-        } else {
-            Flags::ALLOC
-        };
-        p.size = size;
-        p.align = align;
-        p.state = LIVE;
-        p.synthetic = kind;
-        let index = self.add_part(&p)?;
-        self.add_to_section(id, index)
-    }
-
-    fn round_section(&mut self, id: u32, align: u64) -> Result<(), Stop> {
-        let mut s = self.section(id)?;
-        s.size = align_up(s.size, align);
-        self.set_section(id, &s)
-    }
-
-    fn representable_section(&mut self, id: u32) -> Result<(), Stop> {
-        let mut s = self.section(id)?;
-        if s.size == 0 {
+    pub fn firmware_layout(&mut self) -> Result<(), Stop> {
+        if self.options.firmware_length == 0 {
             return Ok(());
         }
-        let len =
-            cap_common_riscv::capability::cheriot::Capability::representable_length(s.size as u32);
-        let mask = cap_common_riscv::capability::cheriot::Capability::representable_mask(len);
-        let align = u64::from((!mask).wrapping_add(1));
-        s.size = u64::from(len);
-        if align > s.align {
-            s.align = align;
+        if !self.cheriot() {
+            return Err(self.error(
+                b"K004",
+                &[b"--firmware links CHERIoT objects (a target with xcheriot)"],
+            ));
         }
-        self.set_section(id, &s)
+        let mut fw = Firmware::new();
+        self.read_project(&mut fw)?;
+        self.read_loader_table(&mut fw)?;
+        self.match_objects(&mut fw)?;
+        self.options.relax = false;
+        self.options.page_size = PAGE;
+        self.lay_out(&mut fw)?;
+        self.check_placed(&fw)?;
+        self.declare_threads(&mut fw)?;
+        self.each_symbol(&fw, false)?;
+        self.firmware = Some(fw);
+        Ok(())
+    }
+
+    pub fn firmware_symbols(&mut self) -> Result<(), Stop> {
+        let fw = match self.firmware.take() {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        let r = self.fill_and_check(&fw);
+        self.firmware = Some(fw);
+        r
     }
 
     fn fix(&mut self, name: &[u8], at: u64) -> Result<(), Stop> {
@@ -1217,6 +887,27 @@ impl Linker {
             return Err(self.window());
         }
         Ok(())
+    }
+
+    fn heap_end(&self, fw: &Firmware) -> (u64, &'static [u8]) {
+        if fw.data.given {
+            (fw.data.origin + fw.data.size, b"data")
+        } else {
+            (fw.ram.origin + fw.ram.size, b"ram")
+        }
+    }
+
+    fn image_end(&mut self) -> Result<u64, Stop> {
+        let mut end = 0;
+        let mut id = 0;
+        while (id as u64) < self.sections.length() {
+            let s = self.section(id)?;
+            if s.alloc() && s.address + s.size > end {
+                end = s.address + s.size;
+            }
+            id += 1;
+        }
+        Ok(end)
     }
 
     fn lay_out(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
@@ -1454,6 +1145,199 @@ impl Linker {
         Ok(())
     }
 
+    fn loader_form(&mut self, nodes: &mut Nodes, fw: &mut Firmware) -> Result<(), LispError> {
+        let system = &mut self.system;
+        let inner = access::child(system, nodes, 0, 0)?;
+        let head = label_of(system, nodes, inner)?;
+        if head.get() == b"record" && fw.record_count < RECORDS {
+            let inner = access::child(system, nodes, 0, 1)?;
+            let name = label_of(system, nodes, inner)?;
+            let map = access::child(system, nodes, 0, 2)?;
+            fw.records[fw.record_count] = LoaderRecord {
+                name,
+                size: match key_integer(system, nodes, map, b":size")? {
+                    Some(x) => x,
+                    None => 0,
+                },
+            };
+            fw.record_count += 1;
+        } else if head.get() == b"field" && fw.field_count < FIELDS {
+            let inner = access::child(system, nodes, 0, 1)?;
+            let record = label_of(system, nodes, inner)?;
+            let inner = access::child(system, nodes, 0, 2)?;
+            let name = label_of(system, nodes, inner)?;
+            let map = access::child(system, nodes, 0, 3)?;
+            let value_node = access::lookup(system, nodes, map, b":value")?;
+            let integer = integer_of(system, nodes, value_node)?;
+            fw.fields[fw.field_count] = LoaderField {
+                record,
+                name,
+                kind: key_label(system, nodes, map, b":kind")?,
+                shift: match key_integer(system, nodes, map, b":shift")? {
+                    Some(x) => x as u32,
+                    None => 0,
+                },
+                round_up: key_label(system, nodes, map, b":round")?.get() == b":up",
+                value: if integer.is_some() {
+                    Label::new()
+                } else {
+                    label_of(system, nodes, value_node)?
+                },
+                integer: match integer {
+                    Some(x) => x,
+                    None => 0,
+                },
+                compartment: key_label(system, nodes, map, b":compartment")?,
+                when_revoker: key_label(system, nodes, map, b":when")?.get()
+                    == b":software-revoker",
+                library_zero: key_label(system, nodes, map, b":library")?.get() == b":zero",
+            };
+            fw.field_count += 1;
+        }
+        Ok(())
+    }
+
+    fn match_objects(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
+        let mut index = 0;
+        while (index as u64) < self.objects.length() {
+            let o = self.object(index)?;
+            let mut path = [0u8; NAME];
+            let n = self.object_name(&o, &mut path);
+            let path = &path[..n];
+            let mut base = 0;
+            let mut i = 0;
+            while i < path.len() {
+                if path[i] == b'/' {
+                    base = i + 1;
+                }
+                i += 1;
+            }
+            let file = &path[base..];
+            let (stem, library) = if o.member == 0 && file.ends_with(b".compartment.o") {
+                (&file[..file.len() - 14], false)
+            } else if o.member == 0 && file.ends_with(b".library.o") {
+                (&file[..file.len() - 10], true)
+            } else {
+                return Err(self.error(
+                    b"K004",
+                    &[path, b": a firmware input is named NAME.compartment.o or NAME.library.o (cap-ld --compartment's output)"],
+                ));
+            };
+            let c = fw.find(stem);
+            if c == usize::MAX || fw.components[c].library != library {
+                return Err(self.error(
+                    b"K004",
+                    &[path, b": the project has no such compartment or library"],
+                ));
+            }
+            if !fw.components[c].member {
+                return Err(self.error(
+                    b"K004",
+                    &[
+                        path,
+                        b": not one of the firmware's parts (cap-make's member list)",
+                    ],
+                ));
+            }
+            if fw.components[c].object != NONE {
+                return Err(self.error(b"K004", &[path, b": a second object for the same part"]));
+            }
+            if fw.components[c].role == Role::SoftwareRevoker && !fw.software_revoker {
+                return Err(self.error(
+                    b"K004",
+                    &[
+                        path,
+                        b": the software revoker, on a board without :revoker :software",
+                    ],
+                ));
+            }
+            fw.components[c].object = index;
+            index += 1;
+        }
+        if fw.members == 0 {
+            return Err(self.error(
+                b"K004",
+                &[b"--firmware: resolved.lisp has no (member ...) rows (write it with cap-make)"],
+            ));
+        }
+        let mut m = 0;
+        while m < fw.component_count {
+            let part = &fw.components[m];
+            m += 1;
+            if part.member && part.object == NONE {
+                let name = part.name;
+                return Err(self.error(
+                    b"K004",
+                    &[
+                        b"--firmware: no object for the part ",
+                        name.get(),
+                        b" (NAME.compartment.o or NAME.library.o)",
+                    ],
+                ));
+            }
+        }
+        let required = [
+            (Role::Scheduler, &b"the scheduler"[..]),
+            (Role::Allocator, &b"the allocator"[..]),
+            (Role::TokenLibrary, &b"the token library"[..]),
+            (Role::Switcher, &b"the switcher"[..]),
+            (Role::Loader, &b"the loader"[..]),
+            (Role::SoftwareRevoker, &b"the software revoker"[..]),
+        ];
+        let mut r = 0;
+        while r < required.len() {
+            let (role, what) = required[r];
+            r += 1;
+            if role == Role::SoftwareRevoker && !fw.software_revoker {
+                continue;
+            }
+            if fw.with_role(role) == usize::MAX {
+                return Err(self.error(
+                    b"K004",
+                    &[
+                        b"--firmware: no object for ",
+                        what,
+                        b" (a part with that :role)",
+                    ],
+                ));
+            }
+        }
+        let mut pass = 0;
+        while pass < 2 {
+            let mut c = 0;
+            while c < fw.component_count {
+                let k = fw.components[c];
+                if k.role == Role::Ordinary && k.object != NONE && k.library == (pass == 0) {
+                    fw.ordinary[fw.ordinary_count] = c;
+                    fw.ordinary_count += 1;
+                    if k.library {
+                        fw.library_count += 1;
+                    } else {
+                        fw.compartment_count += 1;
+                    }
+                }
+                c += 1;
+            }
+            pass += 1;
+        }
+        Ok(())
+    }
+
+    fn named_symbol(
+        &mut self,
+        prefix: &[u8],
+        name: &[u8],
+        suffix: &[u8],
+        value: u64,
+        fill: bool,
+    ) -> Result<(), Stop> {
+        let mut full = [0u8; NAME];
+        let n = append(&mut full, 0, prefix);
+        let n = append(&mut full, n, name);
+        let n = append(&mut full, n, suffix);
+        self.symbol(&full[..n], value, fill, false)
+    }
+
     fn nth_part(&self, fw: &Firmware, k: usize) -> usize {
         if k < 4 {
             return match fw.privileged(k) {
@@ -1468,13 +1352,119 @@ impl Linker {
         }
     }
 
-    fn place_exports(&mut self, fw: &mut Firmware, c: usize, id: u32) -> Result<(), Stop> {
-        let s = self.section(id)?;
-        let before = align_up(s.size, 8);
-        let after = self.place(fw.components[c].object, id, &[b".compartment_export_table"])?;
-        fw.components[c].export_section = id;
-        fw.components[c].export_at = before;
-        fw.components[c].export_size = after.saturating_sub(before);
+    fn order_name(&mut self, fw: &mut Firmware, name: &[u8], id: u32) -> Result<(), Stop> {
+        if self
+            .options
+            .entry(&mut self.system, ORDER, name, 0, b"", false)
+            .is_err()
+        {
+            return Err(self.window());
+        }
+        if fw.order_count == ORDERED {
+            return Err(self.error(b"K003", &[b"--firmware: too many output sections"]));
+        }
+        fw.order[fw.order_count] = id;
+        fw.order_count += 1;
+        Ok(())
+    }
+
+    fn ordered(
+        &mut self,
+        fw: &mut Firmware,
+        name: &[u8],
+        kind: SectionType,
+        flags: u64,
+        align: u64,
+    ) -> Result<u32, Stop> {
+        let make = Section::new(kind.number(), flags, align, INPUTS);
+        let id = self.output_section(name, &make)?;
+        self.order_name(fw, name, id)?;
+        Ok(id)
+    }
+
+    fn place(&mut self, object: u32, id: u32, families: &[&[u8]]) -> Result<u64, Stop> {
+        if object != NONE {
+            let o = self.object(object)?;
+            let mut i = 1;
+            while i < o.section_count {
+                let index = o.parts as u32 + i;
+                i += 1;
+                let p = self.part(index)?;
+                if p.special() || !p.live() || p.output != NONE {
+                    continue;
+                }
+                let mut name = [0u8; NAME];
+                let n = self.part_name(index, &mut name)?;
+                let mut f = 0;
+                while f < families.len() {
+                    if family(&name[..n], families[f]) {
+                        self.add_to_section(id, index)?;
+                        break;
+                    }
+                    f += 1;
+                }
+            }
+        }
+        Ok(self.section(id)?.size)
+    }
+
+    fn place_by_priority(
+        &mut self,
+        fw: &Firmware,
+        id: u32,
+        family_name: &[u8],
+    ) -> Result<(), Stop> {
+        let mut parts = [0u32; SORTED];
+        let mut priorities = [0u64; SORTED];
+        let mut count = 0;
+        let mut c = 0;
+        while c < fw.component_count {
+            let object = fw.components[c].object;
+            c += 1;
+            if object == NONE {
+                continue;
+            }
+            let o = self.object(object)?;
+            let mut i = 1;
+            while i < o.section_count {
+                let index = o.parts as u32 + i;
+                i += 1;
+                let p = self.part(index)?;
+                if p.special() || !p.live() || p.output != NONE {
+                    continue;
+                }
+                let mut name = [0u8; NAME];
+                let n = self.part_name(index, &mut name)?;
+                if !family(&name[..n], family_name) {
+                    continue;
+                }
+                if count == SORTED {
+                    self.error(b"K003", &[b"--firmware: more than 256 initialisers"]);
+                    return Err(Stop);
+                }
+                let mut priority = 65536;
+                if n > family_name.len() + 1
+                    && name[family_name.len()] == b'.'
+                    && let Some(v) = parse_decimal(&name[family_name.len() + 1..n], 65535)
+                {
+                    priority = v;
+                }
+                let mut at = count;
+                while at > 0 && priorities[at - 1] > priority {
+                    parts[at] = parts[at - 1];
+                    priorities[at] = priorities[at - 1];
+                    at -= 1;
+                }
+                parts[at] = index;
+                priorities[at] = priority;
+                count += 1;
+            }
+        }
+        let mut k = 0;
+        while k < count {
+            self.add_to_section(id, parts[k])?;
+            k += 1;
+        }
         Ok(())
     }
 
@@ -1534,6 +1524,16 @@ impl Linker {
         Ok(())
     }
 
+    fn place_exports(&mut self, fw: &mut Firmware, c: usize, id: u32) -> Result<(), Stop> {
+        let s = self.section(id)?;
+        let before = align_up(s.size, 8);
+        let after = self.place(fw.components[c].object, id, &[b".compartment_export_table"])?;
+        fw.components[c].export_section = id;
+        fw.components[c].export_at = before;
+        fw.components[c].export_size = after.saturating_sub(before);
+        Ok(())
+    }
+
     fn place_globals(&mut self, fw: &mut Firmware, c: usize) -> Result<(), Stop> {
         let k = fw.components[c];
         let mut name = [0u8; NAME];
@@ -1569,544 +1569,107 @@ impl Linker {
         Ok(())
     }
 
-    fn check_placed(&mut self, fw: &Firmware) -> Result<(), Stop> {
-        let mut c = 0;
-        while c < fw.component_count {
-            let k = fw.components[c];
-            c += 1;
-            if k.object == NONE {
-                continue;
-            }
-            let o = self.object(k.object)?;
-            let mut i = 1;
-            while i < o.section_count {
-                let index = o.parts as u32 + i;
-                i += 1;
-                let mut p = self.part(index)?;
-                if p.special()
-                    || !p.live()
-                    || p.output != NONE
-                    || p.flags & Flags::ALLOC == 0
-                    || p.kind == SectionType::Note.number()
-                {
-                    continue;
-                }
-                let mut name = [0u8; NAME];
-                let n = self.part_name(index, &mut name)?;
-                if self.listed(DISCARD, &name[..n])? {
-                    continue;
-                }
-                if k.role == Role::Loader || k.role == Role::Switcher || p.size == 0 {
-                    p.state &= !LIVE;
-                    self.set_part(index, &p)?;
-                    continue;
-                }
-                let mut what = [0u8; NAME];
-                let w = self.object_name(&o, &mut what);
-                return Err(self.error(
-                    b"K004",
-                    &[
-                        &what[..w],
-                        b": `",
-                        &name[..n],
-                        b"` is a section the firmware layout does not place",
-                    ],
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn trusted_stack_sizes(&mut self) -> Result<(u64, u64), Stop> {
-        let names: [&[u8]; 2] = [
-            b"__cheriot_switcher_trusted_stack_base_size",
-            b"__cheriot_switcher_trusted_stack_frame_size",
-        ];
-        let mut values = [0u64; 2];
-        let mut i = 0;
-        while i < 2 {
-            let found = match self.symbols.find(&mut self.system, names[i]) {
-                Some(id) => {
-                    let g = self.global(id)?;
-                    if g.def == ABSOLUTE {
-                        values[i] = g.value;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            };
-            if !found {
-                return Err(self.error(
-                    b"K001",
-                    &[
-                        b"`",
-                        names[i],
-                        b"`, an absolute symbol of the switcher, sizes the trusted stacks",
-                    ],
-                ));
-            }
-            i += 1;
-        }
-        Ok((values[0], values[1]))
-    }
-
-    fn declare_threads(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
-        let mut t = 0;
-        while t < fw.thread_count {
-            let th = fw.threads[t];
-            let mut mangled = [0u8; NAME];
-            let n = append(&mut mangled, 0, b"__export_");
-            let n = append(&mut mangled, n, th.compartment.get());
-            let n = append(&mut mangled, n, b"__Z");
-            let mut digits = [0u8; 24];
-            let d = decimal(th.entry.length as u64, &mut digits);
-            let n = append(&mut mangled, n, &digits[..d]);
-            let n = append(&mut mangled, n, th.entry.get());
-            let n = append(&mut mangled, n, b"v");
-            let mut plain = [0u8; NAME];
-            let m = append(&mut plain, 0, b"__export_");
-            let m = append(&mut plain, m, th.compartment.get());
-            let m = append(&mut plain, m, b"_");
-            let m = append(&mut plain, m, th.entry.get());
-            let mut chosen = NONE;
-            let candidates: [&[u8]; 2] = [&mangled[..n], &plain[..m]];
-            let mut i = 0;
-            while i < 2 && chosen == NONE {
-                if let Some(id) = self.symbols.find(&mut self.system, candidates[i])
-                    && self.global(id)?.def != UNDEFINED
-                {
-                    chosen = id;
-                }
-                i += 1;
-            }
-            if chosen == NONE {
-                return Err(self.error(
-                    b"K001",
-                    &[
-                        b"thread entry `",
-                        th.entry.get(),
-                        b"`: neither `",
-                        &mangled[..n],
-                        b"` nor `",
-                        &plain[..m],
-                        b"` is defined",
-                    ],
-                ));
-            }
-            fw.threads[t].entry_symbol = chosen;
-            t += 1;
-        }
-        Ok(())
-    }
-
-    pub fn firmware_symbols(&mut self) -> Result<(), Stop> {
-        let fw = match self.firmware.take() {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-        let r = self.fill_and_check(&fw);
-        self.firmware = Some(fw);
-        r
-    }
-
-    fn fill_and_check(&mut self, fw: &Firmware) -> Result<(), Stop> {
-        self.each_symbol(fw, true)?;
-        let (heap_end, data_region) = self.heap_end(fw);
-        if fw.code.given && fw.data.given {
-            let mut end = 0;
-            let mut k = 0;
-            while k < fw.rw_first {
-                end = end.max(self.section_end(fw.order[k])?);
-                k += 1;
-            }
-            self.region_fits(b"code", &fw.code, end)?;
-        }
-        let end = self.image_end()?;
-        self.region_fits(
-            data_region,
-            if fw.data.given { &fw.data } else { &fw.ram },
-            end,
-        )?;
-        let heap = self.section(fw.heap_start)?.address;
-        if heap >= heap_end {
-            return Err(self.error(
-                b"K003",
-                &[
-                    b"the heap has no room: the static data reaches the end of region `",
-                    data_region,
-                    b"`",
-                ],
-            ));
-        }
-        if fw.heap > heap_end - heap {
-            let mut a = [0u8; 20];
-            let an = decimal(fw.heap, &mut a);
-            let mut b = [0u8; 20];
-            let bn = decimal(heap_end - heap, &mut b);
-            return Err(self.error(
-                b"K003",
-                &[
-                    b"the firmware's :heap (",
-                    &a[..an],
-                    b" bytes) is larger than the ",
-                    &b[..bn],
-                    b" bytes left in region `",
-                    data_region,
-                    b"`",
-                ],
-            ));
-        }
-        let heap_end = if fw.heap > 0 {
-            heap + fw.heap
-        } else {
-            heap_end
-        };
-        let allocator = fw.components[fw.with_role(Role::Allocator)].code;
-        if self.section(allocator)?.size != 0 && fw.heap > 0 && heap_end - heap > HEAP_MAXIMUM {
-            return Err(self.error(
-                b"K003",
-                &[b"the heap is larger than the allocator's 512 KiB"],
-            ));
-        }
-        if let Ok(Some(n)) = self.section_names.find(&mut self.system, b"__cap_relocs")
-            && self.section(n.index)?.size % 4 != 0
-        {
-            return Err(self.error(b"K003", &[b"__cap_relocs is not a multiple of 4 bytes"]));
-        }
-        Ok(())
-    }
-
-    fn heap_end(&self, fw: &Firmware) -> (u64, &'static [u8]) {
-        if fw.data.given {
-            (fw.data.origin + fw.data.size, b"data")
-        } else {
-            (fw.ram.origin + fw.ram.size, b"ram")
-        }
-    }
-
-    fn section_end(&mut self, id: u32) -> Result<u64, Stop> {
-        if id == NONE {
-            return Ok(0);
-        }
-        let s = self.section(id)?;
-        Ok(s.address + s.size)
-    }
-
-    fn image_end(&mut self) -> Result<u64, Stop> {
-        let mut end = 0;
-        let mut id = 0;
-        while (id as u64) < self.sections.length() {
-            let s = self.section(id)?;
-            if s.alloc() && s.address + s.size > end {
-                end = s.address + s.size;
-            }
-            id += 1;
-        }
-        Ok(end)
-    }
-
-    fn region_fits(&mut self, name: &[u8], region: &Region, end: u64) -> Result<(), Stop> {
-        if end <= region.origin + region.size {
-            return Ok(());
-        }
-        let mut size = [0u8; 24];
-        let s = hex(region.size, b"0x", &mut size);
-        let mut at = [0u8; 24];
-        let a = hex(region.origin, b"0x", &mut at);
-        let mut need = [0u8; 24];
-        let n = hex(end - region.origin, b"0x", &mut need);
-        Err(self.error(
-            b"K003",
-            &[
-                b"region `",
-                name,
-                b"` (",
-                &size[..s],
-                b" bytes at ",
-                &at[..a],
-                b") is too small: the firmware needs ",
-                &need[..n],
-            ],
-        ))
-    }
-
-    fn each_symbol(&mut self, fw: &Firmware, fill: bool) -> Result<(), Stop> {
-        let mut mmio_start = u64::MAX;
-        let mut mmio_end = 0;
-        let mut d = 0;
-        while d < fw.device_count {
-            let dev = fw.devices[d];
-            d += 1;
-            self.named_symbol(b"__export_mem_", dev.name.get(), b"", dev.address, fill)?;
-            self.named_symbol(
-                b"__export_mem_",
-                dev.name.get(),
-                b"_end",
-                dev.address + dev.size,
-                fill,
-            )?;
-            mmio_start = mmio_start.min(dev.address);
-            mmio_end = mmio_end.max(dev.address + dev.size);
-        }
-        if fw.device_count == 0 {
-            mmio_start = 0;
-        }
-        self.symbol(b"__mmio_region_start", mmio_start, fill, false)?;
-        self.symbol(b"__mmio_region_end", mmio_end, fill, false)?;
-        let mut heap_start = self.section(fw.heap_start)?.address;
-        let region_end = self.heap_end(fw).0;
-        let allocator = fw.components[fw.with_role(Role::Allocator)].code;
-        let mut heap_end = if fw.heap > 0 && heap_start + fw.heap <= region_end {
-            heap_start + fw.heap
-        } else if self.section(allocator)?.size != 0
-            && region_end > heap_start
-            && region_end - heap_start > HEAP_MAXIMUM
-        {
-            heap_start + HEAP_MAXIMUM
-        } else {
-            region_end
-        };
-        if heap_end > heap_start {
-            let mask = cap_common_riscv::capability::cheriot::Capability::representable_mask(
-                (heap_end - heap_start) as u32,
-            );
-            let align = u64::from((!mask).wrapping_add(1));
-            if align > 1 {
-                let aligned_start = (heap_start + align - 1) & !(align - 1);
-                let aligned_end = heap_end & !(align - 1);
-                if aligned_end > aligned_start {
-                    heap_start = aligned_start;
-                    heap_end = aligned_end;
-                }
-            }
-        }
-        self.symbol(b"__export_mem_heap_end", heap_end, fill, false)?;
-        self.symbol(b"__export_mem_heap", heap_start, fill, false)?;
-        self.symbol(b"__export_mem_heap_maximum_size", 512 * 1024, fill, false)?;
-        let v = self.section(fw.loader_code)?.address;
-        self.symbol(b"_start", v, fill, true)?;
-        let v = self.section(fw.switcher_code)?.address;
-        self.symbol(b"__compart_pccs", v, fill, false)?;
-        let v = self.section_end(fw.last_code)?;
-        self.symbol(b"__compart_pccs_end", v, fill, false)?;
-        let v = self.section(fw.cgps_first)?.address;
-        self.symbol(b"__compart_cgps", v, fill, false)?;
-        let v = self.section_end(fw.cgps_last)?;
-        self.symbol(b"__compart_cgps_end", v, fill, false)?;
-        let v = self.section(fw.trusted_stack)?.address;
-        self.symbol(b"__revoker_scan_start", v, fill, false)?;
-        self.symbol(b"__stack_space_start", v, fill, false)?;
-        let v = self.section_end(fw.last_stack)?;
-        self.symbol(b"__stack_space_end", v, fill, false)?;
-        let (first, last) = if fw.shared_count > 0 {
-            (fw.shared[0].section, fw.shared[fw.shared_count - 1].section)
-        } else {
-            (NONE, NONE)
-        };
-        let sealed_end = self.section_end(fw.sealed)?;
-        let v = if first == NONE {
-            sealed_end
-        } else {
-            self.section(first)?.address
-        };
-        self.symbol(b"__shared_objects_start", v, fill, false)?;
-        let v = if last == NONE {
-            sealed_end
-        } else {
-            self.section_end(last)?
-        };
-        self.symbol(b"__shared_objects_end", v, fill, false)?;
-        let start = self.section(fw.headers)?.address;
-        let end = self.section_end(fw.thread_config)?;
-        self.symbol(b"__compart_headers", start, fill, false)?;
-        self.symbol(b"__compart_headers_end", end, fill, false)?;
-        self.symbol(
-            b"__compart_headers_size",
-            end.wrapping_sub(start),
-            fill,
-            false,
-        )?;
-        let v = self.section(fw.thread_config)?.address;
-        self.symbol(b"__thread_count", v, fill, false)?;
-        let s = self.section(fw.ephemeral_code)?;
-        self.symbol(b".code_ephemeral_start", s.address, fill, false)?;
-        self.symbol(b".code_ephemeral_size", s.size, fill, false)?;
-        let s = self.section(fw.ephemeral_data)?;
-        self.symbol(b".data_ephemeral_start", s.address, fill, false)?;
-        self.symbol(b".data_ephemeral_size", s.size, fill, false)?;
-        let mut i = 0;
-        while i < fw.shared_count {
-            let sh = fw.shared[i];
-            i += 1;
-            let s = self.section(sh.section)?;
-            self.named_symbol(
-                b"__cheriot_shared_object_",
-                sh.name.get(),
-                b"",
-                s.address,
-                fill,
-            )?;
-            self.named_symbol(
-                b"__cheriot_shared_object_",
-                sh.name.get(),
-                b"_end",
-                s.address + s.size,
-                fill,
-            )?;
-        }
-        let mut t = 0;
-        while t < fw.thread_count {
-            let th = fw.threads[t];
-            let pairs = [
-                (th.stack, &b"_stack"[..]),
-                (th.trusted, &b"_trusted_stack"[..]),
-            ];
-            let mut p = 0;
-            while p < 2 {
-                let (id, what) = pairs[p];
-                p += 1;
-                let s = self.section(id)?;
-                let mut name = [0u8; NAME];
-                let n = numbered(&mut name, b".thread_", t as u64, what);
-                let n2 = append(&mut name, n, b"_start");
-                self.symbol(&name[..n2], s.address, fill, false)?;
-                let n2 = append(&mut name, n, b"_end");
-                self.symbol(&name[..n2], s.address + s.size, fill, false)?;
-            }
-            if th.guard != NONE {
-                let s = self.section(th.guard)?;
-                let mut full = [0u8; NAME];
-                let n = append(&mut full, 0, b"__guard_stack_");
-                let n = append(&mut full, n, th.guard_label.get());
-                let n2 = append(&mut full, n, b"_start");
-                self.symbol(&full[..n2], s.address, fill, true)?;
-                let n2 = append(&mut full, n, b"_end");
-                self.symbol(&full[..n2], s.address + s.size, fill, true)?;
-            }
-            t += 1;
-        }
-        Ok(())
-    }
-
-    fn named_symbol(
+    fn project_form(
         &mut self,
-        prefix: &[u8],
-        name: &[u8],
-        suffix: &[u8],
+        nodes: &mut Nodes,
+        fw: &mut Firmware,
+        choice: &mut Choice,
+    ) -> Result<bool, LispError> {
+        let system = &mut self.system;
+        let inner = access::child(system, nodes, 0, 0)?;
+        let head = label_of(system, nodes, inner)?;
+        let name_node = access::child(system, nodes, 0, 1)?;
+        if head.get() == b"chosen" {
+            choice.board = key_label(system, nodes, name_node, b":board")?;
+            choice.firmware = key_label(system, nodes, name_node, b":firmware")?;
+            return Ok(true);
+        }
+        let name = label_of(system, nodes, name_node)?;
+        let body = access::child(system, nodes, 0, 2)?;
+        match head.get() {
+            b"board" => {
+                choice.boards += 1;
+                if choice.board_matched {
+                    return Ok(true);
+                }
+                choice.board_matched = name.get() == choice.board.get();
+                self.board_form(nodes, fw, body)
+            }
+            b"firmware" => {
+                choice.firmwares += 1;
+                if choice.firmware_matched {
+                    return Ok(true);
+                }
+                choice.firmware_matched = name.get() == choice.firmware.get();
+                self.firmware_form(nodes, fw, body)
+            }
+            b"compartment" | b"library" => {
+                let role_text = key_label(system, nodes, body, b":role")?;
+                let role = match Role::of(role_text.get()) {
+                    Some(r) => r,
+                    None => Role::Ordinary,
+                };
+                if fw.component_count == PARTS {
+                    self.error(
+                        b"K003",
+                        &[b"--firmware: more than 256 compartments and libraries"],
+                    );
+                    return Ok(false);
+                }
+                fw.components[fw.component_count] =
+                    Component::new(name, head.get() == b"library", role);
+                fw.component_count += 1;
+                Ok(true)
+            }
+            b"shared" => {
+                let size = match key_integer(system, nodes, body, b":size")? {
+                    Some(x) => x,
+                    None => 0,
+                };
+                if fw.shared_count == SHARED {
+                    self.error(b"K003", &[b"--firmware: more than 256 shared objects"]);
+                    return Ok(false);
+                }
+                fw.shared[fw.shared_count] = Shared {
+                    name,
+                    size,
+                    section: NONE,
+                };
+                fw.shared_count += 1;
+                Ok(true)
+            }
+            b"member" => {
+                let c = fw.find(name.get());
+                if c == usize::MAX {
+                    self.error(b"K004", &[b"--firmware: resolved.lisp names a member with no compartment or library form: ", name.get()]);
+                    return Ok(false);
+                }
+                fw.components[c].member = true;
+                fw.members += 1;
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn put_number(
+        &mut self,
+        buffer: &mut [u8],
+        at: usize,
+        width: usize,
         value: u64,
-        fill: bool,
+        who: &Label,
+        field: &LoaderField,
     ) -> Result<(), Stop> {
-        let mut full = [0u8; NAME];
-        let n = append(&mut full, 0, prefix);
-        let n = append(&mut full, n, name);
-        let n = append(&mut full, n, suffix);
-        self.symbol(&full[..n], value, fill, false)
-    }
-
-    fn symbol(&mut self, name: &[u8], value: u64, fill: bool, always: bool) -> Result<(), Stop> {
-        let id = match self.symbols.find(&mut self.system, name) {
-            Some(id) => id,
-            None => {
-                if !always || fill {
-                    return Ok(());
-                }
-                let dir = self.dir();
-                match self
-                    .symbols
-                    .add(&mut self.system, &dir[..self.directory_length], name)
-                {
-                    Some(id) => id,
-                    None => return Err(self.window()),
-                }
-            }
-        };
-        let mut g = self.global(id)?;
-        if fill {
-            if g.def == ABSOLUTE && g.at == DECLARED {
-                g.value = value;
-                self.set_global(id, &g)?;
-            }
-            return Ok(());
+        if width < 8 && value >> (8 * width) != 0 {
+            return Err(self.field_error(who, field, b" does not fit its field"));
         }
-        if g.def != UNDEFINED {
-            return Ok(());
+        let mut i = 0;
+        while i < width {
+            buffer[at + i] = (value >> (8 * i)) as u8;
+            i += 1;
         }
-        g.def = ABSOLUTE;
-        g.at = DECLARED;
-        g.value = 0;
-        g.binding = 1;
-        g.object = NONE;
-        g.section = Symbol::ABSOLUTE;
-        self.set_global(id, &g)
-    }
-
-    pub fn firmware_cgp(&mut self, o: &Object, target: &Target) -> Result<Option<u64>, Stop> {
-        if self.firmware.is_none() {
-            return Ok(None);
-        }
-        let id = self.target_output(o, target)?;
-        if id == NONE {
-            return Ok(None);
-        }
-        let s = self.section(id)?;
-        Ok(Some(s.address + s.size / 2))
-    }
-
-    pub fn firmware_bytes(&mut self, kind: u8, out: &mut [u8]) -> Result<usize, Stop> {
-        let fw = match self.firmware.take() {
-            Some(f) => f,
-            None => {
-                return Err(self.error(b"C006", &[b"internal: firmware bytes without --firmware"]));
-            }
-        };
-        let r = self.write_part(&fw, kind, Some(out));
-        self.firmware = Some(fw);
-        match r {
-            Ok(n) => Ok(n as usize),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn firmware_bytes_of(&mut self, fw: &Firmware, kind: u8) -> Result<u64, Stop> {
-        self.write_part(fw, kind, None)
-    }
-
-    fn write_part(
-        &mut self,
-        fw: &Firmware,
-        kind: u8,
-        mut out: Option<&mut [u8]>,
-    ) -> Result<u64, Stop> {
-        let mut at = 0usize;
-        match kind {
-            HEAD => at = self.put_record(fw, b"header", usize::MAX, Span::Head, &mut out, at)?,
-            TAIL => {
-                at = self.put_record(fw, b"header", usize::MAX, Span::Tail, &mut out, at)?;
-                let mut k = 0;
-                while k < fw.ordinary_count {
-                    at = self.put_record(
-                        fw,
-                        b"compartment-header",
-                        fw.ordinary[k],
-                        Span::Whole,
-                        &mut out,
-                        at,
-                    )?;
-                    k += 1;
-                }
-            }
-            _ => {
-                at = self.put_record(fw, b"thread-info", usize::MAX, Span::Whole, &mut out, at)?;
-                let mut t = 0;
-                while t < fw.thread_count {
-                    at = self.put_record(fw, b"thread-config", t, Span::Whole, &mut out, at)?;
-                    t += 1;
-                }
-            }
-        }
-        Ok(at as u64)
+        Ok(())
     }
 
     fn put_record(
@@ -2190,6 +1753,321 @@ impl Linker {
         Ok(at)
     }
 
+    fn range(&mut self, id: u32) -> Result<(u64, u64), Stop> {
+        if id == NONE {
+            return Ok((0, 0));
+        }
+        let s = self.section(id)?;
+        Ok((s.address, s.size))
+    }
+
+    fn read_loader_table(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
+        let dir = self.dir();
+        let d = &dir[..self.directory_length];
+        let mut reader = match Builtin::open(&mut self.system, d, TABLE) {
+            Ok(r) => r,
+            Err(_) => return Err(self.error(b"C006", &[b"tables/make/loader.lisp cannot be read"])),
+        };
+        let mut nodes = match Nodes::new(&mut self.system, d, 4) {
+            Ok(n) => n,
+            Err(_) => {
+                reader.input.finish();
+                self.system.close(reader.input.source());
+                return Err(self.window());
+            }
+        };
+        let mut ok = true;
+        loop {
+            match reader.run(&mut self.system, &mut nodes) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+            if self.loader_form(&mut nodes, fw).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        nodes.finish(&mut self.system);
+        reader.input.finish();
+        self.system.close(reader.input.source());
+        if !ok || fw.field_count == FIELDS || fw.record_count == RECORDS {
+            return Err(self.error(b"C006", &[b"tables/make/loader.lisp is malformed"]));
+        }
+        let mut r = 0;
+        while r < fw.record_count {
+            let record = fw.records[r];
+            r += 1;
+            if record.size == 0 {
+                continue;
+            }
+            let mut sum = 0u64;
+            let mut has_fields = false;
+            let mut f = 0;
+            while f < fw.field_count {
+                if fw.fields[f].record.get() == record.name.get() {
+                    has_fields = true;
+                    sum += width(fw, &fw.fields[f]);
+                }
+                f += 1;
+            }
+            if has_fields && sum != record.size {
+                return Err(self.error(
+                    b"C006",
+                    &[
+                        b"tables/make/loader.lisp: the fields of `",
+                        record.name.get(),
+                        b"` do not add up to its :size",
+                    ],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_project(&mut self, fw: &mut Firmware) -> Result<(), Stop> {
+        let mut path = [0u8; crate::options::PATH];
+        let n = self.options.firmware_length;
+        path[..n].copy_from_slice(&self.options.firmware[..n]);
+        let path = &path[..n];
+        let file = match self.system.open(path, Access::Read) {
+            Ok(f) => f,
+            Err(_) => return Err(self.error(b"C006", &[path, b": cannot be opened"])),
+        };
+        let input = match Input::new(&mut self.system, file, None, self.pages) {
+            Ok(i) => i,
+            Err(_) => {
+                self.system.close(file);
+                return Err(self.error(b"C006", &[path, b": cannot be read"]));
+            }
+        };
+        let mut reader = Lisp::new(input, 0, Limits::new());
+        let dir = self.dir();
+        let mut nodes =
+            match Nodes::new(&mut self.system, &dir[..self.directory_length], self.pages) {
+                Ok(x) => x,
+                Err(_) => {
+                    reader.input.finish();
+                    self.system.close(file);
+                    return Err(self.window());
+                }
+            };
+        let mut choice = Choice {
+            board: Label::new(),
+            firmware: Label::new(),
+            board_matched: false,
+            firmware_matched: false,
+            boards: 0,
+            firmwares: 0,
+        };
+        let mut result = Ok(());
+        loop {
+            match reader.run(&mut self.system, &mut nodes) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    result = Err(false);
+                    break;
+                }
+            }
+            match self.project_form(&mut nodes, fw, &mut choice) {
+                Ok(true) => {}
+                Ok(false) => {
+                    result = Err(true);
+                    break;
+                }
+                Err(_) => {
+                    result = Err(false);
+                    break;
+                }
+            }
+        }
+        nodes.finish(&mut self.system);
+        reader.input.finish();
+        self.system.close(file);
+        match result {
+            Ok(()) => {}
+            Err(true) => return Err(Stop),
+            Err(false) => return Err(self.error(b"C006", &[path, b": not readable as Cap LISP"])),
+        }
+        if !choice.board_matched && choice.boards != 1 {
+            return Err(self.error(b"K004", &[path, b": no board form for the chosen board"]));
+        }
+        if !choice.firmware_matched && choice.firmwares != 1 {
+            return Err(self.error(
+                b"K004",
+                &[path, b": no firmware form for the chosen firmware"],
+            ));
+        }
+        if !fw.ram.given && !fw.code.given {
+            return Err(self.error(
+                b"K004",
+                &[
+                    path,
+                    b": the board has no :memory region :ram, or :code and :data",
+                ],
+            ));
+        }
+        Ok(())
+    }
+
+    fn region_fits(&mut self, name: &[u8], region: &Region, end: u64) -> Result<(), Stop> {
+        if end <= region.origin + region.size {
+            return Ok(());
+        }
+        let mut size = [0u8; 24];
+        let s = hex(region.size, b"0x", &mut size);
+        let mut at = [0u8; 24];
+        let a = hex(region.origin, b"0x", &mut at);
+        let mut need = [0u8; 24];
+        let n = hex(end - region.origin, b"0x", &mut need);
+        Err(self.error(
+            b"K003",
+            &[
+                b"region `",
+                name,
+                b"` (",
+                &size[..s],
+                b" bytes at ",
+                &at[..a],
+                b") is too small: the firmware needs ",
+                &need[..n],
+            ],
+        ))
+    }
+
+    fn representable_section(&mut self, id: u32) -> Result<(), Stop> {
+        let mut s = self.section(id)?;
+        if s.size == 0 {
+            return Ok(());
+        }
+        let len =
+            cap_common_riscv::capability::cheriot::Capability::representable_length(s.size as u32);
+        let mask = cap_common_riscv::capability::cheriot::Capability::representable_mask(len);
+        let align = u64::from((!mask).wrapping_add(1));
+        s.size = u64::from(len);
+        if align > s.align {
+            s.align = align;
+        }
+        self.set_section(id, &s)
+    }
+
+    fn round_section(&mut self, id: u32, align: u64) -> Result<(), Stop> {
+        let mut s = self.section(id)?;
+        s.size = align_up(s.size, align);
+        self.set_section(id, &s)
+    }
+
+    fn section_end(&mut self, id: u32) -> Result<u64, Stop> {
+        if id == NONE {
+            return Ok(0);
+        }
+        let s = self.section(id)?;
+        Ok(s.address + s.size)
+    }
+
+    fn symbol(&mut self, name: &[u8], value: u64, fill: bool, always: bool) -> Result<(), Stop> {
+        let id = match self.symbols.find(&mut self.system, name) {
+            Some(id) => id,
+            None => {
+                if !always || fill {
+                    return Ok(());
+                }
+                let dir = self.dir();
+                match self
+                    .symbols
+                    .add(&mut self.system, &dir[..self.directory_length], name)
+                {
+                    Some(id) => id,
+                    None => return Err(self.window()),
+                }
+            }
+        };
+        let mut g = self.global(id)?;
+        if fill {
+            if g.def == ABSOLUTE && g.at == DECLARED {
+                g.value = value;
+                self.set_global(id, &g)?;
+            }
+            return Ok(());
+        }
+        if g.def != UNDEFINED {
+            return Ok(());
+        }
+        g.def = ABSOLUTE;
+        g.at = DECLARED;
+        g.value = 0;
+        g.binding = 1;
+        g.object = NONE;
+        g.section = Symbol::ABSOLUTE;
+        self.set_global(id, &g)
+    }
+
+    fn synthetic_part(
+        &mut self,
+        id: u32,
+        kind: u8,
+        size: u64,
+        align: u64,
+        nobits: bool,
+    ) -> Result<(), Stop> {
+        let mut p = Part::new(NONE);
+        p.kind = if nobits {
+            SectionType::Nobits.number()
+        } else {
+            SectionType::Progbits.number()
+        };
+        p.flags = if nobits {
+            Flags::ALLOC | Flags::WRITE
+        } else {
+            Flags::ALLOC
+        };
+        p.size = size;
+        p.align = align;
+        p.state = LIVE;
+        p.synthetic = kind;
+        let index = self.add_part(&p)?;
+        self.add_to_section(id, index)
+    }
+
+    fn trusted_stack_sizes(&mut self) -> Result<(u64, u64), Stop> {
+        let names: [&[u8]; 2] = [
+            b"__cheriot_switcher_trusted_stack_base_size",
+            b"__cheriot_switcher_trusted_stack_frame_size",
+        ];
+        let mut values = [0u64; 2];
+        let mut i = 0;
+        while i < 2 {
+            let found = match self.symbols.find(&mut self.system, names[i]) {
+                Some(id) => {
+                    let g = self.global(id)?;
+                    if g.def == ABSOLUTE {
+                        values[i] = g.value;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            if !found {
+                return Err(self.error(
+                    b"K001",
+                    &[
+                        b"`",
+                        names[i],
+                        b"`, an absolute symbol of the switcher, sizes the trusted stacks",
+                    ],
+                ));
+            }
+            i += 1;
+        }
+        Ok((values[0], values[1]))
+    }
+
     fn who_name(&self, fw: &Firmware, record: &[u8], who: usize) -> Label {
         if record == b"thread-config" && who < fw.thread_count {
             return fw.threads[who].entry;
@@ -2200,160 +2078,103 @@ impl Linker {
         Label::of(b"the image")
     }
 
-    fn put_number(
-        &mut self,
-        buffer: &mut [u8],
-        at: usize,
-        width: usize,
-        value: u64,
-        who: &Label,
-        field: &LoaderField,
-    ) -> Result<(), Stop> {
-        if width < 8 && value >> (8 * width) != 0 {
-            return Err(self.field_error(who, field, b" does not fit its field"));
-        }
-        let mut i = 0;
-        while i < width {
-            buffer[at + i] = (value >> (8 * i)) as u8;
-            i += 1;
-        }
-        Ok(())
-    }
-
-    fn field_error(&mut self, who: &Label, field: &LoaderField, what: &[u8]) -> Stop {
-        self.error(
-            b"K003",
-            &[
-                who.get(),
-                b": ",
-                field.record.get(),
-                b" ",
-                field.name.get(),
-                what,
-            ],
-        )
-    }
-
-    fn field_value(
+    fn write_part(
         &mut self,
         fw: &Firmware,
-        field: &LoaderField,
-        who: usize,
-    ) -> Result<(u64, u64), Stop> {
-        let value = field.value.get();
-        if value.is_empty() {
-            return Ok((field.integer, 0));
-        }
-        let component = if who < fw.component_count {
-            Some(fw.components[who])
-        } else {
-            None
-        };
-        if let Some(k) = component
-            && field.library_zero
-            && k.library
-        {
-            return Ok((0, 0));
-        }
-        match value {
-            b":zero" => return Ok((0, 0)),
-            b":image-cap-relocs" | b":cap-relocs" => {
-                let (address, size) =
-                    match self.section_names.find(&mut self.system, b"__cap_relocs") {
-                        Ok(Some(n)) => {
-                            let s = self.section(n.index)?;
-                            (s.address, s.size)
-                        }
-                        _ => (0, 0),
-                    };
-                return Ok((address, if value == b":cap-relocs" { 0 } else { size }));
-            }
-            b":initialisers" => return self.range(fw.initialisers),
-            b":library-count" => return Ok((fw.library_count, 0)),
-            b":compartment-count" => return Ok((fw.compartment_count, 0)),
-            b":thread-count" => return Ok((fw.thread_count as u64, 0)),
-            _ => {}
-        }
-        if record_is_thread(value) {
-            if who >= fw.thread_count {
-                return Err(self.error(b"C006", &[b"internal: a thread field outside a thread"]));
-            }
-            let th = fw.threads[who];
-            return match value {
-                b":priority" => Ok((th.priority, 0)),
-                b":entry-export-entry" => Ok((self.global(th.entry_symbol)?.address, 0)),
-                b":stack" => self.range(th.stack),
-                _ => self.range(th.trusted),
-            };
-        }
-        let k = match component {
-            Some(k) => k,
-            None => {
-                return Err(self.error(
-                    b"C006",
-                    &[
-                        b"tables/make/loader.lisp: `",
-                        value,
-                        b"` outside a compartment",
-                    ],
-                ));
-            }
-        };
-        match value {
-            b":code-bytes" | b":code" => self.range(k.code),
-            b":globals" => self.range(k.globals),
-            b":imports" => Ok((self.section(k.code)?.address + k.imports_at, k.imports_size)),
-            b":imports-end" => Ok((k.imports_at + k.imports_size, 0)),
-            b":export-table" => {
-                if k.export_section == NONE {
-                    return Ok((0, 0));
+        kind: u8,
+        mut out: Option<&mut [u8]>,
+    ) -> Result<u64, Stop> {
+        let mut at = 0usize;
+        match kind {
+            HEAD => at = self.put_record(fw, b"header", usize::MAX, Span::Head, &mut out, at)?,
+            TAIL => {
+                at = self.put_record(fw, b"header", usize::MAX, Span::Tail, &mut out, at)?;
+                let mut k = 0;
+                while k < fw.ordinary_count {
+                    at = self.put_record(
+                        fw,
+                        b"compartment-header",
+                        fw.ordinary[k],
+                        Span::Whole,
+                        &mut out,
+                        at,
+                    )?;
+                    k += 1;
                 }
-                Ok((
-                    self.section(k.export_section)?.address + k.export_at,
-                    k.export_size,
-                ))
             }
-            b":sealed" => {
-                if k.sealed_section == NONE {
-                    return Ok((0, 0));
+            _ => {
+                at = self.put_record(fw, b"thread-info", usize::MAX, Span::Whole, &mut out, at)?;
+                let mut t = 0;
+                while t < fw.thread_count {
+                    at = self.put_record(fw, b"thread-config", t, Span::Whole, &mut out, at)?;
+                    t += 1;
                 }
-                Ok((
-                    self.section(k.sealed_section)?.address + k.sealed_at,
-                    k.sealed_size,
-                ))
             }
-            b":bss-offset" => Ok((k.bss_offset, 0)),
-            _ => Err(self.error(
-                b"C006",
-                &[b"tables/make/loader.lisp: unknown :value `", value, b"`"],
-            )),
         }
-    }
-
-    fn range(&mut self, id: u32) -> Result<(u64, u64), Stop> {
-        if id == NONE {
-            return Ok((0, 0));
-        }
-        let s = self.section(id)?;
-        Ok((s.address, s.size))
+        Ok(at as u64)
     }
 }
 
-fn record_is_thread(value: &[u8]) -> bool {
-    value == b":priority"
-        || value == b":entry-export-entry"
-        || value == b":stack"
-        || value == b":trusted-stack"
+fn integer_of(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+) -> Result<Option<u64>, LispError> {
+    if index == NO_NODE {
+        return Ok(None);
+    }
+    let n = nodes.get(system, index)?;
+    if n.kind == Kind::Integer && !n.negative && n.value <= u64::MAX as u128 {
+        return Ok(Some(n.value as u64));
+    }
+    if n.kind == Kind::Symbol {
+        let l = label_of(system, nodes, index)?;
+        return Ok(crate::options::number(l.get()));
+    }
+    Ok(None)
 }
 
-fn width(fw: &Firmware, field: &LoaderField) -> u64 {
-    match field.kind.get() {
-        b":u8" => 1,
-        b":u16" => 2,
-        b":u32" => 4,
-        b":range" => 6,
-        _ => fw.record_size(field.value.get()),
+fn key_boolean(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+    key: &[u8],
+) -> Result<Option<bool>, LispError> {
+    let v = access::lookup(system, nodes, map, key)?;
+    if v == NO_NODE {
+        return Ok(None);
     }
+    let n = nodes.get(system, v)?;
+    if n.kind == Kind::Boolean {
+        return Ok(Some(n.value != 0));
+    }
+    Ok(None)
+}
+
+fn key_integer(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+    key: &[u8],
+) -> Result<Option<u64>, LispError> {
+    let v = access::lookup(system, nodes, map, key)?;
+    integer_of(system, nodes, v)
+}
+
+fn key_label(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+    key: &[u8],
+) -> Result<Label, LispError> {
+    let v = access::lookup(system, nodes, map, key)?;
+    label_of(system, nodes, v)
+}
+
+fn label_of(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Label, LispError> {
+    let mut l = Label::new();
+    l.length = text_of(system, nodes, index, &mut l.bytes)?;
+    Ok(l)
 }
 
 fn numbered(out: &mut [u8], prefix: &[u8], n: u64, suffix: &[u8]) -> usize {
@@ -2364,8 +2185,42 @@ fn numbered(out: &mut [u8], prefix: &[u8], n: u64, suffix: &[u8]) -> usize {
     append(out, at, suffix)
 }
 
+fn record_is_thread(value: &[u8]) -> bool {
+    value == b":priority"
+        || value == b":entry-export-entry"
+        || value == b":stack"
+        || value == b":trusted-stack"
+}
+
 fn section_of(out: &mut [u8], name: &[u8], suffix: &[u8]) -> usize {
     let at = append(out, 0, b".");
     let at = append(out, at, name);
     append(out, at, suffix)
+}
+
+fn text_of(
+    system: &mut System,
+    nodes: &mut Nodes,
+    index: u32,
+    out: &mut [u8],
+) -> Result<usize, LispError> {
+    if index == NO_NODE {
+        return Ok(0);
+    }
+    let n = nodes.get(system, index)?;
+    if n.kind != Kind::Symbol && n.kind != Kind::Text {
+        return Ok(0);
+    }
+    let full = nodes.text(system, &n, out)?;
+    Ok(if full > out.len() { out.len() } else { full })
+}
+
+fn width(fw: &Firmware, field: &LoaderField) -> u64 {
+    match field.kind.get() {
+        b":u8" => 1,
+        b":u16" => 2,
+        b":u32" => 4,
+        b":range" => 6,
+        _ => fw.record_size(field.value.get()),
+    }
 }

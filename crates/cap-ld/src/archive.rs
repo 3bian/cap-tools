@@ -3,7 +3,6 @@
 
 use cap_common_elf::archive::Archive as ArFile;
 use cap_common_elf::member::Member;
-
 use crate::linker::{Linker, NAME, Stop};
 
 pub struct Archive {
@@ -12,20 +11,12 @@ pub struct Archive {
 }
 
 impl Archive {
-    pub fn read(linker: &mut Linker, file: u32) -> Result<Archive, Stop> {
-        linker.open_file(file)?;
-        let result = match linker.input.as_mut() {
-            Some(input) => ArFile::read(&mut linker.system, input),
-            None => return Err(linker.window()),
-        };
-        match result {
-            Ok(index) => Ok(Archive { file, index }),
-            Err(e) => {
-                let mut path = [0u8; 1024];
-                let n = linker.options.input(&mut linker.system, file, &mut path);
-                Err(linker.failed(e, &path[..n]))
-            }
-        }
+    fn bad(&self, linker: &mut Linker, e: cap_common_elf::error::Error) -> Stop {
+        let mut path = [0u8; 1024];
+        let n = linker
+            .options
+            .input(&mut linker.system, self.file, &mut path);
+        linker.failed(e, &path[..n])
     }
 
     pub fn find(&self, linker: &mut Linker) -> Result<u32, Stop> {
@@ -81,6 +72,35 @@ impl Archive {
         }
     }
 
+    fn loaded(&self, linker: &mut Linker, header: u64) -> Result<bool, Stop> {
+        let mut key = [0u8; 12];
+        cap_common_elf::field::Field::set(&mut key, 0, 4, self.file as u64);
+        cap_common_elf::field::Field::set(&mut key, 4, 8, header);
+        let before = linker.members.length();
+        let dir = linker.dir();
+        if linker
+            .members
+            .add(&mut linker.system, &dir[..linker.directory_length], &key)
+            .is_err()
+        {
+            return Err(linker.window());
+        }
+        Ok(linker.members.length() == before)
+    }
+
+    fn member(&self, linker: &mut Linker, header: u64) -> Result<Member, Stop> {
+        linker.open_file(self.file)?;
+        let result = match linker.input.as_mut() {
+            Some(input) => self.index.member(&mut linker.system, input, header),
+            None => return Err(linker.window()),
+        };
+        match result {
+            Ok(Some(m)) => Ok(m),
+            Ok(None) => Err(self.bad(linker, cap_common_elf::error::Error::Archive)),
+            Err(e) => Err(self.bad(linker, e)),
+        }
+    }
+
     fn pull(&self, linker: &mut Linker, header: u64) -> Result<(), Stop> {
         let member = self.member(linker, header)?;
         if !self.index.thin {
@@ -127,41 +147,20 @@ impl Archive {
         Ok(())
     }
 
-    fn loaded(&self, linker: &mut Linker, header: u64) -> Result<bool, Stop> {
-        let mut key = [0u8; 12];
-        cap_common_elf::field::Field::set(&mut key, 0, 4, self.file as u64);
-        cap_common_elf::field::Field::set(&mut key, 4, 8, header);
-        let before = linker.members.length();
-        let dir = linker.dir();
-        if linker
-            .members
-            .add(&mut linker.system, &dir[..linker.directory_length], &key)
-            .is_err()
-        {
-            return Err(linker.window());
-        }
-        Ok(linker.members.length() == before)
-    }
-
-    fn member(&self, linker: &mut Linker, header: u64) -> Result<Member, Stop> {
-        linker.open_file(self.file)?;
+    pub fn read(linker: &mut Linker, file: u32) -> Result<Archive, Stop> {
+        linker.open_file(file)?;
         let result = match linker.input.as_mut() {
-            Some(input) => self.index.member(&mut linker.system, input, header),
+            Some(input) => ArFile::read(&mut linker.system, input),
             None => return Err(linker.window()),
         };
         match result {
-            Ok(Some(m)) => Ok(m),
-            Ok(None) => Err(self.bad(linker, cap_common_elf::error::Error::Archive)),
-            Err(e) => Err(self.bad(linker, e)),
+            Ok(index) => Ok(Archive { file, index }),
+            Err(e) => {
+                let mut path = [0u8; 1024];
+                let n = linker.options.input(&mut linker.system, file, &mut path);
+                Err(linker.failed(e, &path[..n]))
+            }
         }
-    }
-
-    fn bad(&self, linker: &mut Linker, e: cap_common_elf::error::Error) -> Stop {
-        let mut path = [0u8; 1024];
-        let n = linker
-            .options
-            .input(&mut linker.system, self.file, &mut path);
-        linker.failed(e, &path[..n])
     }
 }
 

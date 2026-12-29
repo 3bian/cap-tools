@@ -1,69 +1,22 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub mod entries;
+
 use cap_common::text::number::{decimal, hex};
-use cap_common::window::store::Store;
-use cap_common_elf::field::Field;
 use cap_common_elf::flags::Flags;
 use cap_common_elf::relocation::Relocation;
 use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_elf::symbol::Symbol;
 use cap_common_riscv::capability::Format;
-
+pub use entries::Entries;
 use crate::linker::{Linker, NONE, Stop};
 use crate::object::Object;
 use crate::part::Part;
 use crate::slots::{ADDRESS, Slots, Target};
 
 pub const ENTRY: usize = 40;
-
 pub const VENDOR_SYMBOL: &[u8] = b"CAP";
-
-pub struct Entries {
-    pub table: Store,
-}
-
-impl Entries {
-    pub fn new(linker: &mut Linker) -> Result<Entries, Stop> {
-        let dir = linker.dir();
-        let d = &dir[..linker.directory_length];
-        match Store::new(&mut linker.system, d, ENTRY, linker.pages) {
-            Ok(table) => Ok(Entries { table }),
-            Err(_) => Err(linker.window()),
-        }
-    }
-
-    pub fn finish(&mut self, linker: &mut Linker) {
-        self.table.finish(&mut linker.system);
-    }
-
-    pub fn get(&mut self, linker: &mut Linker, i: u64) -> Result<[u64; 5], Stop> {
-        let mut b = [0u8; ENTRY];
-        if self.table.get(&mut linker.system, i, &mut b).is_err() {
-            return Err(linker.window());
-        }
-        Ok([
-            Field::get(&b, 0, 8),
-            Field::get(&b, 8, 8),
-            Field::get(&b, 16, 8),
-            Field::get(&b, 24, 8),
-            Field::get(&b, 32, 8),
-        ])
-    }
-
-    fn add(&mut self, linker: &mut Linker, fields: &[u64; 5]) -> Result<(), Stop> {
-        let mut b = [0u8; ENTRY];
-        let mut k = 0;
-        while k < 5 {
-            Field::set(&mut b, k * 8, 8, fields[k]);
-            k += 1;
-        }
-        if self.table.add(&mut linker.system, &b).is_err() {
-            return Err(linker.window());
-        }
-        Ok(())
-    }
-}
 
 impl Linker {
     pub fn capabilities(&self) -> bool {
@@ -87,31 +40,6 @@ impl Linker {
         } else {
             None
         }
-    }
-
-    fn check_representable(&mut self, base: u64, length: u64) -> Result<(), Stop> {
-        let format = match self.capability_format() {
-            Some(Format::Cheriot) => Format::Cheriot,
-            _ => return Ok(()),
-        };
-        let mask = format.representable_mask(length);
-        if format.representable_length(length) == length && base & !mask == 0 {
-            return Ok(());
-        }
-        let mut at = [0u8; 18];
-        let an = hex(base, b"0x", &mut at);
-        let mut size = [0u8; 20];
-        let sn = decimal(length, &mut size);
-        Err(self.error(
-            b"K003",
-            &[
-                b"a capability to ",
-                &size[..sn],
-                b" bytes at ",
-                &at[..an],
-                b" cannot have exact bounds; align or pad the symbol",
-            ],
-        ))
     }
 
     pub fn capability_table(&mut self, slots: &mut Slots) -> Result<(), Stop> {
@@ -206,39 +134,29 @@ impl Linker {
         Ok(())
     }
 
-    fn names_vendor(
-        &mut self,
-        o: &Object,
-        reader: &cap_common_elf::reader::Reader,
-        symbol: u32,
-    ) -> Result<bool, Stop> {
-        self.symbol_named(o, reader, symbol, VENDOR_SYMBOL)
-    }
-
-    pub fn symbol_named(
-        &mut self,
-        o: &Object,
-        reader: &cap_common_elf::reader::Reader,
-        symbol: u32,
-        want: &[u8],
-    ) -> Result<bool, Stop> {
-        if symbol == 0 || symbol >= o.symbol_count {
-            return Ok(false);
+    fn check_representable(&mut self, base: u64, length: u64) -> Result<(), Stop> {
+        let format = match self.capability_format() {
+            Some(Format::Cheriot) => Format::Cheriot,
+            _ => return Ok(()),
+        };
+        let mask = format.representable_mask(length);
+        if format.representable_length(length) == length && base & !mask == 0 {
+            return Ok(());
         }
-        let table = self.elf_section(o, reader, o.symtab)?;
-        let strings = self.elf_section(o, reader, o.strtab)?;
-        let blank = Symbol::new(
-            0,
-            cap_common_elf::binding::Binding::Local,
-            0,
-            Symbol::ABSOLUTE,
-            0,
-        );
-        let mut one = [blank; 1];
-        self.elf_symbols(o, reader, &table, symbol as u64, &mut one)?;
-        let mut text = [0u8; 256];
-        let n = self.elf_name(o, reader, &strings, one[0].name, &mut text)?;
-        Ok(&text[..n.min(256)] == want)
+        let mut at = [0u8; 18];
+        let an = hex(base, b"0x", &mut at);
+        let mut size = [0u8; 20];
+        let sn = decimal(length, &mut size);
+        Err(self.error(
+            b"K003",
+            &[
+                b"a capability to ",
+                &size[..sn],
+                b" bytes at ",
+                &at[..an],
+                b" cannot have exact bounds; align or pad the symbol",
+            ],
+        ))
     }
 
     fn entry(
@@ -321,5 +239,40 @@ impl Linker {
             }
         }
         Ok([location, s, offset, length, permissions])
+    }
+
+    fn names_vendor(
+        &mut self,
+        o: &Object,
+        reader: &cap_common_elf::reader::Reader,
+        symbol: u32,
+    ) -> Result<bool, Stop> {
+        self.symbol_named(o, reader, symbol, VENDOR_SYMBOL)
+    }
+
+    pub fn symbol_named(
+        &mut self,
+        o: &Object,
+        reader: &cap_common_elf::reader::Reader,
+        symbol: u32,
+        want: &[u8],
+    ) -> Result<bool, Stop> {
+        if symbol == 0 || symbol >= o.symbol_count {
+            return Ok(false);
+        }
+        let table = self.elf_section(o, reader, o.symtab)?;
+        let strings = self.elf_section(o, reader, o.strtab)?;
+        let blank = Symbol::new(
+            0,
+            cap_common_elf::binding::Binding::Local,
+            0,
+            Symbol::ABSOLUTE,
+            0,
+        );
+        let mut one = [blank; 1];
+        self.elf_symbols(o, reader, &table, symbol as u64, &mut one)?;
+        let mut text = [0u8; 256];
+        let n = self.elf_name(o, reader, &strings, one[0].name, &mut text)?;
+        Ok(&text[..n.min(256)] == want)
     }
 }

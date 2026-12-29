@@ -27,6 +27,7 @@ pub mod placement;
 pub mod program;
 pub mod relax;
 pub mod relocator;
+pub mod script;
 pub mod section;
 pub mod slots;
 pub mod symbols;

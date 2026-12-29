@@ -11,20 +11,25 @@ use cap_common::system::system::System;
 use cap_common::text::number::decimal;
 use cap_common::text::path::{basename, concat, dirname};
 use cap_common_elf::symbol::Symbol;
-
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::options::PATH;
 use crate::symbols::IN_SECTION;
 
-const MAX_SYMS: usize = 128;
-const MAX_OBJS: usize = 64;
 const MAX_AXIOMS: usize = 64;
 const MAX_CERT: usize = 65_536;
+const MAX_OBJS: usize = 64;
 const MAX_OUT: usize = 32_768;
+const MAX_SYMS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct NameBuf {
     bytes: [u8; 128],
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PathBuf256 {
+    bytes: [u8; 256],
     len: usize,
 }
 
@@ -49,12 +54,6 @@ impl NameBuf {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PathBuf256 {
-    bytes: [u8; 256],
-    len: usize,
-}
-
 impl PathBuf256 {
     fn empty() -> PathBuf256 {
         PathBuf256 {
@@ -73,6 +72,53 @@ impl PathBuf256 {
 
     fn slice(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+}
+
+fn find_proof_companion(
+    system: &mut System,
+    obj: &[u8],
+    lisp_dir: &[u8],
+    out: &mut [u8; PATH],
+) -> usize {
+    let stem = strip_obj_suffix(obj);
+    let suffix = b".proof.lisp";
+    if stem.len() + suffix.len() <= PATH {
+        out[..stem.len()].copy_from_slice(stem);
+        out[stem.len()..stem.len() + suffix.len()].copy_from_slice(suffix);
+        let n = stem.len() + suffix.len();
+        if system.size(&out[..n]).is_ok() {
+            return n;
+        }
+    }
+    if !lisp_dir.is_empty() {
+        let base = basename(stem);
+        if let Some(n) = concat(&[lisp_dir, b"/", base, suffix], out)
+            && system.size(&out[..n]).is_ok()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+fn has_name(arr: &[NameBuf], count: usize, name: &[u8]) -> bool {
+    let mut i = 0;
+    while i < count {
+        if arr[i].slice() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    let mut i = 0;
+    while i < s.len() && *pos < buf.len() {
+        buf[*pos] = s[i];
+        *pos += 1;
+        i += 1;
     }
 }
 
@@ -104,74 +150,6 @@ fn push_unique_path(arr: &mut [PathBuf256], count: &mut usize, p: &[u8]) {
     }
     arr[*count] = PathBuf256::from_slice(p);
     *count += 1;
-}
-
-fn has_name(arr: &[NameBuf], count: usize, name: &[u8]) -> bool {
-    let mut i = 0;
-    while i < count {
-        if arr[i].slice() == name {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn strip_obj_suffix(path: &[u8]) -> &[u8] {
-    let base = basename(path);
-    let dir_len = path.len() - base.len();
-    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
-    let mut k = 0;
-    while k < suffixes.len() {
-        let s = suffixes[k];
-        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
-            return &path[..dir_len + base.len() - s.len()];
-        }
-        k += 1;
-    }
-    path
-}
-
-fn find_proof_companion(
-    system: &mut System,
-    obj: &[u8],
-    lisp_dir: &[u8],
-    out: &mut [u8; PATH],
-) -> usize {
-    let stem = strip_obj_suffix(obj);
-    let suffix = b".proof.lisp";
-    if stem.len() + suffix.len() <= PATH {
-        out[..stem.len()].copy_from_slice(stem);
-        out[stem.len()..stem.len() + suffix.len()].copy_from_slice(suffix);
-        let n = stem.len() + suffix.len();
-        if system.size(&out[..n]).is_ok() {
-            return n;
-        }
-    }
-    if !lisp_dir.is_empty() {
-        let base = basename(stem);
-        if let Some(n) = concat(&[lisp_dir, b"/", base, suffix], out)
-            && system.size(&out[..n]).is_ok()
-        {
-            return n;
-        }
-    }
-    0
-}
-
-fn skip_ws(src: &[u8], pos: &mut usize) {
-    while *pos < src.len() {
-        let b = src[*pos];
-        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' {
-            *pos += 1;
-        } else if b == b';' {
-            while *pos < src.len() && src[*pos] != b'\n' {
-                *pos += 1;
-            }
-        } else {
-            break;
-        }
-    }
 }
 
 fn read_token<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
@@ -221,50 +199,6 @@ fn read_token<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     } else {
         None
     }
-}
-
-fn skip_sexpr(src: &[u8], pos: &mut usize) -> bool {
-    skip_ws(src, pos);
-    if *pos >= src.len() {
-        return false;
-    }
-    let b = src[*pos];
-    if b == b'(' || b == b'[' || b == b'{' {
-        let mut depth = 0u32;
-        while *pos < src.len() {
-            let c = src[*pos];
-            if c == b';' {
-                while *pos < src.len() && src[*pos] != b'\n' {
-                    *pos += 1;
-                }
-                continue;
-            }
-            if c == b'"' {
-                *pos += 1;
-                while *pos < src.len() {
-                    let s = src[*pos];
-                    *pos += 1;
-                    if s == b'\\' && *pos < src.len() {
-                        *pos += 1;
-                    } else if s == b'"' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            *pos += 1;
-            if c == b'(' || c == b'[' || c == b'{' {
-                depth += 1;
-            } else if c == b')' || c == b']' || c == b'}' {
-                if depth <= 1 {
-                    return true;
-                }
-                depth -= 1;
-            }
-        }
-        return false;
-    }
-    read_token(src, pos).is_some()
 }
 
 fn scan_cert_metadata(
@@ -449,13 +383,78 @@ fn sha256_hex(data: &[u8], out: &mut [u8; 64]) {
     }
 }
 
-fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
-    let mut i = 0;
-    while i < s.len() && *pos < buf.len() {
-        buf[*pos] = s[i];
-        *pos += 1;
-        i += 1;
+fn skip_sexpr(src: &[u8], pos: &mut usize) -> bool {
+    skip_ws(src, pos);
+    if *pos >= src.len() {
+        return false;
     }
+    let b = src[*pos];
+    if b == b'(' || b == b'[' || b == b'{' {
+        let mut depth = 0u32;
+        while *pos < src.len() {
+            let c = src[*pos];
+            if c == b';' {
+                while *pos < src.len() && src[*pos] != b'\n' {
+                    *pos += 1;
+                }
+                continue;
+            }
+            if c == b'"' {
+                *pos += 1;
+                while *pos < src.len() {
+                    let s = src[*pos];
+                    *pos += 1;
+                    if s == b'\\' && *pos < src.len() {
+                        *pos += 1;
+                    } else if s == b'"' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            *pos += 1;
+            if c == b'(' || c == b'[' || c == b'{' {
+                depth += 1;
+            } else if c == b')' || c == b']' || c == b'}' {
+                if depth <= 1 {
+                    return true;
+                }
+                depth -= 1;
+            }
+        }
+        return false;
+    }
+    read_token(src, pos).is_some()
+}
+
+fn skip_ws(src: &[u8], pos: &mut usize) {
+    while *pos < src.len() {
+        let b = src[*pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' {
+            *pos += 1;
+        } else if b == b';' {
+            while *pos < src.len() && src[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn strip_obj_suffix(path: &[u8]) -> &[u8] {
+    let base = basename(path);
+    let dir_len = path.len() - base.len();
+    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let s = suffixes[k];
+        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
+            return &path[..dir_len + base.len() - s.len()];
+        }
+        k += 1;
+    }
+    path
 }
 
 fn verify_cert_with_kernel(system: &mut System, cert_path: &[u8]) -> Option<bool> {

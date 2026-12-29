@@ -9,7 +9,6 @@ use cap_common_elf::relocation::Relocation;
 use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
-
 use crate::image::Image;
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::object::Object;
@@ -22,30 +21,61 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn new(linker: &mut Linker) -> Result<Collector, Stop> {
-        let dir = linker.dir();
-        match Store::new(
-            &mut linker.system,
-            &dir[..linker.directory_length],
-            4,
-            linker.pages,
-        ) {
-            Ok(pending) => Ok(Collector { pending }),
-            Err(_) => Err(linker.window()),
-        }
+    pub fn finish(&mut self, linker: &mut Linker) {
+        self.pending.finish(&mut linker.system);
     }
 
-    fn push(&mut self, linker: &mut Linker, index: u32) -> Result<(), Stop> {
-        let mut p = linker.part(index)?;
-        if p.live() || p.special() {
-            return Ok(());
-        }
-        p.state |= LIVE;
-        linker.set_part(index, &p)?;
-        let mut b = [0u8; 4];
-        Field::set(&mut b, 0, 4, index as u64);
-        if self.pending.add(&mut linker.system, &b).is_err() {
-            return Err(linker.window());
+    fn follow(&mut self, linker: &mut Linker) -> Result<(), Stop> {
+        while self.pending.length() > 0 {
+            let last = self.pending.length() - 1;
+            let mut b = [0u8; 4];
+            if self.pending.get(&mut linker.system, last, &mut b).is_err() {
+                return Err(linker.window());
+            }
+            self.pending.truncate(last);
+            let index = Field::get(&b, 0, 4) as u32;
+            let p = linker.part(index)?;
+            if p.rela == 0 || p.object == NONE {
+                continue;
+            }
+            let o = linker.object(p.object)?;
+            let reader = linker.reader(&o)?;
+            let table = linker.elf_section(&o, &reader, p.rela)?;
+            let symtab = if o.symtab != 0 {
+                Some(linker.elf_section(&o, &reader, o.symtab)?)
+            } else {
+                None
+            };
+            let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
+            let mut first = 0u64;
+            loop {
+                let n = linker.elf_relocations(&o, &reader, &table, first, &mut batch)?;
+                if n == 0 {
+                    break;
+                }
+                let mut k = 0;
+                while k < n {
+                    let r = batch[k];
+                    k += 1;
+                    if r.symbol == 0 || r.symbol >= o.symbol_count {
+                        continue;
+                    }
+                    let (global, _) = linker.mapped(&o, r.symbol)?;
+                    if global != NONE {
+                        self.global(linker, global)?;
+                        continue;
+                    }
+                    if let Some(ref t) = symtab {
+                        let mut one = [Symbol::new(0, Binding::Local, 0, 0, 0); 1];
+                        linker.elf_symbols(&o, &reader, t, r.symbol as u64, &mut one)?;
+                        let s = one[0].section;
+                        if s != 0 && s < o.section_count {
+                            self.push(linker, o.parts as u32 + s)?;
+                        }
+                    }
+                }
+                first += n as u64;
+            }
         }
         Ok(())
     }
@@ -129,6 +159,34 @@ impl Collector {
         self.follow(linker)
     }
 
+    pub fn new(linker: &mut Linker) -> Result<Collector, Stop> {
+        let dir = linker.dir();
+        match Store::new(
+            &mut linker.system,
+            &dir[..linker.directory_length],
+            4,
+            linker.pages,
+        ) {
+            Ok(pending) => Ok(Collector { pending }),
+            Err(_) => Err(linker.window()),
+        }
+    }
+
+    fn push(&mut self, linker: &mut Linker, index: u32) -> Result<(), Stop> {
+        let mut p = linker.part(index)?;
+        if p.live() || p.special() {
+            return Ok(());
+        }
+        p.state |= LIVE;
+        linker.set_part(index, &p)?;
+        let mut b = [0u8; 4];
+        Field::set(&mut b, 0, 4, index as u64);
+        if self.pending.add(&mut linker.system, &b).is_err() {
+            return Err(linker.window());
+        }
+        Ok(())
+    }
+
     fn root(&mut self, linker: &mut Linker, p: &Part) -> Result<bool, Stop> {
         if p.flags & Flags::ALLOC == 0 || p.flags & Flags::RETAIN != 0 || p.object == NONE {
             return Ok(true);
@@ -177,65 +235,6 @@ impl Collector {
         }
         Ok(false)
     }
-
-    fn follow(&mut self, linker: &mut Linker) -> Result<(), Stop> {
-        while self.pending.length() > 0 {
-            let last = self.pending.length() - 1;
-            let mut b = [0u8; 4];
-            if self.pending.get(&mut linker.system, last, &mut b).is_err() {
-                return Err(linker.window());
-            }
-            self.pending.truncate(last);
-            let index = Field::get(&b, 0, 4) as u32;
-            let p = linker.part(index)?;
-            if p.rela == 0 || p.object == NONE {
-                continue;
-            }
-            let o = linker.object(p.object)?;
-            let reader = linker.reader(&o)?;
-            let table = linker.elf_section(&o, &reader, p.rela)?;
-            let symtab = if o.symtab != 0 {
-                Some(linker.elf_section(&o, &reader, o.symtab)?)
-            } else {
-                None
-            };
-            let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
-            let mut first = 0u64;
-            loop {
-                let n = linker.elf_relocations(&o, &reader, &table, first, &mut batch)?;
-                if n == 0 {
-                    break;
-                }
-                let mut k = 0;
-                while k < n {
-                    let r = batch[k];
-                    k += 1;
-                    if r.symbol == 0 || r.symbol >= o.symbol_count {
-                        continue;
-                    }
-                    let (global, _) = linker.mapped(&o, r.symbol)?;
-                    if global != NONE {
-                        self.global(linker, global)?;
-                        continue;
-                    }
-                    if let Some(ref t) = symtab {
-                        let mut one = [Symbol::new(0, Binding::Local, 0, 0, 0); 1];
-                        linker.elf_symbols(&o, &reader, t, r.symbol as u64, &mut one)?;
-                        let s = one[0].section;
-                        if s != 0 && s < o.section_count {
-                            self.push(linker, o.parts as u32 + s)?;
-                        }
-                    }
-                }
-                first += n as u64;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn finish(&mut self, linker: &mut Linker) {
-        self.pending.finish(&mut linker.system);
-    }
 }
 
 impl Linker {
@@ -264,10 +263,6 @@ impl Linker {
     }
 }
 
-pub fn part_of(o: &Object, section: u32) -> u32 {
-    o.parts as u32 + section
-}
-
 fn is_compartment_gc_root(name: &[u8]) -> bool {
     name.starts_with(b".compartment_exports")
         || name.starts_with(b".compartment_error_handler")
@@ -285,4 +280,8 @@ fn is_compartment_gc_root(name: &[u8]) -> bool {
         || name.starts_with(b".trusted_stack")
         || name.starts_with(b".stack")
         || name.starts_with(b".init_array")
+}
+
+pub fn part_of(o: &Object, section: u32) -> u32 {
+    o.parts as u32 + section
 }

@@ -16,7 +16,6 @@ use cap_common::text::names::Names;
 use cap_common::text::path::dirname;
 use cap_common::window::output::Output;
 use cap_common::window::store::Store;
-
 use crate::dynamic::Dynamic;
 use crate::image::Image;
 use crate::linker::{Linker, NONE};
@@ -30,6 +29,112 @@ use crate::symbols::Symbols;
 use crate::table::Relocations;
 
 const SUMMARY: &[u8] = b"Link RISC-V objects and archives (specification section 10).";
+
+fn apply_script(
+    system: &mut System,
+    options: &mut Options,
+    reporter: &mut Reporter,
+    codes: &Codes,
+) -> bool {
+    if options.script_length == 0 {
+        return true;
+    }
+    let mut path = [0u8; PATH];
+    let plen = options.script_length;
+    path[..plen].copy_from_slice(&options.script[..plen]);
+    let file = &path[..plen];
+    if options.compartment && file.ends_with(b"compartment.ldscript") {
+        return true;
+    }
+    let mut script = crate::script::Script::new();
+    if let Err(msg) = script.load(system, file) {
+        let mut detail = [0u8; cap_common::report::diagnostic::DETAIL];
+        let mut n = 0usize;
+        n = cap_common::text::words::append(&mut detail, n, msg);
+        n = cap_common::text::words::append(&mut detail, n, b": ");
+        n = cap_common::text::words::append(&mut detail, n, file);
+        reporter.bare(system, codes, b"C006", &detail[..n]);
+        return false;
+    }
+    if let Err(u) = script.apply(system, options) {
+        let mut digits = [0u8; 10];
+        let dn = cap_common::text::number::decimal(u.line() as u64, &mut digits);
+        let mut detail = [0u8; cap_common::report::diagnostic::DETAIL];
+        let mut n = 0usize;
+        n = cap_common::text::words::append(&mut detail, n, file);
+        n = cap_common::text::words::append(&mut detail, n, b":");
+        n = cap_common::text::words::append(&mut detail, n, &digits[..dn]);
+        n = cap_common::text::words::append(
+            &mut detail,
+            n,
+            b": unsupported linker script feature: ",
+        );
+        n = cap_common::text::words::append(&mut detail, n, u.feature());
+        if u.end() > u.start() {
+            n = cap_common::text::words::append(&mut detail, n, b" ('");
+            n = cap_common::text::words::append(&mut detail, n, script.slice(u.start(), u.end()));
+            n = cap_common::text::words::append(&mut detail, n, b"')");
+        }
+        reporter.bare(system, codes, b"C001", &detail[..n]);
+        return false;
+    }
+    true
+}
+
+fn build_id(linker: &mut Linker, output: &[u8]) -> Result<(), i32> {
+    let s = match linker.section(linker.layout.build_id) {
+        Ok(s) => s,
+        Err(_) => return Err(1),
+    };
+    let at = s.offset + 16;
+    let file = linker.system.open(output, Access::Both)?;
+    let mut h = cap_common::text::sha1::Sha1::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        match linker.system.read(file, &mut buffer) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buffer[..n]),
+            Err(e) => {
+                linker.system.close(file);
+                return Err(e);
+            }
+        }
+    }
+    let digest = h.finish();
+    let r = match linker.system.seek(file, at) {
+        Ok(()) => linker.system.write(file, &digest),
+        Err(e) => Err(e),
+    };
+    linker.system.close(file);
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn link_all(linker: &mut Linker, output: &[u8]) -> i32 {
+    if linker.load().is_err() || linker.errors > 0 {
+        return 1;
+    }
+    if linker.options.lto && (linker.run_lto(output).is_err() || linker.errors > 0) {
+        return 1;
+    }
+    let mut slots = match Slots::new(linker) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let mut dynamic = match Dynamic::new(linker) {
+        Ok(d) => d,
+        Err(_) => {
+            slots.finish(linker);
+            return 1;
+        }
+    };
+    let status = place_and_write(linker, &mut slots, &mut dynamic, output);
+    slots.finish(linker);
+    dynamic.finish(linker);
+    status
+}
 
 #[allow(clippy::type_complexity)]
 fn make_windows(
@@ -70,30 +175,6 @@ fn make_windows(
         layout,
         comdats,
     ))
-}
-
-fn link_all(linker: &mut Linker, output: &[u8]) -> i32 {
-    if linker.load().is_err() || linker.errors > 0 {
-        return 1;
-    }
-    if linker.options.lto && (linker.run_lto(output).is_err() || linker.errors > 0) {
-        return 1;
-    }
-    let mut slots = match Slots::new(linker) {
-        Ok(s) => s,
-        Err(_) => return 1,
-    };
-    let mut dynamic = match Dynamic::new(linker) {
-        Ok(d) => d,
-        Err(_) => {
-            slots.finish(linker);
-            return 1;
-        }
-    };
-    let status = place_and_write(linker, &mut slots, &mut dynamic, output);
-    slots.finish(linker);
-    dynamic.finish(linker);
-    status
 }
 
 fn place_and_write(
@@ -187,6 +268,7 @@ fn place_and_write(
 
 pub fn run(system: &mut System) -> i32 {
     let mut arguments = Arguments::new(b"cap-ld", SUMMARY, &FLAGS);
+    arguments.join(&[b"-T"]);
     let mut common = Common::new();
     let mut output = [0u8; PATH];
     let mut output_length = 5;
@@ -257,6 +339,7 @@ pub fn run(system: &mut System) -> i32 {
         }
     };
     let mut again = Arguments::new(b"cap-ld", SUMMARY, &FLAGS);
+    again.join(&[b"-T"]);
     let mut skip = Common::new();
     loop {
         match again.next(system) {
@@ -270,11 +353,17 @@ pub fn run(system: &mut System) -> i32 {
             Err(_) => break,
         }
         if let Err(u) = options.take(system, &again) {
+            options.finish_windows(system);
             reporter.bare(system, &codes, u.code, &u.detail[..u.detail_length]);
             return 2;
         }
     }
+    if !apply_script(system, &mut options, &mut reporter, &codes) {
+        options.finish_windows(system);
+        return 1;
+    }
     if let Err(u) = options.finish() {
+        options.finish_windows(system);
         reporter.bare(system, &codes, u.code, &u.detail[..u.detail_length]);
         return 2;
     }
@@ -343,35 +432,4 @@ pub fn run(system: &mut System) -> i32 {
     linker.reporter.summary(&mut linker.system);
     *system = linker.system;
     status
-}
-
-fn build_id(linker: &mut Linker, output: &[u8]) -> Result<(), i32> {
-    let s = match linker.section(linker.layout.build_id) {
-        Ok(s) => s,
-        Err(_) => return Err(1),
-    };
-    let at = s.offset + 16;
-    let file = linker.system.open(output, Access::Both)?;
-    let mut h = cap_common::text::sha1::Sha1::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        match linker.system.read(file, &mut buffer) {
-            Ok(0) => break,
-            Ok(n) => h.update(&buffer[..n]),
-            Err(e) => {
-                linker.system.close(file);
-                return Err(e);
-            }
-        }
-    }
-    let digest = h.finish();
-    let r = match linker.system.seek(file, at) {
-        Ok(()) => linker.system.write(file, &digest),
-        Err(e) => Err(e),
-    };
-    linker.system.close(file);
-    match r {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    }
 }

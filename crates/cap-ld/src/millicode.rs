@@ -14,23 +14,70 @@ use cap_common_elf::symbol::Symbol;
 use cap_common_riscv::capability::Format;
 use cap_common_riscv::encoding::pack;
 use cap_common_riscv::encoding::registers::{CALLEE_SAVED, RA, SP, T0, ZERO};
-
 use crate::image::Image;
 use crate::linker::{Linker, NONE, Stop};
 use crate::part::{LIVE, Part};
 use crate::section::{INPUTS, Section};
 use crate::symbols::{IN_SECTION, UNDEFINED};
 
-pub const MILLICODE_SAVE_BASE: u8 = 16;
 pub const MILLICODE_RESTORE_BASE: u8 = 32;
-
+pub const MILLICODE_SAVE_BASE: u8 = 16;
 const S0_REG: u8 = 8;
 
-fn reg_for_s(idx: u8) -> u32 {
-    if idx == 0 {
-        S0_REG as u32
-    } else {
-        CALLEE_SAVED[(idx - 1) as usize] as u32
+impl Linker {
+    /// Synthesize referenced `__riscv_save_*` / `__riscv_restore_*` millicode stubs
+    /// into `.text` before symbol/relocation scanning (`LISP-011`).
+    pub fn synthesize_millicode(&mut self) -> Result<(), Stop> {
+        if self.options.image == Image::Relocatable && !self.options.compartment {
+            return Ok(());
+        }
+        let mut mode = 0u8;
+        while mode < 2 {
+            let save = mode == 0;
+            let mut k = 0u8;
+            while k < 12 {
+                let mut name = [0u8; 32];
+                let nl = stub_name(save, k, &mut name);
+                if let Some(id) = self.symbols.find(&mut self.system, &name[..nl]) {
+                    let g = self.global(id)?;
+                    if g.def == UNDEFINED {
+                        let size = stub_size(k);
+                        let mut p = Part::new(NONE);
+                        p.kind = SectionType::Progbits.number();
+                        p.flags = Flags::ALLOC | Flags::EXECUTE;
+                        p.size = size;
+                        p.align = 4;
+                        p.state = LIVE;
+                        p.synthetic = if save {
+                            MILLICODE_SAVE_BASE + k
+                        } else {
+                            MILLICODE_RESTORE_BASE + k
+                        };
+                        let part_index = self.add_part(&p)?;
+                        let make = Section::new(
+                            SectionType::Progbits.number(),
+                            Flags::ALLOC | Flags::EXECUTE,
+                            4,
+                            INPUTS,
+                        );
+                        let out = self.output_section(b".text", &make)?;
+                        self.add_to_section(out, part_index)?;
+                        let mut sym = g;
+                        sym.def = IN_SECTION;
+                        sym.object = NONE;
+                        sym.section = part_index;
+                        sym.value = 0;
+                        sym.size = size;
+                        sym.kind = Symbol::FUNCTION;
+                        sym.binding = 1;
+                        self.set_global(id, &sym)?;
+                    }
+                }
+                k += 1;
+            }
+            mode += 1;
+        }
+        Ok(())
     }
 }
 
@@ -42,20 +89,17 @@ fn enc_s(base: u32, rs1: u32, rs2: u32, imm: i64) -> u32 {
     base | ((rs1 & 31) << 15) | ((rs2 & 31) << 20) | pack::s(imm as u64)
 }
 
-fn stub_unit_and_align(linker: &Linker) -> (u64, u64) {
-    match linker.capability_format() {
-        Some(Format::Cheriot) => (8, 16),
-        Some(Format::Y) => (16, 16),
-        None => {
-            let word = (linker.bits as u64) / 8;
-            (word, 16)
-        }
-    }
+pub fn is_millicode_synthetic(s: u8) -> bool {
+    (MILLICODE_SAVE_BASE..MILLICODE_SAVE_BASE + 12).contains(&s)
+        || (MILLICODE_RESTORE_BASE..MILLICODE_RESTORE_BASE + 12).contains(&s)
 }
 
-pub fn stub_size(k: u8) -> u64 {
-    // sp-adjust (1) + ra (1) + s0..sk (k+1) + jr/ret (1) = k + 4 instructions * 4 bytes
-    (k as u64 + 4) * 4
+fn reg_for_s(idx: u8) -> u32 {
+    if idx == 0 {
+        S0_REG as u32
+    } else {
+        CALLEE_SAVED[(idx - 1) as usize] as u32
+    }
 }
 
 pub fn stub_bytes(linker: &Linker, synthetic: u8, out: &mut [u8; 64]) -> usize {
@@ -125,11 +169,6 @@ pub fn stub_bytes(linker: &Linker, synthetic: u8, out: &mut [u8; 64]) -> usize {
     pos
 }
 
-pub fn is_millicode_synthetic(s: u8) -> bool {
-    (MILLICODE_SAVE_BASE..MILLICODE_SAVE_BASE + 12).contains(&s)
-        || (MILLICODE_RESTORE_BASE..MILLICODE_RESTORE_BASE + 12).contains(&s)
-}
-
 fn stub_name(save: bool, k: u8, out: &mut [u8; 32]) -> usize {
     let prefix: &[u8] = if save {
         b"__riscv_save_"
@@ -143,59 +182,18 @@ fn stub_name(save: bool, k: u8, out: &mut [u8; 32]) -> usize {
     prefix.len() + dl
 }
 
-impl Linker {
-    /// Synthesize referenced `__riscv_save_*` / `__riscv_restore_*` millicode stubs
-    /// into `.text` before symbol/relocation scanning (`LISP-011`).
-    pub fn synthesize_millicode(&mut self) -> Result<(), Stop> {
-        if self.options.image == Image::Relocatable && !self.options.compartment {
-            return Ok(());
+pub fn stub_size(k: u8) -> u64 {
+    // sp-adjust (1) + ra (1) + s0..sk (k+1) + jr/ret (1) = k + 4 instructions * 4 bytes
+    (k as u64 + 4) * 4
+}
+
+fn stub_unit_and_align(linker: &Linker) -> (u64, u64) {
+    match linker.capability_format() {
+        Some(Format::Cheriot) => (8, 16),
+        Some(Format::Y) => (16, 16),
+        None => {
+            let word = (linker.bits as u64) / 8;
+            (word, 16)
         }
-        let mut mode = 0u8;
-        while mode < 2 {
-            let save = mode == 0;
-            let mut k = 0u8;
-            while k < 12 {
-                let mut name = [0u8; 32];
-                let nl = stub_name(save, k, &mut name);
-                if let Some(id) = self.symbols.find(&mut self.system, &name[..nl]) {
-                    let g = self.global(id)?;
-                    if g.def == UNDEFINED {
-                        let size = stub_size(k);
-                        let mut p = Part::new(NONE);
-                        p.kind = SectionType::Progbits.number();
-                        p.flags = Flags::ALLOC | Flags::EXECUTE;
-                        p.size = size;
-                        p.align = 4;
-                        p.state = LIVE;
-                        p.synthetic = if save {
-                            MILLICODE_SAVE_BASE + k
-                        } else {
-                            MILLICODE_RESTORE_BASE + k
-                        };
-                        let part_index = self.add_part(&p)?;
-                        let make = Section::new(
-                            SectionType::Progbits.number(),
-                            Flags::ALLOC | Flags::EXECUTE,
-                            4,
-                            INPUTS,
-                        );
-                        let out = self.output_section(b".text", &make)?;
-                        self.add_to_section(out, part_index)?;
-                        let mut sym = g;
-                        sym.def = IN_SECTION;
-                        sym.object = NONE;
-                        sym.section = part_index;
-                        sym.value = 0;
-                        sym.size = size;
-                        sym.kind = Symbol::FUNCTION;
-                        sym.binding = 1;
-                        self.set_global(id, &sym)?;
-                    }
-                }
-                k += 1;
-            }
-            mode += 1;
-        }
-        Ok(())
     }
 }

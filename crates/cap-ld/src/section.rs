@@ -4,26 +4,24 @@
 use cap_common_elf::field::Field;
 use cap_common_elf::flags::Flags;
 use cap_common_elf::section_type::SectionType;
-
 use crate::linker::{Linker, NONE, Stop};
 use crate::part::Part;
 
-pub const OUTPUT: usize = 128;
-
-pub const INPUTS: u8 = 0;
+pub const BUILD_ID: u8 = 11;
+pub const CAP_RELOCS: u8 = 10;
+pub const DYNAMIC: u8 = 6;
+pub const DYNSTR: u8 = 8;
+pub const DYNSYM: u8 = 7;
+pub const EH_FRAME_HDR: u8 = 13;
 pub const GOT: u8 = 1;
-pub const PLT: u8 = 2;
 pub const GOT_PLT: u8 = 3;
+pub const HASH: u8 = 9;
+pub const INPUTS: u8 = 0;
+pub const INTERP: u8 = 12;
+pub const OUTPUT: usize = 128;
+pub const PLT: u8 = 2;
 pub const RELA_DYN: u8 = 4;
 pub const RELA_PLT: u8 = 5;
-pub const DYNAMIC: u8 = 6;
-pub const DYNSYM: u8 = 7;
-pub const DYNSTR: u8 = 8;
-pub const HASH: u8 = 9;
-pub const CAP_RELOCS: u8 = 10;
-pub const BUILD_ID: u8 = 11;
-pub const INTERP: u8 = 12;
-pub const EH_FRAME_HDR: u8 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Section {
@@ -48,7 +46,40 @@ pub struct Section {
     pub rela_name: u32,
 }
 
+impl Linker {
+    pub fn add_to_section(&mut self, id: u32, index: u32) -> Result<(), Stop> {
+        let mut s = self.section(id)?;
+        let mut p: Part = self.part(index)?;
+        let align = if p.align == 0 { 1 } else { p.align };
+        p.at = cap_common::text::number::align_up(s.size, align);
+        p.output = id;
+        p.next = NONE;
+        s.size = p.at + p.size;
+        if align > s.align {
+            s.align = align;
+        }
+        if s.kind == SectionType::Nobits.number() && p.kind != SectionType::Nobits.number() {
+            s.kind = p.kind;
+        }
+        s.flags |= p.flags & !Flags::GROUP;
+        if s.first == NONE {
+            s.first = index;
+        } else {
+            let mut last = self.part(s.last)?;
+            last.next = index;
+            self.set_part(s.last, &last)?;
+        }
+        s.last = index;
+        self.set_part(index, &p)?;
+        self.set_section(id, &s)
+    }
+}
+
 impl Section {
+    pub fn alloc(&self) -> bool {
+        self.flags & Flags::ALLOC != 0
+    }
+
     pub fn new(kind: u32, flags: u64, align: u64, synthetic: u8) -> Section {
         Section {
             kind,
@@ -71,6 +102,10 @@ impl Section {
             symbol: 0,
             rela_name: 0,
         }
+    }
+
+    pub fn nobits(&self) -> bool {
+        self.kind == SectionType::Nobits.number()
     }
 
     pub fn read(b: &[u8]) -> Section {
@@ -120,42 +155,5 @@ impl Section {
         Field::set(b, 96, 4, self.rela as u64);
         Field::set(b, 100, 4, self.symbol as u64);
         Field::set(b, 104, 4, self.rela_name as u64);
-    }
-
-    pub fn nobits(&self) -> bool {
-        self.kind == SectionType::Nobits.number()
-    }
-
-    pub fn alloc(&self) -> bool {
-        self.flags & Flags::ALLOC != 0
-    }
-}
-
-impl Linker {
-    pub fn add_to_section(&mut self, id: u32, index: u32) -> Result<(), Stop> {
-        let mut s = self.section(id)?;
-        let mut p: Part = self.part(index)?;
-        let align = if p.align == 0 { 1 } else { p.align };
-        p.at = cap_common::text::number::align_up(s.size, align);
-        p.output = id;
-        p.next = NONE;
-        s.size = p.at + p.size;
-        if align > s.align {
-            s.align = align;
-        }
-        if s.kind == SectionType::Nobits.number() && p.kind != SectionType::Nobits.number() {
-            s.kind = p.kind;
-        }
-        s.flags |= p.flags & !Flags::GROUP;
-        if s.first == NONE {
-            s.first = index;
-        } else {
-            let mut last = self.part(s.last)?;
-            last.next = index;
-            self.set_part(s.last, &last)?;
-        }
-        s.last = index;
-        self.set_part(index, &p)?;
-        self.set_section(id, &s)
     }
 }

@@ -12,6 +12,7 @@ mod relax;
 mod relocations;
 mod runtime;
 mod runtime_sources;
+mod script;
 mod step2;
 
 use std::path::{Path, PathBuf};

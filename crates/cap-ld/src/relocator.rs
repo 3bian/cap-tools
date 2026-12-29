@@ -11,7 +11,6 @@ use cap_common_elf::relocation::Relocation;
 use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_riscv::encoding::pack;
 use cap_common_riscv::encoding::registers::{GP as GP_REGISTER, TP as TP_REGISTER};
-
 use crate::image::Image;
 use crate::linker::{Linker, NAME, NONE, Stop};
 use crate::object::Object;
@@ -24,9 +23,8 @@ use crate::symbols::{IN_SECTION, UNDEFINED};
 use crate::table::{Check, Encoding, Family, Op, Row};
 
 pub const DTV: u64 = 0x800;
-
-const LE: u64 = 1;
 const GP: u64 = 2;
+const LE: u64 = 1;
 
 pub struct Relocator {
     pub bytes: Bytes,
@@ -38,190 +36,49 @@ pub struct Relocator {
     gp: u64,
 }
 
-fn high(number: u32) -> bool {
-    number == Number::GOT_HI20
-        || number == Number::TLS_GOT_HI20
-        || number == Number::TLS_GD_HI20
-        || number == Number::PCREL_HI20
-        || number == Number::TLSDESC_HI20
-        || number == Number::CHERIOT_COMPARTMENT_CODE_HI
-        || number == Number::CHERIOT_COMPARTMENT_DATA_HI
-}
-
 impl Relocator {
-    pub fn new(linker: &mut Linker) -> Result<Relocator, Stop> {
-        let dir = linker.dir();
-        let d = &dir[..linker.directory_length];
-        let bytes = match Bytes::new(&mut linker.system, d, linker.pages) {
-            Ok(b) => b,
-            Err(_) => return Err(linker.window()),
-        };
-        let highs = match Store::new(&mut linker.system, d, 24, linker.pages) {
-            Ok(s) => s,
-            Err(_) => return Err(linker.window()),
-        };
-        Ok(Relocator {
-            bytes,
-            highs,
-            base: 0,
-            part: NONE,
-            section: 0,
-            relaxed: false,
-            gp: 0,
-        })
-    }
-
-    pub fn finish(&mut self, linker: &mut Linker) {
-        self.bytes.finish(&mut linker.system);
-        self.highs.finish(&mut linker.system);
-    }
-
-    pub(crate) fn get(&mut self, linker: &mut Linker, at: u64, width: usize) -> Result<u64, Stop> {
-        let mut v = 0u64;
-        let mut i = 0;
-        while i < width {
-            match self.bytes.get(&mut linker.system, at + i as u64) {
-                Ok(b) => v |= (b as u64) << (8 * i),
-                Err(_) => return Err(linker.window()),
-            }
-            i += 1;
-        }
-        Ok(v)
-    }
-
-    pub(crate) fn put(
-        &mut self,
-        linker: &mut Linker,
-        at: u64,
-        width: usize,
-        value: u64,
-    ) -> Result<(), Stop> {
-        let mut i = 0;
-        while i < width {
-            let b = (value >> (8 * i)) as u8;
-            if self
-                .bytes
-                .set(&mut linker.system, at + i as u64, b)
-                .is_err()
-            {
-                return Err(linker.window());
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub fn load(&mut self, linker: &mut Linker, o: &Object, p: &Part) -> Result<(), Stop> {
-        self.bytes.clear();
-        let reader = linker.reader(o)?;
-        let mut chunk = [0u8; 4096];
-        let mut done = 0u64;
-        while done < p.size {
-            let n = if p.size - done < 4096 {
-                (p.size - done) as usize
-            } else {
-                4096
-            };
-            linker.elf_bytes(o, &reader, p.offset + done, &mut chunk[..n])?;
-            if self.bytes.add(&mut linker.system, &chunk[..n]).is_err() {
-                return Err(linker.window());
-            }
-            done += n as u64;
-        }
-        Ok(())
-    }
-
-    pub fn run(
-        &mut self,
-        linker: &mut Linker,
-        slots: &mut Slots,
-        o: &Object,
-        p: &Part,
-        base: u64,
-    ) -> Result<(), Stop> {
-        self.base = base;
-        self.highs.truncate(0);
-        self.relaxed = false;
-        if p.rela == 0 || linker.options.image == Image::Relocatable {
+    fn align(&mut self, linker: &mut Linker, o: &Object, r: &Relocation) -> Result<(), Stop> {
+        let a = r.addend as u64;
+        if a == 0 {
             return Ok(());
         }
-        self.relaxed = self.part != NONE && linker.part_records(self.part)?.1 > 0;
-        self.section = (self.part as u64).wrapping_sub(o.parts);
-        self.gp = if self.relaxed {
-            linker.gp_address()?
-        } else {
-            0
-        };
-        let reader = linker.reader(o)?;
-        let table = linker.elf_section(o, &reader, p.rela)?;
-        let count = table.size / Relocation::size(o.bits) as u64;
-        let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
-        let mut first = 0u64;
-        while first < count {
-            let n = linker.elf_relocations(o, &reader, &table, first, &mut batch)?;
-            let mut k = 0;
-            while k < n {
-                let r = batch[k];
-                k += 1;
-                if !high(r.kind.number()) {
-                    continue;
-                }
-                let row = match linker.rows.get(r.kind.number()) {
-                    Some(row) => row,
-                    None => continue,
-                };
-                let target = linker.target(o, &reader, r.symbol)?;
-                let (v, flags) = self.high_value(linker, slots, o, &row, &r, &target)?;
-                let mut b = [0u8; 24];
-                Field::set(&mut b, 0, 8, r.offset);
-                Field::set(&mut b, 8, 8, v);
-                Field::set(&mut b, 16, 8, flags);
-                if self.highs.add(&mut linker.system, &b).is_err() {
-                    return Err(linker.window());
-                }
-            }
-            first += n as u64;
+        let mut alignment = 1u64;
+        while alignment < a + 2 {
+            alignment <<= 1;
         }
-        let mut failed = false;
-        first = 0;
-        let mut pending: Option<(u64, u64)> = None;
-        while first < count {
-            let n = linker.elf_relocations(o, &reader, &table, first, &mut batch)?;
-            let mut k = 0;
-            while k < n {
-                let r = batch[k];
-                k += 1;
-                let number = r.kind.number();
-                let row = match linker.rows.get(number) {
-                    Some(row) => row,
-                    None => {
-                        failed = true;
-                        continue;
-                    }
-                };
-                if row.family == Family::Dynamic {
-                    failed = true;
-                    continue;
-                }
-                let result = if row.family == Family::Uleb {
-                    self.uleb(linker, slots, o, &reader, &row, &r, &mut pending)
-                } else {
-                    self.apply(linker, slots, o, &reader, &row, &r)
-                };
-                if result.is_err() {
-                    failed = true;
-                }
-            }
-            first += n as u64;
-        }
-        if let Some((offset, value)) = pending
-            && self
-                .write_uleb(linker, o, offset, value, Number::SET_ULEB128)
-                .is_err()
+        let mut kept = a;
+        if self.relaxed
+            && let Some(padding) = linker.find_padding(self.part, r.offset, r.offset + a)?
         {
-            failed = true;
+            kept = a - padding.count as u64;
+            let mut at = r.offset;
+            while at + 4 <= r.offset + kept {
+                self.put(linker, at, 4, pack::NOP as u64)?;
+                at += 4;
+            }
+            if at + 2 <= r.offset + kept {
+                self.put(linker, at, 2, pack::C_NOP as u64)?;
+            }
         }
-        if failed { Err(Stop) } else { Ok(()) }
+        let end = self.place(linker, r.offset)?.wrapping_add(kept);
+        if end & (alignment - 1) != 0 {
+            let mut x = [0u8; 18];
+            let n = hex(alignment, b"0x", &mut x);
+            let mut why = [0u8; 160];
+            let w = append(&mut why, 0, b": the padding does not reach a boundary of ");
+            let w = append(&mut why, w, &x[..n]);
+            let w = if linker.relaxing() {
+                append(
+                    &mut why,
+                    w,
+                    b" (cap-ld does not relax padding above its section's alignment)",
+                )
+            } else {
+                append(&mut why, w, b" (--no-relax: cap-ld does not relax)")
+            };
+            return Err(self.bad(linker, o, r, &why[..w]));
+        }
+        Ok(())
     }
 
     fn apply(
@@ -262,6 +119,221 @@ impl Relocator {
         }
         self.check(linker, o, row, r, value)?;
         self.encode(linker, row, r.offset, value)
+    }
+
+    pub(crate) fn bad(
+        &mut self,
+        linker: &mut Linker,
+        o: &Object,
+        r: &Relocation,
+        why: &[u8],
+    ) -> Stop {
+        let mut name = [0u8; NAME];
+        let n = linker.object_name(o, &mut name);
+        let mut kind = [0u8; 64];
+        let k = crate::slots::relocation_name(r.kind.number(), &mut kind);
+        let mut at = [0u8; 18];
+        let place = match self.place(linker, r.offset) {
+            Ok(p) => p,
+            Err(_) => self.base.wrapping_add(r.offset),
+        };
+        let a = hex(place, b"0x", &mut at);
+        linker.error(
+            b"K003",
+            &[&kind[..k], b" at ", &at[..a], b" in ", &name[..n], why],
+        )
+    }
+
+    fn check(
+        &mut self,
+        linker: &mut Linker,
+        o: &Object,
+        row: &Row,
+        r: &Relocation,
+        value: u64,
+    ) -> Result<(), Stop> {
+        let v = value as i64;
+        let ok = match row.check {
+            Check::None | Check::Fit => true,
+            Check::Aligned => {
+                let p = self.place(linker, r.offset)?;
+                if !p.is_multiple_of(2 * linker.bits as u64 / 8) {
+                    return Err(self.bad(linker, o, r, b": the place is not capability-aligned"));
+                }
+                true
+            }
+            Check::Signed => pack::fits_signed(v, row.bits),
+            Check::Either => {
+                pack::fits_signed(v, row.bits) || row.bits >= 64 || value < (1u64 << row.bits)
+            }
+            Check::Hi20 => linker.bits == 32 || pack::fits_signed(v.wrapping_add(0x800), 32),
+        };
+        if !ok {
+            let mut x = [0u8; 18];
+            let n = hex(value, b"0x", &mut x);
+            let mut why = [0u8; 64];
+            let w = append(&mut why, 0, b": ");
+            let w = append(&mut why, w, &x[..n]);
+            let w = append(&mut why, w, b" does not fit");
+            return Err(self.bad(linker, o, r, &why[..w]));
+        }
+        if row.even && value & 1 != 0 {
+            return Err(self.bad(linker, o, r, b": the target is not 2-byte aligned"));
+        }
+        Ok(())
+    }
+
+    fn check_hi20(
+        &mut self,
+        linker: &mut Linker,
+        o: &Object,
+        r: &Relocation,
+        v: u64,
+    ) -> Result<(), Stop> {
+        if linker.bits == 64 && !pack::fits_signed((v as i64).wrapping_add(0x800), 32) {
+            return Err(self.bad(linker, o, r, b": the thread-pointer offset does not fit"));
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, linker: &mut Linker, row: &Row, at: u64, value: u64) -> Result<(), Stop> {
+        let v = value;
+        match row.encoding {
+            Encoding::None | Encoding::Uleb => Ok(()),
+            Encoding::Capability => {
+                let w = linker.bits as usize / 8;
+                self.put(linker, at, w, v)?;
+                self.put(linker, at + w as u64, w, 0)
+            }
+            Encoding::Word8 | Encoding::Word16 | Encoding::Word32 | Encoding::Word64 => {
+                let w = width(row.encoding) as usize;
+                let old = self.get(linker, at, w)?;
+                let new = match row.op {
+                    Op::Set => v,
+                    Op::Add => old.wrapping_add(v),
+                    Op::Sub => old.wrapping_sub(v),
+                };
+                self.put(linker, at, w, new)
+            }
+            Encoding::Low6 => {
+                let old = self.get(linker, at, 1)?;
+                let low = match row.op {
+                    Op::Sub => (old & 0x3f).wrapping_sub(v),
+                    Op::Add => (old & 0x3f).wrapping_add(v),
+                    Op::Set => v,
+                };
+                self.put(linker, at, 1, (old & 0xc0) | (low & 0x3f))
+            }
+            Encoding::B => {
+                let insn = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_b(insn, v) as u64)
+            }
+            Encoding::J => {
+                let insn = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_j(insn, v) as u64)
+            }
+            Encoding::Cb => {
+                let insn = self.get(linker, at, 2)? as u32;
+                self.put(linker, at, 2, pack::with_cb(insn, v) as u64)
+            }
+            Encoding::Cj => {
+                let insn = self.get(linker, at, 2)? as u32;
+                self.put(linker, at, 2, pack::with_cj(insn, v) as u64)
+            }
+            Encoding::U => {
+                let insn = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_u(insn, pack::hi20(v)) as u64)
+            }
+            Encoding::I => {
+                let insn = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_i(insn, v) as u64)
+            }
+            Encoding::S => {
+                let insn = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_s(insn, v) as u64)
+            }
+            Encoding::Pair => {
+                let auipc = self.get(linker, at, 4)? as u32;
+                self.put(linker, at, 4, pack::with_u(auipc, pack::hi20(v)) as u64)?;
+                let jalr = self.get(linker, at + 4, 4)? as u32;
+                self.put(linker, at + 4, 4, pack::with_i(jalr, v) as u64)
+            }
+        }
+    }
+
+    pub(crate) fn find_high(
+        &mut self,
+        linker: &mut Linker,
+        offset: u64,
+    ) -> Result<Option<(u64, u64)>, Stop> {
+        let mut i = 0;
+        while i < self.highs.length() {
+            let mut b = [0u8; 24];
+            if self.highs.get(&mut linker.system, i, &mut b).is_err() {
+                return Err(linker.window());
+            }
+            if Field::get(&b, 0, 8) == offset {
+                return Ok(Some((Field::get(&b, 8, 8), Field::get(&b, 16, 8))));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    pub fn finish(&mut self, linker: &mut Linker) {
+        self.bytes.finish(&mut linker.system);
+        self.highs.finish(&mut linker.system);
+    }
+
+    pub(crate) fn get(&mut self, linker: &mut Linker, at: u64, width: usize) -> Result<u64, Stop> {
+        let mut v = 0u64;
+        let mut i = 0;
+        while i < width {
+            match self.bytes.get(&mut linker.system, at + i as u64) {
+                Ok(b) => v |= (b as u64) << (8 * i),
+                Err(_) => return Err(linker.window()),
+            }
+            i += 1;
+        }
+        Ok(v)
+    }
+
+    fn high_value(
+        &mut self,
+        linker: &mut Linker,
+        slots: &mut Slots,
+        o: &Object,
+        row: &Row,
+        r: &Relocation,
+        target: &Target,
+    ) -> Result<(u64, u64), Stop> {
+        if row.family == Family::Compartment {
+            return crate::cheriot::high_value(self, linker, slots, o, r, target);
+        }
+        if self.relaxed {
+            let number = row.number;
+            let le = (number == Number::TLS_GD_HI20
+                && linker
+                    .find_relaxation(self.part, r.offset, TLS_GD)?
+                    .is_some())
+                || (number == Number::TLSDESC_HI20
+                    && linker
+                        .find_relaxation(self.part, r.offset, TLS_DESC)?
+                        .is_some());
+            if le {
+                return Ok((self.tp_offset(linker, slots, o, number, r, target)?, LE));
+            }
+            if number == Number::PCREL_HI20
+                && linker
+                    .find_relaxation(self.part, r.offset, PCREL_GP)?
+                    .is_some()
+            {
+                let a = r.addend as u64;
+                let s = self.symbol(linker, slots, o, number, target, a)?;
+                return Ok((s.wrapping_add(a).wrapping_sub(self.gp), GP));
+            }
+        }
+        Ok((self.value(linker, slots, o, row, r, target)?, 0))
     }
 
     fn label(
@@ -305,23 +377,69 @@ impl Relocator {
         Ok(address.wrapping_sub(self.base))
     }
 
-    pub(crate) fn find_high(
-        &mut self,
-        linker: &mut Linker,
-        offset: u64,
-    ) -> Result<Option<(u64, u64)>, Stop> {
-        let mut i = 0;
-        while i < self.highs.length() {
-            let mut b = [0u8; 24];
-            if self.highs.get(&mut linker.system, i, &mut b).is_err() {
+    pub fn load(&mut self, linker: &mut Linker, o: &Object, p: &Part) -> Result<(), Stop> {
+        self.bytes.clear();
+        let reader = linker.reader(o)?;
+        let mut chunk = [0u8; 4096];
+        let mut done = 0u64;
+        while done < p.size {
+            let n = if p.size - done < 4096 {
+                (p.size - done) as usize
+            } else {
+                4096
+            };
+            linker.elf_bytes(o, &reader, p.offset + done, &mut chunk[..n])?;
+            if self.bytes.add(&mut linker.system, &chunk[..n]).is_err() {
                 return Err(linker.window());
             }
-            if Field::get(&b, 0, 8) == offset {
-                return Ok(Some((Field::get(&b, 8, 8), Field::get(&b, 16, 8))));
-            }
-            i += 1;
+            done += n as u64;
         }
-        Ok(None)
+        Ok(())
+    }
+
+    fn low(
+        &mut self,
+        linker: &mut Linker,
+        o: &Object,
+        row: &Row,
+        r: &Relocation,
+        value: u64,
+        register: u64,
+    ) -> Result<(), Stop> {
+        let v = if linker.bits == 32 {
+            value as u32 as i32 as i64
+        } else {
+            value as i64
+        };
+        if !pack::fits_signed(v, 12) {
+            return Err(self.bad(linker, o, r, b": the relaxed low part does not fit 12 bits"));
+        }
+        self.encode(linker, row, r.offset, value)?;
+        let insn = self.get(linker, r.offset, 4)?;
+        let rs1 = (insn as u32 & !pack::MASK_RS1) | ((register as u32) << 15);
+        self.put(linker, r.offset, 4, rs1 as u64)
+    }
+
+    pub fn new(linker: &mut Linker) -> Result<Relocator, Stop> {
+        let dir = linker.dir();
+        let d = &dir[..linker.directory_length];
+        let bytes = match Bytes::new(&mut linker.system, d, linker.pages) {
+            Ok(b) => b,
+            Err(_) => return Err(linker.window()),
+        };
+        let highs = match Store::new(&mut linker.system, d, 24, linker.pages) {
+            Ok(s) => s,
+            Err(_) => return Err(linker.window()),
+        };
+        Ok(Relocator {
+            bytes,
+            highs,
+            base: 0,
+            part: NONE,
+            section: 0,
+            relaxed: false,
+            gp: 0,
+        })
     }
 
     pub(crate) fn place(&mut self, linker: &mut Linker, offset: u64) -> Result<u64, Stop> {
@@ -333,56 +451,42 @@ impl Relocator {
         Ok(self.base.wrapping_add(offset).wrapping_sub(shift))
     }
 
-    fn high_value(
+    pub(crate) fn put(
         &mut self,
         linker: &mut Linker,
-        slots: &mut Slots,
-        o: &Object,
-        row: &Row,
-        r: &Relocation,
-        target: &Target,
-    ) -> Result<(u64, u64), Stop> {
-        if row.family == Family::Compartment {
-            return crate::cheriot::high_value(self, linker, slots, o, r, target);
-        }
-        if self.relaxed {
-            let number = row.number;
-            let le = (number == Number::TLS_GD_HI20
-                && linker
-                    .find_relaxation(self.part, r.offset, TLS_GD)?
-                    .is_some())
-                || (number == Number::TLSDESC_HI20
-                    && linker
-                        .find_relaxation(self.part, r.offset, TLS_DESC)?
-                        .is_some());
-            if le {
-                return Ok((self.tp_offset(linker, slots, o, number, r, target)?, LE));
-            }
-            if number == Number::PCREL_HI20
-                && linker
-                    .find_relaxation(self.part, r.offset, PCREL_GP)?
-                    .is_some()
+        at: u64,
+        width: usize,
+        value: u64,
+    ) -> Result<(), Stop> {
+        let mut i = 0;
+        while i < width {
+            let b = (value >> (8 * i)) as u8;
+            if self
+                .bytes
+                .set(&mut linker.system, at + i as u64, b)
+                .is_err()
             {
-                let a = r.addend as u64;
-                let s = self.symbol(linker, slots, o, number, target, a)?;
-                return Ok((s.wrapping_add(a).wrapping_sub(self.gp), GP));
+                return Err(linker.window());
             }
+            i += 1;
         }
-        Ok((self.value(linker, slots, o, row, r, target)?, 0))
+        Ok(())
     }
 
-    fn tp_offset(
-        &mut self,
-        linker: &mut Linker,
-        slots: &mut Slots,
-        o: &Object,
-        number: u32,
-        r: &Relocation,
-        target: &Target,
-    ) -> Result<u64, Stop> {
-        let a = r.addend as u64;
-        let s = self.symbol(linker, slots, o, number, target, a)?;
-        Ok(s.wrapping_add(a).wrapping_sub(linker.layout.tls_start))
+    fn read_uleb(&mut self, linker: &mut Linker, o: &Object, r: &Relocation) -> Result<u64, Stop> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        let mut at = r.offset;
+        loop {
+            if at >= self.bytes.length() || shift > 63 {
+                return Err(self.bad(linker, o, r, b": no ULEB128 at the place"));
+            }
+            let b = self.get(linker, at, 1)? as u8;
+            at += 1;
+            if leb::read_unsigned(&mut value, &mut shift, b) {
+                return Ok(value);
+            }
+        }
     }
 
     fn rewrite(
@@ -493,60 +597,114 @@ impl Relocator {
         }
     }
 
-    fn check_hi20(
+    pub fn run(
         &mut self,
         linker: &mut Linker,
+        slots: &mut Slots,
         o: &Object,
-        r: &Relocation,
-        v: u64,
+        p: &Part,
+        base: u64,
     ) -> Result<(), Stop> {
-        if linker.bits == 64 && !pack::fits_signed((v as i64).wrapping_add(0x800), 32) {
-            return Err(self.bad(linker, o, r, b": the thread-pointer offset does not fit"));
-        }
-        Ok(())
-    }
-
-    fn low(
-        &mut self,
-        linker: &mut Linker,
-        o: &Object,
-        row: &Row,
-        r: &Relocation,
-        value: u64,
-        register: u64,
-    ) -> Result<(), Stop> {
-        let v = if linker.bits == 32 {
-            value as u32 as i32 as i64
-        } else {
-            value as i64
-        };
-        if !pack::fits_signed(v, 12) {
-            return Err(self.bad(linker, o, r, b": the relaxed low part does not fit 12 bits"));
-        }
-        self.encode(linker, row, r.offset, value)?;
-        let insn = self.get(linker, r.offset, 4)?;
-        let rs1 = (insn as u32 & !pack::MASK_RS1) | ((register as u32) << 15);
-        self.put(linker, r.offset, 4, rs1 as u64)
-    }
-
-    fn tlsdesc_call(
-        &mut self,
-        linker: &mut Linker,
-        o: &Object,
-        reader: &cap_common_elf::reader::Reader,
-        r: &Relocation,
-    ) -> Result<(), Stop> {
-        if r.offset + 4 > self.bytes.length() || linker.deleted(self.part, r.offset)? {
+        self.base = base;
+        self.highs.truncate(0);
+        self.relaxed = false;
+        if p.rela == 0 || linker.options.image == Image::Relocatable {
             return Ok(());
         }
-        let target = linker.target(o, reader, r.symbol)?;
-        let offset = self.label_offset(linker, o, &target)?;
-        if let Some((_, flags)) = self.find_high(linker, offset)?
-            && flags & LE != 0
-        {
-            self.put(linker, r.offset, 4, pack::NOP as u64)?;
+        self.relaxed = self.part != NONE && linker.part_records(self.part)?.1 > 0;
+        self.section = (self.part as u64).wrapping_sub(o.parts);
+        self.gp = if self.relaxed {
+            linker.gp_address()?
+        } else {
+            0
+        };
+        let reader = linker.reader(o)?;
+        let table = linker.elf_section(o, &reader, p.rela)?;
+        let count = table.size / Relocation::size(o.bits) as u64;
+        let mut batch = [Relocation::new(0, 0, RelocationType::None, 0); 32];
+        let mut first = 0u64;
+        while first < count {
+            let n = linker.elf_relocations(o, &reader, &table, first, &mut batch)?;
+            let mut k = 0;
+            while k < n {
+                let r = batch[k];
+                k += 1;
+                if !high(r.kind.number()) {
+                    continue;
+                }
+                let row = match linker.rows.get(r.kind.number()) {
+                    Some(row) => row,
+                    None => continue,
+                };
+                let target = linker.target(o, &reader, r.symbol)?;
+                let (v, flags) = self.high_value(linker, slots, o, &row, &r, &target)?;
+                let mut b = [0u8; 24];
+                Field::set(&mut b, 0, 8, r.offset);
+                Field::set(&mut b, 8, 8, v);
+                Field::set(&mut b, 16, 8, flags);
+                if self.highs.add(&mut linker.system, &b).is_err() {
+                    return Err(linker.window());
+                }
+            }
+            first += n as u64;
         }
-        Ok(())
+        let mut failed = false;
+        first = 0;
+        let mut pending: Option<(u64, u64)> = None;
+        while first < count {
+            let n = linker.elf_relocations(o, &reader, &table, first, &mut batch)?;
+            let mut k = 0;
+            while k < n {
+                let r = batch[k];
+                k += 1;
+                let number = r.kind.number();
+                let row = match linker.rows.get(number) {
+                    Some(row) => row,
+                    None => {
+                        failed = true;
+                        continue;
+                    }
+                };
+                if row.family == Family::Dynamic {
+                    failed = true;
+                    continue;
+                }
+                let result = if row.family == Family::Uleb {
+                    self.uleb(linker, slots, o, &reader, &row, &r, &mut pending)
+                } else {
+                    self.apply(linker, slots, o, &reader, &row, &r)
+                };
+                if result.is_err() {
+                    failed = true;
+                }
+            }
+            first += n as u64;
+        }
+        if let Some((offset, value)) = pending
+            && self
+                .write_uleb(linker, o, offset, value, Number::SET_ULEB128)
+                .is_err()
+        {
+            failed = true;
+        }
+        if failed { Err(Stop) } else { Ok(()) }
+    }
+
+    pub fn slot_address(
+        &mut self,
+        linker: &mut Linker,
+        slots: &mut Slots,
+        o: &Object,
+        kind: u8,
+        target: &Target,
+    ) -> Result<u64, Stop> {
+        let object = linker.objects_index(o)?;
+        let slot = match slots.find(linker, kind, object, target)? {
+            Some(s) => s,
+            None => return Err(linker.window()),
+        };
+        let got = linker.section(linker.layout.got)?;
+        Ok(got.address + slot.at as u64 * (linker.bits as u64 / 8))
     }
 
     pub fn symbol(
@@ -576,21 +734,73 @@ impl Relocator {
         Ok(g.address)
     }
 
-    pub fn slot_address(
+    fn tlsdesc_call(
+        &mut self,
+        linker: &mut Linker,
+        o: &Object,
+        reader: &cap_common_elf::reader::Reader,
+        r: &Relocation,
+    ) -> Result<(), Stop> {
+        if r.offset + 4 > self.bytes.length() || linker.deleted(self.part, r.offset)? {
+            return Ok(());
+        }
+        let target = linker.target(o, reader, r.symbol)?;
+        let offset = self.label_offset(linker, o, &target)?;
+        if let Some((_, flags)) = self.find_high(linker, offset)?
+            && flags & LE != 0
+        {
+            self.put(linker, r.offset, 4, pack::NOP as u64)?;
+        }
+        Ok(())
+    }
+
+    fn tp_offset(
         &mut self,
         linker: &mut Linker,
         slots: &mut Slots,
         o: &Object,
-        kind: u8,
+        number: u32,
+        r: &Relocation,
         target: &Target,
     ) -> Result<u64, Stop> {
-        let object = linker.objects_index(o)?;
-        let slot = match slots.find(linker, kind, object, target)? {
-            Some(s) => s,
-            None => return Err(linker.window()),
-        };
-        let got = linker.section(linker.layout.got)?;
-        Ok(got.address + slot.at as u64 * (linker.bits as u64 / 8))
+        let a = r.addend as u64;
+        let s = self.symbol(linker, slots, o, number, target, a)?;
+        Ok(s.wrapping_add(a).wrapping_sub(linker.layout.tls_start))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn uleb(
+        &mut self,
+        linker: &mut Linker,
+        slots: &mut Slots,
+        o: &Object,
+        reader: &cap_common_elf::reader::Reader,
+        row: &Row,
+        r: &Relocation,
+        pending: &mut Option<(u64, u64)>,
+    ) -> Result<(), Stop> {
+        let target = linker.target(o, reader, r.symbol)?;
+        let s = self.symbol(linker, slots, o, row.number, &target, r.addend as u64)?;
+        let value = s.wrapping_add(r.addend as u64);
+        if row.op == Op::Sub {
+            let set = match *pending {
+                Some((offset, v)) if offset == r.offset => v,
+                _ => self.read_uleb(linker, o, r)?,
+            };
+            *pending = None;
+            return self.write_uleb(
+                linker,
+                o,
+                r.offset,
+                set.wrapping_sub(value),
+                Number::SUB_ULEB128,
+            );
+        }
+        if let Some((offset, v)) = *pending {
+            self.write_uleb(linker, o, offset, v, Number::SET_ULEB128)?;
+        }
+        *pending = Some((r.offset, value));
+        Ok(())
     }
 
     fn value(
@@ -641,205 +851,6 @@ impl Relocator {
         })
     }
 
-    fn check(
-        &mut self,
-        linker: &mut Linker,
-        o: &Object,
-        row: &Row,
-        r: &Relocation,
-        value: u64,
-    ) -> Result<(), Stop> {
-        let v = value as i64;
-        let ok = match row.check {
-            Check::None | Check::Fit => true,
-            Check::Aligned => {
-                let p = self.place(linker, r.offset)?;
-                if !p.is_multiple_of(2 * linker.bits as u64 / 8) {
-                    return Err(self.bad(linker, o, r, b": the place is not capability-aligned"));
-                }
-                true
-            }
-            Check::Signed => pack::fits_signed(v, row.bits),
-            Check::Either => {
-                pack::fits_signed(v, row.bits) || row.bits >= 64 || value < (1u64 << row.bits)
-            }
-            Check::Hi20 => linker.bits == 32 || pack::fits_signed(v.wrapping_add(0x800), 32),
-        };
-        if !ok {
-            let mut x = [0u8; 18];
-            let n = hex(value, b"0x", &mut x);
-            let mut why = [0u8; 64];
-            let w = append(&mut why, 0, b": ");
-            let w = append(&mut why, w, &x[..n]);
-            let w = append(&mut why, w, b" does not fit");
-            return Err(self.bad(linker, o, r, &why[..w]));
-        }
-        if row.even && value & 1 != 0 {
-            return Err(self.bad(linker, o, r, b": the target is not 2-byte aligned"));
-        }
-        Ok(())
-    }
-
-    fn encode(&mut self, linker: &mut Linker, row: &Row, at: u64, value: u64) -> Result<(), Stop> {
-        let v = value;
-        match row.encoding {
-            Encoding::None | Encoding::Uleb => Ok(()),
-            Encoding::Capability => {
-                let w = linker.bits as usize / 8;
-                self.put(linker, at, w, v)?;
-                self.put(linker, at + w as u64, w, 0)
-            }
-            Encoding::Word8 | Encoding::Word16 | Encoding::Word32 | Encoding::Word64 => {
-                let w = width(row.encoding) as usize;
-                let old = self.get(linker, at, w)?;
-                let new = match row.op {
-                    Op::Set => v,
-                    Op::Add => old.wrapping_add(v),
-                    Op::Sub => old.wrapping_sub(v),
-                };
-                self.put(linker, at, w, new)
-            }
-            Encoding::Low6 => {
-                let old = self.get(linker, at, 1)?;
-                let low = match row.op {
-                    Op::Sub => (old & 0x3f).wrapping_sub(v),
-                    Op::Add => (old & 0x3f).wrapping_add(v),
-                    Op::Set => v,
-                };
-                self.put(linker, at, 1, (old & 0xc0) | (low & 0x3f))
-            }
-            Encoding::B => {
-                let insn = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_b(insn, v) as u64)
-            }
-            Encoding::J => {
-                let insn = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_j(insn, v) as u64)
-            }
-            Encoding::Cb => {
-                let insn = self.get(linker, at, 2)? as u32;
-                self.put(linker, at, 2, pack::with_cb(insn, v) as u64)
-            }
-            Encoding::Cj => {
-                let insn = self.get(linker, at, 2)? as u32;
-                self.put(linker, at, 2, pack::with_cj(insn, v) as u64)
-            }
-            Encoding::U => {
-                let insn = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_u(insn, pack::hi20(v)) as u64)
-            }
-            Encoding::I => {
-                let insn = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_i(insn, v) as u64)
-            }
-            Encoding::S => {
-                let insn = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_s(insn, v) as u64)
-            }
-            Encoding::Pair => {
-                let auipc = self.get(linker, at, 4)? as u32;
-                self.put(linker, at, 4, pack::with_u(auipc, pack::hi20(v)) as u64)?;
-                let jalr = self.get(linker, at + 4, 4)? as u32;
-                self.put(linker, at + 4, 4, pack::with_i(jalr, v) as u64)
-            }
-        }
-    }
-
-    fn align(&mut self, linker: &mut Linker, o: &Object, r: &Relocation) -> Result<(), Stop> {
-        let a = r.addend as u64;
-        if a == 0 {
-            return Ok(());
-        }
-        let mut alignment = 1u64;
-        while alignment < a + 2 {
-            alignment <<= 1;
-        }
-        let mut kept = a;
-        if self.relaxed
-            && let Some(padding) = linker.find_padding(self.part, r.offset, r.offset + a)?
-        {
-            kept = a - padding.count as u64;
-            let mut at = r.offset;
-            while at + 4 <= r.offset + kept {
-                self.put(linker, at, 4, pack::NOP as u64)?;
-                at += 4;
-            }
-            if at + 2 <= r.offset + kept {
-                self.put(linker, at, 2, pack::C_NOP as u64)?;
-            }
-        }
-        let end = self.place(linker, r.offset)?.wrapping_add(kept);
-        if end & (alignment - 1) != 0 {
-            let mut x = [0u8; 18];
-            let n = hex(alignment, b"0x", &mut x);
-            let mut why = [0u8; 160];
-            let w = append(&mut why, 0, b": the padding does not reach a boundary of ");
-            let w = append(&mut why, w, &x[..n]);
-            let w = if linker.relaxing() {
-                append(
-                    &mut why,
-                    w,
-                    b" (cap-ld does not relax padding above its section's alignment)",
-                )
-            } else {
-                append(&mut why, w, b" (--no-relax: cap-ld does not relax)")
-            };
-            return Err(self.bad(linker, o, r, &why[..w]));
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn uleb(
-        &mut self,
-        linker: &mut Linker,
-        slots: &mut Slots,
-        o: &Object,
-        reader: &cap_common_elf::reader::Reader,
-        row: &Row,
-        r: &Relocation,
-        pending: &mut Option<(u64, u64)>,
-    ) -> Result<(), Stop> {
-        let target = linker.target(o, reader, r.symbol)?;
-        let s = self.symbol(linker, slots, o, row.number, &target, r.addend as u64)?;
-        let value = s.wrapping_add(r.addend as u64);
-        if row.op == Op::Sub {
-            let set = match *pending {
-                Some((offset, v)) if offset == r.offset => v,
-                _ => self.read_uleb(linker, o, r)?,
-            };
-            *pending = None;
-            return self.write_uleb(
-                linker,
-                o,
-                r.offset,
-                set.wrapping_sub(value),
-                Number::SUB_ULEB128,
-            );
-        }
-        if let Some((offset, v)) = *pending {
-            self.write_uleb(linker, o, offset, v, Number::SET_ULEB128)?;
-        }
-        *pending = Some((r.offset, value));
-        Ok(())
-    }
-
-    fn read_uleb(&mut self, linker: &mut Linker, o: &Object, r: &Relocation) -> Result<u64, Stop> {
-        let mut value = 0u64;
-        let mut shift = 0u32;
-        let mut at = r.offset;
-        loop {
-            if at >= self.bytes.length() || shift > 63 {
-                return Err(self.bad(linker, o, r, b": no ULEB128 at the place"));
-            }
-            let b = self.get(linker, at, 1)? as u8;
-            at += 1;
-            if leb::read_unsigned(&mut value, &mut shift, b) {
-                return Ok(value);
-            }
-        }
-    }
-
     fn write_uleb(
         &mut self,
         linker: &mut Linker,
@@ -881,29 +892,16 @@ impl Relocator {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn bad(
-        &mut self,
-        linker: &mut Linker,
-        o: &Object,
-        r: &Relocation,
-        why: &[u8],
-    ) -> Stop {
-        let mut name = [0u8; NAME];
-        let n = linker.object_name(o, &mut name);
-        let mut kind = [0u8; 64];
-        let k = crate::slots::relocation_name(r.kind.number(), &mut kind);
-        let mut at = [0u8; 18];
-        let place = match self.place(linker, r.offset) {
-            Ok(p) => p,
-            Err(_) => self.base.wrapping_add(r.offset),
-        };
-        let a = hex(place, b"0x", &mut at);
-        linker.error(
-            b"K003",
-            &[&kind[..k], b" at ", &at[..a], b" in ", &name[..n], why],
-        )
-    }
+fn high(number: u32) -> bool {
+    number == Number::GOT_HI20
+        || number == Number::TLS_GOT_HI20
+        || number == Number::TLS_GD_HI20
+        || number == Number::PCREL_HI20
+        || number == Number::TLSDESC_HI20
+        || number == Number::CHERIOT_COMPARTMENT_CODE_HI
+        || number == Number::CHERIOT_COMPARTMENT_DATA_HI
 }
 
 fn width(e: Encoding) -> u64 {

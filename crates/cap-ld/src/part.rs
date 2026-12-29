@@ -3,16 +3,14 @@
 
 use cap_common_elf::field::Field;
 
-pub const PART: usize = 80;
-
-pub const LIVE: u8 = 1;
-pub const SPECIAL: u8 = 2;
-pub const DISCARDED: u8 = 4;
-
-pub const NOT_SYNTHETIC: u8 = 0;
 pub const COMMONS: u8 = 1;
-pub const RESOLVER: u8 = 2;
 pub const COMPARTMENT_HEADER: u8 = 3;
+pub const DISCARDED: u8 = 4;
+pub const LIVE: u8 = 1;
+pub const NOT_SYNTHETIC: u8 = 0;
+pub const PART: usize = 80;
+pub const RESOLVER: u8 = 2;
+pub const SPECIAL: u8 = 2;
 pub const SWITCHER_SLOT: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +34,10 @@ pub struct Part {
 }
 
 impl Part {
+    pub fn live(&self) -> bool {
+        self.state & LIVE != 0
+    }
+
     pub fn new(object: u32) -> Part {
         Part {
             object,
@@ -78,6 +80,10 @@ impl Part {
         }
     }
 
+    pub fn special(&self) -> bool {
+        self.state & SPECIAL != 0
+    }
+
     pub fn write(&self, b: &mut [u8]) {
         Field::set(b, 0, 4, self.object as u64);
         Field::set(b, 4, 4, self.kind as u64);
@@ -97,13 +103,5 @@ impl Part {
         Field::set(b, 68, 4, self.info as u64);
         Field::set(b, 72, 4, self.link as u64);
         Field::set(b, 76, 4, self.relocations as u64);
-    }
-
-    pub fn special(&self) -> bool {
-        self.state & SPECIAL != 0
-    }
-
-    pub fn live(&self) -> bool {
-        self.state & LIVE != 0
     }
 }

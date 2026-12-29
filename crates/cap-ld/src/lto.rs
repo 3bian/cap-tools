@@ -15,13 +15,12 @@ use cap_common::text::number::decimal;
 use cap_common::text::path::{basename, concat, dirname};
 use cap_common_elf::note::Note;
 use cap_common_elf::section_type::SectionType;
-
 use crate::linker::{Linker, NAME, Stop};
 use crate::options::PATH;
 
-const MAX_LTO_UNITS: usize = 32;
-const MAX_LISP_BYTES: usize = 65_536;
 const MAX_COMP: usize = 64;
+const MAX_LISP_BYTES: usize = 65_536;
+const MAX_LTO_UNITS: usize = 32;
 
 #[derive(Clone, Copy)]
 struct LtoUnit {
@@ -35,235 +34,38 @@ struct LtoUnit {
     cap_lisp_sec: u32,
 }
 
-impl LtoUnit {
-    fn empty() -> LtoUnit {
-        LtoUnit {
-            obj_index: 0,
-            comp: [0; MAX_COMP],
-            comp_len: 0,
-            has_lisp: false,
-            from_sibling: false,
-            sibling_path: [0; PATH],
-            sibling_len: 0,
-            cap_lisp_sec: 0,
-        }
-    }
-}
-
-fn strip_obj_suffix(path: &[u8]) -> &[u8] {
-    let base = basename(path);
-    let dir_len = path.len() - base.len();
-    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
-    let mut k = 0;
-    while k < suffixes.len() {
-        let s = suffixes[k];
-        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
-            return &path[..dir_len + base.len() - s.len()];
-        }
-        k += 1;
-    }
-    path
-}
-
-fn find_sibling_lisp(system: &mut System, obj: &[u8], lisp_dir: &[u8], out: &mut [u8; PATH]) -> usize {
-    let stem = strip_obj_suffix(obj);
-    let suffixes: [&[u8]; 2] = [b".opt.lisp", b".lisp"];
-    let mut k = 0;
-    while k < suffixes.len() {
-        let s = suffixes[k];
-        if stem.len() + s.len() <= PATH {
-            out[..stem.len()].copy_from_slice(stem);
-            out[stem.len()..stem.len() + s.len()].copy_from_slice(s);
-            let n = stem.len() + s.len();
-            if system.size(&out[..n]).is_ok() {
-                return n;
-            }
-        }
-        if !lisp_dir.is_empty() {
-            let base = basename(stem);
-            if let Some(n) = concat(&[lisp_dir, b"/", base, s], out)
-                && system.size(&out[..n]).is_ok()
-            {
-                return n;
-            }
-        }
-        k += 1;
-    }
-    0
-}
-
-fn extract_compartment(lisp: &[u8], out: &mut [u8; MAX_COMP]) -> usize {
-    let key = b":compartment ";
-    let mut i = 0usize;
-    while i + key.len() < lisp.len() {
-        if &lisp[i..i + key.len()] == key {
-            let mut j = i + key.len();
-            while j < lisp.len() && (lisp[j] == b' ' || lisp[j] == b'\t') {
-                j += 1;
-            }
-            if j < lisp.len() && lisp[j] == b'"' {
-                j += 1;
-                let start = j;
-                while j < lisp.len() && lisp[j] != b'"' {
-                    j += 1;
-                }
-                let n = (j - start).min(MAX_COMP);
-                out[..n].copy_from_slice(&lisp[start..start + n]);
-                return n;
-            }
-            let start = j;
-            while j < lisp.len()
-                && lisp[j] != b' '
-                && lisp[j] != b'}'
-                && lisp[j] != b','
-                && lisp[j] != b')'
-                && lisp[j] != b'\n'
-            {
-                j += 1;
-            }
-            let n = (j - start).min(MAX_COMP);
-            out[..n].copy_from_slice(&lisp[start..start + n]);
-            return n;
-        }
-        i += 1;
-    }
-    0
-}
-
-fn extract_target_isa(note_desc: &[u8], out: &mut [u8; 128]) -> usize {
-    let key = b":isa \"";
-    let mut i = 0usize;
-    while i + key.len() < note_desc.len() {
-        if &note_desc[i..i + key.len()] == key {
-            let start = i + key.len();
-            let mut j = start;
-            while j < note_desc.len() && note_desc[j] != b'"' {
-                j += 1;
-            }
-            let n = (j - start).min(128);
-            out[..n].copy_from_slice(&note_desc[start..start + n]);
-            return n;
-        }
-        i += 1;
-    }
-    0
-}
-
-fn find_sibling_tool(system: &mut System, tool: &[u8], out: &mut [u8; PATH]) -> usize {
-    let mut self_path = [0u8; PATH];
-    if let Some(sp) = system.program(&mut self_path) {
-        let len = sp.min(PATH);
-        let dir = dirname(&self_path[..len]);
-        if !dir.is_empty() && dir != b"."
-            && let Some(n) = concat(&[dir, b"/", tool], out)
-            && system.size(&out[..n]).is_ok()
-        {
-            return n;
-        }
-    }
-    let n = tool.len().min(PATH);
-    out[..n].copy_from_slice(&tool[..n]);
-    n
-}
-
-fn skip_leading_ns(src: &[u8]) -> usize {
-    let mut i = 0usize;
-    while i < src.len() {
-        while i < src.len()
-            && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\n' || src[i] == b'\r')
-        {
-            i += 1;
-        }
-        if i < src.len() && src[i] == b';' {
-            while i < src.len() && src[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 3 < src.len() && &src[i..i + 4] == b"(ns " {
-            let mut depth = 0u32;
-            while i < src.len() {
-                if src[i] == b'"' {
-                    i += 1;
-                    while i < src.len() {
-                        let c = src[i];
-                        i += 1;
-                        if c == b'\\' && i < src.len() {
-                            i += 1;
-                        } else if c == b'"' {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if src[i] == b'(' {
-                    depth += 1;
-                } else if src[i] == b')' {
-                    if depth <= 1 {
-                        i += 1;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    i
-}
-
-fn read_file_bytes(system: &mut System, path: &[u8], out: &mut [u8]) -> Option<usize> {
-    let fd = system.open(path, Access::Read).ok()?;
-    let mut total = 0usize;
-    loop {
-        if total >= out.len() {
-            system.close(fd);
-            return None;
-        }
-        match system.read(fd, &mut out[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => {
-                system.close(fd);
-                return None;
-            }
-        }
-    }
-    system.close(fd);
-    Some(total)
-}
-
-fn write_file_bytes(system: &mut System, path: &[u8], data: &[u8]) -> bool {
-    let fd = match system.open(path, Access::Write) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let ok = system.write(fd, data).is_ok();
-    system.close(fd);
-    ok
-}
-
-fn read_unit_lisp(linker: &mut Linker, unit: &LtoUnit, out: &mut [u8]) -> Option<usize> {
-    if unit.from_sibling {
-        return read_file_bytes(&mut linker.system, &unit.sibling_path[..unit.sibling_len], out);
-    }
-    if unit.cap_lisp_sec == 0 {
-        return None;
-    }
-    let o = linker.object(unit.obj_index).ok()?;
-    let reader = linker.reader(&o).ok()?;
-    let sec = linker.elf_section(&o, &reader, unit.cap_lisp_sec).ok()?;
-    if sec.size == 0 || sec.size as usize > out.len() {
-        return None;
-    }
-    let len = sec.size as usize;
-    linker.elf_bytes(&o, &reader, sec.offset, &mut out[..len]).ok()?;
-    Some(len)
-}
-
 impl Linker {
+    fn reset_for_lto(&mut self) -> Result<(), Stop> {
+        let dir = self.dir();
+        let d = &dir[..self.directory_length];
+        let pages = self.pages;
+        self.close_file();
+        self.objects.truncate(0);
+        self.parts.truncate(0);
+        self.map.truncate(0);
+        self.symbols.finish(&mut self.system);
+        self.symbols = match crate::symbols::Symbols::new(&mut self.system, d, pages) {
+            Some(s) => s,
+            None => return Err(self.window()),
+        };
+        self.section_names.finish(&mut self.system);
+        self.section_names = match cap_common::text::names::Names::new(&mut self.system, d, pages) {
+            Ok(n) => n,
+            Err(_) => return Err(self.window()),
+        };
+        self.sections.truncate(0);
+        self.comdats.finish(&mut self.system);
+        self.comdats = match cap_common::text::names::Names::new(&mut self.system, d, pages) {
+            Ok(n) => n,
+            Err(_) => return Err(self.window()),
+        };
+        self.first = crate::linker::NONE;
+        self.bits = 0;
+        self.flags = 0;
+        self.cheri_length = 0;
+        Ok(())
+    }
+
     /// Inspect loaded objects for dual-source LISP LTO (sibling `.lisp` first,
     /// `.cap.lisp` ELF section fallback) and re-compile each intra-compartment
     /// group through `cap-opt` -> `cap-lisp` -> `cap-as` (`LD-010`, `LD-013`).
@@ -559,35 +361,232 @@ impl Linker {
         let _ = (File::ERROR, decimal);
         Ok(true)
     }
+}
 
-    fn reset_for_lto(&mut self) -> Result<(), Stop> {
-        let dir = self.dir();
-        let d = &dir[..self.directory_length];
-        let pages = self.pages;
-        self.close_file();
-        self.objects.truncate(0);
-        self.parts.truncate(0);
-        self.map.truncate(0);
-        self.symbols.finish(&mut self.system);
-        self.symbols = match crate::symbols::Symbols::new(&mut self.system, d, pages) {
-            Some(s) => s,
-            None => return Err(self.window()),
-        };
-        self.section_names.finish(&mut self.system);
-        self.section_names = match cap_common::text::names::Names::new(&mut self.system, d, pages) {
-            Ok(n) => n,
-            Err(_) => return Err(self.window()),
-        };
-        self.sections.truncate(0);
-        self.comdats.finish(&mut self.system);
-        self.comdats = match cap_common::text::names::Names::new(&mut self.system, d, pages) {
-            Ok(n) => n,
-            Err(_) => return Err(self.window()),
-        };
-        self.first = crate::linker::NONE;
-        self.bits = 0;
-        self.flags = 0;
-        self.cheri_length = 0;
-        Ok(())
+impl LtoUnit {
+    fn empty() -> LtoUnit {
+        LtoUnit {
+            obj_index: 0,
+            comp: [0; MAX_COMP],
+            comp_len: 0,
+            has_lisp: false,
+            from_sibling: false,
+            sibling_path: [0; PATH],
+            sibling_len: 0,
+            cap_lisp_sec: 0,
+        }
     }
+}
+
+fn extract_compartment(lisp: &[u8], out: &mut [u8; MAX_COMP]) -> usize {
+    let key = b":compartment ";
+    let mut i = 0usize;
+    while i + key.len() < lisp.len() {
+        if &lisp[i..i + key.len()] == key {
+            let mut j = i + key.len();
+            while j < lisp.len() && (lisp[j] == b' ' || lisp[j] == b'\t') {
+                j += 1;
+            }
+            if j < lisp.len() && lisp[j] == b'"' {
+                j += 1;
+                let start = j;
+                while j < lisp.len() && lisp[j] != b'"' {
+                    j += 1;
+                }
+                let n = (j - start).min(MAX_COMP);
+                out[..n].copy_from_slice(&lisp[start..start + n]);
+                return n;
+            }
+            let start = j;
+            while j < lisp.len()
+                && lisp[j] != b' '
+                && lisp[j] != b'}'
+                && lisp[j] != b','
+                && lisp[j] != b')'
+                && lisp[j] != b'\n'
+            {
+                j += 1;
+            }
+            let n = (j - start).min(MAX_COMP);
+            out[..n].copy_from_slice(&lisp[start..start + n]);
+            return n;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn extract_target_isa(note_desc: &[u8], out: &mut [u8; 128]) -> usize {
+    let key = b":isa \"";
+    let mut i = 0usize;
+    while i + key.len() < note_desc.len() {
+        if &note_desc[i..i + key.len()] == key {
+            let start = i + key.len();
+            let mut j = start;
+            while j < note_desc.len() && note_desc[j] != b'"' {
+                j += 1;
+            }
+            let n = (j - start).min(128);
+            out[..n].copy_from_slice(&note_desc[start..start + n]);
+            return n;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn find_sibling_lisp(system: &mut System, obj: &[u8], lisp_dir: &[u8], out: &mut [u8; PATH]) -> usize {
+    let stem = strip_obj_suffix(obj);
+    let suffixes: [&[u8]; 2] = [b".opt.lisp", b".lisp"];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let s = suffixes[k];
+        if stem.len() + s.len() <= PATH {
+            out[..stem.len()].copy_from_slice(stem);
+            out[stem.len()..stem.len() + s.len()].copy_from_slice(s);
+            let n = stem.len() + s.len();
+            if system.size(&out[..n]).is_ok() {
+                return n;
+            }
+        }
+        if !lisp_dir.is_empty() {
+            let base = basename(stem);
+            if let Some(n) = concat(&[lisp_dir, b"/", base, s], out)
+                && system.size(&out[..n]).is_ok()
+            {
+                return n;
+            }
+        }
+        k += 1;
+    }
+    0
+}
+
+fn find_sibling_tool(system: &mut System, tool: &[u8], out: &mut [u8; PATH]) -> usize {
+    let mut self_path = [0u8; PATH];
+    if let Some(sp) = system.program(&mut self_path) {
+        let len = sp.min(PATH);
+        let dir = dirname(&self_path[..len]);
+        if !dir.is_empty() && dir != b"."
+            && let Some(n) = concat(&[dir, b"/", tool], out)
+            && system.size(&out[..n]).is_ok()
+        {
+            return n;
+        }
+    }
+    let n = tool.len().min(PATH);
+    out[..n].copy_from_slice(&tool[..n]);
+    n
+}
+
+fn read_file_bytes(system: &mut System, path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let fd = system.open(path, Access::Read).ok()?;
+    let mut total = 0usize;
+    loop {
+        if total >= out.len() {
+            system.close(fd);
+            return None;
+        }
+        match system.read(fd, &mut out[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                system.close(fd);
+                return None;
+            }
+        }
+    }
+    system.close(fd);
+    Some(total)
+}
+
+fn read_unit_lisp(linker: &mut Linker, unit: &LtoUnit, out: &mut [u8]) -> Option<usize> {
+    if unit.from_sibling {
+        return read_file_bytes(&mut linker.system, &unit.sibling_path[..unit.sibling_len], out);
+    }
+    if unit.cap_lisp_sec == 0 {
+        return None;
+    }
+    let o = linker.object(unit.obj_index).ok()?;
+    let reader = linker.reader(&o).ok()?;
+    let sec = linker.elf_section(&o, &reader, unit.cap_lisp_sec).ok()?;
+    if sec.size == 0 || sec.size as usize > out.len() {
+        return None;
+    }
+    let len = sec.size as usize;
+    linker.elf_bytes(&o, &reader, sec.offset, &mut out[..len]).ok()?;
+    Some(len)
+}
+
+fn skip_leading_ns(src: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < src.len() {
+        while i < src.len()
+            && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\n' || src[i] == b'\r')
+        {
+            i += 1;
+        }
+        if i < src.len() && src[i] == b';' {
+            while i < src.len() && src[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 3 < src.len() && &src[i..i + 4] == b"(ns " {
+            let mut depth = 0u32;
+            while i < src.len() {
+                if src[i] == b'"' {
+                    i += 1;
+                    while i < src.len() {
+                        let c = src[i];
+                        i += 1;
+                        if c == b'\\' && i < src.len() {
+                            i += 1;
+                        } else if c == b'"' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if src[i] == b'(' {
+                    depth += 1;
+                } else if src[i] == b')' {
+                    if depth <= 1 {
+                        i += 1;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn strip_obj_suffix(path: &[u8]) -> &[u8] {
+    let base = basename(path);
+    let dir_len = path.len() - base.len();
+    let suffixes: [&[u8]; 4] = [b".cap.o", b".obj", b".rlib", b".o"];
+    let mut k = 0;
+    while k < suffixes.len() {
+        let s = suffixes[k];
+        if base.len() > s.len() && &base[base.len() - s.len()..] == s {
+            return &path[..dir_len + base.len() - s.len()];
+        }
+        k += 1;
+    }
+    path
+}
+
+fn write_file_bytes(system: &mut System, path: &[u8], data: &[u8]) -> bool {
+    let fd = match system.open(path, Access::Write) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let ok = system.write(fd, data).is_ok();
+    system.close(fd);
+    ok
 }
