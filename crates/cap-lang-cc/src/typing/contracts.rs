@@ -3,69 +3,12 @@
 
 use cap_infer::text::{Name, Text};
 
-pub const TABLE: &[u8] = include_bytes!("../../../../tables/contracts/c.lisp");
+pub use crate::typing::contract::Contract;
 
 pub const C99_TABLE: &[u8] = include_bytes!("../../../../tables/contracts/c99.lisp");
-
 pub const CPP_TABLE: &[u8] = include_bytes!("../../../../tables/contracts/cpp.lisp");
-
 pub const DEFINED: &[u8] = include_bytes!("../../../../tables/contracts/defined.lisp");
-
-fn is_ws(b: u8) -> bool {
-    b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
-}
-
-fn next_form(table: &[u8], at: &mut usize) -> Option<(usize, usize)> {
-    let mut i = *at;
-    while i < table.len() {
-        if is_ws(table[i]) {
-            i += 1;
-        } else if table[i] == b';' {
-            while i < table.len() && table[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    if i >= table.len() || table[i] != b'(' {
-        *at = table.len();
-        return None;
-    }
-    let start = i;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    while i < table.len() {
-        let b = table[i];
-        if in_str {
-            if b == b'\\' && i + 1 < table.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-        } else if b == b'"' {
-            in_str = true;
-        } else if b == b';' {
-            while i < table.len() && table[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        } else if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                *at = i + 1;
-                return Some((start, i + 1));
-            }
-        }
-        i += 1;
-    }
-    *at = table.len();
-    None
-}
+pub const TABLE: &[u8] = include_bytes!("../../../../tables/contracts/c.lisp");
 
 pub fn defined_bound<'a>(name: &[u8], param: &[u8]) -> Option<&'a [u8]> {
     let table: &'a [u8] = DEFINED;
@@ -121,6 +64,17 @@ pub fn defined_bound<'a>(name: &[u8], param: &[u8]) -> Option<&'a [u8]> {
         return None;
     }
     None
+}
+
+pub fn find(name: &[u8]) -> Option<Contract> {
+    let cxx: &[u8] = b"cxx/";
+    if name.len() > cxx.len() && &name[..cxx.len()] == cxx {
+        return find_in(CPP_TABLE, &name[cxx.len()..]);
+    }
+    match find_in(TABLE, name) {
+        Some(c) => Some(c),
+        None => find_in(C99_TABLE, name),
+    }
 }
 
 pub fn library_bound(name: &[u8], i: usize) -> Option<usize> {
@@ -238,23 +192,6 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-pub struct Contract {
-    pub map: Text,
-    pub params: [Name; 8],
-    pub count: usize,
-}
-
-pub fn find(name: &[u8]) -> Option<Contract> {
-    let cxx: &[u8] = b"cxx/";
-    if name.len() > cxx.len() && &name[..cxx.len()] == cxx {
-        return find_in(CPP_TABLE, &name[cxx.len()..]);
-    }
-    match find_in(TABLE, name) {
-        Some(c) => Some(c),
-        None => find_in(C99_TABLE, name),
-    }
-}
-
 fn find_in(table: &[u8], name: &[u8]) -> Option<Contract> {
     let mut at = 0;
     while let Some((start, end)) = next_form(table, &mut at) {
@@ -273,6 +210,62 @@ fn find_in(table: &[u8], name: &[u8]) -> Option<Contract> {
         }
         return row(&rest[r..]);
     }
+    None
+}
+
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
+}
+
+fn next_form(table: &[u8], at: &mut usize) -> Option<(usize, usize)> {
+    let mut i = *at;
+    while i < table.len() {
+        if is_ws(table[i]) {
+            i += 1;
+        } else if table[i] == b';' {
+            while i < table.len() && table[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if i >= table.len() || table[i] != b'(' {
+        *at = table.len();
+        return None;
+    }
+    let start = i;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < table.len() {
+        let b = table[i];
+        if in_str {
+            if b == b'\\' && i + 1 < table.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b';' {
+            while i < table.len() && table[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                *at = i + 1;
+                return Some((start, i + 1));
+            }
+        }
+        i += 1;
+    }
+    *at = table.len();
     None
 }
 

@@ -4,89 +4,6 @@
 use super::lisp::{Lisp, NIL, Shape, parameter};
 use super::state::{Cpp, GLOBAL, MANGLED, NAME, NONE, PARAMETERS, TYPE};
 
-const CANDIDATES: usize = 128;
-const STORE: usize = 16384;
-
-#[derive(Clone, Copy)]
-pub struct Out {
-    pub bytes: [u8; MANGLED],
-    pub length: usize,
-    pub overflow: bool,
-    pub hash: u64,
-}
-
-impl Out {
-    pub fn new() -> Out {
-        Out {
-            bytes: [0; MANGLED],
-            length: 0,
-            overflow: false,
-            hash: 0xcbf29ce484222325,
-        }
-    }
-
-    pub fn put(&mut self, b: &[u8]) {
-        let mut k = 0;
-        while k < b.len() {
-            self.hash ^= b[k] as u64;
-            self.hash = self.hash.wrapping_mul(0x100000001b3);
-            k += 1;
-        }
-        if self.length + b.len() > MANGLED {
-            let avail = MANGLED.saturating_sub(self.length);
-            if avail > 0 {
-                self.bytes[self.length..self.length + avail].copy_from_slice(&b[..avail]);
-                self.length += avail;
-            }
-            self.overflow = true;
-            return;
-        }
-        self.bytes[self.length..self.length + b.len()].copy_from_slice(b);
-        self.length += b.len();
-    }
-
-    pub fn compact_if_overflow(&mut self) {
-        if !self.overflow {
-            return;
-        }
-        let keep = if self.length > 220 { 220 } else { self.length };
-        self.length = keep;
-        let digits = b"0123456789abcdef";
-        let mut suffix = [0u8; 19];
-        suffix[0] = b'_';
-        suffix[1] = b'H';
-        let mut i = 0usize;
-        while i < 16 {
-            let shift = (15 - i) * 4;
-            suffix[2 + i] = digits[((self.hash >> shift) & 0xf) as usize];
-            i += 1;
-        }
-        suffix[18] = b'E';
-        self.bytes[self.length..self.length + suffix.len()].copy_from_slice(&suffix);
-        self.length += suffix.len();
-        self.overflow = false;
-    }
-
-    pub fn number(&mut self, v: u64) {
-        let mut d = [0u8; 20];
-        let n = cap_common::text::number::decimal(v, &mut d);
-        self.put(&d[..n]);
-    }
-
-    pub fn source(&mut self, name: &[u8]) {
-        self.number(name.len() as u64);
-        self.put(name);
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
-    }
-}
-
-pub struct Typedefs<'a> {
-    pub cpp: &'a Cpp,
-}
-
 pub const DEPTH: usize = 16;
 
 pub const OPERATORS: [(&[u8], &[u8]); 43] = [
@@ -135,29 +52,10 @@ pub const OPERATORS: [(&[u8], &[u8]); 43] = [
     (b"[]", b"ix"),
 ];
 
-pub fn operator_code(op: &[u8]) -> Option<&'static [u8]> {
-    let mut i = 0;
-    while i < OPERATORS.len() {
-        if OPERATORS[i].0 == op {
-            return Some(OPERATORS[i].1);
-        }
-        i += 1;
-    }
-    None
-}
+const CANDIDATES: usize = 128;
+const STORE: usize = 16384;
 
-pub fn operator_spelling(code: &[u8]) -> Option<&'static [u8]> {
-    let mut i = 0;
-    while i < OPERATORS.len() {
-        if OPERATORS[i].1 == code {
-            return Some(OPERATORS[i].0);
-        }
-        i += 1;
-    }
-    None
-}
-
-pub struct Mangler {
+pub(crate) struct Mangler {
     pub out: Out,
     store: [u8; STORE],
     stored: usize,
@@ -172,52 +70,246 @@ pub struct Mangler {
     pub unknown: bool,
 }
 
-fn builtin(name: &[u8]) -> Option<&'static [u8]> {
-    Some(match name {
-        b"void" => b"v",
-        b"_Bool" | b"bool" => b"b",
-        b"char" => b"c",
-        b"wchar_t" => b"w",
-        b"char8_t" => b"Du",
-        b"char16_t" => b"Ds",
-        b"char32_t" => b"Di",
-        b"signed-char" => b"a",
-        b"unsigned-char" => b"h",
-        b"short" => b"s",
-        b"unsigned-short" => b"t",
-        b"int" => b"i",
-        b"unsigned" => b"j",
-        b"long" => b"l",
-        b"unsigned-long" => b"m",
-        b"long-long" => b"x",
-        b"unsigned-long-long" => b"y",
-        b"__int128" => b"n",
-        b"unsigned-__int128" => b"o",
-        b"__intcap" => b"u10__intcap_t",
-        b"unsigned-__intcap" => b"u11__uintcap_t",
-        b"float" => b"f",
-        b"double" => b"d",
-        b"long-double" => b"e",
-        b"..." => b"z",
-        b"__auto_type" | b"auto" => b"Da",
-        _ => return None,
-    })
+#[derive(Clone, Copy)]
+pub(crate) struct Out {
+    pub bytes: [u8; MANGLED],
+    pub length: usize,
+    pub overflow: bool,
+    pub hash: u64,
 }
 
-fn plain(name: &[u8]) -> &[u8] {
-    let prefixes: [&[u8]; 3] = [b"struct.", b"union.", b"enum."];
-    let mut i = 0;
-    while i < prefixes.len() {
-        let p = prefixes[i];
-        if name.len() > p.len() && &name[..p.len()] == p {
-            return &name[p.len()..];
-        }
-        i += 1;
-    }
-    name
+pub(crate) struct Typedefs<'a> {
+    pub cpp: &'a Cpp,
 }
 
 impl Mangler {
+    pub fn add(&mut self, canonical: &[u8]) {
+        if self.count == CANDIDATES || self.stored + canonical.len() > STORE {
+            self.unknown = true;
+            return;
+        }
+        self.store[self.stored..self.stored + canonical.len()].copy_from_slice(canonical);
+        self.candidates[self.count] = (self.stored, self.stored + canonical.len());
+        self.stored += canonical.len();
+        self.count += 1;
+    }
+
+    pub fn class_of(&mut self, class: &[u8], t: &Typedefs) {
+        let k = class_named(t, class);
+        if k != NONE {
+            let cl = t.cpp.class_at(k);
+            if let Some(prefix) = enclosing_dot(class)
+                && class_named(t, prefix) != NONE
+            {
+                self.class_of(prefix, t);
+                self.out.source(cl.name());
+                if cl.template != NONE {
+                    let mut args = Lisp::new();
+                    match args.read(cl.args()) {
+                        Some(first) => {
+                            self.out.put(b"I");
+                            let mut a = first;
+                            while a != NIL {
+                                self.encode(&args, a, t, true);
+                                a = args.next(a);
+                            }
+                            self.out.put(b"E");
+                        }
+                        None => {
+                            self.unknown = true;
+                            return;
+                        }
+                    }
+                }
+                self.add(class);
+                return;
+            }
+            let ns = cl.namespace;
+            let instance = if cl.template != NONE { k } else { NONE };
+            self.class_part(ns, cl.name(), instance, t);
+        } else {
+            self.class_part(GLOBAL, class, NONE, t);
+        }
+    }
+
+    pub fn data(&mut self, ns: usize, name: &[u8], t: &Typedefs) {
+        if standard_space(t, ns) {
+            self.out.put(b"cxx/_ZSt");
+            self.out.source(name);
+            return;
+        }
+        self.out.put(b"cxx/_ZN");
+        self.prefix(ns, t);
+        self.out.source(name);
+        self.out.put(b"E");
+    }
+
+    pub fn function(&mut self, ns: usize, name: &[u8], l: &Lisp, params: usize, t: &Typedefs) {
+        self.out.put(b"cxx/_Z");
+        let outer = ns != GLOBAL && !standard_space(t, ns);
+        if outer {
+            self.out.put(b"N");
+        }
+        if ns != GLOBAL {
+            self.prefix(ns, t);
+        }
+        self.unqualified(name, l, t);
+        if outer {
+            self.out.put(b"E");
+        }
+        self.parameters_of(l, params, t, true);
+    }
+
+    pub fn instance(
+        &mut self,
+        ns: usize,
+        name: &[u8],
+        args: &Lisp,
+        first: usize,
+        l: &Lisp,
+        params: usize,
+        result: usize,
+        t: &Typedefs,
+    ) {
+        self.out.put(b"cxx/_Z");
+        let outer = ns != GLOBAL && !standard_space(t, ns);
+        if outer {
+            self.out.put(b"N");
+        }
+        if ns != GLOBAL {
+            self.prefix(ns, t);
+        }
+        let mut c = Out::new();
+        self.prefix_text(ns, t, &mut c);
+        if name.starts_with(b"operator") && name.len() > 8 {
+            if let Some(code) = operator_code(&name[8..]) {
+                c.put(code);
+                self.out.put(code);
+            } else {
+                c.source(name);
+                self.unqualified(name, l, t);
+            }
+        } else {
+            c.source(name);
+            self.out.source(name);
+        }
+        self.add(c.get());
+        self.out.put(b"I");
+        let mut a = first;
+        let mut i = 0;
+        while a != NIL {
+            if i == self.pack && !self.pack_empty {
+                self.out.put(b"J");
+            }
+            self.encode(args, a, t, true);
+            a = args.next(a);
+            i += 1;
+        }
+        if self.pack != NONE {
+            self.out.put(if self.pack_empty { b"JE" } else { b"E" });
+        }
+        self.out.put(b"E");
+        if outer {
+            self.out.put(b"E");
+        }
+        self.encode(l, result, t, true);
+        self.parameters_of(l, params, t, true);
+        self.out.compact_if_overflow();
+    }
+
+    pub fn member_instance(
+        &mut self,
+        class: &[u8],
+        name: &[u8],
+        constant: bool,
+        volatile_: bool,
+        ref_qual: u8,
+        args: &Lisp,
+        first: usize,
+        l: &Lisp,
+        params: usize,
+        result: usize,
+        t: &Typedefs,
+    ) {
+        self.out.put(b"cxx/_ZN");
+        if volatile_ {
+            self.out.put(b"V");
+        }
+        if constant {
+            self.out.put(b"K");
+        }
+        if ref_qual == 1 {
+            self.out.put(b"R");
+        } else if ref_qual == 2 {
+            self.out.put(b"O");
+        }
+        self.class_of(class, t);
+        let k = class_named(t, class);
+        let mut c = if k != NONE {
+            let kk = t.cpp.class_at(k);
+            let instance = if kk.template != NONE { k } else { NONE };
+            self.class_text(kk.namespace, kk.name(), instance, t)
+        } else {
+            self.class_text(GLOBAL, class, NONE, t)
+        };
+        c.source(name);
+        self.unqualified(name, l, t);
+        self.add(c.get());
+        self.out.put(b"I");
+        let mut a = first;
+        let mut i = 0;
+        while a != NIL {
+            if i == self.pack && !self.pack_empty {
+                self.out.put(b"J");
+            }
+            self.encode(args, a, t, true);
+            a = args.next(a);
+            i += 1;
+        }
+        if self.pack != NONE {
+            self.out.put(if self.pack_empty { b"JE" } else { b"E" });
+        }
+        self.out.put(b"EE");
+        self.encode(l, result, t, true);
+        self.parameters_of(l, params, t, true);
+        self.out.compact_if_overflow();
+    }
+
+    pub fn method(
+        &mut self,
+        class: &[u8],
+        name: &[u8],
+        special: bool,
+        constant: bool,
+        volatile_: bool,
+        ref_qual: u8,
+        l: &Lisp,
+        params: usize,
+        t: &Typedefs,
+    ) {
+        self.out.put(b"cxx/_ZN");
+        if volatile_ {
+            self.out.put(b"V");
+        }
+        if constant {
+            self.out.put(b"K");
+        }
+        if ref_qual == 1 {
+            self.out.put(b"R");
+        } else if ref_qual == 2 {
+            self.out.put(b"O");
+        }
+        self.class_of(class, t);
+        if special {
+            self.out.put(name);
+        } else {
+            self.unqualified(name, l, t);
+        }
+        self.out.put(b"E");
+        self.parameters_of(l, params, t, true);
+        self.out.compact_if_overflow();
+    }
+
     pub fn new() -> Mangler {
         Mangler {
             out: Out::new(),
@@ -244,60 +336,141 @@ impl Mangler {
         }
     }
 
-    fn parameter_index(&self, name: &[u8]) -> Option<usize> {
-        let mut i = 0;
-        while i < self.parameter_count {
-            if &self.parameters[i][..self.parameter_lengths[i]] == name {
-                if self.pack != NONE && i >= self.pack {
-                    return Some(self.pack);
-                }
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn add(&mut self, canonical: &[u8]) {
-        if self.count == CANDIDATES || self.stored + canonical.len() > STORE {
+    pub fn parameters_of(&mut self, l: &Lisp, params: usize, t: &Typedefs, substitute: bool) {
+        if params == NIL || l.shape(params) != Shape::Vector {
             self.unknown = true;
             return;
         }
-        self.store[self.stored..self.stored + canonical.len()].copy_from_slice(canonical);
-        self.candidates[self.count] = (self.stored, self.stored + canonical.len());
-        self.stored += canonical.len();
-        self.count += 1;
-    }
-
-    fn drop_candidate(&mut self, i: usize) {
-        let (a, b) = self.candidates[i];
-        let width = b - a;
-        self.store.copy_within(b..self.stored, a);
-        self.stored -= width;
-        let mut k = i;
-        while k + 1 < self.count {
-            let (x, y) = self.candidates[k + 1];
-            self.candidates[k] = (x - width, y - width);
-            k += 1;
+        let mut p = l.first(params);
+        if p == NIL {
+            self.out.put(b"v");
+            return;
         }
-        self.count -= 1;
+        while p != NIL {
+            if l.bytes(p) == b"..." {
+                self.out.put(b"z");
+                p = l.next(p);
+                continue;
+            }
+            let (ty, next) = parameter(l, p);
+            match self.pack_element(l, ty) {
+                Some(0) => {
+                    self.out.put(b"Dp");
+                    self.parameter_type(l, ty, t, substitute);
+                }
+                Some(_) => {}
+                None => self.parameter_type(l, ty, t, substitute),
+            }
+            p = next;
+        }
     }
 
-    fn substitute(&mut self, canonical: &[u8]) -> bool {
+    pub fn plain_type(&mut self, l: &Lisp, n: usize, t: &Typedefs) {
+        self.encode(l, n, t, false);
+    }
+
+    pub fn prefix(&mut self, ns: usize, t: &Typedefs) {
+        let mut chain = [NONE; DEPTH];
+        let count = self.chain(ns, t, &mut chain);
+        let mut texts = [Out::new(); DEPTH];
         let mut i = 0;
-        while i < self.count {
-            let (a, b) = self.candidates[i];
-            if &self.store[a..b] == canonical {
-                self.out.put(b"S");
-                if i > 0 {
-                    self.base36(i - 1);
-                }
-                self.out.put(b"_");
-                return true;
+        let mut whole = Out::new();
+        while i < count {
+            Mangler::component(t, chain[i], i == 0, &mut whole);
+            texts[i] = whole;
+            i += 1;
+        }
+        let mut from = 0;
+        let mut k = count;
+        while k > 0 {
+            k -= 1;
+            if self.substitute(texts[k].get()) {
+                from = k + 1;
+                break;
+            }
+        }
+        i = from;
+        while i < count {
+            let mut part = Out::new();
+            Mangler::component(t, chain[i], i == 0, &mut part);
+            self.out.put(part.get());
+            if texts[i].get() != b"St" {
+                self.add(texts[i].get());
             }
             i += 1;
         }
-        false
+    }
+
+    pub fn special(&mut self, code: &[u8], class: &[u8], t: &Typedefs) {
+        self.out.put(b"cxx/_Z");
+        self.out.put(code);
+        let mut l = Lisp::new();
+        match l.read(class) {
+            Some(n) => self.encode(&l, n, t, true),
+            None => self.unknown = true,
+        }
+        self.out.compact_if_overflow();
+    }
+
+    pub fn static_member(&mut self, class: &[u8], name: &[u8], t: &Typedefs) {
+        self.out.put(b"cxx/_ZN");
+        self.class_of(class, t);
+        self.out.source(name);
+        self.out.put(b"E");
+        self.out.compact_if_overflow();
+    }
+
+    pub fn thunk(&mut self, offset: u64, target_mangled: &[u8]) {
+        self.out.put(b"cxx/_ZThn");
+        self.out.number(offset);
+        self.out.put(b"_");
+        let rest = if target_mangled.starts_with(b"cxx/_Z") {
+            &target_mangled[6..]
+        } else {
+            target_mangled
+        };
+        self.out.put(rest);
+    }
+
+    pub fn typeinfo(&mut self, class: &[u8], t: &Typedefs) {
+        self.out.put(b"cxx/_ZTI");
+        let k = class_named(t, class);
+        if k != NONE {
+            let cl = t.cpp.class_at(k);
+            if cl.namespace != GLOBAL || cl.template != NONE {
+                self.out.put(b"N");
+                self.class_of(class, t);
+                self.out.put(b"E");
+            } else {
+                self.out.source(cl.name());
+            }
+        } else {
+            self.out.source(class);
+        }
+    }
+
+    pub fn unqualified(&mut self, name: &[u8], l: &Lisp, t: &Typedefs) {
+        let _ = l;
+        let word: &[u8] = b"operator";
+        if name.len() > word.len() && &name[..word.len()] == word {
+            let rest = &name[word.len()..];
+            if let Some(code) = operator_code(rest) {
+                self.out.put(code);
+                return;
+            }
+            if rest[0] == b' ' {
+                let mut ty = Lisp::new();
+                match ty.read(&rest[1..]) {
+                    Some(n) => {
+                        self.out.put(b"cv");
+                        self.encode(&ty, n, t, true);
+                    }
+                    None => self.unknown = true,
+                }
+                return;
+            }
+        }
+        self.out.source(name);
     }
 
     fn base36(&mut self, v: usize) {
@@ -331,8 +504,92 @@ impl Mangler {
         self.stored = kept_stored;
     }
 
-    pub fn ty(&mut self, l: &Lisp, n: usize, t: &Typedefs) {
-        self.encode(l, n, t, true);
+    fn chain(&mut self, ns: usize, t: &Typedefs, chain: &mut [usize; DEPTH]) -> usize {
+        let mut count = 0;
+        let mut n = ns;
+        while n != GLOBAL {
+            if count == DEPTH {
+                self.unknown = true;
+                return 0;
+            }
+            count += 1;
+            n = t.cpp.namespace_at(n).parent;
+        }
+        let mut k = count;
+        n = ns;
+        while k > 0 {
+            k -= 1;
+            chain[k] = n;
+            n = t.cpp.namespace_at(n).parent;
+        }
+        count
+    }
+
+    fn class_part(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs) {
+        if ns != GLOBAL {
+            self.prefix(ns, t);
+        }
+        let c = self.class_text(ns, source, NONE, t);
+        let global_template = class != NONE && (ns == GLOBAL || standard_space(t, ns));
+        if !(global_template && self.substitute(c.get())) {
+            self.out.source(source);
+            self.add(c.get());
+        }
+        if class != NONE {
+            let cl = t.cpp.class_at(class);
+            let mut args = Lisp::new();
+            match args.read(cl.args()) {
+                Some(first) => {
+                    self.out.put(b"I");
+                    let mut a = first;
+                    while a != NIL {
+                        self.encode(&args, a, t, true);
+                        a = args.next(a);
+                    }
+                    self.out.put(b"E");
+                }
+                None => {
+                    self.unknown = true;
+                    return;
+                }
+            }
+            let whole = self.class_text(ns, source, class, t);
+            self.add(whole.get());
+        }
+    }
+
+    fn class_text(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs) -> Out {
+        let mut c = Out::new();
+        self.prefix_text(ns, t, &mut c);
+        c.source(source);
+        if class != NONE {
+            let cl = t.cpp.class_at(class);
+            let mut args = Lisp::new();
+            match args.read(cl.args()) {
+                Some(first) => {
+                    c.put(b"I");
+                    let mut a = first;
+                    while a != NIL {
+                        self.canonical(&args, a, t, &mut c);
+                        a = args.next(a);
+                    }
+                    c.put(b"E");
+                }
+                None => self.unknown = true,
+            }
+        }
+        c
+    }
+
+    fn component(t: &Typedefs, n: usize, first: bool, into: &mut Out) {
+        let space = t.cpp.namespace_at(n);
+        if space.anonymous {
+            into.source(b"_GLOBAL__N_1");
+        } else if first && space.name() == b"std" {
+            into.put(b"St");
+        } else {
+            into.source(space.name());
+        }
     }
 
     fn dependent_expression(&mut self, l: &Lisp, value: usize, t: &Typedefs, substitute: bool) {
@@ -391,6 +648,20 @@ impl Mangler {
         let mut part = Out::new();
         part.source(l.bytes(name));
         self.out.put(part.get());
+    }
+
+    fn drop_candidate(&mut self, i: usize) {
+        let (a, b) = self.candidates[i];
+        let width = b - a;
+        self.store.copy_within(b..self.stored, a);
+        self.stored -= width;
+        let mut k = i;
+        while k + 1 < self.count {
+            let (x, y) = self.candidates[k + 1];
+            self.candidates[k] = (x - width, y - width);
+            k += 1;
+        }
+        self.count -= 1;
     }
 
     fn encode(&mut self, l: &Lisp, n: usize, t: &Typedefs, substitute: bool) {
@@ -765,45 +1036,28 @@ impl Mangler {
         }
     }
 
-    fn standard(&mut self, name: &[u8], substitute: bool) {
-        let mut c = Out::new();
-        c.put(b"St");
-        c.put(name);
-        if substitute && self.substitute(c.get()) {
-            return;
-        }
-        self.out.put(c.get());
-        if substitute {
-            self.add(c.get());
-        }
-    }
-
-    pub fn parameters_of(&mut self, l: &Lisp, params: usize, t: &Typedefs, substitute: bool) {
-        if params == NIL || l.shape(params) != Shape::Vector {
-            self.unknown = true;
-            return;
-        }
-        let mut p = l.first(params);
-        if p == NIL {
-            self.out.put(b"v");
-            return;
-        }
-        while p != NIL {
-            if l.bytes(p) == b"..." {
-                self.out.put(b"z");
-                p = l.next(p);
-                continue;
+    fn nested(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs, substitute: bool) {
+        let whole = self.class_text(ns, source, class, t);
+        let outer = ns != GLOBAL && !standard_space(t, ns);
+        if !substitute {
+            if outer {
+                self.out.put(b"N");
             }
-            let (ty, next) = parameter(l, p);
-            match self.pack_element(l, ty) {
-                Some(0) => {
-                    self.out.put(b"Dp");
-                    self.parameter_type(l, ty, t, substitute);
-                }
-                Some(_) => {}
-                None => self.parameter_type(l, ty, t, substitute),
+            self.out.put(whole.get());
+            if outer {
+                self.out.put(b"E");
             }
-            p = next;
+            return;
+        }
+        if self.substitute(whole.get()) {
+            return;
+        }
+        if outer {
+            self.out.put(b"N");
+        }
+        self.class_part(ns, source, class, t);
+        if outer {
+            self.out.put(b"E");
         }
     }
 
@@ -819,6 +1073,20 @@ impl Mangler {
                 return Some(j);
             }
             j += 1;
+        }
+        None
+    }
+
+    fn parameter_index(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.parameter_count {
+            if &self.parameters[i][..self.parameter_lengths[i]] == name {
+                if self.pack != NONE && i >= self.pack {
+                    return Some(self.pack);
+                }
+                return Some(i);
+            }
+            i += 1;
         }
         None
     }
@@ -852,45 +1120,44 @@ impl Mangler {
         }
     }
 
-    pub fn function(&mut self, ns: usize, name: &[u8], l: &Lisp, params: usize, t: &Typedefs) {
-        self.out.put(b"cxx/_Z");
-        let outer = ns != GLOBAL && !standard_space(t, ns);
-        if outer {
-            self.out.put(b"N");
+    fn prefix_text(&mut self, ns: usize, t: &Typedefs, into: &mut Out) {
+        let mut chain = [NONE; DEPTH];
+        let count = self.chain(ns, t, &mut chain);
+        let mut i = 0;
+        while i < count {
+            Mangler::component(t, chain[i], i == 0, into);
+            i += 1;
         }
-        if ns != GLOBAL {
-            self.prefix(ns, t);
-        }
-        self.unqualified(name, l, t);
-        if outer {
-            self.out.put(b"E");
-        }
-        self.parameters_of(l, params, t, true);
     }
 
-    fn nested(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs, substitute: bool) {
-        let whole = self.class_text(ns, source, class, t);
-        let outer = ns != GLOBAL && !standard_space(t, ns);
-        if !substitute {
-            if outer {
-                self.out.put(b"N");
-            }
-            self.out.put(whole.get());
-            if outer {
-                self.out.put(b"E");
-            }
+    fn standard(&mut self, name: &[u8], substitute: bool) {
+        let mut c = Out::new();
+        c.put(b"St");
+        c.put(name);
+        if substitute && self.substitute(c.get()) {
             return;
         }
-        if self.substitute(whole.get()) {
-            return;
+        self.out.put(c.get());
+        if substitute {
+            self.add(c.get());
         }
-        if outer {
-            self.out.put(b"N");
+    }
+
+    fn substitute(&mut self, canonical: &[u8]) -> bool {
+        let mut i = 0;
+        while i < self.count {
+            let (a, b) = self.candidates[i];
+            if &self.store[a..b] == canonical {
+                self.out.put(b"S");
+                if i > 0 {
+                    self.base36(i - 1);
+                }
+                self.out.put(b"_");
+                return true;
+            }
+            i += 1;
         }
-        self.class_part(ns, source, class, t);
-        if outer {
-            self.out.put(b"E");
-        }
+        false
     }
 
     fn template_id(
@@ -949,439 +1216,132 @@ impl Mangler {
             self.out.put(b"E");
         }
     }
+}
 
-    fn class_text(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs) -> Out {
-        let mut c = Out::new();
-        self.prefix_text(ns, t, &mut c);
-        c.source(source);
-        if class != NONE {
-            let cl = t.cpp.class_at(class);
-            let mut args = Lisp::new();
-            match args.read(cl.args()) {
-                Some(first) => {
-                    c.put(b"I");
-                    let mut a = first;
-                    while a != NIL {
-                        self.canonical(&args, a, t, &mut c);
-                        a = args.next(a);
-                    }
-                    c.put(b"E");
-                }
-                None => self.unknown = true,
-            }
-        }
-        c
-    }
-
-    fn class_part(&mut self, ns: usize, source: &[u8], class: usize, t: &Typedefs) {
-        if ns != GLOBAL {
-            self.prefix(ns, t);
-        }
-        let c = self.class_text(ns, source, NONE, t);
-        let global_template = class != NONE && (ns == GLOBAL || standard_space(t, ns));
-        if !(global_template && self.substitute(c.get())) {
-            self.out.source(source);
-            self.add(c.get());
-        }
-        if class != NONE {
-            let cl = t.cpp.class_at(class);
-            let mut args = Lisp::new();
-            match args.read(cl.args()) {
-                Some(first) => {
-                    self.out.put(b"I");
-                    let mut a = first;
-                    while a != NIL {
-                        self.encode(&args, a, t, true);
-                        a = args.next(a);
-                    }
-                    self.out.put(b"E");
-                }
-                None => {
-                    self.unknown = true;
-                    return;
-                }
-            }
-            let whole = self.class_text(ns, source, class, t);
-            self.add(whole.get());
-        }
-    }
-
-    pub fn class_of(&mut self, class: &[u8], t: &Typedefs) {
-        let k = class_named(t, class);
-        if k != NONE {
-            let cl = t.cpp.class_at(k);
-            if let Some(prefix) = enclosing_dot(class)
-                && class_named(t, prefix) != NONE
-            {
-                self.class_of(prefix, t);
-                self.out.source(cl.name());
-                if cl.template != NONE {
-                    let mut args = Lisp::new();
-                    match args.read(cl.args()) {
-                        Some(first) => {
-                            self.out.put(b"I");
-                            let mut a = first;
-                            while a != NIL {
-                                self.encode(&args, a, t, true);
-                                a = args.next(a);
-                            }
-                            self.out.put(b"E");
-                        }
-                        None => {
-                            self.unknown = true;
-                            return;
-                        }
-                    }
-                }
-                self.add(class);
-                return;
-            }
-            let ns = cl.namespace;
-            let instance = if cl.template != NONE { k } else { NONE };
-            self.class_part(ns, cl.name(), instance, t);
-        } else {
-            self.class_part(GLOBAL, class, NONE, t);
-        }
-    }
-
-    pub fn typeinfo(&mut self, class: &[u8], t: &Typedefs) {
-        self.out.put(b"cxx/_ZTI");
-        let k = class_named(t, class);
-        if k != NONE {
-            let cl = t.cpp.class_at(k);
-            if cl.namespace != GLOBAL || cl.template != NONE {
-                self.out.put(b"N");
-                self.class_of(class, t);
-                self.out.put(b"E");
-            } else {
-                self.out.source(cl.name());
-            }
-        } else {
-            self.out.source(class);
-        }
-    }
-
-    pub fn thunk(&mut self, offset: u64, target_mangled: &[u8]) {
-        self.out.put(b"cxx/_ZThn");
-        self.out.number(offset);
-        self.out.put(b"_");
-        let rest = if target_mangled.starts_with(b"cxx/_Z") {
-            &target_mangled[6..]
-        } else {
-            target_mangled
-        };
-        self.out.put(rest);
-    }
-
-    pub fn plain_type(&mut self, l: &Lisp, n: usize, t: &Typedefs) {
-        self.encode(l, n, t, false);
-    }
-
-    pub fn data(&mut self, ns: usize, name: &[u8], t: &Typedefs) {
-        if standard_space(t, ns) {
-            self.out.put(b"cxx/_ZSt");
-            self.out.source(name);
+impl Out {
+    pub fn compact_if_overflow(&mut self) {
+        if !self.overflow {
             return;
         }
-        self.out.put(b"cxx/_ZN");
-        self.prefix(ns, t);
-        self.out.source(name);
-        self.out.put(b"E");
-    }
-
-    fn chain(&mut self, ns: usize, t: &Typedefs, chain: &mut [usize; DEPTH]) -> usize {
-        let mut count = 0;
-        let mut n = ns;
-        while n != GLOBAL {
-            if count == DEPTH {
-                self.unknown = true;
-                return 0;
-            }
-            count += 1;
-            n = t.cpp.namespace_at(n).parent;
-        }
-        let mut k = count;
-        n = ns;
-        while k > 0 {
-            k -= 1;
-            chain[k] = n;
-            n = t.cpp.namespace_at(n).parent;
-        }
-        count
-    }
-
-    fn component(t: &Typedefs, n: usize, first: bool, into: &mut Out) {
-        let space = t.cpp.namespace_at(n);
-        if space.anonymous {
-            into.source(b"_GLOBAL__N_1");
-        } else if first && space.name() == b"std" {
-            into.put(b"St");
-        } else {
-            into.source(space.name());
-        }
-    }
-
-    fn prefix_text(&mut self, ns: usize, t: &Typedefs, into: &mut Out) {
-        let mut chain = [NONE; DEPTH];
-        let count = self.chain(ns, t, &mut chain);
-        let mut i = 0;
-        while i < count {
-            Mangler::component(t, chain[i], i == 0, into);
+        let keep = if self.length > 220 { 220 } else { self.length };
+        self.length = keep;
+        let digits = b"0123456789abcdef";
+        let mut suffix = [0u8; 19];
+        suffix[0] = b'_';
+        suffix[1] = b'H';
+        let mut i = 0usize;
+        while i < 16 {
+            let shift = (15 - i) * 4;
+            suffix[2 + i] = digits[((self.hash >> shift) & 0xf) as usize];
             i += 1;
         }
+        suffix[18] = b'E';
+        self.bytes[self.length..self.length + suffix.len()].copy_from_slice(&suffix);
+        self.length += suffix.len();
+        self.overflow = false;
     }
 
-    pub fn prefix(&mut self, ns: usize, t: &Typedefs) {
-        let mut chain = [NONE; DEPTH];
-        let count = self.chain(ns, t, &mut chain);
-        let mut texts = [Out::new(); DEPTH];
-        let mut i = 0;
-        let mut whole = Out::new();
-        while i < count {
-            Mangler::component(t, chain[i], i == 0, &mut whole);
-            texts[i] = whole;
-            i += 1;
-        }
-        let mut from = 0;
-        let mut k = count;
-        while k > 0 {
-            k -= 1;
-            if self.substitute(texts[k].get()) {
-                from = k + 1;
-                break;
-            }
-        }
-        i = from;
-        while i < count {
-            let mut part = Out::new();
-            Mangler::component(t, chain[i], i == 0, &mut part);
-            self.out.put(part.get());
-            if texts[i].get() != b"St" {
-                self.add(texts[i].get());
-            }
-            i += 1;
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
+    pub fn new() -> Out {
+        Out {
+            bytes: [0; MANGLED],
+            length: 0,
+            overflow: false,
+            hash: 0xcbf29ce484222325,
         }
     }
 
-    pub fn unqualified(&mut self, name: &[u8], l: &Lisp, t: &Typedefs) {
-        let _ = l;
-        let word: &[u8] = b"operator";
-        if name.len() > word.len() && &name[..word.len()] == word {
-            let rest = &name[word.len()..];
-            if let Some(code) = operator_code(rest) {
-                self.out.put(code);
-                return;
-            }
-            if rest[0] == b' ' {
-                let mut ty = Lisp::new();
-                match ty.read(&rest[1..]) {
-                    Some(n) => {
-                        self.out.put(b"cv");
-                        self.encode(&ty, n, t, true);
-                    }
-                    None => self.unknown = true,
-                }
-                return;
-            }
-        }
-        self.out.source(name);
+    pub fn number(&mut self, v: u64) {
+        let mut d = [0u8; 20];
+        let n = cap_common::text::number::decimal(v, &mut d);
+        self.put(&d[..n]);
     }
 
-    pub fn special(&mut self, code: &[u8], class: &[u8], t: &Typedefs) {
-        self.out.put(b"cxx/_Z");
-        self.out.put(code);
-        let mut l = Lisp::new();
-        match l.read(class) {
-            Some(n) => self.encode(&l, n, t, true),
-            None => self.unknown = true,
+    pub fn put(&mut self, b: &[u8]) {
+        let mut k = 0;
+        while k < b.len() {
+            self.hash ^= b[k] as u64;
+            self.hash = self.hash.wrapping_mul(0x100000001b3);
+            k += 1;
         }
-        self.out.compact_if_overflow();
-    }
-
-    pub fn method(
-        &mut self,
-        class: &[u8],
-        name: &[u8],
-        special: bool,
-        constant: bool,
-        volatile_: bool,
-        ref_qual: u8,
-        l: &Lisp,
-        params: usize,
-        t: &Typedefs,
-    ) {
-        self.out.put(b"cxx/_ZN");
-        if volatile_ {
-            self.out.put(b"V");
-        }
-        if constant {
-            self.out.put(b"K");
-        }
-        if ref_qual == 1 {
-            self.out.put(b"R");
-        } else if ref_qual == 2 {
-            self.out.put(b"O");
-        }
-        self.class_of(class, t);
-        if special {
-            self.out.put(name);
-        } else {
-            self.unqualified(name, l, t);
-        }
-        self.out.put(b"E");
-        self.parameters_of(l, params, t, true);
-        self.out.compact_if_overflow();
-    }
-
-    pub fn static_member(&mut self, class: &[u8], name: &[u8], t: &Typedefs) {
-        self.out.put(b"cxx/_ZN");
-        self.class_of(class, t);
-        self.out.source(name);
-        self.out.put(b"E");
-        self.out.compact_if_overflow();
-    }
-
-    pub fn member_instance(
-        &mut self,
-        class: &[u8],
-        name: &[u8],
-        constant: bool,
-        volatile_: bool,
-        ref_qual: u8,
-        args: &Lisp,
-        first: usize,
-        l: &Lisp,
-        params: usize,
-        result: usize,
-        t: &Typedefs,
-    ) {
-        self.out.put(b"cxx/_ZN");
-        if volatile_ {
-            self.out.put(b"V");
-        }
-        if constant {
-            self.out.put(b"K");
-        }
-        if ref_qual == 1 {
-            self.out.put(b"R");
-        } else if ref_qual == 2 {
-            self.out.put(b"O");
-        }
-        self.class_of(class, t);
-        let k = class_named(t, class);
-        let mut c = if k != NONE {
-            let kk = t.cpp.class_at(k);
-            let instance = if kk.template != NONE { k } else { NONE };
-            self.class_text(kk.namespace, kk.name(), instance, t)
-        } else {
-            self.class_text(GLOBAL, class, NONE, t)
-        };
-        c.source(name);
-        self.unqualified(name, l, t);
-        self.add(c.get());
-        self.out.put(b"I");
-        let mut a = first;
-        let mut i = 0;
-        while a != NIL {
-            if i == self.pack && !self.pack_empty {
-                self.out.put(b"J");
+        if self.length + b.len() > MANGLED {
+            let avail = MANGLED.saturating_sub(self.length);
+            if avail > 0 {
+                self.bytes[self.length..self.length + avail].copy_from_slice(&b[..avail]);
+                self.length += avail;
             }
-            self.encode(args, a, t, true);
-            a = args.next(a);
-            i += 1;
+            self.overflow = true;
+            return;
         }
-        if self.pack != NONE {
-            self.out.put(if self.pack_empty { b"JE" } else { b"E" });
-        }
-        self.out.put(b"EE");
-        self.encode(l, result, t, true);
-        self.parameters_of(l, params, t, true);
-        self.out.compact_if_overflow();
+        self.bytes[self.length..self.length + b.len()].copy_from_slice(b);
+        self.length += b.len();
     }
 
-    pub fn instance(
-        &mut self,
-        ns: usize,
-        name: &[u8],
-        args: &Lisp,
-        first: usize,
-        l: &Lisp,
-        params: usize,
-        result: usize,
-        t: &Typedefs,
-    ) {
-        self.out.put(b"cxx/_Z");
-        let outer = ns != GLOBAL && !standard_space(t, ns);
-        if outer {
-            self.out.put(b"N");
-        }
-        if ns != GLOBAL {
-            self.prefix(ns, t);
-        }
-        let mut c = Out::new();
-        self.prefix_text(ns, t, &mut c);
-        if name.starts_with(b"operator") && name.len() > 8 {
-            if let Some(code) = operator_code(&name[8..]) {
-                c.put(code);
-                self.out.put(code);
-            } else {
-                c.source(name);
-                self.unqualified(name, l, t);
-            }
-        } else {
-            c.source(name);
-            self.out.source(name);
-        }
-        self.add(c.get());
-        self.out.put(b"I");
-        let mut a = first;
-        let mut i = 0;
-        while a != NIL {
-            if i == self.pack && !self.pack_empty {
-                self.out.put(b"J");
-            }
-            self.encode(args, a, t, true);
-            a = args.next(a);
-            i += 1;
-        }
-        if self.pack != NONE {
-            self.out.put(if self.pack_empty { b"JE" } else { b"E" });
-        }
-        self.out.put(b"E");
-        if outer {
-            self.out.put(b"E");
-        }
-        self.encode(l, result, t, true);
-        self.parameters_of(l, params, t, true);
-        self.out.compact_if_overflow();
+    pub fn source(&mut self, name: &[u8]) {
+        self.number(name.len() as u64);
+        self.put(name);
     }
 }
 
-fn names_atom(text: &[u8], name: &[u8]) -> bool {
-    let mut at = 0;
-    while at < text.len() {
-        let mut end = at;
-        while end < text.len() && !atom_delimiter(text[end]) {
-            end += 1;
+pub fn operator_code(op: &[u8]) -> Option<&'static [u8]> {
+    let mut i = 0;
+    while i < OPERATORS.len() {
+        if OPERATORS[i].0 == op {
+            return Some(OPERATORS[i].1);
         }
-        if end > at && &text[at..end] == name {
-            return true;
-        }
-        at = end + 1;
+        i += 1;
     }
-    false
+    None
+}
+
+pub fn operator_spelling(code: &[u8]) -> Option<&'static [u8]> {
+    let mut i = 0;
+    while i < OPERATORS.len() {
+        if OPERATORS[i].1 == code {
+            return Some(OPERATORS[i].0);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn atom_delimiter(b: u8) -> bool {
     b == b' ' || b == b'(' || b == b')' || b == b'[' || b == b']' || b == b'{' || b == b'}'
 }
 
-fn standard_space(t: &Typedefs, ns: usize) -> bool {
-    if ns == GLOBAL {
-        return false;
-    }
-    let space = t.cpp.namespace_at(ns);
-    space.parent == GLOBAL && !space.anonymous && space.name() == b"std"
+fn builtin(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"void" => b"v",
+        b"_Bool" | b"bool" => b"b",
+        b"char" => b"c",
+        b"wchar_t" => b"w",
+        b"char8_t" => b"Du",
+        b"char16_t" => b"Ds",
+        b"char32_t" => b"Di",
+        b"signed-char" => b"a",
+        b"unsigned-char" => b"h",
+        b"short" => b"s",
+        b"unsigned-short" => b"t",
+        b"int" => b"i",
+        b"unsigned" => b"j",
+        b"long" => b"l",
+        b"unsigned-long" => b"m",
+        b"long-long" => b"x",
+        b"unsigned-long-long" => b"y",
+        b"__int128" => b"n",
+        b"unsigned-__int128" => b"o",
+        b"__intcap" => b"u10__intcap_t",
+        b"unsigned-__intcap" => b"u11__uintcap_t",
+        b"float" => b"f",
+        b"double" => b"d",
+        b"long-double" => b"e",
+        b"..." => b"z",
+        b"__auto_type" | b"auto" => b"Da",
+        _ => return None,
+    })
 }
 
 fn class_named(t: &Typedefs, name: &[u8]) -> usize {
@@ -1426,6 +1386,40 @@ fn dotted_item<'a>(t: &Typedefs, name: &'a [u8]) -> (usize, &'a [u8]) {
     (ns, &name[dot + 1..])
 }
 
+fn enclosing_dot(name: &[u8]) -> Option<&[u8]> {
+    let mut depth = 0i32;
+    let mut last = None;
+    let mut i = 0;
+    while i < name.len() {
+        match name[i] {
+            b'<' => depth += 1,
+            b'>' if depth > 0 => depth -= 1,
+            b'.' if depth == 0 => last = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    match last {
+        Some(dot) if dot > 0 => Some(&name[..dot]),
+        _ => None,
+    }
+}
+
+fn names_atom(text: &[u8], name: &[u8]) -> bool {
+    let mut at = 0;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && !atom_delimiter(text[end]) {
+            end += 1;
+        }
+        if end > at && &text[at..end] == name {
+            return true;
+        }
+        at = end + 1;
+    }
+    false
+}
+
 fn namespace_dotted(t: &Typedefs, dotted: &[u8]) -> usize {
     let mut i = 0;
     while i < t.cpp.namespace_count {
@@ -1435,6 +1429,19 @@ fn namespace_dotted(t: &Typedefs, dotted: &[u8]) -> usize {
         i += 1;
     }
     NONE
+}
+
+fn plain(name: &[u8]) -> &[u8] {
+    let prefixes: [&[u8]; 3] = [b"struct.", b"union.", b"enum."];
+    let mut i = 0;
+    while i < prefixes.len() {
+        let p = prefixes[i];
+        if name.len() > p.len() && &name[..p.len()] == p {
+            return &name[p.len()..];
+        }
+        i += 1;
+    }
+    name
 }
 
 fn spells(t: &Typedefs, n: usize, dotted: &[u8]) -> bool {
@@ -1457,21 +1464,10 @@ fn spells(t: &Typedefs, n: usize, dotted: &[u8]) -> bool {
     spells(t, space.parent, &rest[..rest.len() - 1])
 }
 
-fn enclosing_dot(name: &[u8]) -> Option<&[u8]> {
-    let mut depth = 0i32;
-    let mut last = None;
-    let mut i = 0;
-    while i < name.len() {
-        match name[i] {
-            b'<' => depth += 1,
-            b'>' if depth > 0 => depth -= 1,
-            b'.' if depth == 0 => last = Some(i),
-            _ => {}
-        }
-        i += 1;
+fn standard_space(t: &Typedefs, ns: usize) -> bool {
+    if ns == GLOBAL {
+        return false;
     }
-    match last {
-        Some(dot) if dot > 0 => Some(&name[..dot]),
-        _ => None,
-    }
+    let space = t.cpp.namespace_at(ns);
+    space.parent == GLOBAL && !space.anonymous && space.name() == b"std"
 }

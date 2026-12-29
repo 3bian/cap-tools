@@ -1,24 +1,26 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+
+use crate::error::Error;
+use crate::lex::keyword::Keyword;
+use crate::lex::kind::Kind;
+use crate::lex::token::Token;
+use crate::parse::name::Name;
+use crate::parse::parser::Parser;
+
 use super::lisp::{Lisp, NIL};
 use super::state::{
     CLASSES, Class, Member, NONE, PARAMETERS, Reach, Role, TEMPLATES, Template, keep,
 };
 use super::support::Line;
-use crate::error::Error;
-use crate::lex::keyword::Keyword;
-use crate::lex::kind::Kind;
-use crate::lex::token::Token;
-use crate::parse::declarations::Name;
-use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
+pub const AUTO: &[u8] = b"__cap_auto_";
 pub const CAPTURES: usize = 32;
 pub const LAMBDA: &[u8] = b"__cap_lambda_";
-pub const AUTO: &[u8] = b"__cap_auto_";
-pub const THIS: &[u8] = b"__this";
 pub const SELF: &[u8] = b"__self";
+pub const THIS: &[u8] = b"__this";
 
 struct Captures {
     rows: [usize; CAPTURES],
@@ -46,6 +48,292 @@ impl Captures {
 }
 
 impl Parser {
+    fn add_capture(&self, caps: &mut Captures, v: usize, reference: bool) -> Result<(), Error> {
+        if caps.count == CAPTURES {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"a lambda captures too many names (CAPTURES)"],
+            ));
+        }
+        let var = self.cpp.variables[v];
+        if !reference
+            && var.class != NONE
+            && self.cpp.class_at(var.class).destructor
+            && !self.cpp.class_at(var.class).copyable
+        {
+            return Err(self.cpp_not_covered(b"capturing an object that cannot be copied by copy"));
+        }
+        if var.ty.1 <= var.ty.0 {
+            return Err(self.cpp_not_covered(b"capturing a name whose type was not kept"));
+        }
+        caps.rows[caps.count] = v;
+        caps.names[caps.count] = var.name;
+        caps.by_reference[caps.count] = reference;
+        caps.count += 1;
+        Ok(())
+    }
+
+    fn add_init_capture(
+        &self,
+        caps: &mut Captures,
+        name: u32,
+        types: (u64, u64),
+        init: (u64, u64),
+        reference: bool,
+        at: &crate::lex::token::Token,
+    ) -> Result<(), Error> {
+        if caps.count == CAPTURES {
+            return Err(Error::at(
+                b"R010",
+                at,
+                &[b"a lambda captures too many names (CAPTURES)"],
+            ));
+        }
+        caps.rows[caps.count] = NONE;
+        caps.names[caps.count] = name;
+        caps.types[caps.count] = types;
+        caps.inits[caps.count] = init;
+        caps.by_reference[caps.count] = reference;
+        caps.count += 1;
+        Ok(())
+    }
+
+    fn auto_template(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        tparams: &[u32],
+        autos: usize,
+        at: &crate::lex::token::Token,
+    ) -> Result<usize, Error> {
+        if self.cpp.template_count == TEMPLATES {
+            return Err(Error::at(b"R010", at, &[b"too many templates (TEMPLATES)"]));
+        }
+        let total = tparams.len() + autos;
+        if total > PARAMETERS {
+            return Err(Error::at(
+                b"R010",
+                at,
+                &[b"a generic lambda has too many template/`auto` parameters (PARAMETERS)"],
+            ));
+        }
+        let mut tp = Template::new(*at, self.cpp.class_at(c).namespace);
+        keep(&mut tp.name, &mut tp.length, b"operator()");
+        let mut i = 0;
+        while i < tparams.len() {
+            tp.parameters[i] = tparams[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < autos {
+            let mut name = Line::new();
+            name.put(AUTO);
+            name.number((j + 1) as u64);
+            tp.parameters[tparams.len() + j] = self.pp.intern(system, name.get())?;
+            j += 1;
+        }
+        tp.count = total;
+        tp.defined = true;
+        let t = match self.cpp.push_template(&tp) {
+            Some(idx) => idx,
+            None => return Err(Error::at(b"R010", at, &[b"too many templates (TEMPLATES)"])),
+        };
+        Ok(t)
+    }
+
+    fn closure_class(
+        &mut self,
+        system: &mut System,
+        caps: &Captures,
+        signature: &Line,
+        body: (u64, u64),
+        mutable: bool,
+        tparams: &[u32],
+    ) -> Result<usize, Error> {
+        if self.cpp.class_count == CLASSES {
+            return Err(Error::at(b"R010", &self.t, &[b"too many classes"]));
+        }
+        self.cpp.temporaries += 1;
+        let mut name = Line::new();
+        name.put(LAMBDA);
+        name.number(self.cpp.temporaries);
+        let c = self.cpp.class_count;
+        let mut k = Class::new();
+        k.namespace = self.cpp.namespace;
+        keep(&mut k.name, &mut k.length, name.get());
+        keep(&mut k.lisp, &mut k.lisp_length, name.get());
+        k.lambda = true;
+        let mut ui = 0;
+        while ui < self.cpp.using_count && (k.using_target_count as usize) < 4 {
+            let u = self.cpp.using_at(ui);
+            if u.kind == super::state::Use::Directive && u.depth > 0 {
+                let mut dup = false;
+                let mut di = 0;
+                while di < k.using_target_count as usize {
+                    if k.using_targets[di] as usize == u.target {
+                        dup = true;
+                        break;
+                    }
+                    di += 1;
+                }
+                if !dup {
+                    k.using_targets[k.using_target_count as usize] = u.target as u16;
+                    k.using_target_count += 1;
+                }
+            }
+            ui += 1;
+        }
+        if self.cpp.class != NONE {
+            k.outer = self.cpp.class;
+        }
+        if caps.this {
+            k.self_copy = caps.copy_this;
+        }
+        if self.cpp.push_class(&k).is_none() {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"too many classes (CLASSES)"],
+            ));
+        }
+        let at = self.t;
+        let mut i = 0;
+        while i < caps.count {
+            let ty_range = if caps.rows[i] == NONE {
+                caps.types[i]
+            } else {
+                self.cpp.variables[caps.rows[i]].ty
+            };
+            let mut ty = Line::new();
+            self.cpp_get(system, ty_range, &mut ty)?;
+            let mut l = Lisp::new();
+            let node = match l.read(ty.get()) {
+                Some(n) => n,
+                None => return Err(self.cpp_long()),
+            };
+            let referred = if l.is(node, b"lease") {
+                l.nth(node, 2)
+            } else {
+                node
+            };
+            if referred == NIL {
+                return Err(self.cpp_long());
+            }
+            let mut field = Line::new();
+            let mut member = Member::new();
+            member.role = Role::Field;
+            member.capture = if caps.by_reference[i] { b'&' } else { b'=' };
+            let (class, reach) = self.cpp_reach(&l, referred);
+            if caps.by_reference[i] {
+                field.put(b"(ptr ");
+                field.put(l.bytes(referred));
+                field.put(b")");
+                member.field_class = class;
+                member.field_reach = if reach == Reach::Pointer {
+                    Reach::Pointer
+                } else {
+                    Reach::Reference
+                };
+            } else {
+                field.put(l.bytes(referred));
+                member.field_class = class;
+                member.field_reach = reach;
+            }
+            member.signature = self.cpp_put(system, field.get())?;
+            let mut spelled = [0u8; 64];
+            let n = self.pp.spelling(system, caps.names[i], &mut spelled)?;
+            let field_name = named(at, &spelled[..if n < 64 { n } else { 64 }]);
+            self.add_member(c, member, &field_name)?;
+            i += 1;
+        }
+        if caps.this {
+            let outer = self.cpp.class;
+            let mut field = Line::new();
+            let mut member = Member::new();
+            member.role = Role::Field;
+            member.field_class = outer;
+            if caps.copy_this {
+                field.put(self.cpp.class_at(outer).lisp());
+                member.field_reach = Reach::Value;
+                member.capture = b'=';
+            } else {
+                field.put(b"(ptr ");
+                field.put(self.cpp.class_at(outer).lisp());
+                field.put(b")");
+                member.field_reach = Reach::Pointer;
+            }
+            member.signature = self.cpp_put(system, field.get())?;
+            self.add_member(
+                c,
+                member,
+                &named(at, if caps.copy_this { SELF } else { THIS }),
+            )?;
+        }
+        let mut call = Member::new();
+        call.role = Role::Method;
+        call.constant = !mutable;
+        call.body = body;
+        let mut generic = Line::new();
+        let (autos, forwards) = auto_parameters(signature.get(), &mut generic);
+        if generic.overflow {
+            return Err(self.cpp_long());
+        }
+        let is_template = autos != 0 || !tparams.is_empty();
+        if !is_template {
+            call.signature = self.cpp_put(system, signature.get())?;
+            self.mangle_member(system, c, &mut call, b"operator()", &at)?;
+        } else {
+            let base_sig = if autos != 0 {
+                generic.get()
+            } else {
+                signature.get()
+            };
+            let mut marked = Line::new();
+            if !mark_autos(base_sig, forwards, &mut marked) || marked.overflow {
+                return Err(self.cpp_long());
+            }
+            call.signature = self.cpp_put(system, marked.get())?;
+            call.template = self.auto_template(system, c, tparams, autos, &at)?;
+        }
+        let call_name = named(at, b"operator()");
+        self.add_member(c, call, &call_name)?;
+        if is_template {
+            let last = self.cpp.member_count - 1;
+            let t = self.cpp.member_at(last).template;
+            let mut tp = self.cpp.template_at(t);
+            tp.member = last;
+            self.cpp.set_template(t, &tp);
+        }
+        Ok(c)
+    }
+
+    pub(crate) fn cpp_call_operator(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
+        let o = self.cpp.operand;
+        if o.at != m || o.end != self.mark() || o.class == NONE {
+            return Ok(false);
+        }
+        if o.reach != Reach::Value && o.reach != Reach::Reference {
+            return Ok(false);
+        }
+        let (k, steps) = self.cpp.member(o.class, b"operator()");
+        if k == NONE || self.cpp.member_at(k).role != Role::Method {
+            return Ok(false);
+        }
+        let end = self.mark();
+        self.cpp_materialize_this(system, o.class, m, end)?;
+        let mut object = Line::new();
+        let end = self.mark();
+        self.cpp_copy(system, m, end, &mut object)?;
+        let c = o.class;
+        if self.cpp.member_at(k).template != NONE {
+            self.generic_call(system, m, &object, k, c)?;
+            return Ok(true);
+        }
+        self.cpp_member_call(system, m, &object, c, steps, k)?;
+        Ok(true)
+    }
+
     pub(crate) fn cpp_lambda(&mut self, system: &mut System, m: u64) -> Result<(), Error> {
         self.advance(system)?;
         let mut caps = Captures {
@@ -443,94 +731,6 @@ impl Parser {
         Ok(())
     }
 
-    fn add_capture(&self, caps: &mut Captures, v: usize, reference: bool) -> Result<(), Error> {
-        if caps.count == CAPTURES {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"a lambda captures too many names (CAPTURES)"],
-            ));
-        }
-        let var = self.cpp.variables[v];
-        if !reference
-            && var.class != NONE
-            && self.cpp.class_at(var.class).destructor
-            && !self.cpp.class_at(var.class).copyable
-        {
-            return Err(self.cpp_not_covered(b"capturing an object that cannot be copied by copy"));
-        }
-        if var.ty.1 <= var.ty.0 {
-            return Err(self.cpp_not_covered(b"capturing a name whose type was not kept"));
-        }
-        caps.rows[caps.count] = v;
-        caps.names[caps.count] = var.name;
-        caps.by_reference[caps.count] = reference;
-        caps.count += 1;
-        Ok(())
-    }
-
-    fn add_init_capture(
-        &self,
-        caps: &mut Captures,
-        name: u32,
-        types: (u64, u64),
-        init: (u64, u64),
-        reference: bool,
-        at: &crate::lex::token::Token,
-    ) -> Result<(), Error> {
-        if caps.count == CAPTURES {
-            return Err(Error::at(
-                b"R010",
-                at,
-                &[b"a lambda captures too many names (CAPTURES)"],
-            ));
-        }
-        caps.rows[caps.count] = NONE;
-        caps.names[caps.count] = name;
-        caps.types[caps.count] = types;
-        caps.inits[caps.count] = init;
-        caps.by_reference[caps.count] = reference;
-        caps.count += 1;
-        Ok(())
-    }
-
-    fn need_this(&self, caps: &mut Captures, listed: bool) -> Result<(), Error> {
-        if self.cpp.method == NONE {
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"`this` outside a member function"],
-            ));
-        }
-        if !listed && !caps.this && caps.default == 0 {
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"a lambda uses `this` without capturing it"],
-            ));
-        }
-        caps.this = true;
-        Ok(())
-    }
-
-    pub(crate) fn cpp_this(&self, text: &mut Line) -> usize {
-        if self.cpp.method == NONE {
-            return NONE;
-        }
-        let mut c = self.cpp.class;
-        text.put(b"this");
-        while c != NONE && self.cpp.class_at(c).lambda {
-            let outer = self.cpp.class_at(c).outer;
-            let has_this = self.cpp.member(c, THIS).0 != NONE || self.cpp.member(c, SELF).0 != NONE;
-            if outer == NONE || !has_this {
-                return NONE;
-            }
-            through_this(text, self.cpp.class_at(c).self_copy);
-            c = outer;
-        }
-        c
-    }
-
     pub(crate) fn cpp_member_through(&self, word: &[u8], text: &mut Line) -> (usize, usize, usize) {
         let mut c = self.cpp.class;
         let mut static_only = false;
@@ -554,432 +754,22 @@ impl Parser {
         (NONE, 0, NONE)
     }
 
-    fn member_through(&self, word: &[u8]) -> usize {
-        let mut text = Line::new();
-        self.cpp_member_through(word, &mut text).0
-    }
-
-    fn closure_class(
-        &mut self,
-        system: &mut System,
-        caps: &Captures,
-        signature: &Line,
-        body: (u64, u64),
-        mutable: bool,
-        tparams: &[u32],
-    ) -> Result<usize, Error> {
-        if self.cpp.class_count == CLASSES {
-            return Err(Error::at(b"R010", &self.t, &[b"too many classes"]));
+    pub(crate) fn cpp_this(&self, text: &mut Line) -> usize {
+        if self.cpp.method == NONE {
+            return NONE;
         }
-        self.cpp.temporaries += 1;
-        let mut name = Line::new();
-        name.put(LAMBDA);
-        name.number(self.cpp.temporaries);
-        let c = self.cpp.class_count;
-        let mut k = Class::new();
-        k.namespace = self.cpp.namespace;
-        keep(&mut k.name, &mut k.length, name.get());
-        keep(&mut k.lisp, &mut k.lisp_length, name.get());
-        k.lambda = true;
-        let mut ui = 0;
-        while ui < self.cpp.using_count && (k.using_target_count as usize) < 4 {
-            let u = self.cpp.using_at(ui);
-            if u.kind == super::state::Use::Directive && u.depth > 0 {
-                let mut dup = false;
-                let mut di = 0;
-                while di < k.using_target_count as usize {
-                    if k.using_targets[di] as usize == u.target {
-                        dup = true;
-                        break;
-                    }
-                    di += 1;
-                }
-                if !dup {
-                    k.using_targets[k.using_target_count as usize] = u.target as u16;
-                    k.using_target_count += 1;
-                }
+        let mut c = self.cpp.class;
+        text.put(b"this");
+        while c != NONE && self.cpp.class_at(c).lambda {
+            let outer = self.cpp.class_at(c).outer;
+            let has_this = self.cpp.member(c, THIS).0 != NONE || self.cpp.member(c, SELF).0 != NONE;
+            if outer == NONE || !has_this {
+                return NONE;
             }
-            ui += 1;
+            through_this(text, self.cpp.class_at(c).self_copy);
+            c = outer;
         }
-        if self.cpp.class != NONE {
-            k.outer = self.cpp.class;
-        }
-        if caps.this {
-            k.self_copy = caps.copy_this;
-        }
-        if self.cpp.push_class(&k).is_none() {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"too many classes (CLASSES)"],
-            ));
-        }
-        let at = self.t;
-        let mut i = 0;
-        while i < caps.count {
-            let ty_range = if caps.rows[i] == NONE {
-                caps.types[i]
-            } else {
-                self.cpp.variables[caps.rows[i]].ty
-            };
-            let mut ty = Line::new();
-            self.cpp_get(system, ty_range, &mut ty)?;
-            let mut l = Lisp::new();
-            let node = match l.read(ty.get()) {
-                Some(n) => n,
-                None => return Err(self.cpp_long()),
-            };
-            let referred = if l.is(node, b"lease") {
-                l.nth(node, 2)
-            } else {
-                node
-            };
-            if referred == NIL {
-                return Err(self.cpp_long());
-            }
-            let mut field = Line::new();
-            let mut member = Member::new();
-            member.role = Role::Field;
-            member.capture = if caps.by_reference[i] { b'&' } else { b'=' };
-            let (class, reach) = self.cpp_reach(&l, referred);
-            if caps.by_reference[i] {
-                field.put(b"(ptr ");
-                field.put(l.bytes(referred));
-                field.put(b")");
-                member.field_class = class;
-                member.field_reach = if reach == Reach::Pointer {
-                    Reach::Pointer
-                } else {
-                    Reach::Reference
-                };
-            } else {
-                field.put(l.bytes(referred));
-                member.field_class = class;
-                member.field_reach = reach;
-            }
-            member.signature = self.cpp_put(system, field.get())?;
-            let mut spelled = [0u8; 64];
-            let n = self.pp.spelling(system, caps.names[i], &mut spelled)?;
-            let field_name = named(at, &spelled[..if n < 64 { n } else { 64 }]);
-            self.add_member(c, member, &field_name)?;
-            i += 1;
-        }
-        if caps.this {
-            let outer = self.cpp.class;
-            let mut field = Line::new();
-            let mut member = Member::new();
-            member.role = Role::Field;
-            member.field_class = outer;
-            if caps.copy_this {
-                field.put(self.cpp.class_at(outer).lisp());
-                member.field_reach = Reach::Value;
-                member.capture = b'=';
-            } else {
-                field.put(b"(ptr ");
-                field.put(self.cpp.class_at(outer).lisp());
-                field.put(b")");
-                member.field_reach = Reach::Pointer;
-            }
-            member.signature = self.cpp_put(system, field.get())?;
-            self.add_member(
-                c,
-                member,
-                &named(at, if caps.copy_this { SELF } else { THIS }),
-            )?;
-        }
-        let mut call = Member::new();
-        call.role = Role::Method;
-        call.constant = !mutable;
-        call.body = body;
-        let mut generic = Line::new();
-        let (autos, forwards) = auto_parameters(signature.get(), &mut generic);
-        if generic.overflow {
-            return Err(self.cpp_long());
-        }
-        let is_template = autos != 0 || !tparams.is_empty();
-        if !is_template {
-            call.signature = self.cpp_put(system, signature.get())?;
-            self.mangle_member(system, c, &mut call, b"operator()", &at)?;
-        } else {
-            let base_sig = if autos != 0 {
-                generic.get()
-            } else {
-                signature.get()
-            };
-            let mut marked = Line::new();
-            if !mark_autos(base_sig, forwards, &mut marked) || marked.overflow {
-                return Err(self.cpp_long());
-            }
-            call.signature = self.cpp_put(system, marked.get())?;
-            call.template = self.auto_template(system, c, tparams, autos, &at)?;
-        }
-        let call_name = named(at, b"operator()");
-        self.add_member(c, call, &call_name)?;
-        if is_template {
-            let last = self.cpp.member_count - 1;
-            let t = self.cpp.member_at(last).template;
-            let mut tp = self.cpp.template_at(t);
-            tp.member = last;
-            self.cpp.set_template(t, &tp);
-        }
-        Ok(c)
-    }
-
-    fn auto_template(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        tparams: &[u32],
-        autos: usize,
-        at: &crate::lex::token::Token,
-    ) -> Result<usize, Error> {
-        if self.cpp.template_count == TEMPLATES {
-            return Err(Error::at(b"R010", at, &[b"too many templates (TEMPLATES)"]));
-        }
-        let total = tparams.len() + autos;
-        if total > PARAMETERS {
-            return Err(Error::at(
-                b"R010",
-                at,
-                &[b"a generic lambda has too many template/`auto` parameters (PARAMETERS)"],
-            ));
-        }
-        let mut tp = Template::new(*at, self.cpp.class_at(c).namespace);
-        keep(&mut tp.name, &mut tp.length, b"operator()");
-        let mut i = 0;
-        while i < tparams.len() {
-            tp.parameters[i] = tparams[i];
-            i += 1;
-        }
-        let mut j = 0;
-        while j < autos {
-            let mut name = Line::new();
-            name.put(AUTO);
-            name.number((j + 1) as u64);
-            tp.parameters[tparams.len() + j] = self.pp.intern(system, name.get())?;
-            j += 1;
-        }
-        tp.count = total;
-        tp.defined = true;
-        let t = match self.cpp.push_template(&tp) {
-            Some(idx) => idx,
-            None => return Err(Error::at(b"R010", at, &[b"too many templates (TEMPLATES)"])),
-        };
-        Ok(t)
-    }
-
-    pub(crate) fn write_closure(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        member: usize,
-    ) -> Result<(), Error> {
-        let kept = self.cpp_suspend();
-        let ns = self.cpp.namespace;
-        let class = self.cpp.class;
-        let method = self.cpp.method;
-        let function_depth = self.cpp.function_depth;
-        let result_type = self.cpp.result;
-        let operand = self.cpp.operand;
-        let item = self.cpp.item;
-        let arguments = self.cpp.arguments;
-        let direct = self.cpp.direct;
-        let direct_full = self.cpp.direct_full;
-        let initialized = self.cpp.initialized;
-        let declared_read = self.cpp.declared_read;
-        let instance = self.cpp.instance;
-        let variables = self.cpp.variable_count;
-        let floor = self.cpp.variable_floor;
-        let saved_typedef_floor = self.cpp.typedef_floor;
-        let saved_using_floor = self.cpp.using_floor;
-        let saved_using_count = self.cpp.using_count;
-        let saved_eval_active = self.cpp.evaluation.active;
-        let saved_eval_folded = self.cpp.evaluation.folded;
-        let saved_eval_non_scalar = self.cpp.evaluation.non_scalar;
-        let saved_eval_fold = self.cpp.evaluation.fold;
-        let saved_eval_last_struct = self.cpp.evaluation.last_struct;
-        let saved_eval_specifier = self.cpp.evaluation.specifier;
-        let saved_eval_array_len = self.cpp.evaluation.last_array_len;
-        let saved_full_count = self.cpp.full_count;
-        let saved_temp_count = self.cpp.temp_count;
-        let saved_conditional = self.cpp.conditional;
-        let saved_block_count = self.cpp.block_count;
-        let saved_copying = self.cpp.copying;
-        let cls_row = self.cpp.class_at(c);
-        self.cpp.namespace = cls_row.namespace;
-        self.cpp.class = NONE;
-        self.cpp.method = NONE;
-        self.cpp.instance = NONE;
-        self.cpp.direct = false;
-        self.cpp.direct_full = false;
-        self.cpp.conditional = 0;
-        self.cpp.copying = false;
-        self.cpp.variable_floor = variables;
-        self.cpp.typedef_floor = self.cpp.typedef_count;
-        let mut uti = 0;
-        while uti < cls_row.using_target_count as usize {
-            let _ = self.cpp.push_using(&super::state::Using {
-                kind: super::state::Use::Directive,
-                scope: cls_row.namespace,
-                depth: 0,
-                target: cls_row.using_targets[uti] as usize,
-                name: [0; super::state::NAME],
-                length: 0,
-            });
-            uti += 1;
-        }
-        self.cpp.using_floor = self.cpp.using_count;
-        self.cpp.evaluation.active = false;
-        self.cpp.evaluation.folded = false;
-        self.cpp.evaluation.non_scalar = false;
-        self.cpp.evaluation.specifier = 0;
-        let m = self.mark();
-        self.hold += 1;
-        let result = if member == NONE {
-            let r = self.complete_class(system, c);
-            if r.is_ok() && self.cpp.class_at(c).lambda {
-                self.write_lambda_trampoline(system, c)
-            } else {
-                r
-            }
-        } else {
-            self.method_definition(system, member)
-        };
-        self.hold -= 1;
-        self.cpp.variable_count = variables;
-        self.cpp.variable_floor = floor;
-        self.cpp.typedef_floor = saved_typedef_floor;
-        self.cpp.using_floor = saved_using_floor;
-        self.cpp.using_count = saved_using_count;
-        self.cpp.evaluation.active = saved_eval_active;
-        self.cpp.evaluation.folded = saved_eval_folded;
-        self.cpp.evaluation.non_scalar = saved_eval_non_scalar;
-        self.cpp.evaluation.fold = saved_eval_fold;
-        self.cpp.evaluation.last_struct = saved_eval_last_struct;
-        self.cpp.evaluation.specifier = saved_eval_specifier;
-        self.cpp.evaluation.last_array_len = saved_eval_array_len;
-        self.cpp.full_count = saved_full_count;
-        self.cpp.temp_count = saved_temp_count;
-        self.cpp.conditional = saved_conditional;
-        self.cpp.block_count = saved_block_count;
-        self.cpp.copying = saved_copying;
-        self.cpp.namespace = ns;
-        self.cpp.class = class;
-        self.cpp.method = method;
-        self.cpp.function_depth = function_depth;
-        self.cpp.result = result_type;
-        self.cpp.operand = operand;
-        self.cpp.item = item;
-        self.cpp.arguments = arguments;
-        self.cpp.direct = direct;
-        self.cpp.direct_full = direct_full;
-        self.cpp.initialized = initialized;
-        self.cpp.declared_read = declared_read;
-        self.cpp.instance = instance;
-        self.cpp_resume(kept);
-        result?;
-        self.hoist(system, m)
-    }
-
-    fn write_lambda_trampoline(&mut self, system: &mut System, c: usize) -> Result<(), Error> {
-        let mut has_fields = false;
-        let mut op_call = NONE;
-        let mut mi = 0usize;
-        while mi < self.cpp.member_count {
-            let m = self.cpp.member_at(mi);
-            if m.class == c {
-                if m.role == Role::Field {
-                    has_fields = true;
-                } else if m.role == Role::Method && m.template == NONE && m.name() == b"operator()"
-                {
-                    op_call = mi;
-                }
-            }
-            mi += 1;
-        }
-        if has_fields || op_call == NONE {
-            return Ok(());
-        }
-        if !self.cpp.member_at(op_call).written {
-            self.cpp.mark_member_used(op_call);
-            self.cpp.mark_member_written(op_call);
-            self.method_definition(system, op_call)?;
-        }
-        let m = self.cpp.member_at(op_call);
-        let mut sig = Line::new();
-        self.cpp_get(system, m.signature, &mut sig)?;
-        let mut l = Lisp::new();
-        let form = match l.read(sig.get()) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-        let params = super::classes::fn_parameters(&l, form);
-        let ret = if params != NIL { l.next(params) } else { NIL };
-        if params == NIL || ret == NIL {
-            return Ok(());
-        }
-        let is_void = l.bytes(ret) == b"void";
-        let mut out = Line::new();
-        out.put(b"\n(defn ");
-        out.put(m.mangled());
-        out.put(b"__fn ");
-        out.put(l.bytes(params));
-        out.put(b" ");
-        out.put(l.bytes(ret));
-        out.put(b" (begin ");
-        if !is_void {
-            out.put(b"(return ");
-        }
-        out.put(b"(call ");
-        out.put(m.mangled());
-        out.put(b" (cast (ptr ");
-        out.put(self.cpp.class_at(c).lisp());
-        out.put(b") (the int 0))");
-        let mut p = l.first(params);
-        while p != NIL {
-            let (ty, next) = super::lisp::parameter(&l, p);
-            if ty == NIL {
-                break;
-            }
-            out.put(b" ");
-            out.put(l.bytes(p));
-            p = next;
-        }
-        out.put(b")");
-        if !is_void {
-            out.put(b")");
-        }
-        out.put(b"))\n");
-        if out.overflow {
-            return Ok(());
-        }
-        self.write(system, out.get())
-    }
-
-    pub(crate) fn cpp_call_operator(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
-        let o = self.cpp.operand;
-        if o.at != m || o.end != self.mark() || o.class == NONE {
-            return Ok(false);
-        }
-        if o.reach != Reach::Value && o.reach != Reach::Reference {
-            return Ok(false);
-        }
-        let (k, steps) = self.cpp.member(o.class, b"operator()");
-        if k == NONE || self.cpp.member_at(k).role != Role::Method {
-            return Ok(false);
-        }
-        let end = self.mark();
-        self.cpp_materialize_this(system, o.class, m, end)?;
-        let mut object = Line::new();
-        let end = self.mark();
-        self.cpp_copy(system, m, end, &mut object)?;
-        let c = o.class;
-        if self.cpp.member_at(k).template != NONE {
-            self.generic_call(system, m, &object, k, c)?;
-            return Ok(true);
-        }
-        self.cpp_member_call(system, m, &object, c, steps, k)?;
-        Ok(true)
+        c
     }
 
     pub(crate) fn generic_call(
@@ -1248,23 +1038,218 @@ impl Parser {
         self.cpp.operand.at = u64::MAX;
         self.cpp_reference_result(system, m, instance.signature)
     }
-}
 
-fn through_this(text: &mut Line, copy: bool) {
-    let mut t = Line::new();
-    if copy {
-        t.put(b"(addr-of ");
+    fn member_through(&self, word: &[u8]) -> usize {
+        let mut text = Line::new();
+        self.cpp_member_through(word, &mut text).0
     }
-    t.put(b"(field (deref ");
-    t.put(text.get());
-    t.put(b") ");
-    t.put(if copy { SELF } else { THIS });
-    t.put(b")");
-    if copy {
-        t.put(b")");
+
+    fn need_this(&self, caps: &mut Captures, listed: bool) -> Result<(), Error> {
+        if self.cpp.method == NONE {
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"`this` outside a member function"],
+            ));
+        }
+        if !listed && !caps.this && caps.default == 0 {
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"a lambda uses `this` without capturing it"],
+            ));
+        }
+        caps.this = true;
+        Ok(())
     }
-    text.clear();
-    text.put(t.get());
+
+    pub(crate) fn write_closure(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        member: usize,
+    ) -> Result<(), Error> {
+        let kept = self.cpp_suspend();
+        let ns = self.cpp.namespace;
+        let class = self.cpp.class;
+        let method = self.cpp.method;
+        let function_depth = self.cpp.function_depth;
+        let result_type = self.cpp.result;
+        let operand = self.cpp.operand;
+        let item = self.cpp.item;
+        let arguments = self.cpp.arguments;
+        let direct = self.cpp.direct;
+        let direct_full = self.cpp.direct_full;
+        let initialized = self.cpp.initialized;
+        let declared_read = self.cpp.declared_read;
+        let instance = self.cpp.instance;
+        let variables = self.cpp.variable_count;
+        let floor = self.cpp.variable_floor;
+        let saved_typedef_floor = self.cpp.typedef_floor;
+        let saved_using_floor = self.cpp.using_floor;
+        let saved_using_count = self.cpp.using_count;
+        let saved_eval_active = self.cpp.evaluation.active;
+        let saved_eval_folded = self.cpp.evaluation.folded;
+        let saved_eval_non_scalar = self.cpp.evaluation.non_scalar;
+        let saved_eval_fold = self.cpp.evaluation.fold;
+        let saved_eval_last_struct = self.cpp.evaluation.last_struct;
+        let saved_eval_specifier = self.cpp.evaluation.specifier;
+        let saved_eval_array_len = self.cpp.evaluation.last_array_len;
+        let saved_full_count = self.cpp.full_count;
+        let saved_temp_count = self.cpp.temp_count;
+        let saved_conditional = self.cpp.conditional;
+        let saved_block_count = self.cpp.block_count;
+        let saved_copying = self.cpp.copying;
+        let cls_row = self.cpp.class_at(c);
+        self.cpp.namespace = cls_row.namespace;
+        self.cpp.class = NONE;
+        self.cpp.method = NONE;
+        self.cpp.instance = NONE;
+        self.cpp.direct = false;
+        self.cpp.direct_full = false;
+        self.cpp.conditional = 0;
+        self.cpp.copying = false;
+        self.cpp.variable_floor = variables;
+        self.cpp.typedef_floor = self.cpp.typedef_count;
+        let mut uti = 0;
+        while uti < cls_row.using_target_count as usize {
+            let _ = self.cpp.push_using(&super::state::Using {
+                kind: super::state::Use::Directive,
+                scope: cls_row.namespace,
+                depth: 0,
+                target: cls_row.using_targets[uti] as usize,
+                name: [0; super::state::NAME],
+                length: 0,
+            });
+            uti += 1;
+        }
+        self.cpp.using_floor = self.cpp.using_count;
+        self.cpp.evaluation.active = false;
+        self.cpp.evaluation.folded = false;
+        self.cpp.evaluation.non_scalar = false;
+        self.cpp.evaluation.specifier = 0;
+        let m = self.mark();
+        self.hold += 1;
+        let result = if member == NONE {
+            let r = self.complete_class(system, c);
+            if r.is_ok() && self.cpp.class_at(c).lambda {
+                self.write_lambda_trampoline(system, c)
+            } else {
+                r
+            }
+        } else {
+            self.method_definition(system, member)
+        };
+        self.hold -= 1;
+        self.cpp.variable_count = variables;
+        self.cpp.variable_floor = floor;
+        self.cpp.typedef_floor = saved_typedef_floor;
+        self.cpp.using_floor = saved_using_floor;
+        self.cpp.using_count = saved_using_count;
+        self.cpp.evaluation.active = saved_eval_active;
+        self.cpp.evaluation.folded = saved_eval_folded;
+        self.cpp.evaluation.non_scalar = saved_eval_non_scalar;
+        self.cpp.evaluation.fold = saved_eval_fold;
+        self.cpp.evaluation.last_struct = saved_eval_last_struct;
+        self.cpp.evaluation.specifier = saved_eval_specifier;
+        self.cpp.evaluation.last_array_len = saved_eval_array_len;
+        self.cpp.full_count = saved_full_count;
+        self.cpp.temp_count = saved_temp_count;
+        self.cpp.conditional = saved_conditional;
+        self.cpp.block_count = saved_block_count;
+        self.cpp.copying = saved_copying;
+        self.cpp.namespace = ns;
+        self.cpp.class = class;
+        self.cpp.method = method;
+        self.cpp.function_depth = function_depth;
+        self.cpp.result = result_type;
+        self.cpp.operand = operand;
+        self.cpp.item = item;
+        self.cpp.arguments = arguments;
+        self.cpp.direct = direct;
+        self.cpp.direct_full = direct_full;
+        self.cpp.initialized = initialized;
+        self.cpp.declared_read = declared_read;
+        self.cpp.instance = instance;
+        self.cpp_resume(kept);
+        result?;
+        self.hoist(system, m)
+    }
+
+    fn write_lambda_trampoline(&mut self, system: &mut System, c: usize) -> Result<(), Error> {
+        let mut has_fields = false;
+        let mut op_call = NONE;
+        let mut mi = 0usize;
+        while mi < self.cpp.member_count {
+            let m = self.cpp.member_at(mi);
+            if m.class == c {
+                if m.role == Role::Field {
+                    has_fields = true;
+                } else if m.role == Role::Method && m.template == NONE && m.name() == b"operator()"
+                {
+                    op_call = mi;
+                }
+            }
+            mi += 1;
+        }
+        if has_fields || op_call == NONE {
+            return Ok(());
+        }
+        if !self.cpp.member_at(op_call).written {
+            self.cpp.mark_member_used(op_call);
+            self.cpp.mark_member_written(op_call);
+            self.method_definition(system, op_call)?;
+        }
+        let m = self.cpp.member_at(op_call);
+        let mut sig = Line::new();
+        self.cpp_get(system, m.signature, &mut sig)?;
+        let mut l = Lisp::new();
+        let form = match l.read(sig.get()) {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        let params = super::classes::fn_parameters(&l, form);
+        let ret = if params != NIL { l.next(params) } else { NIL };
+        if params == NIL || ret == NIL {
+            return Ok(());
+        }
+        let is_void = l.bytes(ret) == b"void";
+        let mut out = Line::new();
+        out.put(b"\n(defn ");
+        out.put(m.mangled());
+        out.put(b"__fn ");
+        out.put(l.bytes(params));
+        out.put(b" ");
+        out.put(l.bytes(ret));
+        out.put(b" (begin ");
+        if !is_void {
+            out.put(b"(return ");
+        }
+        out.put(b"(call ");
+        out.put(m.mangled());
+        out.put(b" (cast (ptr ");
+        out.put(self.cpp.class_at(c).lisp());
+        out.put(b") (the int 0))");
+        let mut p = l.first(params);
+        while p != NIL {
+            let (ty, next) = super::lisp::parameter(&l, p);
+            if ty == NIL {
+                break;
+            }
+            out.put(b" ");
+            out.put(l.bytes(p));
+            p = next;
+        }
+        out.put(b")");
+        if !is_void {
+            out.put(b")");
+        }
+        out.put(b"))\n");
+        if out.overflow {
+            return Ok(());
+        }
+        self.write(system, out.get())
+    }
 }
 
 fn auto_parameters(sig: &[u8], out: &mut Line) -> (usize, u32) {
@@ -1322,43 +1307,6 @@ fn auto_parameters(sig: &[u8], out: &mut Line) -> (usize, u32) {
     (count, forwards)
 }
 
-fn word_at(sig: &[u8], i: usize, close: usize, word: &[u8]) -> bool {
-    if i + word.len() > close || &sig[i..i + word.len()] != word {
-        return false;
-    }
-    i + word.len() >= sig.len() || is_delimiter(sig[i + word.len()])
-}
-
-fn mark_autos(sig: &[u8], forwards: u32, out: &mut Line) -> bool {
-    let mut l = Lisp::new();
-    let form = match l.read(sig) {
-        Some(f) => f,
-        None => return false,
-    };
-    let params = super::classes::fn_parameters(&l, form);
-    let text = &l.text[..l.length];
-    let mut from = 0usize;
-    let mut n = 0usize;
-    let mut p = if params == NIL { NIL } else { l.first(params) };
-    while p != NIL {
-        let (ty, next) = super::lisp::parameter(&l, p);
-        if ty != NIL && contains(l.bytes(ty), AUTO) {
-            let end = l.nodes[ty].end;
-            out.put(&text[from..end]);
-            if n < 32 && forwards & (1 << n) != 0 {
-                out.put(b" {:cpp/auto :forward}");
-            } else {
-                out.put(b" {:cpp/auto true}");
-            }
-            n += 1;
-            from = end;
-        }
-        p = next;
-    }
-    out.put(&text[from..]);
-    true
-}
-
 pub(crate) fn contains(text: &[u8], word: &[u8]) -> bool {
     let mut i = 0;
     while i + word.len() <= text.len() {
@@ -1392,20 +1340,6 @@ fn is_delimiter(b: u8) -> bool {
         || b == b'}'
 }
 
-fn named(at: Token, word: &[u8]) -> Name {
-    let mut n = Name::new();
-    n.token = at;
-    n.given = true;
-    let k = if word.len() < n.text.len() {
-        word.len()
-    } else {
-        n.text.len()
-    };
-    n.text[..k].copy_from_slice(&word[..k]);
-    n.length = k;
-    n
-}
-
 fn is_parameter(signature: &Line, word: &[u8]) -> bool {
     let mut l = Lisp::new();
     let form = match l.read(signature.get()) {
@@ -1425,4 +1359,72 @@ fn is_parameter(signature: &Line, word: &[u8]) -> bool {
         p = next;
     }
     false
+}
+
+fn mark_autos(sig: &[u8], forwards: u32, out: &mut Line) -> bool {
+    let mut l = Lisp::new();
+    let form = match l.read(sig) {
+        Some(f) => f,
+        None => return false,
+    };
+    let params = super::classes::fn_parameters(&l, form);
+    let text = &l.text[..l.length];
+    let mut from = 0usize;
+    let mut n = 0usize;
+    let mut p = if params == NIL { NIL } else { l.first(params) };
+    while p != NIL {
+        let (ty, next) = super::lisp::parameter(&l, p);
+        if ty != NIL && contains(l.bytes(ty), AUTO) {
+            let end = l.nodes[ty].end;
+            out.put(&text[from..end]);
+            if n < 32 && forwards & (1 << n) != 0 {
+                out.put(b" {:cpp/auto :forward}");
+            } else {
+                out.put(b" {:cpp/auto true}");
+            }
+            n += 1;
+            from = end;
+        }
+        p = next;
+    }
+    out.put(&text[from..]);
+    true
+}
+
+fn named(at: Token, word: &[u8]) -> Name {
+    let mut n = Name::new();
+    n.token = at;
+    n.given = true;
+    let k = if word.len() < n.text.len() {
+        word.len()
+    } else {
+        n.text.len()
+    };
+    n.text[..k].copy_from_slice(&word[..k]);
+    n.length = k;
+    n
+}
+
+fn through_this(text: &mut Line, copy: bool) {
+    let mut t = Line::new();
+    if copy {
+        t.put(b"(addr-of ");
+    }
+    t.put(b"(field (deref ");
+    t.put(text.get());
+    t.put(b") ");
+    t.put(if copy { SELF } else { THIS });
+    t.put(b")");
+    if copy {
+        t.put(b")");
+    }
+    text.clear();
+    text.put(t.get());
+}
+
+fn word_at(sig: &[u8], i: usize, close: usize, word: &[u8]) -> bool {
+    if i + word.len() > close || &sig[i..i + word.len()] != word {
+        return false;
+    }
+    i + word.len() >= sig.len() || is_delimiter(sig[i + word.len()])
 }

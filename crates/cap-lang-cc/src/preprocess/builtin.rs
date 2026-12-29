@@ -1,6 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+pub const NAMES: [(&[u8], Builtin); 9] = [
+    (b"__BASE_FILE__", Builtin::BaseFile),
+    (b"__COUNTER__", Builtin::Counter),
+    (b"__DATE__", Builtin::Date),
+    (b"__FILE__", Builtin::File),
+    (b"__INCLUDE_LEVEL__", Builtin::IncludeLevel),
+    (b"__LINE__", Builtin::Line),
+    (b"_Pragma", Builtin::Pragma),
+    (b"__TIME__", Builtin::Time),
+    (b"__TIMESTAMP__", Builtin::Timestamp),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     BaseFile,
@@ -14,18 +26,6 @@ pub enum Builtin {
     Time,
     Timestamp,
 }
-
-pub const NAMES: [(&[u8], Builtin); 9] = [
-    (b"__BASE_FILE__", Builtin::BaseFile),
-    (b"__COUNTER__", Builtin::Counter),
-    (b"__DATE__", Builtin::Date),
-    (b"__FILE__", Builtin::File),
-    (b"__INCLUDE_LEVEL__", Builtin::IncludeLevel),
-    (b"__LINE__", Builtin::Line),
-    (b"_Pragma", Builtin::Pragma),
-    (b"__TIME__", Builtin::Time),
-    (b"__TIMESTAMP__", Builtin::Timestamp),
-];
 
 impl Builtin {
     pub fn code(self) -> u8 {

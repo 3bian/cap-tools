@@ -1,32 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
 use cap_common::system::system::System;
 use cap_common::window::page::SIZE;
 use cap_common::window::store::Store;
+
+use crate::error::Error;
 
 pub struct Buffer {
     store: Store,
     length: u64,
 }
 
-fn window(e: cap_common::window::error::Error) -> Error {
-    Error::window(e)
-}
-
 impl Buffer {
-    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Buffer, Error> {
-        match Store::new(system, directory, SIZE, pages) {
-            Ok(store) => Ok(Buffer { store, length: 0 }),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    pub fn length(&self) -> u64 {
-        self.length
-    }
-
     pub fn add(&mut self, system: &mut System, bytes: &[u8]) -> Result<(), Error> {
         let mut i = 0;
         while i < bytes.len() {
@@ -39,23 +25,6 @@ impl Buffer {
             self.length += n as u64;
         }
         Ok(())
-    }
-
-    pub fn get(&mut self, system: &mut System, at: u64) -> Result<u8, Error> {
-        match self.store.page(system, at / SIZE as u64, false) {
-            Ok(p) => Ok(p.byte((at % SIZE as u64) as usize)),
-            Err(e) => Err(window(e)),
-        }
-    }
-
-    pub fn set(&mut self, system: &mut System, at: u64, b: u8) -> Result<(), Error> {
-        match self.store.page(system, at / SIZE as u64, true) {
-            Ok(p) => {
-                p.set_byte((at % SIZE as u64) as usize, b);
-                Ok(())
-            }
-            Err(e) => Err(window(e)),
-        }
     }
 
     pub fn copy(&mut self, system: &mut System, at: u64, out: &mut [u8]) -> Result<usize, Error> {
@@ -75,12 +44,6 @@ impl Buffer {
         Ok(n)
     }
 
-    pub fn truncate(&mut self, length: u64) {
-        if length < self.length {
-            self.length = length;
-        }
-    }
-
     pub fn duplicate(&mut self, system: &mut System, from: u64, to: u64) -> Result<(), Error> {
         let mut chunk = [0u8; 512];
         let mut at = from;
@@ -96,17 +59,38 @@ impl Buffer {
         Ok(())
     }
 
-    fn reverse(&mut self, system: &mut System, from: u64, to: u64) -> Result<(), Error> {
-        let mut a = from;
-        let mut b = to;
-        while a + 1 < b {
-            b -= 1;
-            let x = self.get(system, a)?;
-            let y = self.get(system, b)?;
-            self.set(system, a, y)?;
-            self.set(system, b, x)?;
-            a += 1;
+    pub fn finish(&mut self, system: &mut System) {
+        self.store.finish(system);
+    }
+
+    pub fn get(&mut self, system: &mut System, at: u64) -> Result<u8, Error> {
+        match self.store.page(system, at / SIZE as u64, false) {
+            Ok(p) => Ok(p.byte((at % SIZE as u64) as usize)),
+            Err(e) => Err(window(e)),
         }
+    }
+
+    pub fn insert(&mut self, system: &mut System, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        let end = self.length;
+        self.add(system, bytes)?;
+        self.rotate(system, at, end, self.length)
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn new(system: &mut System, directory: &[u8], pages: u32) -> Result<Buffer, Error> {
+        match Store::new(system, directory, SIZE, pages) {
+            Ok(store) => Ok(Buffer { store, length: 0 }),
+            Err(e) => Err(window(e)),
+        }
+    }
+
+    pub fn remove(&mut self, system: &mut System, from: u64, to: u64) -> Result<(), Error> {
+        let end = self.length;
+        self.rotate(system, from, to, end)?;
+        self.truncate(end - (to - from));
         Ok(())
     }
 
@@ -125,20 +109,37 @@ impl Buffer {
         self.reverse(system, from, to)
     }
 
-    pub fn insert(&mut self, system: &mut System, at: u64, bytes: &[u8]) -> Result<(), Error> {
-        let end = self.length;
-        self.add(system, bytes)?;
-        self.rotate(system, at, end, self.length)
+    pub fn set(&mut self, system: &mut System, at: u64, b: u8) -> Result<(), Error> {
+        match self.store.page(system, at / SIZE as u64, true) {
+            Ok(p) => {
+                p.set_byte((at % SIZE as u64) as usize, b);
+                Ok(())
+            }
+            Err(e) => Err(window(e)),
+        }
     }
 
-    pub fn remove(&mut self, system: &mut System, from: u64, to: u64) -> Result<(), Error> {
-        let end = self.length;
-        self.rotate(system, from, to, end)?;
-        self.truncate(end - (to - from));
+    pub fn truncate(&mut self, length: u64) {
+        if length < self.length {
+            self.length = length;
+        }
+    }
+
+    fn reverse(&mut self, system: &mut System, from: u64, to: u64) -> Result<(), Error> {
+        let mut a = from;
+        let mut b = to;
+        while a + 1 < b {
+            b -= 1;
+            let x = self.get(system, a)?;
+            let y = self.get(system, b)?;
+            self.set(system, a, y)?;
+            self.set(system, b, x)?;
+            a += 1;
+        }
         Ok(())
     }
+}
 
-    pub fn finish(&mut self, system: &mut System) {
-        self.store.finish(system);
-    }
+fn window(e: cap_common::window::error::Error) -> Error {
+    Error::window(e)
 }

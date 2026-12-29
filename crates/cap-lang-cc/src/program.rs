@@ -1,9 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::options::{FLAGS, Options, PATH, Pass};
-use crate::pass;
-use crate::typing::passes::{self, Context};
 use cap_common::lisp::position::Position;
 use cap_common::lisp::span::Span;
 use cap_common::options::arguments::Arguments;
@@ -16,10 +13,14 @@ use cap_common::report::severity::Severity;
 use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
+use cap_common::text::name_buf::NameBuf;
 use cap_common::text::number::decimal;
+use cap_common::text::text_buf::TextBuf;
 use cap_common::window::page::Page;
 
-static JOINED: [&[u8]; 3] = [b"-I", b"-D", b"-U"];
+use crate::options::{FLAGS, Options, PATH, Pass};
+use crate::pass;
+use crate::typing::passes::{self, Context};
 
 static ACCEPTED: [&[u8]; 16] = [
     b"-g",
@@ -40,12 +41,7 @@ static ACCEPTED: [&[u8]; 16] = [
     b"-fno-stack-protector",
 ];
 
-fn accepted(f: &[u8]) -> bool {
-    ACCEPTED.contains(&f)
-        || f.starts_with(b"-fno-builtin-")
-        || f == b"-w"
-        || (f.len() >= 2 && (f[1] == b'O' || f[1] == b'W'))
-}
+static JOINED: [&[u8]; 3] = [b"-I", b"-D", b"-U"];
 
 pub fn run(system: &mut System) -> i32 {
     let mut run_name = [0u8; PATH];
@@ -70,8 +66,7 @@ pub fn run(system: &mut System) -> i32 {
     let mut common = Common::new();
     let mut options = Options::new();
     let mut usage: Option<&'static [u8]> = None;
-    let mut detail = [0u8; 256];
-    let mut detail_length = 0;
+    let mut detail = NameBuf::new();
     loop {
         match arguments.next(system) {
             Ok(false) => break,
@@ -84,8 +79,12 @@ pub fn run(system: &mut System) -> i32 {
             Err(code) => {
                 usage = Some(code);
                 let v = arguments.value();
-                detail_length = if v.len() > 256 { 256 } else { v.len() };
-                detail[..detail_length].copy_from_slice(&v[..detail_length]);
+                let take = if v.len() > detail.capacity() {
+                    detail.capacity()
+                } else {
+                    v.len()
+                };
+                let _ = detail.set(&v[..take]);
                 break;
             }
         }
@@ -108,24 +107,29 @@ pub fn run(system: &mut System) -> i32 {
             Err(p) => {
                 usage = Some(p.code);
                 let t = p.text();
-                detail_length = if t.len() > 256 { 256 } else { t.len() };
-                detail[..detail_length].copy_from_slice(&t[..detail_length]);
+                let take = if t.len() > detail.capacity() {
+                    detail.capacity()
+                } else {
+                    t.len()
+                };
+                let _ = detail.set(&t[..take]);
                 break;
             }
         }
         if !options.parse(&arguments) {
             usage = Some(b"C002");
-            let n = if v.len() > 256 { 256 } else { v.len() };
-            detail[..n].copy_from_slice(&v[..n]);
-            detail_length = n;
+            let take = if v.len() > detail.capacity() {
+                detail.capacity()
+            } else {
+                v.len()
+            };
+            let _ = detail.set(&v[..take]);
             break;
         }
     }
     if usage.is_none() && !options.settle(run_as_cpp) {
         usage = Some(b"C002");
-        let d: &[u8] = b"-std names a dialect of the other language than --language";
-        detail[..d.len()].copy_from_slice(d);
-        detail_length = d.len();
+        let _ = detail.set(b"-std names a dialect of the other language than --language");
     }
     let mut directory = [0u8; PATH];
     let temp = common.temp_dir(b".");
@@ -137,7 +141,7 @@ pub fn run(system: &mut System) -> i32 {
     };
     let mut reporter = Reporter::new(system, File::ERROR, common.format, common.color);
     if let Some(code) = usage {
-        reporter.bare(system, &codes, code, &detail[..detail_length]);
+        reporter.bare(system, &codes, code, detail.as_slice());
         return 2;
     }
     if common.help {
@@ -299,69 +303,57 @@ pub fn run(system: &mut System) -> i32 {
         let file: &[u8] = if e.line > 0 { file } else { b"" };
         match Diagnostic::new(&codes, Severity::Error, e.code, file, span) {
             Some(mut d) => {
-                let mut text = [0u8; 512];
-                let mut n = 0;
-                let parts: [&[u8]; 1] = [e.text()];
-                let mut i = 0;
-                while i < parts.len() {
-                    let p = parts[i];
-                    let m = if p.len() > 256 { 256 } else { p.len() };
-                    text[n..n + m].copy_from_slice(&p[..m]);
-                    n += m;
-                    i += 1;
+                let mut raw = [0u8; 512];
+                let mut text = TextBuf::new(&mut raw);
+                let p = e.text();
+                let m = if p.len() > 256 { 256 } else { p.len() };
+                let _ = text.append(&p[..m]);
+                if !outcome.macro_name.is_empty() {
+                    let _ = text.append(b" (in the expansion of macro `");
+                    let _ = text.append(outcome.macro_name.as_slice());
+                    let _ = text.append(b"`, defined on line ");
+                    let _ = text.decimal(outcome.defined as u64);
+                    let _ = text.append(b", used on line ");
+                    let _ = text.decimal(outcome.used as u64);
+                    let _ = text.push(b')');
                 }
-                if outcome.macro_length > 0 {
-                    let mut lines = [0u8; 20];
-                    let pieces: [&[u8]; 2] = [
-                        b" (in the expansion of macro `",
-                        &outcome.macro_name[..outcome.macro_length],
-                    ];
-                    let mut k = 0;
-                    while k < pieces.len() {
-                        let p = pieces[k];
-                        text[n..n + p.len()].copy_from_slice(p);
-                        n += p.len();
-                        k += 1;
-                    }
-                    let tail: &[u8] = b"`, defined on line ";
-                    text[n..n + tail.len()].copy_from_slice(tail);
-                    n += tail.len();
-                    let l = decimal(outcome.defined as u64, &mut lines);
-                    text[n..n + l].copy_from_slice(&lines[..l]);
-                    n += l;
-                    let tail: &[u8] = b", used on line ";
-                    text[n..n + tail.len()].copy_from_slice(tail);
-                    n += tail.len();
-                    let l = decimal(outcome.used as u64, &mut lines);
-                    text[n..n + l].copy_from_slice(&lines[..l]);
-                    n += l;
-                    text[n] = b')';
-                    n += 1;
-                }
-                d.detail(&text[..n]);
+                d.detail(text.as_slice());
                 reporter.report(system, &d, b"");
             }
             None => reporter.bare(system, &codes, b"C006", e.text()),
         }
     }
+    let primary_input: &[u8] = if !input_is_stdin {
+        &options.input[..options.input_length]
+    } else {
+        b"<stdin>"
+    };
+    let defer_header_w017 =
+        options.infer.defer_cross_tu_warnings && !options.infer.strict_safety;
     let mut i = 0;
     while i < outcome.warning_count {
         let w = &outcome.warnings[i];
-        let file = &outcome.warning_files[i][..outcome.warning_file_lengths[i]];
-        let position = Position {
-            offset: 0,
-            line: w.line,
-            column: w.column,
-        };
-        let span = if w.line > 0 && !file.is_empty() {
-            Span::new(0, position, w.length)
-        } else {
-            Span::new(0, Position::new(), 0)
-        };
-        let file: &[u8] = if w.line > 0 { file } else { b"" };
-        if let Some(mut d) = Diagnostic::new(&codes, Severity::Warning, w.code, file, span) {
-            d.detail(w.text());
-            reporter.report(system, &d, b"");
+        let file = outcome.warning_files[i].as_slice();
+        let suppress = defer_header_w017
+            && w.code == b"W017"
+            && !file.is_empty()
+            && file != primary_input;
+        if !suppress {
+            let position = Position {
+                offset: 0,
+                line: w.line,
+                column: w.column,
+            };
+            let span = if w.line > 0 && !file.is_empty() {
+                Span::new(0, position, w.length)
+            } else {
+                Span::new(0, Position::new(), 0)
+            };
+            let file: &[u8] = if w.line > 0 { file } else { b"" };
+            if let Some(mut d) = Diagnostic::new(&codes, Severity::Warning, w.code, file, span) {
+                d.detail(w.text());
+                reporter.report(system, &d, b"");
+            }
         }
         i += 1;
     }
@@ -402,4 +394,11 @@ pub fn run(system: &mut System) -> i32 {
     }
     reporter.summary(system);
     status
+}
+
+fn accepted(f: &[u8]) -> bool {
+    ACCEPTED.contains(&f)
+        || f.starts_with(b"-fno-builtin-")
+        || f == b"-w"
+        || (f.len() >= 2 && (f[1] == b'O' || f[1] == b'W'))
 }

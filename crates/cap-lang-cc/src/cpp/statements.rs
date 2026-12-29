@@ -1,226 +1,17 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::state::{BLOCKS, NONE};
-use super::support::Line;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::keyword::Keyword;
 use crate::lex::kind::Kind;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
+
+use super::state::{BLOCKS, NONE};
+use super::support::Line;
 
 impl Parser {
-    pub(crate) fn cpp_condition_declaration(
-        &mut self,
-        system: &mut System,
-        kind: u8,
-    ) -> Result<bool, Error> {
-        let start = self.cpp_record(system)?;
-        let mut depth = 0u32;
-        let mut has_semi = false;
-        let mut has_eq = false;
-        let mut has_brace = false;
-        let mut after_brace = false;
-        let mut expr_after_brace = false;
-        let mut tok_idx = 0usize;
-        let mut starts_decl = self.starts_declaration()
-            || self.cpp_type_word()
-            || (self.is_name() && self.cpp.class_template(self.text()) != NONE);
-        while self.t.kind != Kind::End {
-            if depth == 0 && self.is(b")") {
-                break;
-            }
-            if depth == 0 && self.is(b";") {
-                has_semi = true;
-                break;
-            }
-            if depth == 0 && self.is(b"=") {
-                has_eq = true;
-            }
-            if depth == 0 && self.is(b"{") && tok_idx >= 2 {
-                has_brace = true;
-            }
-            if depth == 0 && after_brace {
-                expr_after_brace = true;
-            }
-            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                depth += 1;
-            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && self.is(b"}") {
-                    after_brace = true;
-                }
-            }
-            tok_idx += 1;
-            self.advance(system)?;
-        }
-        if expr_after_brace {
-            has_brace = false;
-        }
-        let range = self.cpp_range(start);
-        self.cpp_replay(system, range.start, range.end, NONE)?;
-        if !starts_decl && self.cpp_qualified_type_ahead(system)? {
-            starts_decl = true;
-        }
-        if has_semi && kind != 2 {
-            self.scope.enter(&self.t)?;
-            self.cpp_enter()?;
-            self.write(system, b"(begin ")?;
-            if self.starts_declaration()
-                || self.cpp_type_word()
-                || (self.is_name() && self.cpp.class_template(self.text()) != NONE)
-                || self.cpp_qualified_type_ahead(system)?
-            {
-                self.declaration(system)?;
-            } else {
-                self.expression_statement(system)?;
-            }
-            self.write(system, b" ")?;
-            if !self.cpp_condition_declaration(system, kind)? {
-                self.write(system, if kind == 1 { b"(switch " } else { b"(if " })?;
-                self.full_expression(system)?;
-                self.expect(system, b")")?;
-                self.write(system, b" ")?;
-                self.statement(system)?;
-                if kind == 0 && self.is_keyword(Keyword::Else) {
-                    self.advance(system)?;
-                    self.write(system, b" ")?;
-                    self.statement(system)?;
-                }
-                self.write(system, b")")?;
-            }
-            self.cpp_leave(system)?;
-            self.scope.leave(system)?;
-            self.write(system, b")")?;
-            return Ok(true);
-        }
-        if !starts_decl || (!has_eq && !has_brace) {
-            return Ok(false);
-        }
-        self.scope.enter(&self.t)?;
-        self.cpp_enter()?;
-        if kind == 2 {
-            self.write(system, b"(while 1 (begin ")?;
-        } else {
-            self.write(system, b"(begin ")?;
-        }
-        let mut s = crate::parse::declarations::Specifiers::new(self.mark());
-        self.declaration_specifiers(system, &mut s)?;
-        let c = self.mark();
-        self.out.duplicate(system, s.type_start, s.end)?;
-        let n = self.mark() - c;
-        let mut name = crate::parse::declarations::Name::new();
-        self.declarator(system, c, n, &mut name)?;
-        let type_end = self.mark();
-        if !name.given {
-            self.cpp_leave(system)?;
-            self.scope.leave(system)?;
-            return Err(self.expected(b"a variable name in condition"));
-        }
-        self.cpp_declared(system, &name, c, type_end, &s)?;
-        self.declare(system, name.spelling(), name.index, false)?;
-        let mut ty = Line::new();
-        self.cpp_copy(system, c, type_end, &mut ty)?;
-        self.out.truncate(s.start);
-        self.write(system, b"(local ")?;
-        self.write(system, name.spelling())?;
-        self.write(system, b" ")?;
-        self.write(system, ty.get())?;
-        if self.is(b"=") {
-            self.advance(system)?;
-            self.write(system, b" ")?;
-            let init_start = self.mark();
-            self.cpp_full_open()?;
-            self.initializer(system)?;
-            self.cpp_initialized(system, &name, init_start, true)?;
-            self.write(system, b") ")?;
-        } else {
-            self.write(system, b")")?;
-            self.cpp_constructed(system, &name)?;
-            self.write(system, b" ")?;
-        }
-        self.expect(system, b")")?;
-        let cond_cls = if self.cpp.variable_count > 0 {
-            let v = self.cpp.variables[self.cpp.variable_count - 1];
-            if v.class != NONE
-                && (v.reach == super::state::Reach::Value
-                    || v.reach == super::state::Reach::Reference)
-            {
-                v.class
-            } else {
-                NONE
-            }
-        } else {
-            NONE
-        };
-        if kind == 2 {
-            self.write(system, b"(if ")?;
-            let cs = self.mark();
-            self.write(system, name.spelling())?;
-            let ce = self.mark();
-            if cond_cls != NONE {
-                let _ = self.cpp_implicit_conversion(system, cond_cls, cs, ce)?;
-            }
-            self.write(system, b" ")?;
-            self.statement(system)?;
-            self.write(system, b" (break))))")?;
-        } else {
-            self.write(system, if kind == 1 { b"(switch " } else { b"(if " })?;
-            let cs = self.mark();
-            self.write(system, name.spelling())?;
-            let ce = self.mark();
-            if cond_cls != NONE {
-                let _ = self.cpp_implicit_conversion(system, cond_cls, cs, ce)?;
-            }
-            self.write(system, b" ")?;
-            self.statement(system)?;
-            if kind == 0 && self.is_keyword(Keyword::Else) {
-                self.advance(system)?;
-                self.write(system, b" ")?;
-                self.statement(system)?;
-            }
-            self.write(system, b"))")?;
-        }
-        self.cpp_leave(system)?;
-        self.scope.leave(system)?;
-        Ok(true)
-    }
-
-    pub(crate) fn cpp_enter(&mut self) -> Result<(), Error> {
-        if self.cpp.block_count == BLOCKS {
-            return Err(Error::at(b"R010", &self.t, &[b"blocks nested too deeply"]));
-        }
-        self.cpp.blocks[self.cpp.block_count] = self.scope.depth;
-        self.cpp.block_count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn cpp_leave(&mut self, system: &mut System) -> Result<(), Error> {
-        let _ = system;
-        let depth = self.scope.depth;
-        let floor = self.cpp.variable_floor;
-        let mut write = floor;
-        let mut read = floor;
-        while read < self.cpp.variable_count {
-            let var = self.cpp.variables[read];
-            if var.depth < depth {
-                self.cpp.variables[write] = var;
-                write += 1;
-            }
-            read += 1;
-        }
-        self.cpp.variable_count = write;
-        if self.cpp.block_count > 0 {
-            self.cpp.block_count -= 1;
-        }
-        self.cpp.evaluation.leave(depth);
-        if depth > 0 {
-            self.cpp.drop_usings(depth - 1);
-            self.cpp.drop_typedefs(depth - 1);
-        }
-        Ok(())
-    }
-
     pub(crate) fn cpp_block_item(&mut self, system: &mut System) -> Result<bool, Error> {
         self.cpp.evaluation.specifier = 0;
         if self.cpp_is(b"try") {
@@ -533,6 +324,182 @@ impl Parser {
         Ok(true)
     }
 
+    pub(crate) fn cpp_condition_declaration(
+        &mut self,
+        system: &mut System,
+        kind: u8,
+    ) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        let mut depth = 0u32;
+        let mut has_semi = false;
+        let mut has_eq = false;
+        let mut has_brace = false;
+        let mut after_brace = false;
+        let mut expr_after_brace = false;
+        let mut tok_idx = 0usize;
+        let mut starts_decl = self.starts_declaration()
+            || self.cpp_type_word()
+            || (self.is_name() && self.cpp.class_template(self.text()) != NONE);
+        while self.t.kind != Kind::End {
+            if depth == 0 && self.is(b")") {
+                break;
+            }
+            if depth == 0 && self.is(b";") {
+                has_semi = true;
+                break;
+            }
+            if depth == 0 && self.is(b"=") {
+                has_eq = true;
+            }
+            if depth == 0 && self.is(b"{") && tok_idx >= 2 {
+                has_brace = true;
+            }
+            if depth == 0 && after_brace {
+                expr_after_brace = true;
+            }
+            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                depth += 1;
+            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && self.is(b"}") {
+                    after_brace = true;
+                }
+            }
+            tok_idx += 1;
+            self.advance(system)?;
+        }
+        if expr_after_brace {
+            has_brace = false;
+        }
+        let range = self.cpp_range(start);
+        self.cpp_replay(system, range.start, range.end, NONE)?;
+        if !starts_decl && self.cpp_qualified_type_ahead(system)? {
+            starts_decl = true;
+        }
+        if has_semi && kind != 2 {
+            self.scope.enter(&self.t)?;
+            self.cpp_enter()?;
+            self.write(system, b"(begin ")?;
+            if self.starts_declaration()
+                || self.cpp_type_word()
+                || (self.is_name() && self.cpp.class_template(self.text()) != NONE)
+                || self.cpp_qualified_type_ahead(system)?
+            {
+                self.declaration(system)?;
+            } else {
+                self.expression_statement(system)?;
+            }
+            self.write(system, b" ")?;
+            if !self.cpp_condition_declaration(system, kind)? {
+                self.write(system, if kind == 1 { b"(switch " } else { b"(if " })?;
+                self.full_expression(system)?;
+                self.expect(system, b")")?;
+                self.write(system, b" ")?;
+                self.statement(system)?;
+                if kind == 0 && self.is_keyword(Keyword::Else) {
+                    self.advance(system)?;
+                    self.write(system, b" ")?;
+                    self.statement(system)?;
+                }
+                self.write(system, b")")?;
+            }
+            self.cpp_leave(system)?;
+            self.scope.leave(system)?;
+            self.write(system, b")")?;
+            return Ok(true);
+        }
+        if !starts_decl || (!has_eq && !has_brace) {
+            return Ok(false);
+        }
+        self.scope.enter(&self.t)?;
+        self.cpp_enter()?;
+        if kind == 2 {
+            self.write(system, b"(while 1 (begin ")?;
+        } else {
+            self.write(system, b"(begin ")?;
+        }
+        let mut s = crate::parse::specifiers::Specifiers::new(self.mark());
+        self.declaration_specifiers(system, &mut s)?;
+        let c = self.mark();
+        self.out.duplicate(system, s.type_start, s.end)?;
+        let n = self.mark() - c;
+        let mut name = crate::parse::name::Name::new();
+        self.declarator(system, c, n, &mut name)?;
+        let type_end = self.mark();
+        if !name.given {
+            self.cpp_leave(system)?;
+            self.scope.leave(system)?;
+            return Err(self.expected(b"a variable name in condition"));
+        }
+        self.cpp_declared(system, &name, c, type_end, &s)?;
+        self.declare(system, name.spelling(), name.index, false)?;
+        let mut ty = Line::new();
+        self.cpp_copy(system, c, type_end, &mut ty)?;
+        self.out.truncate(s.start);
+        self.write(system, b"(local ")?;
+        self.write(system, name.spelling())?;
+        self.write(system, b" ")?;
+        self.write(system, ty.get())?;
+        if self.is(b"=") {
+            self.advance(system)?;
+            self.write(system, b" ")?;
+            let init_start = self.mark();
+            self.cpp_full_open()?;
+            self.initializer(system)?;
+            self.cpp_initialized(system, &name, init_start, true)?;
+            self.write(system, b") ")?;
+        } else {
+            self.write(system, b")")?;
+            self.cpp_constructed(system, &name)?;
+            self.write(system, b" ")?;
+        }
+        self.expect(system, b")")?;
+        let cond_cls = if self.cpp.variable_count > 0 {
+            let v = self.cpp.variables[self.cpp.variable_count - 1];
+            if v.class != NONE
+                && (v.reach == super::state::Reach::Value
+                    || v.reach == super::state::Reach::Reference)
+            {
+                v.class
+            } else {
+                NONE
+            }
+        } else {
+            NONE
+        };
+        if kind == 2 {
+            self.write(system, b"(if ")?;
+            let cs = self.mark();
+            self.write(system, name.spelling())?;
+            let ce = self.mark();
+            if cond_cls != NONE {
+                let _ = self.cpp_implicit_conversion(system, cond_cls, cs, ce)?;
+            }
+            self.write(system, b" ")?;
+            self.statement(system)?;
+            self.write(system, b" (break))))")?;
+        } else {
+            self.write(system, if kind == 1 { b"(switch " } else { b"(if " })?;
+            let cs = self.mark();
+            self.write(system, name.spelling())?;
+            let ce = self.mark();
+            if cond_cls != NONE {
+                let _ = self.cpp_implicit_conversion(system, cond_cls, cs, ce)?;
+            }
+            self.write(system, b" ")?;
+            self.statement(system)?;
+            if kind == 0 && self.is_keyword(Keyword::Else) {
+                self.advance(system)?;
+                self.write(system, b" ")?;
+                self.statement(system)?;
+            }
+            self.write(system, b"))")?;
+        }
+        self.cpp_leave(system)?;
+        self.scope.leave(system)?;
+        Ok(true)
+    }
+
     fn cpp_deduced_result(&mut self, system: &mut System, value: &[u8]) -> Result<(), Error> {
         let mut ty = Line::new();
         if !self.cpp_text_type(system, value, false, &mut ty)? || ty.get() == b"__auto_type" {
@@ -599,6 +566,15 @@ impl Parser {
         }
         mem.signature = self.cpp_put(system, deduced.get())?;
         self.cpp.set_member(m, &mem);
+        Ok(())
+    }
+
+    pub(crate) fn cpp_enter(&mut self) -> Result<(), Error> {
+        if self.cpp.block_count == BLOCKS {
+            return Err(Error::at(b"R010", &self.t, &[b"blocks nested too deeply"]));
+        }
+        self.cpp.blocks[self.cpp.block_count] = self.scope.depth;
+        self.cpp.block_count += 1;
         Ok(())
     }
 
@@ -737,6 +713,32 @@ impl Parser {
                 }
                 return Ok(());
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cpp_leave(&mut self, system: &mut System) -> Result<(), Error> {
+        let _ = system;
+        let depth = self.scope.depth;
+        let floor = self.cpp.variable_floor;
+        let mut write = floor;
+        let mut read = floor;
+        while read < self.cpp.variable_count {
+            let var = self.cpp.variables[read];
+            if var.depth < depth {
+                self.cpp.variables[write] = var;
+                write += 1;
+            }
+            read += 1;
+        }
+        self.cpp.variable_count = write;
+        if self.cpp.block_count > 0 {
+            self.cpp.block_count -= 1;
+        }
+        self.cpp.evaluation.leave(depth);
+        if depth > 0 {
+            self.cpp.drop_usings(depth - 1);
+            self.cpp.drop_typedefs(depth - 1);
         }
         Ok(())
     }

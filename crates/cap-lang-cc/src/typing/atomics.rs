@@ -9,21 +9,8 @@ use cap_infer::text::Text;
 use crate::typing::fault::Fault;
 use crate::typing::source::next;
 use crate::typing::types::{BOOL, Kind, USIZE, VOID};
-use crate::typing::typing::Typing;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Op {
-    Load,
-    Store,
-    Exchange,
-    CompareExchange,
-    CompareExchangeAt,
-    FetchThen(&'static [u8]),
-    ThenFetch(&'static [u8]),
-    Fence,
-    CompilerFence,
-    IsLockFree,
-}
+use super::Typing;
 
 const BUILTINS: [(&[u8], Op, usize); 33] = [
     (b"__atomic_load_n", Op::Load, 2),
@@ -69,89 +56,21 @@ const BUILTINS: [(&[u8], Op, usize); 33] = [
     (b"__c11_atomic_is_lock_free", Op::IsLockFree, 1),
 ];
 
-fn order_keyword(v: i128) -> &'static [u8] {
-    match v {
-        0 => b":relaxed",
-        1 | 2 => b":acquire",
-        3 => b":release",
-        4 => b":acq-rel",
-        _ => b":seq-cst",
-    }
-}
-
-pub fn atomic(name: &[u8]) -> Option<(Op, usize)> {
-    let mut i = 0;
-    while i < BUILTINS.len() {
-        if BUILTINS[i].0 == name {
-            return Some((BUILTINS[i].1, BUILTINS[i].2));
-        }
-        i += 1;
-    }
-    None
-}
-
-pub fn spelling(op: Op) -> &'static [u8] {
-    let mut i = 0;
-    while i < BUILTINS.len() {
-        if BUILTINS[i].1 == op {
-            return BUILTINS[i].0;
-        }
-        i += 1;
-    }
-    b""
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Load,
+    Store,
+    Exchange,
+    CompareExchange,
+    CompareExchangeAt,
+    FetchThen(&'static [u8]),
+    ThenFetch(&'static [u8]),
+    Fence,
+    CompilerFence,
+    IsLockFree,
 }
 
 impl Typing {
-    fn atomic_pointee(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        name: &[u8],
-        a: u32,
-    ) -> Result<u32, Fault> {
-        if a == NO_NODE {
-            return Err(self.uncovered(&[b"`", name, b"` without operands"]));
-        }
-        let t = self.type_of(system, nodes, a)?;
-        let t = self.decay(t)?;
-        let e = self.types.get(t);
-        if e.kind != Kind::Pointer {
-            return Err(self.uncovered(&[b"`", name, b"` on an operand that is not a pointer"]));
-        }
-        let inner = self.types.get(e.inner);
-        let scalar =
-            inner.kind == Kind::Int || inner.kind == Kind::Bool || inner.kind == Kind::Pointer;
-        if !scalar || !(inner.size == 1 || inner.size == 2 || inner.size == 4 || inner.size == 8) {
-            return Err(self.uncovered(&[
-                b"`",
-                name,
-                b"` on a type that is not a 1-, 2-, 4- or 8-byte scalar",
-            ]));
-        }
-        Ok(e.inner)
-    }
-
-    pub fn atomic_type(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        name: &[u8],
-        a: u32,
-    ) -> Result<u32, Fault> {
-        let (op, _) = match atomic(name) {
-            Some(x) => x,
-            None => return Ok(VOID),
-        };
-        match op {
-            Op::Store | Op::Fence | Op::CompilerFence => Ok(VOID),
-            Op::CompareExchange | Op::CompareExchangeAt | Op::IsLockFree => Ok(BOOL),
-            _ => {
-                let t = self.atomic_pointee(system, nodes, name, a)?;
-                self.types.unqualified(t)
-            }
-        }
-    }
-
     pub fn atomic_builtin(
         &mut self,
         system: &mut System,
@@ -358,6 +277,27 @@ impl Typing {
         }
     }
 
+    pub fn atomic_type(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        name: &[u8],
+        a: u32,
+    ) -> Result<u32, Fault> {
+        let (op, _) = match atomic(name) {
+            Some(x) => x,
+            None => return Ok(VOID),
+        };
+        match op {
+            Op::Store | Op::Fence | Op::CompilerFence => Ok(VOID),
+            Op::CompareExchange | Op::CompareExchangeAt | Op::IsLockFree => Ok(BOOL),
+            _ => {
+                let t = self.atomic_pointee(system, nodes, name, a)?;
+                self.types.unqualified(t)
+            }
+        }
+    }
+
     fn atomic_order(
         &mut self,
         system: &mut System,
@@ -368,6 +308,47 @@ impl Typing {
             Some(v) => order_keyword(v),
             None => b":seq-cst",
         })
+    }
+
+    fn atomic_pointee(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        name: &[u8],
+        a: u32,
+    ) -> Result<u32, Fault> {
+        if a == NO_NODE {
+            return Err(self.uncovered(&[b"`", name, b"` without operands"]));
+        }
+        let t = self.type_of(system, nodes, a)?;
+        let t = self.decay(t)?;
+        let e = self.types.get(t);
+        if e.kind != Kind::Pointer {
+            return Err(self.uncovered(&[b"`", name, b"` on an operand that is not a pointer"]));
+        }
+        let inner = self.types.get(e.inner);
+        let scalar =
+            inner.kind == Kind::Int || inner.kind == Kind::Bool || inner.kind == Kind::Pointer;
+        if !scalar || !(inner.size == 1 || inner.size == 2 || inner.size == 4 || inner.size == 8) {
+            return Err(self.uncovered(&[
+                b"`",
+                name,
+                b"` on a type that is not a 1-, 2-, 4- or 8-byte scalar",
+            ]));
+        }
+        Ok(e.inner)
+    }
+
+    fn atomic_view(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        view: &Text,
+        a: u32,
+    ) -> Result<(), Fault> {
+        self.w(system, view.get())?;
+        self.emit(system, nodes, a)?;
+        self.w(system, b")")
     }
 
     fn write_order_meta(
@@ -387,16 +368,36 @@ impl Typing {
         }
         self.w(system, b"} ")
     }
+}
 
-    fn atomic_view(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        view: &Text,
-        a: u32,
-    ) -> Result<(), Fault> {
-        self.w(system, view.get())?;
-        self.emit(system, nodes, a)?;
-        self.w(system, b")")
+pub(crate) fn atomic(name: &[u8]) -> Option<(Op, usize)> {
+    let mut i = 0;
+    while i < BUILTINS.len() {
+        if BUILTINS[i].0 == name {
+            return Some((BUILTINS[i].1, BUILTINS[i].2));
+        }
+        i += 1;
     }
+    None
+}
+
+fn order_keyword(v: i128) -> &'static [u8] {
+    match v {
+        0 => b":relaxed",
+        1 | 2 => b":acquire",
+        3 => b":release",
+        4 => b":acq-rel",
+        _ => b":seq-cst",
+    }
+}
+
+pub(crate) fn spelling(op: Op) -> &'static [u8] {
+    let mut i = 0;
+    while i < BUILTINS.len() {
+        if BUILTINS[i].1 == op {
+            return BUILTINS[i].0;
+        }
+        i += 1;
+    }
+    b""
 }

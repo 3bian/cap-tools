@@ -1,48 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+
+use crate::error::Error;
+use crate::lex::kind::Kind;
+use crate::parse::parser::Parser;
+use crate::parse::specifiers::Specifiers;
+
 use super::lisp::Lisp;
 use super::state::{NONE, Reach};
 use super::support::Line;
-use crate::error::Error;
-use crate::lex::kind::Kind;
-use crate::parse::declarations::Specifiers;
-use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
 impl Parser {
-    pub(crate) fn cpp_try_statement(&mut self, system: &mut System) -> Result<(), Error> {
-        self.advance(system)?;
-        self.write(system, b"(try ")?;
-        self.compound_statement(system)?;
-        let mut count = 0usize;
-        while self.cpp_is(b"catch") {
-            count += 1;
-            self.advance(system)?;
-            self.expect(system, b"(")?;
-            if self.is(b"...") {
-                self.advance(system)?;
-                self.expect(system, b")")?;
-                self.write(system, b" (catch-all ")?;
-                self.compound_statement(system)?;
-                self.write(system, b")")?;
-            } else {
-                self.scope.enter(&self.t)?;
-                self.cpp_enter()?;
-                let parse_res = self.cpp_catch_clause(system);
-                let cpp_leave_res = self.cpp_leave(system);
-                let leave_res = self.scope.leave(system);
-                parse_res?;
-                cpp_leave_res?;
-                leave_res?;
-            }
-        }
-        if count == 0 {
-            return Err(self.expected(b"at least one `catch` handler after `try`"));
-        }
-        self.write(system, b")")
-    }
-
     fn cpp_catch_clause(&mut self, system: &mut System) -> Result<(), Error> {
         let m = self.mark();
         let mut s = Specifiers::new(m);
@@ -50,7 +20,7 @@ impl Parser {
         let cm = self.mark();
         self.out.duplicate(system, s.type_start, s.end)?;
         let n = self.mark() - cm;
-        let mut name = crate::parse::declarations::Name::new();
+        let mut name = crate::parse::name::Name::new();
         if !self.is(b")") {
             self.declarator(system, cm, n, &mut name)?;
         }
@@ -94,6 +64,15 @@ impl Parser {
         self.write(system, b")")
     }
 
+    pub(crate) fn cpp_noexcept_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        self.advance(system)?;
+        self.expect(system, b"(")?;
+        self.write(system, b"(noexcept-expr ")?;
+        self.expression(system)?;
+        self.expect(system, b")")?;
+        self.write(system, b")")
+    }
+
     pub(crate) fn cpp_throw_expression(&mut self, system: &mut System) -> Result<(), Error> {
         self.advance(system)?;
         if self.is(b";")
@@ -110,12 +89,35 @@ impl Parser {
         self.write(system, b")")
     }
 
-    pub(crate) fn cpp_noexcept_expression(&mut self, system: &mut System) -> Result<(), Error> {
+    pub(crate) fn cpp_try_statement(&mut self, system: &mut System) -> Result<(), Error> {
         self.advance(system)?;
-        self.expect(system, b"(")?;
-        self.write(system, b"(noexcept-expr ")?;
-        self.expression(system)?;
-        self.expect(system, b")")?;
+        self.write(system, b"(try ")?;
+        self.compound_statement(system)?;
+        let mut count = 0usize;
+        while self.cpp_is(b"catch") {
+            count += 1;
+            self.advance(system)?;
+            self.expect(system, b"(")?;
+            if self.is(b"...") {
+                self.advance(system)?;
+                self.expect(system, b")")?;
+                self.write(system, b" (catch-all ")?;
+                self.compound_statement(system)?;
+                self.write(system, b")")?;
+            } else {
+                self.scope.enter(&self.t)?;
+                self.cpp_enter()?;
+                let parse_res = self.cpp_catch_clause(system);
+                let cpp_leave_res = self.cpp_leave(system);
+                let leave_res = self.scope.leave(system);
+                parse_res?;
+                cpp_leave_res?;
+                leave_res?;
+            }
+        }
+        if count == 0 {
+            return Err(self.expected(b"at least one `catch` handler after `try`"));
+        }
         self.write(system, b")")
     }
 }

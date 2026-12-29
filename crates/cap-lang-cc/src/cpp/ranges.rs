@@ -1,16 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::state::{NONE, Range};
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::kind::Kind;
 use crate::lex::token::Token;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
-pub(crate) const RANGE: &[u8] = b"__cap_range_";
+use super::state::{NONE, Range};
+
 pub(crate) const BEGIN: &[u8] = b"__cap_begin_";
 pub(crate) const END: &[u8] = b"__cap_end_";
+pub(crate) const RANGE: &[u8] = b"__cap_range_";
 
 impl Parser {
     pub(crate) fn cpp_range_for(&mut self, system: &mut System) -> Result<bool, Error> {
@@ -270,23 +272,18 @@ impl Parser {
         Ok(true)
     }
 
-    fn range_item(&mut self, system: &mut System, made: u64) -> Result<(), Error> {
-        let end = self.cpp.tokens()?.length();
-        self.cpp_replay(system, made, end, NONE)?;
-        self.write(system, b"\n")?;
-        self.loc(system)?;
-        self.cpp.item = self.mark();
-        self.declaration(system)?;
-        self.flush(system)
-    }
-
-    fn range_expression(&mut self, system: &mut System, made: u64) -> Result<(), Error> {
-        let end = self.cpp.tokens()?.length();
-        self.cpp_replay(system, made, end, NONE)?;
-        self.cpp_full_open()?;
-        self.expression(system)?;
-        self.cpp_full_close(system, false)?;
-        self.expect(system, b";")
+    fn range_call(
+        &mut self,
+        system: &mut System,
+        like: &Token,
+        n: &[u8],
+        name: &[u8],
+    ) -> Result<(), Error> {
+        self.cpp_save_word(system, like, RANGE, n)?;
+        self.cpp_save_punctuator(system, like, b".")?;
+        self.cpp_save_word(system, like, name, b"")?;
+        self.cpp_save_punctuator(system, like, b"(")?;
+        self.cpp_save_punctuator(system, like, b")")
     }
 
     fn range_copy(&mut self, system: &mut System, r: Range) -> Result<(), Error> {
@@ -306,20 +303,6 @@ impl Parser {
         result
     }
 
-    fn range_call(
-        &mut self,
-        system: &mut System,
-        like: &Token,
-        n: &[u8],
-        name: &[u8],
-    ) -> Result<(), Error> {
-        self.cpp_save_word(system, like, RANGE, n)?;
-        self.cpp_save_punctuator(system, like, b".")?;
-        self.cpp_save_word(system, like, name, b"")?;
-        self.cpp_save_punctuator(system, like, b"(")?;
-        self.cpp_save_punctuator(system, like, b")")
-    }
-
     fn range_element(&mut self, system: &mut System, like: &Token, n: &[u8]) -> Result<(), Error> {
         self.cpp_save_word(system, like, RANGE, n)?;
         self.cpp_save_punctuator(system, like, b"[")?;
@@ -327,6 +310,25 @@ impl Parser {
         t.kind = Kind::Number;
         self.cpp_save_spelled(system, &mut t, b"0")?;
         self.cpp_save_punctuator(system, like, b"]")
+    }
+
+    fn range_expression(&mut self, system: &mut System, made: u64) -> Result<(), Error> {
+        let end = self.cpp.tokens()?.length();
+        self.cpp_replay(system, made, end, NONE)?;
+        self.cpp_full_open()?;
+        self.expression(system)?;
+        self.cpp_full_close(system, false)?;
+        self.expect(system, b";")
+    }
+
+    fn range_item(&mut self, system: &mut System, made: u64) -> Result<(), Error> {
+        let end = self.cpp.tokens()?.length();
+        self.cpp_replay(system, made, end, NONE)?;
+        self.write(system, b"\n")?;
+        self.loc(system)?;
+        self.cpp.item = self.mark();
+        self.declaration(system)?;
+        self.flush(system)
     }
 
     fn range_sizeof(

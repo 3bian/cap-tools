@@ -26,6 +26,8 @@ fn functions(files: &[&str], private: bool) -> BTreeSet<String> {
             let rest = line.strip_prefix("    pub fn ").or_else(|| {
                 if private {
                     line.strip_prefix("    fn ")
+                        .or_else(|| line.strip_prefix("    pub(super) fn "))
+                        .or_else(|| line.strip_prefix("    pub(crate) fn "))
                 } else {
                     None
                 }
@@ -43,10 +45,10 @@ fn functions(files: &[&str], private: bool) -> BTreeSet<String> {
 }
 
 const LEVELS: [&str; 4] = [
-    "crates/cap-lang-cc/src/parse/expressions.rs",
-    "crates/cap-lang-cc/src/parse/declarations.rs",
-    "crates/cap-lang-cc/src/parse/statements.rs",
-    "crates/cap-lang-cc/src/parse/unit.rs",
+    "crates/cap-lang-cc/src/parse/parser/expressions.rs",
+    "crates/cap-lang-cc/src/parse/parser/declarations.rs",
+    "crates/cap-lang-cc/src/parse/parser/statements.rs",
+    "crates/cap-lang-cc/src/parse/parser/unit.rs",
 ];
 
 #[test]
@@ -73,6 +75,9 @@ fn every_preprocessing_production_is_a_function() {
         &[
             "crates/cap-lang-cc/src/lex/lexer.rs",
             "crates/cap-lang-cc/src/preprocess/preprocessor.rs",
+            "crates/cap-lang-cc/src/preprocess/preprocessor/directives.rs",
+            "crates/cap-lang-cc/src/preprocess/preprocessor/expansion.rs",
+            "crates/cap-lang-cc/src/preprocess/preprocessor/pragmas.rs",
             "crates/cap-lang-cc/src/preprocess/condition.rs",
         ],
         true,

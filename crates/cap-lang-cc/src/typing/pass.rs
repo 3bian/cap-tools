@@ -16,33 +16,9 @@ use crate::error::Error;
 use crate::typing::fault::Fault;
 use crate::typing::source::lisp;
 use crate::typing::types::Target;
-use crate::typing::typing::{Flags, Place, Typing};
 
-pub fn target(
-    t: &cap_common::target::target::Target,
-    signed_char: bool,
-    short_wchar: bool,
-) -> Target {
-    let abi = match t.abi {
-        Some(a) => a,
-        None => Abi::Lp64,
-    };
-    let long = if abi.bits() == 64 { 8 } else { 4 };
-    let caps = t.capabilities;
-    let cheriot = caps.format == cap_common::target::capabilities::Format::Cheriot;
-    let pointer = if caps.hardware() && caps.purecap() {
-        if cheriot { 8 } else { 16 }
-    } else {
-        long
-    };
-    Target {
-        long,
-        pointer,
-        char_signed: signed_char,
-        short_wchar,
-        cheriot,
-    }
-}
+use super::Typing;
+use super::state::{Flags, Place};
 
 pub fn rewindable(system: &mut System, source: File, directory: &[u8]) -> Result<File, Error> {
     if system.seek(source, 0).is_ok() {
@@ -69,7 +45,83 @@ pub fn rewindable(system: &mut System, source: File, directory: &[u8]) -> Result
     Ok(copy)
 }
 
-pub fn run(
+fn reading(
+    system: &mut System,
+    typing: &mut Typing,
+    directory: &[u8],
+    pages: u32,
+    source: File,
+) -> Result<(), Fault> {
+    if let Err(e) = system.seek(source, 0) {
+        return Err(Fault::window(cap_common::window::error::Error::System(e)));
+    }
+    let input = match Input::new(system, source, None, pages) {
+        Ok(i) => i,
+        Err(e) => return Err(Fault::window(e)),
+    };
+    let mut reader = Reader::new(input, 0, Limits::new());
+    let node_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
+        64
+    } else {
+        pages
+    };
+    let mut nodes = match Nodes::new(system, directory, node_pages) {
+        Ok(n) => n,
+        Err(e) => {
+            reader.input.finish();
+            return Err(lisp(e));
+        }
+    };
+    let mut result = Ok(());
+    loop {
+        typing.form_pos = reader.input.position();
+        match reader.run(system, &mut nodes) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                result = Err(lisp(e));
+                break;
+            }
+        }
+        result = typing.form(system, &mut nodes);
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() && !typing.quiet {
+        let mut spec_i = 0usize;
+        while spec_i < typing.spec_count {
+            let tmpl = typing.specs[spec_i].template as usize;
+            let pos = typing.inline_templates[tmpl].pos;
+            reader.restart();
+            reader.input.replay(pos);
+            match reader.run(system, &mut nodes) {
+                Ok(true) => {
+                    typing.active_spec = spec_i as u16;
+                    result = typing.defun(system, &mut nodes);
+                    typing.active_spec = u16::MAX;
+                    if result.is_ok() {
+                        result = typing.flush(system);
+                    }
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    result = Err(lisp(e));
+                    break;
+                }
+            }
+            spec_i += 1;
+        }
+    }
+    nodes.finish(system);
+    reader.input.finish();
+    result
+}
+
+pub(crate) fn run(
     system: &mut System,
     directory: &[u8],
     pages: u32,
@@ -78,7 +130,7 @@ pub fn run(
     target: Target,
     flags: Flags,
     main: &[u8],
-    notes: &mut [crate::typing::typing::Note; crate::typing::typing::NOTES],
+    notes: &mut [super::state::Note; super::state::NOTES],
 ) -> (Result<(), Error>, Option<Place>, usize) {
     let mut out = match Output::new(system, sink, pages) {
         Ok(o) => o,
@@ -162,78 +214,28 @@ pub fn run(
     }
 }
 
-fn reading(
-    system: &mut System,
-    typing: &mut Typing,
-    directory: &[u8],
-    pages: u32,
-    source: File,
-) -> Result<(), Fault> {
-    if let Err(e) = system.seek(source, 0) {
-        return Err(Fault::window(cap_common::window::error::Error::System(e)));
-    }
-    let input = match Input::new(system, source, None, pages) {
-        Ok(i) => i,
-        Err(e) => return Err(Fault::window(e)),
+pub(crate) fn target(
+    t: &cap_common::target::target::Target,
+    signed_char: bool,
+    short_wchar: bool,
+) -> Target {
+    let abi = match t.abi {
+        Some(a) => a,
+        None => Abi::Lp64,
     };
-    let mut reader = Reader::new(input, 0, Limits::new());
-    let node_pages = if pages == cap_common::window::window::DEFAULT_PAGES {
-        64
+    let long = if abi.bits() == 64 { 8 } else { 4 };
+    let caps = t.capabilities;
+    let cheriot = caps.format == cap_common::target::capabilities::Format::Cheriot;
+    let pointer = if caps.hardware() && caps.purecap() {
+        if cheriot { 8 } else { 16 }
     } else {
-        pages
+        long
     };
-    let mut nodes = match Nodes::new(system, directory, node_pages) {
-        Ok(n) => n,
-        Err(e) => {
-            reader.input.finish();
-            return Err(lisp(e));
-        }
-    };
-    let mut result = Ok(());
-    loop {
-        typing.form_pos = reader.input.position();
-        match reader.run(system, &mut nodes) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
-                result = Err(lisp(e));
-                break;
-            }
-        }
-        result = typing.form(system, &mut nodes);
-        if result.is_err() {
-            break;
-        }
+    Target {
+        long,
+        pointer,
+        char_signed: signed_char,
+        short_wchar,
+        cheriot,
     }
-    if result.is_ok() && !typing.quiet {
-        let mut spec_i = 0usize;
-        while spec_i < typing.spec_count {
-            let tmpl = typing.specs[spec_i].template as usize;
-            let pos = typing.inline_templates[tmpl].pos;
-            reader.restart();
-            reader.input.replay(pos);
-            match reader.run(system, &mut nodes) {
-                Ok(true) => {
-                    typing.active_spec = spec_i as u16;
-                    result = typing.defun(system, &mut nodes);
-                    typing.active_spec = u16::MAX;
-                    if result.is_ok() {
-                        result = typing.flush(system);
-                    }
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                Ok(false) => break,
-                Err(e) => {
-                    result = Err(lisp(e));
-                    break;
-                }
-            }
-            spec_i += 1;
-        }
-    }
-    nodes.finish(system);
-    reader.input.finish();
-    result
 }

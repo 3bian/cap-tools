@@ -1,10 +1,11 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::kind::Kind;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
 impl Parser {
     pub(crate) fn cpp_co_await_expression(&mut self, system: &mut System) -> Result<(), Error> {
@@ -12,18 +13,6 @@ impl Parser {
         self.advance(system)?;
         self.write(system, b"(co-await ")?;
         self.cast_expression(system)?;
-        self.write(system, b")")
-    }
-
-    pub(crate) fn cpp_co_yield_expression(&mut self, system: &mut System) -> Result<(), Error> {
-        self.cpp.in_coroutine = true;
-        self.advance(system)?;
-        self.write(system, b"(co-yield ")?;
-        if self.is(b"{") {
-            self.compound_literal(system)?;
-        } else {
-            self.assignment_expression(system)?;
-        }
         self.write(system, b")")
     }
 
@@ -41,6 +30,18 @@ impl Parser {
             self.expression(system)?;
         }
         self.expect(system, b";")?;
+        self.write(system, b")")
+    }
+
+    pub(crate) fn cpp_co_yield_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        self.cpp.in_coroutine = true;
+        self.advance(system)?;
+        self.write(system, b"(co-yield ")?;
+        if self.is(b"{") {
+            self.compound_literal(system)?;
+        } else {
+            self.assignment_expression(system)?;
+        }
         self.write(system, b")")
     }
 

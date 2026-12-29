@@ -1,120 +1,59 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::lisp::{Lisp, NIL, Shape};
-use super::state::{NONE, PARAMS, Range, Role};
-use super::support::Line;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::keyword::Keyword;
 use crate::lex::kind::Kind;
 use crate::lex::literal::Literal;
 use crate::lex::token::NO_NAME;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
-pub const STEPS: u64 = 1 << 20;
-pub const LOCALS: usize = 512;
+use super::lisp::{Lisp, NIL, Shape};
+use super::state::{NONE, PARAMS, Range, Role};
+use super::support::Line;
+
 pub const CALLS: usize = 128;
 pub const CONSTANTS: usize = 2048;
-pub const CONSTEXPRS: usize = 1024;
-const NESTING: usize = 8;
-
-pub const CONSTEXPR: u8 = 1;
 pub const CONSTEVAL: u8 = 2;
+pub const CONSTEXPR: u8 = 1;
+pub const CONSTEXPRS: usize = 1024;
 pub const CONSTINIT: u8 = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Value {
-    pub v: i128,
-    pub bits: u8,
-    pub signed: bool,
-}
-
-impl Value {
-    pub(crate) fn int(v: i128) -> Value {
-        Value {
-            v,
-            bits: 32,
-            signed: true,
-        }
-    }
-
-    pub(crate) fn boolean(b: bool) -> Value {
-        Value {
-            v: b as i128,
-            bits: 1,
-            signed: false,
-        }
-    }
-
-    pub(crate) fn truth(&self) -> bool {
-        self.v != 0
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Constant {
-    pub name: u32,
-    pub namespace: usize,
-    pub depth: usize,
-    pub value: Value,
-}
-
+pub const CONST_STRUCTS: usize = 128;
+pub const LOCALS: usize = 512;
+pub const STEPS: u64 = 1 << 20;
+pub const STRUCT_FIELDS: usize = 8;
 pub const STR_PTR_BASE: i128 = 0x4000_0000;
-
-#[derive(Clone, Copy)]
-pub struct Constexpr {
-    pub name: u32,
-    pub namespace: usize,
-    pub params: [u32; PARAMS],
-    pub kinds: [Value; PARAMS],
-    pub count: usize,
-    pub result: Value,
-    pub body: Range,
-    pub ref_mask: u32,
-    pub is_void: bool,
-    pub is_consteval: bool,
-    pub str_mask: u32,
-    pub default_str: [u8; 32],
-    pub default_str_len: usize,
-    pub mangled: [u8; 128],
-    pub mangled_len: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Local {
-    name: u32,
-    value: Value,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flow {
-    Normal,
-    Return,
-    Break,
-    Continue,
-}
-
-const LEVELS: usize = 10;
-const OR: u8 = 1;
+const ADD: u8 = 14;
 const AND: u8 = 2;
-const BIT_OR: u8 = 3;
-const XOR: u8 = 4;
+
+const ASSIGNMENTS: [(&[u8], u8); 11] = [
+    (b"=", 0),
+    (b"+=", ADD),
+    (b"-=", SUB),
+    (b"*=", MUL),
+    (b"/=", DIV),
+    (b"%=", REM),
+    (b"<<=", SHL),
+    (b">>=", SHR),
+    (b"&=", BIT_AND),
+    (b"|=", BIT_OR),
+    (b"^=", XOR),
+];
+
 const BIT_AND: u8 = 5;
+const BIT_OR: u8 = 3;
+const DIV: u8 = 17;
 const EQ: u8 = 6;
-const NE: u8 = 7;
-const LT: u8 = 8;
+const GE: u8 = 11;
 const GT: u8 = 9;
 const LE: u8 = 10;
-const GE: u8 = 11;
-const SHL: u8 = 12;
-const SHR: u8 = 13;
-const ADD: u8 = 14;
-const SUB: u8 = 15;
+const LEVELS: usize = 10;
+const LT: u8 = 8;
 const MUL: u8 = 16;
-const DIV: u8 = 17;
-const REM: u8 = 18;
-const SPACESHIP: u8 = 19;
+const NE: u8 = 7;
+const NESTING: usize = 8;
 
 const OPERATORS: [(&[u8], u8, usize); 19] = [
     (b"||", OR, 0),
@@ -138,25 +77,16 @@ const OPERATORS: [(&[u8], u8, usize); 19] = [
     (b"%", REM, 9),
 ];
 
-const ASSIGNMENTS: [(&[u8], u8); 11] = [
-    (b"=", 0),
-    (b"+=", ADD),
-    (b"-=", SUB),
-    (b"*=", MUL),
-    (b"/=", DIV),
-    (b"%=", REM),
-    (b"<<=", SHL),
-    (b">>=", SHR),
-    (b"&=", BIT_AND),
-    (b"|=", BIT_OR),
-    (b"^=", XOR),
-];
-
-pub const STRUCT_FIELDS: usize = 8;
-pub const CONST_STRUCTS: usize = 128;
+const OR: u8 = 1;
+const REM: u8 = 18;
+const SHL: u8 = 12;
+const SHR: u8 = 13;
+const SPACESHIP: u8 = 19;
+const SUB: u8 = 15;
+const XOR: u8 = 4;
 
 #[derive(Clone, Copy)]
-pub struct ConstStruct {
+pub(crate) struct ConstStruct {
     pub name: u32,
     pub class: usize,
     pub owner: usize,
@@ -169,24 +99,34 @@ pub struct ConstStruct {
     pub elem_classes: [usize; STRUCT_FIELDS],
 }
 
-impl ConstStruct {
-    pub(crate) fn empty() -> ConstStruct {
-        ConstStruct {
-            name: NO_NAME,
-            class: NONE,
-            owner: NONE,
-            fields: [Value::int(0); STRUCT_FIELDS],
-            count: 0,
-            parent_var: NO_NAME,
-            parent_field: NONE,
-            is_proxy: false,
-            proxy_field_cls: NONE,
-            elem_classes: [NONE; STRUCT_FIELDS],
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct Constant {
+    pub name: u32,
+    pub namespace: usize,
+    pub depth: usize,
+    pub value: Value,
 }
 
-pub struct Evaluation {
+#[derive(Clone, Copy)]
+pub(crate) struct Constexpr {
+    pub name: u32,
+    pub namespace: usize,
+    pub params: [u32; PARAMS],
+    pub kinds: [Value; PARAMS],
+    pub count: usize,
+    pub result: Value,
+    pub body: Range,
+    pub ref_mask: u32,
+    pub is_void: bool,
+    pub is_consteval: bool,
+    pub str_mask: u32,
+    pub default_str: [u8; 32],
+    pub default_str_len: usize,
+    pub mangled: [u8; 128],
+    pub mangled_len: usize,
+}
+
+pub(crate) struct Evaluation {
     pub specifier: u8,
     pub folded: bool,
     pub fold: Value,
@@ -226,7 +166,65 @@ pub struct Evaluation {
     pub last_enum_tag: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Normal,
+    Return,
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Copy)]
+struct Local {
+    name: u32,
+    value: Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Value {
+    pub v: i128,
+    pub bits: u8,
+    pub signed: bool,
+}
+
+impl ConstStruct {
+    pub(crate) fn empty() -> ConstStruct {
+        ConstStruct {
+            name: NO_NAME,
+            class: NONE,
+            owner: NONE,
+            fields: [Value::int(0); STRUCT_FIELDS],
+            count: 0,
+            parent_var: NO_NAME,
+            parent_field: NONE,
+            is_proxy: false,
+            proxy_field_cls: NONE,
+            elem_classes: [NONE; STRUCT_FIELDS],
+        }
+    }
+}
+
 impl Evaluation {
+    pub(crate) fn leave(&mut self, depth: usize) {
+        while self.constant_count > 0
+            && self.constants[self.constant_count - 1].depth >= depth
+            && depth > 0
+        {
+            self.constant_count -= 1;
+        }
+    }
+
+    fn local(&self, name: u32) -> usize {
+        let mut i = self.local_count;
+        while i > 0 {
+            i -= 1;
+            if self.locals[i].name == name {
+                return i;
+            }
+        }
+        NONE
+    }
+
     pub(crate) fn new() -> Evaluation {
         let zero = Value::int(0);
         Evaluation {
@@ -293,97 +291,6 @@ impl Evaluation {
             last_enum_tag: NONE,
         }
     }
-
-    pub(crate) fn leave(&mut self, depth: usize) {
-        while self.constant_count > 0
-            && self.constants[self.constant_count - 1].depth >= depth
-            && depth > 0
-        {
-            self.constant_count -= 1;
-        }
-    }
-
-    fn local(&self, name: u32) -> usize {
-        let mut i = self.local_count;
-        while i > 0 {
-            i -= 1;
-            if self.locals[i].name == name {
-                return i;
-            }
-        }
-        NONE
-    }
-}
-
-pub fn is_trait(word: &[u8]) -> bool {
-    if word.len() < 3 || word[0] != b'_' || word[1] != b'_' {
-        return false;
-    }
-    let table = crate::typing::builtins::BUILTINS;
-    let head: &[u8] = b"(builtin ";
-    let tail: &[u8] = b"{:kind :trait, :lisp :evaluate";
-    let mut at = 0;
-    while at + head.len() + word.len() + tail.len() <= table.len() {
-        if table[at] == b'(' && (at == 0 || table[at - 1] == b'\n') {
-            let n = at + head.len();
-            if &table[at..n] == head && &table[n..n + word.len()] == word {
-                let mut p = n + word.len();
-                let mut had_ws = false;
-                while p < table.len()
-                    && (table[p] == b' '
-                        || table[p] == b'\t'
-                        || table[p] == b'\n'
-                        || table[p] == b'\r')
-                {
-                    had_ws = true;
-                    p += 1;
-                }
-                if had_ws && p + tail.len() <= table.len() && &table[p..p + tail.len()] == tail {
-                    return true;
-                }
-            }
-        }
-        at += 1;
-    }
-    false
-}
-
-fn convert(v: i128, bits: u8, signed: bool) -> Value {
-    if bits == 1 {
-        return Value::boolean(v != 0);
-    }
-    let m: i128 = 1i128 << bits;
-    let mut r = v.rem_euclid(m);
-    if signed && r >= m / 2 {
-        r -= m;
-    }
-    Value { v: r, bits, signed }
-}
-
-fn promote(a: Value) -> Value {
-    if a.bits < 32 {
-        Value {
-            v: a.v,
-            bits: 32,
-            signed: true,
-        }
-    } else {
-        a
-    }
-}
-
-fn common(a: Value, b: Value) -> (u8, bool) {
-    let a = promote(a);
-    let b = promote(b);
-    if a.signed == b.signed {
-        return (if a.bits > b.bits { a.bits } else { b.bits }, a.signed);
-    }
-    let (u, s) = if a.signed { (b, a) } else { (a, b) };
-    if u.bits >= s.bits {
-        (u.bits, false)
-    } else {
-        (s.bits, true)
-    }
 }
 
 impl Parser {
@@ -407,45 +314,1600 @@ impl Parser {
         Ok(true)
     }
 
-    pub(crate) fn cpp_specifier_entry(&self, line: &mut Line) {
-        let word: &[u8] = match self.cpp.evaluation.specifier {
-            CONSTEXPR => b"constexpr",
-            CONSTEVAL => b"consteval",
-            CONSTINIT => b"constinit",
-            _ => return,
+    pub fn if_constexpr(&mut self, system: &mut System) -> Result<(), Error> {
+        self.advance(system)?;
+        self.expect(system, b"(")?;
+        let start = self.cpp_record(system)?;
+        self.cpp_skip_until(system, b")", b")")?;
+        let r = self.cpp_range(start);
+        let v = match self.cpp_evaluate(system, r)? {
+            Some(v) => v,
+            None if self.cpp.dependent => return self.if_constexpr_generic(system, r),
+            None => return Err(self.cpp_unknown(b"an `if constexpr` condition")),
         };
-        line.put(b", :cpp/constexpr \"");
-        line.put(word);
-        line.put(b"\"");
+        self.expect(system, b")")?;
+        if v.truth() {
+            self.statement(system)?;
+            if self.is_keyword(Keyword::Else) {
+                self.advance(system)?;
+                self.cpp_skip_statement(system)?;
+            }
+        } else {
+            self.cpp_skip_statement(system)?;
+            if self.is_keyword(Keyword::Else) {
+                self.advance(system)?;
+                self.statement(system)?;
+            } else {
+                self.write(system, b"(begin)")?;
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn cpp_enumerator_value(
-        &mut self,
-        system: &mut System,
-        in_class_or_scoped: bool,
-        name: &[u8],
-    ) -> Result<(), Error> {
+    pub fn static_assertion(&mut self, system: &mut System, in_class: bool) -> Result<(), Error> {
         let start = self.cpp_record(system)?;
+        let at = self.t;
+        self.advance(system)?;
+        if !self.is(b"(") {
+            self.cpp_stop();
+            return Err(self.expected(b"`(`"));
+        }
         self.advance(system)?;
         let first = self.cpp.last;
-        self.cpp_skip_until(system, b",", b"}")?;
+        self.cpp_skip_until(system, b",", b")")?;
+        let condition_end = self.cpp.last;
+        self.cpp_skip_until(system, b")", b")")?;
+        self.advance(system)?;
+        if !self.is(b";") {
+            self.cpp_stop();
+            return Err(self.expected(b"`;`"));
+        }
         let r = self.cpp_range(start);
-        let v = self.cpp_evaluate(
+        if self.cpp.dependent || self.cpp.generic {
+            return self.advance(system);
+        }
+        let header = self.cpp_in_header(&at);
+        let snap = self.cpp_snapshot();
+        let out_mark = self.mark();
+        let hoisted_mark = self.hoisted.length();
+        let after = self.cpp_keep_current(system)?;
+        let eval = self.cpp_evaluate(
             system,
             Range {
                 start: first,
-                end: r.end,
+                end: condition_end,
             },
-        )?;
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        match v {
-            Some(v) => {
-                self.cpp.enum_next = v.v;
-                self.cpp.enum_next_known = true;
+        );
+        let v = match eval {
+            Ok(v) => v,
+            Err(e) if header && (e.code == b"X005" || e.code == b"X006") => {
+                self.cpp_restore(system, &snap)?;
+                self.out.truncate(out_mark);
+                self.hoisted.truncate(hoisted_mark);
+                self.cpp_resume_at(system, after)?;
+                let n = e.detail_length.min(160);
+                let mut what = [0u8; 160];
+                what[..n].copy_from_slice(&e.detail[..n]);
+                self.cpp_warn(
+                    b"W017",
+                    &at,
+                    &[b"a header `static_assert` is left out: ", &what[..n]],
+                );
+                return self.advance(system);
             }
-            None => self.cpp.enum_next_known = false,
+            Err(e) => return Err(e),
+        };
+        match v {
+            Some(v) if v.truth() => {}
+            Some(_) => return Err(Error::at(b"X006", &at, &[b"static assertion failed"])),
+            None if header => {
+                self.cpp_warn(
+                    b"W017",
+                    &at,
+                    &[b"a header `static_assert` could not be evaluated"],
+                );
+                return self.advance(system);
+            }
+            None if in_class => return Err(self.cpp_unknown(b"a `static_assert` in a class")),
+            None => {
+                self.cpp_replay(system, r.start, r.end, NONE)?;
+                self.static_assert_declaration(system)?;
+                return self.write(system, b"\n");
+            }
         }
-        self.cpp_enumerator_next(system, in_class_or_scoped, name)
+        self.advance(system)
+    }
+
+    pub fn trait_call(&mut self, system: &mut System, word: &[u8]) -> Result<(), Error> {
+        if self.cpp.dependent
+            && word != b"__builtin_is_constant_evaluated"
+            && word != b"__builtin_constant_p"
+        {
+            let start = self.cpp_record(system)?;
+            let mut w = [0u8; 64];
+            let k = if word.len() < 64 { word.len() } else { 64 };
+            w[..k].copy_from_slice(&word[..k]);
+            self.advance(system)?;
+            self.expect(system, b"(")?;
+            if word == b"__array_extent" {
+                let ty = self.eval_type(system)?;
+                self.expect(system, b",")?;
+                let _ = self.eval_assignment(system, false)?;
+                self.expect(system, b")")?;
+                let _ = self.cpp_range(start);
+                let mut line = Line::new();
+                line.put(b"(call __array_extent ");
+                line.put(ty.get());
+                line.put(b")");
+                return self.cpp_write_line(system, &line);
+            }
+            let (types, count) = self.trait_types(system)?;
+            let r = self.cpp_range(start);
+            let mut i = 0;
+            let mut dependent = false;
+            while i < count {
+                dependent = dependent || self.cpp_names_parameter(system, types[i].get())?;
+                i += 1;
+            }
+            if dependent {
+                let mut line = Line::new();
+                line.put(b"(call ");
+                line.put(&w[..k]);
+                i = 0;
+                while i < count {
+                    line.put(b" ");
+                    line.put(types[i].get());
+                    i += 1;
+                }
+                line.put(b")");
+                return self.cpp_write_line(system, &line);
+            }
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+        }
+        let saved = self.cpp.evaluation.unknown;
+        self.cpp.evaluation.unknown = None;
+        let v = self.eval_trait(system, true, word)?;
+        if self.cpp.evaluation.unknown.is_some() {
+            return Err(self.cpp_unknown(b"a type trait"));
+        }
+        self.cpp.evaluation.unknown = saved;
+        self.write(system, if v.truth() { b"true" } else { b"false" })
+    }
+
+    fn binary_operator(&self, level: usize) -> u8 {
+        if self.t.kind != Kind::Punctuator {
+            return 0;
+        }
+        let mut i = 0;
+        while i < OPERATORS.len() {
+            if OPERATORS[i].2 == level && self.text() == OPERATORS[i].0 {
+                return OPERATORS[i].1;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    fn class_has_field(&self, c: usize) -> bool {
+        let mut i = 0;
+        while i < self.cpp.member_count {
+            let m = self.cpp.member_at(i);
+            if m.class == c && m.role == Role::Field {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn class_has_pure(&self, c: usize) -> bool {
+        let mut i = 0;
+        while i < self.cpp.member_count {
+            let m = self.cpp.member_at(i);
+            if m.class == c && m.pure {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn class_virtual_destructor(&self, c: usize) -> bool {
+        let mut x = c;
+        while x != NONE {
+            let d = self.cpp.special(x, Role::Destructor);
+            if d != NONE && self.cpp.member_at(d).virtual_ {
+                return true;
+            }
+            x = self.cpp.class_at(x).base;
+        }
+        false
+    }
+
+    fn combine(&self, op: u8, a: Value, b: Value) -> Result<Value, Error> {
+        let (bits, signed) = if op == SHL || op == SHR {
+            (promote(a).bits, promote(a).signed)
+        } else {
+            common(a, b)
+        };
+        let x = convert(a.v, bits, signed).v;
+        let y = if op == SHL || op == SHR {
+            b.v
+        } else {
+            convert(b.v, bits, signed).v
+        };
+        let r: i128 = match op {
+            EQ => return Ok(Value::boolean(x == y)),
+            NE => return Ok(Value::boolean(x != y)),
+            LT => return Ok(Value::boolean(x < y)),
+            GT => return Ok(Value::boolean(x > y)),
+            LE => return Ok(Value::boolean(x <= y)),
+            GE => return Ok(Value::boolean(x >= y)),
+            SPACESHIP => {
+                return Ok(Value::int(if x < y {
+                    -1
+                } else if x > y {
+                    1
+                } else {
+                    0
+                }));
+            }
+            BIT_OR => x | y,
+            XOR => x ^ y,
+            BIT_AND => x & y,
+            ADD => x + y,
+            SUB => x - y,
+            MUL => x * y,
+            DIV | REM => {
+                if y == 0 {
+                    return Err(self.ub(b"division by zero"));
+                }
+                if op == DIV { x / y } else { x % y }
+            }
+            SHL | SHR => {
+                if y < 0 || y >= bits as i128 {
+                    return Err(self.ub(b"a shift by more than the width"));
+                }
+                if op == SHL { x << y } else { x >> y }
+            }
+            _ => return Err(self.ub(b"an unknown operator")),
+        };
+        if signed {
+            let max: i128 = (1i128 << (bits - 1)) - 1;
+            if r > max || r < -max - 1 {
+                if op == SHL {
+                    return Ok(convert(r, bits, signed));
+                }
+                return Err(self.ub(b"signed overflow"));
+            }
+        }
+        Ok(convert(r, bits, signed))
+    }
+
+    pub(crate) fn converts(
+        &mut self,
+        system: &mut System,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<Option<bool>, Error> {
+        let mut l = Lisp::new();
+        let mut m = Lisp::new();
+        let mut f = match self.cpp_type_node(from, &mut l) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let mut t = match self.cpp_type_node(to, &mut m) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        while (l.is(f, b"lease") || l.is(f, b"rref"))
+            && l.nth(f, if l.is(f, b"lease") { 2 } else { 1 }) != NIL
+        {
+            f = l.nth(f, if l.is(f, b"lease") { 2 } else { 1 });
+        }
+        while (l.is(f, b"const") || l.is(f, b"volatile")) && l.nth(f, 1) != NIL {
+            f = l.nth(f, 1);
+        }
+        let mut to_mut_ref = false;
+        if m.is(t, b"lease") && m.nth(t, 2) != NIL {
+            let mode = m.nth(t, 1);
+            to_mut_ref = mode != NIL && m.bytes(mode) == b"write";
+            t = m.nth(t, 2);
+        } else if m.is(t, b"rref") && m.nth(t, 1) != NIL {
+            t = m.nth(t, 1);
+        }
+        while (m.is(t, b"const") || m.is(t, b"volatile")) && m.nth(t, 1) != NIL {
+            t = m.nth(t, 1);
+        }
+        if l.bytes(f) == m.bytes(t) {
+            return Ok(Some(true));
+        }
+        let fa = l.shape(f) == Shape::Atom;
+        let ta = m.shape(t) == Shape::Atom;
+        let fb: &[u8] = if fa { l.bytes(f) } else { b"" };
+        let tb: &[u8] = if ta { m.bytes(t) } else { b"" };
+        let fnum = fa && (self.scalar_kind(fb).is_some() || is_floating(fb));
+        let tnum = ta && (self.scalar_kind(tb).is_some() || is_floating(tb));
+        if fnum && tnum {
+            return Ok(Some(!to_mut_ref));
+        }
+        if fa && (fb.starts_with(b"enum.") || self.cpp_is_enum_lisp(fb)) && tnum {
+            return Ok(Some(!to_mut_ref));
+        }
+        let f_sealed = l.is(f, b"sealed-cap") && l.nth(f, 1) != NIL;
+        let t_sealed = m.is(t, b"sealed-cap") && m.nth(t, 1) != NIL;
+        let f_ptr = if f_sealed { l.nth(f, 1) } else { f };
+        let t_ptr = if t_sealed { m.nth(t, 1) } else { t };
+        if fa && (fb == b"nullptr_t" || fb.ends_with(b".nullptr_t")) && m.is(t_ptr, b"ptr") {
+            return Ok(Some(true));
+        }
+        if l.is(f_ptr, b"ptr") && ta && tb == b"_Bool" && !to_mut_ref {
+            return Ok(Some(true));
+        }
+        if l.is(f_ptr, b"ptr") && m.is(t_ptr, b"ptr") {
+            let mut fe = l.nth(f_ptr, 1);
+            let mut te = m.nth(t_ptr, 1);
+            while fe != NIL && (l.is(fe, b"const") || l.is(fe, b"volatile")) && l.nth(fe, 1) != NIL
+            {
+                fe = l.nth(fe, 1);
+            }
+            while te != NIL && (m.is(te, b"const") || m.is(te, b"volatile")) && m.nth(te, 1) != NIL
+            {
+                te = m.nth(te, 1);
+            }
+            if te != NIL && m.shape(te) == Shape::Atom && m.bytes(te) == b"void" {
+                return Ok(Some(true));
+            }
+            if f_sealed != t_sealed {
+                return Ok(Some(false));
+            }
+            if fe != NIL && l.shape(fe) == Shape::Atom && l.bytes(fe) == b"void" {
+                return Ok(Some(false));
+            }
+            if fe != NIL && te != NIL {
+                if l.bytes(fe) == m.bytes(te) {
+                    return Ok(Some(true));
+                }
+                if l.shape(fe) == Shape::Atom && m.shape(te) == Shape::Atom {
+                    let fc = self.cpp.class(l.bytes(fe));
+                    let tc = self.cpp.class(m.bytes(te));
+                    if fc != NONE && tc != NONE && self.base_steps(fc, tc) > 0 {
+                        return Ok(Some(true));
+                    }
+                }
+            }
+            return Ok(Some(false));
+        }
+        let mut fc = if fa { self.cpp.class(fb) } else { NONE };
+        if fc == NONE && l.is(f, b"instance") {
+            let at = self.t;
+            let mut r = Line::new();
+            if self.realise(system, l.bytes(f), &mut r, &at).is_ok() && !r.overflow {
+                fc = self.cpp.class(r.get());
+            }
+        }
+        let mut tc = if ta { self.cpp.class(tb) } else { NONE };
+        if tc == NONE && m.is(t, b"instance") {
+            let at = self.t;
+            let mut r = Line::new();
+            if self.realise(system, m.bytes(t), &mut r, &at).is_ok() && !r.overflow {
+                tc = self.cpp.class(r.get());
+            }
+        }
+        if fc != NONE && tc != NONE && self.base_steps(fc, tc) > 0 {
+            return Ok(Some(true));
+        }
+        if fc != NONE {
+            let mut cur = fc;
+            let mut steps = 0usize;
+            while cur != NONE && steps < 8 {
+                let mut mi = 0usize;
+                while mi < self.cpp.member_count {
+                    let mem = self.cpp.member_at(mi);
+                    if mem.class == cur
+                        && mem.role == Role::Method
+                        && !mem.explicit_
+                        && !mem.deleted
+                        && mem.name().starts_with(b"operator ")
+                    {
+                        if mem.template == NONE {
+                            let mut msig = Line::new();
+                            self.cpp_get(system, mem.signature, &mut msig)?;
+                            let mut ml = Lisp::new();
+                            if let Some(mf) = ml.read(msig.get()) {
+                                let mps = super::classes::fn_parameters(&ml, mf);
+                                let mres = if mps != NIL { ml.next(mps) } else { NIL };
+                                if mres != NIL {
+                                    let mut cres = Line::new();
+                                    self.canonical_types(ml.bytes(mres), &mut cres, 0);
+                                    if !cres.overflow {
+                                        if cres.get() == m.bytes(t) {
+                                            return Ok(Some(true));
+                                        }
+                                        if cres.get() != from
+                                            && self.cpp.class(cres.get()) == NONE
+                                            && self.converts(system, cres.get(), to)? == Some(true)
+                                        {
+                                            return Ok(Some(true));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if m.is(t, b"ptr") && m.nth(t, 1) != NIL {
+                            let tp = self.cpp.template_at(mem.template);
+                            let sig_span = if mem.signature.1 > mem.signature.0 {
+                                mem.signature
+                            } else {
+                                tp.signature
+                            };
+                            if tp.count == 1 && sig_span.1 > sig_span.0 {
+                                let mut msig = Line::new();
+                                self.cpp_get(system, sig_span, &mut msig)?;
+                                let mut ml = Lisp::new();
+                                if let Some(mf) = ml.read(msig.get()) {
+                                    let mps = super::classes::fn_parameters(&ml, mf);
+                                    let mres = if mps != NIL { ml.next(mps) } else { NIL };
+                                    if mres != NIL && ml.is(mres, b"ptr") {
+                                        let mut tline = Line::new();
+                                        tline.put(m.bytes(m.nth(t, 1)));
+                                        if !tline.overflow {
+                                            let saved_cls = self.cpp.class;
+                                            let saved_ns = self.cpp.namespace;
+                                            self.cpp.class = cur;
+                                            self.cpp.namespace = self.cpp.class_at(cur).namespace;
+                                            let holds = self.cpp_constraints_hold(
+                                                system,
+                                                mem.template,
+                                                &tline,
+                                                &tp.token,
+                                            );
+                                            self.cpp.class = saved_cls;
+                                            self.cpp.namespace = saved_ns;
+                                            if let Ok(true) = holds {
+                                                return Ok(Some(true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    mi += 1;
+                }
+                cur = self.cpp.class_at(cur).base;
+                steps += 1;
+            }
+        }
+        if tc != NONE && !to_mut_ref {
+            let mut mi = 0usize;
+            while mi < self.cpp.member_count {
+                let mem = self.cpp.member_at(mi);
+                if mem.class == tc
+                    && mem.role == Role::Constructor
+                    && !mem.explicit_
+                    && !mem.deleted
+                {
+                    if mem.template == NONE {
+                        let mut msig = Line::new();
+                        self.cpp_get(system, mem.signature, &mut msig)?;
+                        let mut ml = Lisp::new();
+                        if let Some(mf) = ml.read(msig.get()) {
+                            let mps = super::classes::fn_parameters(&ml, mf);
+                            if mps != NIL {
+                                let p0 = ml.first(mps);
+                                let p_arg = if p0 != NIL && ml.bytes(p0) == b"this" {
+                                    super::lisp::parameter(&ml, p0).1
+                                } else {
+                                    p0
+                                };
+                                if p_arg != NIL {
+                                    let (p1_ty, after_p1) = super::lisp::parameter(&ml, p_arg);
+                                    let rest_default = after_p1 == NIL
+                                        || super::choose::default_of(&ml, ml.next(after_p1)) != NIL;
+                                    if p1_ty != NIL && rest_default {
+                                        let mut cp = Line::new();
+                                        self.canonical_types(ml.bytes(p1_ty), &mut cp, 0);
+                                        if !cp.overflow {
+                                            let mut pl = Lisp::new();
+                                            if let Some(mut pn) = pl.read(cp.get()) {
+                                                if pl.is(pn, b"lease") && pl.nth(pn, 2) != NIL {
+                                                    pn = pl.nth(pn, 2);
+                                                }
+                                                while (pl.is(pn, b"const")
+                                                    || pl.is(pn, b"volatile"))
+                                                    && pl.nth(pn, 1) != NIL
+                                                {
+                                                    pn = pl.nth(pn, 1);
+                                                }
+                                                if pl.bytes(pn) == l.bytes(f)
+                                                    || (fnum
+                                                        && pl.shape(pn) == Shape::Atom
+                                                        && (self
+                                                            .scalar_kind(pl.bytes(pn))
+                                                            .is_some()
+                                                            || is_floating(pl.bytes(pn))))
+                                                {
+                                                    return Ok(Some(true));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let tp = self.cpp.template_at(mem.template);
+                        let sig_span = if mem.signature.1 > mem.signature.0 {
+                            mem.signature
+                        } else {
+                            tp.signature
+                        };
+                        if sig_span.1 > sig_span.0 && tp.pack == NONE {
+                            let mut msig = Line::new();
+                            self.cpp_get(system, sig_span, &mut msig)?;
+                            let mut ps = self.params(system, mem.template)?;
+                            let mut dargs = super::deduce::Arguments::new();
+                            dargs.types.put(from);
+                            dargs.count = 1;
+                            let mut deduced = Line::new();
+                            let none = Line::new();
+                            let saved_cls = self.cpp.class;
+                            let saved_ns = self.cpp.namespace;
+                            self.cpp.class = tc;
+                            self.cpp.namespace = self.cpp.class_at(tc).namespace;
+                            let ded = self.cpp_deduce(
+                                system,
+                                &mut ps,
+                                msig.get(),
+                                &dargs,
+                                (&none, 0),
+                                mem.template,
+                                &tp.token,
+                                &mut deduced,
+                            );
+                            let ok = if ded.is_ok() {
+                                if super::concepts::constrained(&tp) {
+                                    match self.cpp_constraints_hold(
+                                        system,
+                                        mem.template,
+                                        &deduced,
+                                        &tp.token,
+                                    ) {
+                                        Ok(true) => true,
+                                        _ => false,
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            self.cpp.class = saved_cls;
+                            self.cpp.namespace = saved_ns;
+                            if ok {
+                                return Ok(Some(true));
+                            }
+                        }
+                    }
+                }
+                mi += 1;
+            }
+        }
+        Ok(Some(false))
+    }
+
+    pub(crate) fn cpp_array_bound(&mut self, system: &mut System) -> Result<bool, Error> {
+        if self.cpp.recording
+            || (self.cpp_namespace_here() == NONE
+                && (self.t.kind != Kind::Identifier
+                    || (self.eval_function(self.t.name, NONE) == NONE
+                        && self.eval_constant(self.t.name, NONE).is_none())))
+        {
+            return Ok(false);
+        }
+        let start = self.cpp_record(system)?;
+        if let Err(e) = self.cpp_skip_until(system, b"]", b"]") {
+            self.cpp_stop();
+            return Err(e);
+        }
+        let r = self.cpp_range(start);
+        if let Some(v) = self.cpp_evaluate(system, r)? {
+            let mut line = Line::new();
+            if v.v < 0 {
+                line.put(b"-");
+                line.number((-v.v) as u64);
+            } else {
+                line.number(v.v as u64);
+            }
+            self.write(system, line.get())?;
+            return Ok(true);
+        }
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(false)
+    }
+
+    fn cpp_class_empty(&self, c: usize, depth: usize) -> bool {
+        if c == NONE || depth > 8 {
+            return false;
+        }
+        let k = self.cpp.class_at(c);
+        if k.vptr {
+            return false;
+        }
+        if k.base != NONE && !self.cpp_class_empty(k.base, depth + 1) {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.cpp.member_count {
+            let m = self.cpp.member_at(i);
+            if m.class == c && m.role == Role::Field {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub(crate) fn cpp_class_enumerator_value(&self, c: usize, name: &[u8]) -> Option<i128> {
+        let i = self.cpp.class_constant(c, name);
+        if i == NONE {
+            return None;
+        }
+        let e = self.cpp.class_enum_at(i);
+        if e.known { Some(e.value) } else { None }
+    }
+
+    pub(crate) fn cpp_class_field_count(&self, c: usize) -> usize {
+        if c == NONE {
+            return 0;
+        }
+        let mut chain = [NONE; 16];
+        let mut depth = 0usize;
+        let mut cur = c;
+        while cur != NONE && depth < 16 {
+            chain[depth] = cur;
+            depth += 1;
+            cur = self.cpp.class_at(cur).base;
+        }
+        let mut count = 0usize;
+        let mut di = depth;
+        while di > 0 {
+            di -= 1;
+            let cls = chain[di];
+            let mut mi = 0usize;
+            while mi < self.cpp.member_count {
+                let m = self.cpp.member_at(mi);
+                if m.class == cls && m.role == Role::Field && m.instance == NONE {
+                    count += 1;
+                }
+                mi += 1;
+            }
+        }
+        count
+    }
+
+    pub(crate) fn cpp_class_field_index(&self, c: usize, field: &[u8]) -> Option<usize> {
+        if c == NONE {
+            return None;
+        }
+        let mut chain = [NONE; 16];
+        let mut depth = 0usize;
+        let mut cur = c;
+        while cur != NONE && depth < 16 {
+            chain[depth] = cur;
+            depth += 1;
+            cur = self.cpp.class_at(cur).base;
+        }
+        let mut idx = 0usize;
+        let mut di = depth;
+        while di > 0 {
+            di -= 1;
+            let cls = chain[di];
+            let mut mi = 0usize;
+            while mi < self.cpp.member_count {
+                let m = self.cpp.member_at(mi);
+                if m.class == cls && m.role == Role::Field && m.instance == NONE {
+                    if m.name() == field {
+                        return Some(idx);
+                    }
+                    idx += 1;
+                }
+                mi += 1;
+            }
+        }
+        None
+    }
+
+    fn cpp_class_offsetof(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        field: &[u8],
+        nesting: usize,
+    ) -> Result<Option<u64>, Error> {
+        let k = self.cpp.class_at(c);
+        let mut cur_bit = 0u64;
+        if k.vptr {
+            cur_bit = self.cpp_pointer_bytes(system)? * 8;
+        }
+        if k.base != NONE && !self.cpp_class_empty(k.base, 0) {
+            if let Some(off) = self.cpp_class_offsetof(system, k.base, field, nesting + 1)? {
+                let mut b = Line::new();
+                b.put(self.cpp.class_at(k.base).lisp());
+                if let Some((_, a)) = self.cpp_size(system, b.get(), nesting + 1)? {
+                    return Ok(Some(cur_bit.div_ceil(8).div_ceil(a) * a + off));
+                }
+            }
+            let mut b = Line::new();
+            b.put(self.cpp.class_at(k.base).lisp());
+            match self.cpp_size(system, b.get(), nesting + 1)? {
+                Some((s, a)) => {
+                    let off = cur_bit.div_ceil(8).div_ceil(a) * a;
+                    cur_bit = (off + s) * 8;
+                }
+                None => return Ok(None),
+            }
+        }
+        let mut i = 0;
+        while i < self.cpp.member_count {
+            let m = self.cpp.member_at(i);
+            if m.class == c && m.role == Role::Field {
+                let mut t = Line::new();
+                self.cpp_get(system, m.signature, &mut t)?;
+                let bits = if i < super::state::HASH_CAP {
+                    self.cpp.member_bits[i]
+                } else {
+                    0
+                };
+                match self.cpp_size(system, t.get(), nesting + 1)? {
+                    Some((s, a)) => {
+                        if k.union {
+                            if m.name() == field {
+                                return Ok(Some(0));
+                            }
+                        } else if bits == 255 {
+                            let unit_bits = a * 8;
+                            if unit_bits > 0 {
+                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
+                            }
+                        } else if bits > 0 {
+                            let w = bits as u64;
+                            let unit_bits = s * 8;
+                            if unit_bits > 0 && cur_bit / unit_bits != (cur_bit + w - 1) / unit_bits
+                            {
+                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
+                            }
+                            if m.name() == field {
+                                return Ok(Some(cur_bit / 8));
+                            }
+                            cur_bit += w;
+                        } else {
+                            let off = cur_bit.div_ceil(8).div_ceil(a) * a;
+                            if m.name() == field {
+                                return Ok(Some(off));
+                            }
+                            cur_bit = (off + s) * 8;
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    fn cpp_class_size(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        nesting: usize,
+    ) -> Result<Option<(u64, u64)>, Error> {
+        let k = self.cpp.class_at(c);
+        let mut cur_bit = 0u64;
+        let mut union_size = 0u64;
+        let mut align = 1u64;
+        if k.vptr {
+            let p = self.cpp_pointer_bytes(system)?;
+            cur_bit = p * 8;
+            align = p;
+        }
+        if k.base != NONE && !self.cpp_class_empty(k.base, 0) {
+            let mut b = Line::new();
+            let base_cl = self.cpp.class_at(k.base);
+            b.put(base_cl.lisp());
+            match self.cpp_size(system, b.get(), nesting + 1)? {
+                Some((s, a)) => {
+                    let ba = if k.packed { 1 } else { a };
+                    let off = cur_bit.div_ceil(8).div_ceil(ba) * ba;
+                    cur_bit = (off + s) * 8;
+                    align = if ba > align { ba } else { align };
+                }
+                None => return Ok(None),
+            }
+        }
+        let mut i = 0;
+        while i < self.cpp.member_count {
+            let m = self.cpp.member_at(i);
+            if m.class == c && m.role == Role::Field {
+                let mut t = Line::new();
+                self.cpp_get(system, m.signature, &mut t)?;
+                let bits = if i < super::state::HASH_CAP {
+                    self.cpp.member_bits[i]
+                } else {
+                    0
+                };
+                match self.cpp_size(system, t.get(), nesting + 1)? {
+                    Some((s, a)) => {
+                        if k.union {
+                            if s > union_size {
+                                union_size = s;
+                            }
+                            if a > align {
+                                align = a;
+                            }
+                        } else if bits == 255 {
+                            let unit_bits = a * 8;
+                            if unit_bits > 0 {
+                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
+                            }
+                        } else if bits > 0 {
+                            let w = bits as u64;
+                            let unit_bits = s * 8;
+                            if unit_bits > 0 && cur_bit / unit_bits != (cur_bit + w - 1) / unit_bits
+                            {
+                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
+                            }
+                            cur_bit += w;
+                            if a > align {
+                                align = a;
+                            }
+                        } else {
+                            let fa = if k.packed { 1 } else { a };
+                            let off = cur_bit.div_ceil(8).div_ceil(fa) * fa;
+                            cur_bit = (off + s) * 8;
+                            if fa > align {
+                                align = fa;
+                            }
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            }
+            i += 1;
+        }
+        let size = if k.union {
+            union_size
+        } else {
+            cur_bit.div_ceil(8)
+        };
+        if size == 0 {
+            return Ok(Some((1, 1)));
+        }
+        Ok(Some((size.div_ceil(align) * align, align)))
+    }
+
+    pub(crate) fn cpp_consteval_call(
+        &mut self,
+        system: &mut System,
+        m: u64,
+    ) -> Result<bool, Error> {
+        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
+        {
+            return Ok(false);
+        }
+        let end_m = self.mark();
+        if end_m <= m || end_m - m > 256 {
+            return Ok(false);
+        }
+        let mut callee = Line::new();
+        self.cpp_copy(system, m, end_m, &mut callee)?;
+        let cb = callee.get();
+        let mut f = NONE;
+        if let Ok(cid) = self.pp.intern(system, cb) {
+            let cand = self.eval_function(cid, NONE);
+            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
+                f = cand;
+            }
+        }
+        if f == NONE {
+            let mut i = self.cpp.evaluation.function_count;
+            while i > 0 {
+                i -= 1;
+                let row = self.cpp.evaluation.functions[i];
+                if row.is_consteval
+                    && row.mangled_len > 0
+                    && (&row.mangled[..row.mangled_len] == cb
+                        || (cb.starts_with(b"(overload ")
+                            && super::declarations::find(cb, &row.mangled[..row.mangled_len])
+                                .is_some()))
+                {
+                    f = i;
+                    break;
+                }
+            }
+        }
+        if f == NONE {
+            return Ok(false);
+        }
+        self.cpp_consteval_eval(system, m, f)
+    }
+
+    pub(crate) fn cpp_consteval_call_named(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        word: &[u8],
+    ) -> Result<bool, Error> {
+        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
+        {
+            return Ok(false);
+        }
+        let mut f = NONE;
+        if let Ok(cid) = self.pp.intern(system, word) {
+            let cand = self.eval_function(cid, NONE);
+            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
+                f = cand;
+            }
+        }
+        if f == NONE {
+            return Ok(false);
+        }
+        self.cpp_consteval_eval(system, m, f)
+    }
+
+    fn cpp_consteval_eval(&mut self, system: &mut System, m: u64, f: usize) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        if let Err(e) = self.advance(system) {
+            self.cpp_stop();
+            return Err(e);
+        }
+        if let Err(e) = self.cpp_skip_until(system, b")", b")") {
+            self.cpp_stop();
+            return Err(e);
+        }
+        if let Err(e) = self.advance(system) {
+            self.cpp_stop();
+            return Err(e);
+        }
+        let r = self.cpp_range(start);
+        let row = self.cpp.evaluation.functions[f];
+        let outer = self.cpp.evaluation.active;
+        let specifier = self.cpp.evaluation.specifier;
+        self.cpp.evaluation.active = true;
+        self.cpp.evaluation.unknown = None;
+        self.cpp.evaluation.non_scalar = false;
+        if !outer {
+            self.cpp.evaluation.steps = 0;
+        }
+        let floor = self.cpp_bounded(system, r, NONE)?;
+        let v = self.eval_call(system, true, f);
+        let _ = self.cpp_bounded_end(system, floor, v.is_ok(), b"a `consteval` call");
+        let unknown = self.cpp.evaluation.unknown.is_some();
+        self.cpp.evaluation.active = outer;
+        self.cpp.evaluation.specifier = specifier;
+        if let Ok(val) = v
+            && !unknown
+        {
+            self.out.truncate(m);
+            let mut line = Line::new();
+            line.put(b"(the ");
+            if row.result.bits == 64 {
+                line.put(if row.result.signed {
+                    b"long-long "
+                } else {
+                    b"unsigned-long-long "
+                });
+            } else if row.result.bits == 32 && !row.result.signed {
+                line.put(b"unsigned ");
+            } else {
+                line.put(b"int ");
+            }
+            if val.v < 0 {
+                line.put(b"-");
+                line.number((-val.v) as u64);
+            } else {
+                line.number(val.v as u64);
+            }
+            line.put(b")");
+            self.write(system, line.get())?;
+            self.cpp.operand.at = u64::MAX;
+            return Ok(true);
+        }
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(false)
+    }
+
+    pub(crate) fn cpp_constexpr_function(
+        &mut self,
+        system: &mut System,
+        l: &Lisp,
+        form: usize,
+        params: usize,
+        result: usize,
+    ) -> Result<(), Error> {
+        let mut s = self.cpp.evaluation.specifier;
+        if s != CONSTEXPR && s != CONSTEVAL {
+            let map = l.nth(form, 2);
+            if map != NIL && l.shape(map) == Shape::Map {
+                let mut k = l.first(map);
+                while k != NIL {
+                    let v = l.next(k);
+                    if v != NIL && l.bytes(k) == b":cpp/constexpr" {
+                        let b = l.bytes(v);
+                        if b == b"\"constexpr\"" {
+                            s = CONSTEXPR;
+                        } else if b == b"\"consteval\"" {
+                            s = CONSTEVAL;
+                        }
+                    }
+                    k = if v == NIL { NIL } else { l.next(v) };
+                }
+            }
+        }
+        if (s != CONSTEXPR && s != CONSTEVAL)
+            || self.cpp.class != NONE
+            || self.cpp.instance != NONE
+            || self.cpp.qualified.found
+            || self.cpp.recording
+        {
+            return Ok(());
+        }
+        if self.cpp.evaluation.function_count == CONSTEXPRS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"too many `constexpr` functions (CONSTEXPRS)"],
+            ));
+        }
+        let mut short: &[u8] = l.bytes(l.nth(form, 1));
+        let map = l.nth(form, 2);
+        if map != NIL && l.shape(map) == Shape::Map {
+            let mut k = l.first(map);
+            while k != NIL {
+                let v = l.next(k);
+                if v != NIL && l.bytes(k) == b":cpp/name" {
+                    let mut b = l.bytes(v);
+                    if b.len() >= 2 && b[0] == b'"' {
+                        b = &b[1..b.len() - 1];
+                    }
+                    let mut i = b.len();
+                    while i > 0 && b[i - 1] != b'.' {
+                        i -= 1;
+                    }
+                    short = &b[i..];
+                }
+                k = if v == NIL { NIL } else { l.next(v) };
+            }
+        }
+        let mangled_bytes = l.bytes(l.nth(form, 1));
+        let mut row = Constexpr {
+            name: self.pp.intern(system, short)?,
+            namespace: self.cpp.namespace,
+            params: [NO_NAME; PARAMS],
+            kinds: [Value::int(0); PARAMS],
+            count: 0,
+            result: Value::int(0),
+            body: Range::new(),
+            ref_mask: 0,
+            is_void: false,
+            is_consteval: s == CONSTEVAL,
+            str_mask: 0,
+            default_str: [0; 32],
+            default_str_len: 0,
+            mangled: [0; 128],
+            mangled_len: 0,
+        };
+        let ml = mangled_bytes.len().min(row.mangled.len());
+        row.mangled[..ml].copy_from_slice(&mangled_bytes[..ml]);
+        row.mangled_len = ml;
+        let mut evaluable = true;
+        if result != NIL {
+            match self.integer_kind(system, l.bytes(result))? {
+                Some((bits, signed)) => row.result = Value { v: 0, bits, signed },
+                None => evaluable = false,
+            }
+        }
+        let mut p = if params == NIL { NIL } else { l.first(params) };
+        while p != NIL {
+            let (ty, next) = super::lisp::parameter(l, p);
+            if ty == NIL || row.count == PARAMS {
+                evaluable = false;
+                break;
+            }
+            match self.integer_kind(system, l.bytes(ty))? {
+                Some((bits, signed)) => row.kinds[row.count] = Value { v: 0, bits, signed },
+                None if super::declarations::find(l.bytes(ty), b"initializer_list<").is_some() => {
+                    row.kinds[row.count] = Value {
+                        v: 0,
+                        bits: 0,
+                        signed: false,
+                    };
+                }
+                None if super::declarations::find(l.bytes(ty), b"basic_string_view<").is_some()
+                    || super::declarations::find(l.bytes(ty), b"string_view").is_some()
+                    || super::declarations::find(l.bytes(ty), b"(ptr (const char))").is_some()
+                    || super::declarations::find(l.bytes(ty), b"(ptr char)").is_some() =>
+                {
+                    row.kinds[row.count] = Value {
+                        v: 0,
+                        bits: 64,
+                        signed: false,
+                    };
+                    if row.count < 32 {
+                        row.str_mask |= 1u32 << row.count;
+                    }
+                    let pmap = l.next(ty);
+                    if pmap != NIL && l.shape(pmap) == Shape::Map {
+                        let mut mk = l.first(pmap);
+                        while mk != NIL {
+                            let mv = l.next(mk);
+                            if mv != NIL && l.bytes(mk) == b":cpp/default" {
+                                let raw = l.bytes(mv);
+                                let mut qi = 0usize;
+                                while qi < raw.len() && raw[qi] != b'"' {
+                                    qi += 1;
+                                }
+                                if qi < raw.len() {
+                                    let sstart = qi + 1;
+                                    let mut send = sstart;
+                                    while send < raw.len() && raw[send] != b'"' {
+                                        if raw[send] == b'\\' && send + 1 < raw.len() {
+                                            send += 2;
+                                        } else {
+                                            send += 1;
+                                        }
+                                    }
+                                    if send < raw.len() {
+                                        let inner = &raw[sstart..send];
+                                        let dl = inner.len().min(row.default_str.len());
+                                        row.default_str[..dl].copy_from_slice(&inner[..dl]);
+                                        row.default_str_len = dl;
+                                    }
+                                }
+                            }
+                            mk = if mv == NIL { NIL } else { l.next(mv) };
+                        }
+                    }
+                }
+                None => evaluable = false,
+            }
+            row.params[row.count] = self.pp.intern(system, l.bytes(p))?;
+            row.count += 1;
+            p = next;
+        }
+        if !evaluable {
+            return Ok(());
+        }
+        let start = self.cpp_record(system)?;
+        self.cpp_skip_balanced(system)?;
+        row.body = self.cpp_range(start);
+        let e = &mut self.cpp.evaluation;
+        e.functions[e.function_count] = row;
+        e.function_count += 1;
+        self.cpp_replay(system, row.body.start, row.body.end, NONE)?;
+        Ok(())
+    }
+
+    pub(crate) fn cpp_constexpr_variable(
+        &mut self,
+        system: &mut System,
+        var_name: &[u8],
+        ty: &[u8],
+    ) -> Result<(), Error> {
+        self.cpp.evaluation.folded = false;
+        let s = self.cpp.evaluation.specifier;
+        if (s != CONSTEXPR && s != CONSTINIT) || !self.is(b"=") {
+            return Ok(());
+        }
+        let kind = self.integer_kind(system, ty)?;
+        let is_array = super::declarations::find(ty, b"array<").is_some()
+            || super::declarations::find(ty, b"(array ").is_some()
+            || super::declarations::find(ty, b".array").is_some();
+        let mut ty_canon = Line::new();
+        self.canonical_types(ty, &mut ty_canon, 0);
+        let mut ts_strip = ty_canon.get();
+        while (ts_strip.starts_with(b"(const ") || ts_strip.starts_with(b"(volatile "))
+            && ts_strip.ends_with(b")")
+        {
+            let pref = if ts_strip.starts_with(b"(const ") {
+                7
+            } else {
+                10
+            };
+            ts_strip = &ts_strip[pref..ts_strip.len() - 1];
+        }
+        let struct_cls = if kind.is_none() && !is_array {
+            self.cpp.class(ts_strip)
+        } else {
+            NONE
+        };
+        let is_auto = kind.is_none()
+            && (super::declarations::find(ty, b"__auto_type").is_some()
+                || super::declarations::find(ty, b"PermissionSet").is_some()
+                || is_array
+                || struct_cls != NONE);
+        if kind.is_none() && !is_auto {
+            return Ok(());
+        }
+        let start = self.cpp_record(system)?;
+        self.advance(system)?;
+        let first = self.cpp.last;
+        let is_braced = self.is(b"{");
+        let is_lambda = is_auto && !is_array && self.is(b"[");
+        self.cpp_skip_until(system, b",", b";")?;
+        let r = self.cpp_range(start);
+        let mut is_iife = false;
+        if is_lambda {
+            let lam_range = Range {
+                start: first,
+                end: r.end,
+            };
+            let ldepth = self.cpp_replay(system, lam_range.start, lam_range.end, NONE)?;
+            let mut parsed: Option<Constexpr> = None;
+            if self.is(b"[") {
+                let _ = self.advance(system);
+                let _ = self.cpp_skip_until(system, b"]", b"]");
+                let _ = self.advance(system);
+                let mut row = Constexpr {
+                    name: NO_NAME,
+                    namespace: self.cpp.namespace,
+                    params: [NO_NAME; PARAMS],
+                    kinds: [Value {
+                        v: 0,
+                        bits: 0,
+                        signed: false,
+                    }; PARAMS],
+                    count: 0,
+                    result: Value {
+                        v: 0,
+                        bits: 0,
+                        signed: false,
+                    },
+                    body: Range::new(),
+                    ref_mask: 0,
+                    is_void: true,
+                    is_consteval: false,
+                    str_mask: 0,
+                    default_str: [0; 32],
+                    default_str_len: 0,
+                    mangled: [0; 128],
+                    mangled_len: 0,
+                };
+                let mut ok = true;
+                if self.is(b"(") {
+                    let _ = self.advance(system);
+                    if !self.is(b")") {
+                        loop {
+                            let mut is_ref = false;
+                            let mut last_name = NO_NAME;
+                            let mut pdepth = 0u32;
+                            while self.t.kind != Kind::End && self.cpp.frame_count > ldepth {
+                                if pdepth == 0 && (self.is(b",") || self.is(b")")) {
+                                    break;
+                                }
+                                if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                                    pdepth += 1;
+                                } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                                    pdepth = pdepth.saturating_sub(1);
+                                } else if pdepth == 0 && self.is(b"&") {
+                                    is_ref = true;
+                                } else if pdepth == 0 && self.is_name() {
+                                    let (pw, pn) = self.cpp_word();
+                                    last_name = self.pp.intern(system, &pw[..pn])?;
+                                }
+                                let _ = self.advance(system);
+                            }
+                            if row.count < PARAMS && last_name != NO_NAME {
+                                row.params[row.count] = last_name;
+                                if is_ref && row.count < 32 {
+                                    row.ref_mask |= 1u32 << row.count;
+                                }
+                                row.count += 1;
+                            } else {
+                                ok = false;
+                            }
+                            if !self.is(b",") {
+                                break;
+                            }
+                            let _ = self.advance(system);
+                        }
+                    }
+                    if self.is(b")") {
+                        let _ = self.advance(system);
+                    } else {
+                        ok = false;
+                    }
+                }
+                while ok
+                    && !self.is(b"{")
+                    && self.t.kind != Kind::End
+                    && self.cpp.frame_count > ldepth
+                {
+                    if self.is(b"(") {
+                        let _ = self.skip_balanced(system);
+                    } else if self.is(b"[") {
+                        let _ = self.advance(system);
+                        let _ = self.cpp_skip_until(system, b"]", b"]");
+                        let _ = self.advance(system);
+                    } else {
+                        let _ = self.advance(system);
+                    }
+                }
+                if ok && self.is(b"{") {
+                    let bstart = self.cpp_record(system)?;
+                    if self.skip_balanced(system).is_ok() {
+                        if self.is(b"(") && struct_cls != NONE {
+                            is_iife = true;
+                        } else {
+                            row.body = self.cpp_range(bstart);
+                            parsed = Some(row);
+                        }
+                    } else {
+                        self.cpp_stop();
+                    }
+                }
+            }
+            self.cpp_abandon(system, ldepth)?;
+            if !is_iife {
+                if let Some(mut ce) = parsed
+                    && !var_name.is_empty()
+                {
+                    let index = self.pp.intern(system, var_name)?;
+                    let namespace = self.cpp.namespace;
+                    ce.name = index;
+                    ce.namespace = namespace;
+                    let e = &mut self.cpp.evaluation;
+                    let mut replaced = false;
+                    let mut fi = e.function_count;
+                    while fi > 0 {
+                        fi -= 1;
+                        if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
+                            e.functions[fi] = ce;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if !replaced && e.function_count < CONSTEXPRS {
+                        e.functions[e.function_count] = ce;
+                        e.function_count += 1;
+                    }
+                }
+                self.cpp_replay(system, r.start, r.end, NONE)?;
+                return Ok(());
+            }
+        }
+        if struct_cls != NONE && is_braced {
+            let init_range = Range {
+                start: first,
+                end: r.end,
+            };
+            if let Ok(Some(mut cs)) = self.cpp_eval_struct_in(system, struct_cls, init_range, NONE)
+                && !var_name.is_empty()
+            {
+                cs.name = self.pp.intern(system, var_name)?;
+                cs.owner = self.cpp.class;
+                self.record_const_struct(cs);
+            }
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            return Ok(());
+        }
+        if !((is_auto && !is_array && struct_cls == NONE) && is_braced) {
+            let saved_frames = self.cpp.frame_count;
+            let saved_floor = self.cpp.floor;
+            let saved_t = self.t;
+            let saved_spell = self.cpp_keep_spelling();
+            let saved_out = self.mark();
+            let saved_vars = self.cpp.variable_count;
+            let saved_usings = self.cpp.using_count;
+            let entered_scope = self.scope.enter(&self.t).is_ok();
+            self.cpp.evaluation.last_struct = None;
+            let eval_res = self.cpp_evaluate(
+                system,
+                Range {
+                    start: first,
+                    end: r.end,
+                },
+            );
+            self.out.truncate(saved_out);
+            self.cpp.variable_count = saved_vars;
+            self.cpp.using_count = saved_usings;
+            if entered_scope {
+                let _ = self.scope.leave(system);
+            }
+            self.cpp.drop_typedefs(self.scope.depth);
+            match eval_res {
+                Ok(Some(v)) => {
+                    if let Some(mut cs) = self.cpp.evaluation.last_struct {
+                        if struct_cls != NONE && cs.class == NONE {
+                            cs.class = struct_cls;
+                        }
+                        if (cs.class != NONE || cs.count > 0) && !var_name.is_empty() {
+                            if cs.class != NONE {
+                                let fc = self.cpp_class_field_count(cs.class);
+                                if cs.count < fc && fc <= STRUCT_FIELDS {
+                                    cs.count = fc;
+                                }
+                            }
+                            cs.name = self.pp.intern(system, var_name)?;
+                            cs.owner = self.cpp.class;
+                            self.record_const_struct(cs);
+                        }
+                    }
+                    if let Some(k) = kind {
+                        self.cpp.evaluation.fold = convert(v.v, k.0, k.1);
+                        self.cpp.evaluation.folded = true;
+                        self.cpp.evaluation.non_scalar = false;
+                    } else if struct_cls != NONE || self.cpp.evaluation.last_struct.is_some() {
+                        self.cpp.evaluation.fold = v;
+                        self.cpp.evaluation.folded = true;
+                        self.cpp.evaluation.non_scalar = true;
+                    } else if !is_iife {
+                        self.cpp.evaluation.fold = v;
+                        self.cpp.evaluation.folded = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if !is_auto {
+                        return Err(e);
+                    }
+                    self.cpp.frame_count = saved_frames;
+                    self.cpp.floor = saved_floor;
+                    self.t = saved_t;
+                    self.cpp_restore_spelling(&saved_spell);
+                }
+            }
+        }
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(())
+    }
+
+    pub(crate) fn cpp_converted(
+        &mut self,
+        system: &mut System,
+        v: Value,
+        ty: &[u8],
+    ) -> Result<Value, Error> {
+        Ok(match self.integer_kind(system, ty)? {
+            Some((1, _)) => Value::boolean(v.v != 0),
+            Some((bits, signed)) => convert(v.v, bits, signed),
+            None => v,
+        })
+    }
+
+    fn cpp_emit_const_struct(
+        &self,
+        c: usize,
+        cs: &ConstStruct,
+        fi: &mut usize,
+        out: &mut Line,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 || out.overflow {
+            return false;
+        }
+        let cl = self.cpp.class_at(c);
+        if cl.base_count > 1 || cl.union {
+            return false;
+        }
+        out.put(b"(make ");
+        out.put(cl.lisp());
+        out.put(b" {");
+        let mut wrote = 0usize;
+        if cl.base != NONE {
+            out.put(b":__base ");
+            if !self.cpp_emit_const_struct(cl.base, cs, fi, out, depth + 1) {
+                return false;
+            }
+            wrote += 1;
+        }
+        let mut mi = 0usize;
+        while mi < self.cpp.member_count {
+            let m = self.cpp.member_at(mi);
+            if m.class == c && m.role == super::state::Role::Field && m.instance == NONE {
+                if wrote > 0 {
+                    out.put(b", ");
+                }
+                out.put(b":");
+                out.put(m.name());
+                out.put(b" ");
+                if m.field_class != NONE && m.field_reach == super::state::Reach::Value {
+                    if !self.cpp_emit_const_struct(m.field_class, cs, fi, out, depth + 1) {
+                        return false;
+                    }
+                } else if m.field_reach == super::state::Reach::Plain
+                    || m.field_reach == super::state::Reach::Value
+                {
+                    if *fi >= cs.count {
+                        return false;
+                    }
+                    let fv = cs.fields[*fi];
+                    *fi += 1;
+                    if fv.bits == 1 {
+                        out.put(if fv.v != 0 { b"true" } else { b"false" });
+                    } else if fv.v < 0 {
+                        out.put(b"(the int -");
+                        out.number(fv.v.unsigned_abs() as u64);
+                        out.put(b")");
+                    } else if fv.v > i32::MAX as i128 {
+                        out.put(b"(the unsigned ");
+                        out.number(fv.v as u64);
+                        out.put(b")");
+                    } else {
+                        out.put(b"(the int ");
+                        out.number(fv.v as u64);
+                        out.put(b")");
+                    }
+                } else {
+                    return false;
+                }
+                wrote += 1;
+            }
+            mi += 1;
+        }
+        out.put(b"})");
+        !out.overflow && wrote > 0
+    }
+
+    pub(crate) fn cpp_enum_distinct_entries(
+        &self,
+        tag_row: usize,
+        names: &mut [[u8; 64]; 64],
+        lens: &mut [usize; 64],
+        vals: &mut [i128; 64],
+    ) -> usize {
+        let key = 0x4000_0000 | tag_row;
+        let mut count = 0usize;
+        let mut i = 0;
+        while i < self.cpp.class_enumerator_count && count < 64 {
+            let e = self.cpp.class_enum_at(i);
+            if e.class == key && e.known {
+                let mut dup = false;
+                let mut j = 0;
+                while j < count {
+                    if vals[j] == e.value {
+                        dup = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !dup {
+                    let n = e.length.min(64);
+                    names[count][..n].copy_from_slice(&e.name[..n]);
+                    lens[count] = n;
+                    vals[count] = e.value;
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+
+    pub(crate) fn cpp_enum_tag_from_lisp(&self, ty: &[u8]) -> usize {
+        let mut t = ty;
+        loop {
+            if t.starts_with(b"(const ") && t.ends_with(b")") {
+                t = &t[7..t.len() - 1];
+            } else if t.starts_with(b"(volatile ") && t.ends_with(b")") {
+                t = &t[10..t.len() - 1];
+            } else {
+                break;
+            }
+        }
+        let mut i = 0;
+        while i < self.cpp.tag_count {
+            if self.cpp.tags[i].1 == b"enum." {
+                let mut line = Line::new();
+                self.cpp_tag_lisp(i, &mut line);
+                if line.get() == t {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+        NONE
     }
 
     pub(crate) fn cpp_enumerator_next(
@@ -503,13 +1965,1361 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn cpp_class_enumerator_value(&self, c: usize, name: &[u8]) -> Option<i128> {
-        let i = self.cpp.class_constant(c, name);
-        if i == NONE {
+    pub(crate) fn cpp_enumerator_value(
+        &mut self,
+        system: &mut System,
+        in_class_or_scoped: bool,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        let start = self.cpp_record(system)?;
+        self.advance(system)?;
+        let first = self.cpp.last;
+        self.cpp_skip_until(system, b",", b"}")?;
+        let r = self.cpp_range(start);
+        let v = self.cpp_evaluate(
+            system,
+            Range {
+                start: first,
+                end: r.end,
+            },
+        )?;
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        match v {
+            Some(v) => {
+                self.cpp.enum_next = v.v;
+                self.cpp.enum_next_known = true;
+            }
+            None => self.cpp.enum_next_known = false,
+        }
+        self.cpp_enumerator_next(system, in_class_or_scoped, name)
+    }
+
+    pub(crate) fn cpp_eval_alignas(
+        &mut self,
+        system: &mut System,
+        r: Range,
+        row: usize,
+    ) -> Result<Option<u32>, Error> {
+        if r.end <= r.start {
+            return Ok(None);
+        }
+        if self.cpp.recording {
+            let mark = self.cpp.tokens()?.length();
+            let instances = self.cpp.instance_count;
+            let kept = self.cpp_suspend();
+            let v = self.cpp_eval_alignas(system, r, row);
+            self.cpp_resume(kept);
+            let mut reached = false;
+            let mut f = 0;
+            while f < self.cpp.frame_count {
+                let frame = self.cpp.frames[f];
+                reached |= frame.at < frame.end && frame.end > mark;
+                f += 1;
+            }
+            if !reached && self.cpp.instance_count == instances {
+                self.cpp.tokens()?.truncate(mark);
+            }
+            return v;
+        }
+        let outer = self.cpp.evaluation.active;
+        let specifier = self.cpp.evaluation.specifier;
+        self.cpp.evaluation.active = true;
+        self.cpp.evaluation.unknown = None;
+        self.cpp.evaluation.non_scalar = false;
+        if !outer {
+            self.cpp.evaluation.steps = 0;
+        }
+        let was_end = self.t.kind == Kind::End;
+        let saved_end_tok = self.t;
+        let floor = self.cpp_bounded(system, r, row)?;
+        let mine = self.cpp.floor;
+        let mut ans: Option<u32> = None;
+        if self.starts_type() {
+            if let Ok(ty) = self.eval_type(system)
+                && ty.length > 0
+                && !ty.overflow
+                && let Ok(Some((_, a))) = self.cpp_size(system, ty.get(), 0)
+                && a > 0
+                && a <= 4096
+                && (a & (a - 1)) == 0
+            {
+                ans = Some(a as u32);
+            }
+        } else if let Ok(v) = self.eval_assignment(system, true)
+            && self.cpp.evaluation.unknown.is_none()
+            && v.v > 0
+            && v.v <= 4096
+            && (v.v & (v.v - 1)) == 0
+        {
+            ans = Some(v.v as u32);
+        }
+        self.cpp.floor = floor;
+        if was_end {
+            if self.cpp.frame_count > mine - 2 {
+                self.cpp.frame_count = mine - 2;
+            }
+            self.t = saved_end_tok;
+        } else {
+            self.cpp_abandon(system, mine - 1)?;
+        }
+        self.cpp.evaluation.active = outer;
+        self.cpp.evaluation.specifier = specifier;
+        Ok(ans)
+    }
+
+    pub(crate) fn cpp_eval_struct_in(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        r: Range,
+        row: usize,
+    ) -> Result<Option<ConstStruct>, Error> {
+        if r.start >= r.end {
+            return Ok(None);
+        }
+        if self.cpp.recording {
+            let mark = self.cpp.tokens()?.length();
+            let instances = self.cpp.instance_count;
+            let kept = self.cpp_suspend();
+            let v = self.cpp_eval_struct_in(system, c, r, row);
+            self.cpp_resume(kept);
+            let mut reached = false;
+            let mut f = 0;
+            while f < self.cpp.frame_count {
+                let frame = self.cpp.frames[f];
+                reached |= frame.at < frame.end && frame.end > mark;
+                f += 1;
+            }
+            if !reached && self.cpp.instance_count == instances {
+                self.cpp.tokens()?.truncate(mark);
+            }
+            return v;
+        }
+        let saved_active = self.cpp.evaluation.active;
+        let saved_spec = self.cpp.evaluation.specifier;
+        let saved_unknown = self.cpp.evaluation.unknown;
+        let saved_last = self.cpp.evaluation.last_struct;
+        let saved_steps = self.cpp.evaluation.steps;
+        self.cpp.evaluation.active = true;
+        self.cpp.evaluation.unknown = None;
+        self.cpp.evaluation.last_struct = None;
+        if !saved_active {
+            self.cpp.evaluation.steps = 0;
+        }
+        let floor = self.cpp_bounded(system, r, row)?;
+        let res = if self.is(b"{") {
+            match self.eval_struct_brace(system, c, true) {
+                Ok(cs) => Ok(Some(cs)),
+                Err(e) => Err(e),
+            }
+        } else {
+            match self.eval_assignment(system, true) {
+                Ok(_) => Ok(self.cpp.evaluation.last_struct),
+                Err(e) => Err(e),
+            }
+        };
+        let end = self.cpp_bounded_end(system, floor, res.is_ok(), b"a structural NTTP");
+        let end_ok = self.cpp.evaluation.unknown.is_none() && end.is_ok();
+        self.cpp.evaluation.active = saved_active;
+        self.cpp.evaluation.specifier = saved_spec;
+        self.cpp.evaluation.unknown = saved_unknown;
+        self.cpp.evaluation.last_struct = saved_last;
+        self.cpp.evaluation.steps = saved_steps;
+        if !end_ok {
+            return Ok(None);
+        }
+        match res {
+            Ok(Some(mut cs)) => {
+                if cs.class == NONE {
+                    cs.class = c;
+                }
+                let fc = self.cpp_class_field_count(c);
+                if cs.count < fc && fc <= STRUCT_FIELDS {
+                    cs.count = fc;
+                }
+                Ok(Some(cs))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn cpp_evaluate(
+        &mut self,
+        system: &mut System,
+        r: Range,
+    ) -> Result<Option<Value>, Error> {
+        self.cpp_evaluate_in(system, r, NONE)
+    }
+
+    pub(crate) fn cpp_evaluate_in(
+        &mut self,
+        system: &mut System,
+        r: Range,
+        row: usize,
+    ) -> Result<Option<Value>, Error> {
+        if self.cpp.recording {
+            let mark = self.cpp.tokens()?.length();
+            let instances = self.cpp.instance_count;
+            let kept = self.cpp_suspend();
+            let v = self.cpp_evaluate_in(system, r, row);
+            self.cpp_resume(kept);
+            let mut reached = false;
+            let mut f = 0;
+            while f < self.cpp.frame_count {
+                let frame = self.cpp.frames[f];
+                reached |= frame.at < frame.end && frame.end > mark;
+                f += 1;
+            }
+            if !reached && self.cpp.instance_count == instances {
+                self.cpp.tokens()?.truncate(mark);
+            }
+            return v;
+        }
+        let outer = self.cpp.evaluation.active;
+        let specifier = self.cpp.evaluation.specifier;
+        self.cpp.evaluation.active = true;
+        self.cpp.evaluation.unknown = None;
+        self.cpp.evaluation.non_scalar = false;
+        if !outer {
+            self.cpp.evaluation.steps = 0;
+        }
+        let floor = self.cpp_bounded(system, r, row)?;
+        let v = self.eval_assignment(system, true);
+        let end = self.cpp_bounded_end(system, floor, v.is_ok(), b"a constant expression");
+        self.cpp.evaluation.active = outer;
+        self.cpp.evaluation.specifier = specifier;
+        let v = v?;
+        end?;
+        if self.cpp.evaluation.unknown.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(v))
+    }
+
+    pub(crate) fn cpp_expression_template_in(&self, word: &[u8], within: usize) -> usize {
+        let h = super::state::name_hash(word);
+        let mut i = self.cpp.template_count;
+        while i > 0 {
+            i -= 1;
+            if i < super::state::HASH_CAP && self.cpp.template_hashes[i] != h {
+                continue;
+            }
+            let t = self.cpp.template_at(i);
+            if (t.concept || t.variable)
+                && t.primary == NONE
+                && t.name() == word
+                && self.eval_finds(t.namespace, 0, within)
+            {
+                return i;
+            }
+        }
+        NONE
+    }
+
+    pub(crate) fn cpp_fold(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+        start: u64,
+    ) -> Result<(), Error> {
+        if self.cpp.evaluation.pending_lambda.is_some() {
+            let index = self.pp.intern(system, name)?;
+            let namespace = self.cpp.namespace;
+            let e = &mut self.cpp.evaluation;
+            if let Some(mut ce) = e.pending_lambda {
+                e.pending_lambda = None;
+                e.folded = false;
+                e.non_scalar = false;
+                ce.name = index;
+                ce.namespace = namespace;
+                let mut replaced = false;
+                let mut fi = e.function_count;
+                while fi > 0 {
+                    fi -= 1;
+                    if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
+                        e.functions[fi] = ce;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced && e.function_count < CONSTEXPRS {
+                    e.functions[e.function_count] = ce;
+                    e.function_count += 1;
+                }
+            }
+            return Ok(());
+        }
+        if !self.cpp.evaluation.folded {
+            return Ok(());
+        }
+        self.cpp.evaluation.folded = false;
+        let non_scalar = self.cpp.evaluation.non_scalar;
+        self.cpp.evaluation.non_scalar = false;
+        let v = self.cpp.evaluation.fold;
+        if !non_scalar {
+            self.out.truncate(start);
+            let mut line = Line::new();
+            if v.bits == 1 {
+                line.put(if v.v != 0 { b"true" } else { b"false" });
+            } else if v.v < 0 {
+                line.put(b"-");
+                line.number((-v.v) as u64);
+            } else if !v.signed && v.bits == 32 && v.v > i32::MAX as i128 {
+                line.put(b"(the unsigned ");
+                line.number(v.v as u64);
+                line.put(b")");
+            } else {
+                line.number(v.v as u64);
+            }
+            self.write(system, line.get())?;
+        } else if (self.scope.depth == 0
+            || self.cpp.evaluation.specifier == CONSTEXPR
+            || self.cpp.evaluation.specifier == CONSTINIT)
+            && self.cpp.evaluation.last_array_len == 0
+        {
+            let mut cs_opt = None;
+            if let Ok(id) = self.pp.intern(system, name) {
+                cs_opt = self.lookup_const_struct(id, self.cpp.class);
+            }
+            if cs_opt.is_none() {
+                cs_opt = self.cpp.evaluation.last_struct;
+            }
+            if let Some(cs) = cs_opt
+                && cs.class != NONE
+                && cs.count > 0
+            {
+                let mut first_byte = [0u8; 1];
+                let has_first = self.out.copy(system, start, &mut first_byte).unwrap_or(0) == 1;
+                if !has_first || first_byte[0] != b'[' {
+                    let mut line = Line::new();
+                    let mut fi = 0usize;
+                    if self.cpp_emit_const_struct(cs.class, &cs, &mut fi, &mut line, 0)
+                        && fi == cs.count
+                        && !line.overflow
+                    {
+                        self.out.truncate(start);
+                        if self.cpp.full_count > 0
+                            && self.cpp.fulls[self.cpp.full_count - 1].at == start
+                        {
+                            let f = self.cpp.fulls[self.cpp.full_count - 1];
+                            self.cpp.temp_count = f.first;
+                            if self.scope.depth == 0 {
+                                self.cpp.full_count -= 1;
+                            }
+                        }
+                        self.cpp.operand.at = u64::MAX;
+                        self.write(system, line.get())?;
+                    }
+                }
+            }
+        }
+        let e = &mut self.cpp.evaluation;
+        if e.constant_count == CONSTANTS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"too many `constexpr` variables in scope (CONSTANTS)"],
+            ));
+        }
+        let index = self.pp.intern(system, name)?;
+        let depth = self.scope.depth;
+        let namespace = self.cpp.namespace;
+        let e = &mut self.cpp.evaluation;
+        if let Some(mut ce) = e.pending_lambda {
+            e.pending_lambda = None;
+            ce.name = index;
+            ce.namespace = namespace;
+            let mut replaced = false;
+            let mut fi = e.function_count;
+            while fi > 0 {
+                fi -= 1;
+                if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
+                    e.functions[fi] = ce;
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced && e.function_count < CONSTEXPRS {
+                e.functions[e.function_count] = ce;
+                e.function_count += 1;
+            }
+        }
+        if non_scalar && e.last_array_len > 0 {
+            let mut ai = e.const_array_count;
+            let mut replaced = false;
+            while ai > 0 {
+                ai -= 1;
+                if e.const_arrays[ai].0 == index {
+                    e.const_arrays[ai] = (index, e.last_array, e.last_array_len);
+                    e.const_array_classes[ai] = e.last_array_class;
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced && e.const_array_count < e.const_arrays.len() {
+                let ca = e.const_array_count;
+                e.const_arrays[ca] = (index, e.last_array, e.last_array_len);
+                e.const_array_classes[ca] = e.last_array_class;
+                e.const_array_count = ca + 1;
+            }
+            e.last_array_len = 0;
+            e.last_array_class = NONE;
+        }
+        e.constants[e.constant_count] = Constant {
+            name: index,
+            namespace,
+            depth,
+            value: v,
+        };
+        e.constant_count += 1;
+        Ok(())
+    }
+
+    fn cpp_is_bitpack(&self, c: usize) -> bool {
+        let mut cur = c;
+        let mut steps = 0usize;
+        while cur != NONE && steps < 16 {
+            let cl = self.cpp.class_at(cur);
+            if cl.name() == b"Bitpack" {
+                return true;
+            }
+            cur = cl.base;
+            steps += 1;
+        }
+        false
+    }
+
+    pub(crate) fn cpp_is_enum_lisp(&self, t: &[u8]) -> bool {
+        self.cpp_enum_tag_from_lisp(t) != NONE
+    }
+
+    fn cpp_pointer_bytes(&mut self, system: &mut System) -> Result<u64, Error> {
+        let pure = self.pp.lookup(system, b"__CHERI_PURE_CAPABILITY__")?;
+        if pure != NO_NAME && self.pp.macros.find(system, pure)?.is_some() {
+            let cheriot = self.pp.lookup(system, b"__CHERIOT__")?;
+            let small = cheriot != NO_NAME && self.pp.macros.find(system, cheriot)?.is_some();
+            return Ok(if small { 8 } else { 16 });
+        }
+        Ok(if self.long64 { 8 } else { 4 })
+    }
+
+    fn cpp_size(
+        &mut self,
+        system: &mut System,
+        ty: &[u8],
+        nesting: usize,
+    ) -> Result<Option<(u64, u64)>, Error> {
+        if nesting == NESTING {
+            return Ok(None);
+        }
+        let mut l = Lisp::new();
+        let n = match self.cpp_type_node(ty, &mut l) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        if l.shape(n) == Shape::Atom {
+            let t = l.bytes(n);
+            if t.starts_with(b"enum.") || self.cpp_is_enum_lisp(t) {
+                let bare = t.strip_prefix(b"enum.").unwrap_or(t);
+                let mut found = (0u64, 0u64);
+                let mut ti = self.cpp.tag_count;
+                while ti > 0 {
+                    ti -= 1;
+                    if self.cpp.tags[ti].1 == b"enum." {
+                        let mut lisp = Line::new();
+                        self.cpp_tag_lisp(ti, &mut lisp);
+                        let tag_name = &self.cpp.tags[ti].0[..self.cpp.tags[ti].2];
+                        if lisp.get() == t || tag_name == bare || tag_name == t {
+                            found = self.cpp.tag_underlying[ti];
+                            if found.1 > found.0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found.1 > found.0 {
+                    let mut u = Line::new();
+                    self.cpp_get(system, found, &mut u)?;
+                    return self.cpp_size(system, u.get(), nesting + 1);
+                }
+                return Ok(Some((4, 4)));
+            }
+            if let Some((bits, _)) = self.scalar_kind(t) {
+                let b = if bits == 1 { 1 } else { bits as u64 / 8 };
+                return Ok(Some((b, b)));
+            }
+            match t {
+                b"float" => return Ok(Some((4, 4))),
+                b"double" => return Ok(Some((8, 8))),
+                b"long-double" => return Ok(Some((16, 16))),
+                _ => {}
+            }
+            let c = self.cpp.class(t);
+            if c == NONE || !self.cpp.class_at(c).complete {
+                return Ok(None);
+            }
+            return self.cpp_class_size(system, c, nesting);
+        }
+        if l.is(n, b"ptr") || l.is(n, b"own") || l.is(n, b"lease") {
+            let p = self.cpp_pointer_bytes(system)?;
+            return Ok(Some((p, p)));
+        }
+        if l.is(n, b"array") {
+            let e = l.nth(n, 1);
+            let k = l.nth(n, 2);
+            if e == NIL || k == NIL {
+                return Ok(None);
+            }
+            let kn = if l.is(k, b"the") && l.nth(k, 2) != NIL {
+                l.nth(k, 2)
+            } else {
+                k
+            };
+            let count = match Literal::integer(l.bytes(kn)) {
+                Some(i) => i.value,
+                None => return Ok(None),
+            };
+            let mut et = Line::new();
+            et.put(l.bytes(e));
+            return Ok(match self.cpp_size(system, et.get(), nesting + 1)? {
+                Some((s, a)) => Some((s * count, a)),
+                None => None,
+            });
+        }
+        Ok(None)
+    }
+
+    fn cpp_skip_balanced(&mut self, system: &mut System) -> Result<(), Error> {
+        if !self.is(b"{") {
+            return Err(self.expected(b"`{`"));
+        }
+        self.advance(system)?;
+        self.cpp_skip_until(system, b"}", b"}")?;
+        self.advance(system)
+    }
+
+    fn cpp_skip_statement(&mut self, system: &mut System) -> Result<(), Error> {
+        if self.is(b"{") {
+            return self.cpp_skip_balanced(system);
+        }
+        if self.is_keyword(Keyword::If)
+            || self.is_keyword(Keyword::While)
+            || self.is_keyword(Keyword::For)
+            || self.is_keyword(Keyword::Switch)
+        {
+            let iff = self.is_keyword(Keyword::If);
+            self.advance(system)?;
+            if self.cpp_is(b"constexpr") {
+                self.advance(system)?;
+            }
+            self.expect(system, b"(")?;
+            self.cpp_skip_until(system, b")", b")")?;
+            self.advance(system)?;
+            self.cpp_skip_statement(system)?;
+            if iff && self.is_keyword(Keyword::Else) {
+                self.advance(system)?;
+                self.cpp_skip_statement(system)?;
+            }
+            return Ok(());
+        }
+        if self.is_keyword(Keyword::Do) {
+            self.advance(system)?;
+            self.cpp_skip_statement(system)?;
+            self.cpp_skip_until(system, b";", b";")?;
+            return self.advance(system);
+        }
+        self.cpp_skip_until(system, b";", b";")?;
+        self.advance(system)
+    }
+
+    pub(crate) fn cpp_skip_until(
+        &mut self,
+        system: &mut System,
+        a: &[u8],
+        b: &[u8],
+    ) -> Result<(), Error> {
+        let mut depth = 0usize;
+        let mut angles = 0usize;
+        let mut prev_template = false;
+        loop {
+            if self.t.kind == Kind::End {
+                return Err(self.expected(b"the end of a constant expression"));
+            }
+            if depth == 0 {
+                if self.is(b";") && (a == b";" || b == b";") {
+                    return Ok(());
+                }
+                if angles == 0 && (self.is(a) || self.is(b)) {
+                    return Ok(());
+                }
+            }
+            let is_tmpl_head = self.t.kind == Kind::TypedefName
+                || (self.t.kind == Kind::Identifier
+                    && (self.cpp.class_template(self.text()) != NONE
+                        || self.cpp.variable_template(self.text()) != NONE
+                        || self.cpp.concept(self.text()) != NONE
+                        || self.cpp_is_poisoned(self.text())
+                        || self.cpp.is_left_out_any(self.text())));
+            if self.is(b"[[") {
+                depth += 2;
+            } else if self.is(b"]]") {
+                depth = depth.saturating_sub(2);
+            } else if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                depth += 1;
+            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                if depth == 0 {
+                    return Err(self.expected(b"the end of a constant expression"));
+                }
+                depth -= 1;
+            } else if depth == 0 && self.is(b"<") && (angles > 0 || prev_template) {
+                angles += 1;
+            } else if depth == 0 && angles > 0 && self.is(b">") {
+                angles -= 1;
+            } else if depth == 0 && angles > 0 && self.is(b">>") {
+                angles = angles.saturating_sub(2);
+            }
+            prev_template = is_tmpl_head;
+            self.advance(system)?;
+        }
+    }
+
+    pub(crate) fn cpp_specifier_entry(&self, line: &mut Line) {
+        let word: &[u8] = match self.cpp.evaluation.specifier {
+            CONSTEXPR => b"constexpr",
+            CONSTEVAL => b"consteval",
+            CONSTINIT => b"constinit",
+            _ => return,
+        };
+        line.put(b", :cpp/constexpr \"");
+        line.put(word);
+        line.put(b"\"");
+    }
+
+    fn cpp_type_node(&self, ty: &[u8], l: &mut Lisp) -> Option<usize> {
+        let mut c = Line::new();
+        self.canonical_types(ty, &mut c, 0);
+        if c.overflow {
             return None;
         }
-        let e = self.cpp.class_enum_at(i);
-        if e.known { Some(e.value) } else { None }
+        let mut n = l.read(c.get())?;
+        while l.is(n, b"const") || l.is(n, b"volatile") {
+            n = l.nth(n, 1);
+            if n == NIL {
+                return None;
+            }
+        }
+        Some(n)
+    }
+
+    fn cpp_unknown(&self, what: &[u8]) -> Error {
+        let why: &[u8] = match self.cpp.evaluation.unknown {
+            Some(w) => w,
+            None => b"something not constant",
+        };
+        Error::at(
+            b"X005",
+            &self.t,
+            &[
+                what,
+                b" that needs ",
+                why,
+                b" is not in the covered C++ subset (specification section 11.4)",
+            ],
+        )
+    }
+
+    pub(crate) fn cpp_value_in(
+        &mut self,
+        system: &mut System,
+        v: Value,
+        ty: &[u8],
+    ) -> Result<i128, Error> {
+        Ok(match self.integer_kind(system, ty)? {
+            Some((bits, signed)) => convert(v.v, bits, signed).v,
+            None => v.v,
+        })
+    }
+
+    pub(crate) fn eval_assignment(
+        &mut self,
+        system: &mut System,
+        live: bool,
+    ) -> Result<Value, Error> {
+        self.cpp.evaluation.place = NONE;
+        self.cpp.evaluation.field_place = (NO_NAME, NONE);
+        let v = self.eval_conditional(system, live)?;
+        let place = self.cpp.evaluation.place;
+        let lhs_struct = self.cpp.evaluation.last_struct;
+        let lhs_field = self.cpp.evaluation.field_place;
+        let mut op = NONE;
+        let mut i = 0;
+        while i < ASSIGNMENTS.len() {
+            if self.is(ASSIGNMENTS[i].0) {
+                op = i;
+            }
+            i += 1;
+        }
+        if op == NONE {
+            return Ok(v);
+        }
+        self.advance(system)?;
+        self.cpp.evaluation.last_struct = None;
+        let r = self.eval_assignment(system, live)?;
+        let rhs_struct = self.cpp.evaluation.last_struct;
+        self.cpp.evaluation.place = NONE;
+        self.cpp.evaluation.field_place = (NO_NAME, NONE);
+        if !live {
+            return Ok(r);
+        }
+        if let Some(ps) = lhs_struct
+            && ps.is_proxy
+            && ASSIGNMENTS[op].1 == 0
+        {
+            let min = ps.fields[1].v as u32;
+            let max = ps.fields[2].v as u32;
+            let width = max.saturating_sub(min) + 1;
+            let vmask: i128 = if width >= 64 {
+                !0u64 as i128
+            } else {
+                (1i128 << width) - 1
+            };
+            let fmask = vmask << min;
+            let rhs_v = if let Some(rs) = rhs_struct
+                && rs.count > 0
+            {
+                rs.fields[0].v
+            } else {
+                r.v
+            };
+            let new_storage = (ps.fields[0].v & !fmask) | ((rhs_v & vmask) << min);
+            let new_val = Value {
+                v: new_storage,
+                bits: 32,
+                signed: false,
+            };
+            self.write_back_bitpack(ps.parent_var, ps.parent_field, new_val);
+            return Ok(Value {
+                v: rhs_v & vmask,
+                bits: 32,
+                signed: false,
+            });
+        }
+        if lhs_field.0 != NO_NAME && lhs_field.1 != NONE && ASSIGNMENTS[op].1 == 0 {
+            self.write_back_bitpack(lhs_field.0, lhs_field.1, r);
+            return Ok(r);
+        }
+        if place == NONE {
+            self.eval_unknown(b"assignment through non-local lvalue in constant evaluation");
+            return Ok(r);
+        }
+        let old = self.cpp.evaluation.locals[place].value;
+        let new = if ASSIGNMENTS[op].1 == 0 {
+            r
+        } else {
+            self.combine(ASSIGNMENTS[op].1, old, r)?
+        };
+        let new = convert(new.v, old.bits, old.signed);
+        self.cpp.evaluation.locals[place].value = new;
+        if let Some(mut rs) = rhs_struct {
+            rs.name = self.cpp.evaluation.locals[place].name;
+            rs.owner = NONE;
+            self.record_const_struct(rs);
+        }
+        Ok(new)
+    }
+
+    fn eval_binary(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        level: usize,
+    ) -> Result<Value, Error> {
+        if level == LEVELS {
+            return self.eval_unary(system, live);
+        }
+        self.cpp.evaluation.last_struct = None;
+        let mut a = self.eval_binary(system, live, level + 1)?;
+        loop {
+            let mut op = self.binary_operator(level);
+            if op == 0 {
+                return Ok(a);
+            }
+            let left_struct = self.cpp.evaluation.last_struct;
+            self.advance(system)?;
+            if op == LE && self.is(b">") {
+                op = SPACESHIP;
+                self.advance(system)?;
+            }
+            let right = live
+                && match op {
+                    OR => !a.truth(),
+                    AND => a.truth(),
+                    _ => true,
+                };
+            self.cpp.evaluation.last_struct = None;
+            let b = self.eval_binary(system, right, level + 1)?;
+            let right_struct = self.cpp.evaluation.last_struct;
+            if live {
+                if (op == EQ || op == NE)
+                    && let (Some(ls), Some(rs)) = (left_struct, right_struct)
+                    && !ls.is_proxy
+                    && !rs.is_proxy
+                {
+                    let mut eq = ls.count == rs.count;
+                    let mut fi = 0usize;
+                    while eq && fi < ls.count {
+                        if ls.fields[fi].v != rs.fields[fi].v {
+                            eq = false;
+                        }
+                        fi += 1;
+                    }
+                    a = Value::boolean(if op == EQ { eq } else { !eq });
+                    self.cpp.evaluation.last_struct = None;
+                } else {
+                    a = match op {
+                        OR => Value::boolean(a.truth() || b.truth()),
+                        AND => Value::boolean(a.truth() && b.truth()),
+                        _ => self.combine(op, a, b)?,
+                    };
+                    self.cpp.evaluation.last_struct = None;
+                }
+            }
+            self.cpp.evaluation.place = NONE;
+        }
+    }
+
+    fn eval_bitpack_accessor_info(
+        &mut self,
+        system: &mut System,
+        cls: usize,
+        method: &[u8],
+    ) -> Result<Option<(u8, u8, usize)>, Error> {
+        let (mk, _) = self.cpp.member(cls, method);
+        if mk == NONE {
+            return Ok(None);
+        }
+        let mem = self.cpp.member_at(mk);
+        if mem.role != Role::Method || mem.body.1 <= mem.body.0 {
+            return Ok(None);
+        }
+        let saved_class = self.cpp.class;
+        self.cpp.class = mem.class;
+        let floor = self.cpp_bounded(
+            system,
+            Range {
+                start: mem.body.0,
+                end: mem.body.1,
+            },
+            mem.instance,
+        )?;
+        let mut info: Option<(u8, u8, usize)> = None;
+        let mut ok = true;
+        while self.t.kind != Kind::End {
+            if self.cpp_is(b"member") {
+                if self.advance(system).is_err() {
+                    ok = false;
+                    break;
+                }
+                if self.is(b"<") {
+                    if self.advance(system).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let fty = match self.eval_type(system) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    let mut fcanon = Line::new();
+                    self.canonical_types(fty.get(), &mut fcanon, 0);
+                    let fcls = {
+                        let c1 = self.cpp.class(fty.get());
+                        if c1 != NONE {
+                            c1
+                        } else {
+                            self.cpp.class(fcanon.get())
+                        }
+                    };
+                    if self.is(b",") {
+                        if self.advance(system).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        if self.is(b"{") {
+                            if self.advance(system).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            let min = match self.eval_assignment(system, true) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            };
+                            if self.expect(system, b",").is_err() {
+                                ok = false;
+                                break;
+                            }
+                            let max = match self.eval_assignment(system, true) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            };
+                            info = Some((min.v as u8, max.v as u8, fcls));
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.is_name() {
+                let (w, n) = self.cpp_word();
+                let td = self.cpp.member_typedef_visible(mem.class, &w[..n]);
+                if td != NONE {
+                    let mut tbuf = [0u8; super::state::TYPE];
+                    let tl = self.cpp.typedef_type(td, &mut tbuf);
+                    let ffield_cls = self.cpp.class(&tbuf[..tl]);
+                    if ffield_cls != NONE
+                        && let Ok(info_id) = self.pp.intern(system, b"Info")
+                        && let Some(ics) = self.lookup_const_struct(info_id, ffield_cls)
+                        && ics.count >= 2
+                    {
+                        let t_td = self.cpp.member_typedef_visible(ffield_cls, b"Type");
+                        let fcls = if t_td != NONE {
+                            let mut tb = [0u8; super::state::TYPE];
+                            let tbl = self.cpp.typedef_type(t_td, &mut tb);
+                            self.cpp.class(&tb[..tbl])
+                        } else {
+                            NONE
+                        };
+                        info = Some((ics.fields[0].v as u8, ics.fields[1].v as u8, fcls));
+                        break;
+                    }
+                }
+            }
+            if self.advance(system).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        while ok && self.t.kind != Kind::End {
+            if self.advance(system).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        let _ = self.cpp_bounded_end(system, floor, ok, b"bitpack accessor");
+        self.cpp.class = saved_class;
+        Ok(info)
+    }
+
+    fn eval_bitpack_field_info(
+        &mut self,
+        system: &mut System,
+        cls: usize,
+        type_lisp: &[u8],
+    ) -> Result<Option<(u8, u8)>, Error> {
+        let mut want = Line::new();
+        self.canonical_types(type_lisp, &mut want, 0);
+        let mut chosen = NONE;
+        let mut cur_c = cls;
+        let mut steps = 0usize;
+        while cur_c != NONE && steps < 16 && chosen == NONE {
+            let mut ti = self.cpp.template_count;
+            while ti > 0 {
+                ti -= 1;
+                let s = self.cpp.template_at(ti);
+                if s.owner == cur_c && s.specialises != NONE && s.name() == b"field_info_for_type" {
+                    let mut pat_c = Line::new();
+                    self.canonical_types(s.pattern(), &mut pat_c, 0);
+                    if !want.overflow && !pat_c.overflow && want.get() == pat_c.get() {
+                        chosen = ti;
+                        break;
+                    }
+                }
+            }
+            cur_c = self.cpp.class_at(cur_c).base;
+            steps += 1;
+        }
+        if chosen == NONE {
+            return Ok(None);
+        }
+        let spec = self.cpp.template_at(chosen);
+        if spec.tokens.start >= spec.tokens.end {
+            return Ok(None);
+        }
+        let saved_class = self.cpp.class;
+        let saved_locals = self.cpp.evaluation.local_count;
+        let saved_returned = self.cpp.evaluation.returned;
+        let saved_last = self.cpp.evaluation.last_struct;
+        self.cpp.class = spec.owner;
+        self.cpp.evaluation.returned = Value::int(0);
+        self.cpp.evaluation.last_struct = None;
+        let floor = self.cpp_bounded(system, spec.tokens, NONE)?;
+        while !self.is(b"{") && !self.is(b";") && self.t.kind != Kind::End {
+            self.advance(system)?;
+        }
+        let res = if self.is(b"{") {
+            let r = self.eval_statement(system, true);
+            while self.is(b";") {
+                let _ = self.advance(system);
+            }
+            r
+        } else {
+            Ok(Flow::Normal)
+        };
+        let _ = self.cpp_bounded_end(system, floor, res.is_ok(), b"field_info_for_type");
+        let got = self.cpp.evaluation.last_struct;
+        self.cpp.class = saved_class;
+        self.cpp.evaluation.local_count = saved_locals;
+        self.cpp.evaluation.returned = saved_returned;
+        self.cpp.evaluation.last_struct = saved_last;
+        if let Some(cs) = got
+            && cs.count >= 2
+        {
+            return Ok(Some((cs.fields[0].v as u8, cs.fields[1].v as u8)));
+        }
+        Ok(None)
+    }
+
+    fn eval_call(&mut self, system: &mut System, live: bool, f: usize) -> Result<Value, Error> {
+        let row = self.cpp.evaluation.functions[f];
+        self.eval_call_row(system, live, row, NONE, NONE)
+    }
+
+    fn eval_call_row(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        row: Constexpr,
+        class: usize,
+        instance: usize,
+    ) -> Result<Value, Error> {
+        self.advance(system)?;
+        let mut args = [Value::int(0); PARAMS];
+        let mut arg_places = [NONE; PARAMS];
+        let mut init_vals = [Value::int(0); 32];
+        let mut init_len = 0usize;
+        let mut init_arg_idx = NONE;
+        let mut str_arg = [0u8; 64];
+        let mut str_arg_len = 0usize;
+        let mut str_arg_idx = NONE;
+        let mut n = 0;
+        if !self.is(b")") {
+            loop {
+                if self.is(b"{") {
+                    self.advance(system)?;
+                    init_arg_idx = n;
+                    init_len = 0;
+                    while !self.is(b"}") && self.t.kind != Kind::End {
+                        let elem = self.eval_assignment(system, live)?;
+                        if init_len < 32 {
+                            init_vals[init_len] = elem;
+                            init_len += 1;
+                        }
+                        if self.is(b",") {
+                            self.advance(system)?;
+                        }
+                    }
+                    self.expect(system, b"}")?;
+                    if n < PARAMS {
+                        args[n] = Value::int(0);
+                    }
+                } else if self.t.kind == Kind::StringLiteral
+                    && n < 32
+                    && (row.str_mask & (1u32 << n)) != 0
+                {
+                    str_arg_idx = n;
+                    str_arg_len = 0;
+                    while self.t.kind == Kind::StringLiteral {
+                        let raw = self.text();
+                        if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
+                            let inner = &raw[1..raw.len() - 1];
+                            let mut j = 0usize;
+                            while j < inner.len() && str_arg_len < str_arg.len() {
+                                str_arg[str_arg_len] = inner[j];
+                                str_arg_len += 1;
+                                j += 1;
+                            }
+                        }
+                        self.advance(system)?;
+                    }
+                    if n < PARAMS {
+                        args[n] = Value {
+                            v: STR_PTR_BASE,
+                            bits: 64,
+                            signed: false,
+                        };
+                    }
+                } else {
+                    let a = self.eval_assignment(system, live)?;
+                    if n < PARAMS {
+                        args[n] = a;
+                        arg_places[n] = self.cpp.evaluation.place;
+                    }
+                }
+                n += 1;
+                if !self.is(b",") {
+                    break;
+                }
+                self.advance(system)?;
+            }
+        }
+        self.expect(system, b")")?;
+        self.cpp.evaluation.place = NONE;
+        if !live {
+            return Ok(Value::int(0));
+        }
+        if n < row.count && n < 32 && (row.str_mask & (1u32 << n)) != 0 && row.default_str_len > 0 {
+            str_arg_idx = n;
+            str_arg_len = row.default_str_len.min(str_arg.len());
+            str_arg[..str_arg_len].copy_from_slice(&row.default_str[..str_arg_len]);
+            if n < PARAMS {
+                args[n] = Value {
+                    v: STR_PTR_BASE,
+                    bits: 64,
+                    signed: false,
+                };
+            }
+            n += 1;
+        }
+        if n != row.count {
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"a `constexpr` function called with the wrong number of arguments"],
+            ));
+        }
+        if self.cpp.evaluation.calls == CALLS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"`constexpr` calls nested too deeply (CALLS)"],
+            ));
+        }
+        let mark = self.cpp.evaluation.local_count;
+        if mark + n > LOCALS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"too many locals in constant evaluation (LOCALS)"],
+            ));
+        }
+        let mut i = 0;
+        while i < n {
+            let k = row.kinds[i];
+            self.cpp.evaluation.locals[mark + i] = Local {
+                name: row.params[i],
+                value: if k.bits == 0 {
+                    args[i]
+                } else {
+                    convert(args[i].v, k.bits, k.signed)
+                },
+            };
+            i += 1;
+        }
+        let saved_il_param = self.cpp.evaluation.init_list_param;
+        let saved_il_vals = self.cpp.evaluation.init_list_vals;
+        let saved_il_len = self.cpp.evaluation.init_list_len;
+        let saved_str_param = self.cpp.evaluation.str_param;
+        let saved_str_buf = self.cpp.evaluation.str_buf;
+        let saved_str_len = self.cpp.evaluation.str_len;
+        if init_arg_idx < n {
+            self.cpp.evaluation.init_list_param = row.params[init_arg_idx];
+            self.cpp.evaluation.init_list_vals = init_vals;
+            self.cpp.evaluation.init_list_len = init_len;
+        }
+        if str_arg_idx < n {
+            self.cpp.evaluation.str_param = row.params[str_arg_idx];
+            self.cpp.evaluation.str_buf = str_arg;
+            self.cpp.evaluation.str_len = str_arg_len;
+        }
+        self.cpp.evaluation.local_count = mark + n;
+        self.cpp.evaluation.calls += 1;
+        self.eval_step()?;
+        self.cpp_replay(system, row.body.start, row.body.end, instance)?;
+        let here = self.cpp.namespace;
+        let saved_class = self.cpp.class;
+        self.cpp.namespace = row.namespace;
+        if class != NONE {
+            self.cpp.class = class;
+        }
+        let flow = self.eval_compound(system, true);
+        self.cpp.namespace = here;
+        self.cpp.class = saved_class;
+        self.cpp.evaluation.init_list_param = saved_il_param;
+        self.cpp.evaluation.init_list_vals = saved_il_vals;
+        self.cpp.evaluation.init_list_len = saved_il_len;
+        self.cpp.evaluation.str_param = saved_str_param;
+        self.cpp.evaluation.str_buf = saved_str_buf;
+        self.cpp.evaluation.str_len = saved_str_len;
+        let flow = flow?;
+        let mut ri = 0;
+        while ri < n && ri < 32 {
+            if (row.ref_mask & (1u32 << ri)) != 0 && arg_places[ri] != NONE && arg_places[ri] < mark
+            {
+                self.cpp.evaluation.locals[arg_places[ri]].value =
+                    self.cpp.evaluation.locals[mark + ri].value;
+            }
+            ri += 1;
+        }
+        self.cpp.evaluation.calls -= 1;
+        self.cpp.evaluation.local_count = mark;
+        self.cpp.evaluation.place = NONE;
+        if flow != Flow::Return {
+            if row.is_void {
+                return Ok(Value::int(0));
+            }
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"a `constexpr` function ended without returning a value"],
+            ));
+        }
+        let r = self.cpp.evaluation.returned;
+        if row.result.bits == 0 {
+            Ok(r)
+        } else {
+            Ok(convert(r.v, row.result.bits, row.result.signed))
+        }
+    }
+
+    fn eval_cast(
+        &mut self,
+        system: &mut System,
+        t: &[u8],
+        v: Value,
+        live: bool,
+    ) -> Result<Value, Error> {
+        self.cpp.evaluation.place = NONE;
+        if !live {
+            return Ok(v);
+        }
+        if t == b"void" {
+            return Ok(Value::int(0));
+        }
+        match self.integer_kind(system, t)? {
+            Some((bits, signed)) => {
+                self.cpp.evaluation.last_struct = None;
+                Ok(convert(v.v, bits, signed))
+            }
+            None => {
+                let mut canon = Line::new();
+                self.canonical_types(t, &mut canon, 0);
+                let mut s = canon.get();
+                loop {
+                    if s.starts_with(b"(const ") && s.ends_with(b")") {
+                        s = &s[7..s.len() - 1];
+                    } else if s.starts_with(b"(volatile ") && s.ends_with(b")") {
+                        s = &s[10..s.len() - 1];
+                    } else if s.starts_with(b"(lease read ") && s.ends_with(b")") {
+                        s = &s[12..s.len() - 1];
+                    } else if s.starts_with(b"(lease write ") && s.ends_with(b")") {
+                        s = &s[13..s.len() - 1];
+                    } else if s.starts_with(b"(rref ") && s.ends_with(b")") {
+                        s = &s[6..s.len() - 1];
+                    } else {
+                        break;
+                    }
+                }
+                let cls = self.cpp.class(s);
+                if cls != NONE {
+                    if let Some(existing) = self.cpp.evaluation.last_struct
+                        && existing.class == cls
+                    {
+                        self.cpp.evaluation.last_struct = Some(existing);
+                        self.cpp.evaluation.non_scalar = true;
+                        return Ok(v);
+                    }
+                    let mut cs = ConstStruct::empty();
+                    cs.class = cls;
+                    let fc = self.cpp_class_field_count(cls);
+                    cs.count = if fc > 0 { fc.min(STRUCT_FIELDS) } else { 1 };
+                    cs.fields[0] = v;
+                    self.cpp.evaluation.last_struct = Some(cs);
+                    self.cpp.evaluation.non_scalar = true;
+                    return Ok(v);
+                }
+                self.eval_unknown(b"a conversion to a type that is not an integer");
+                Ok(v)
+            }
+        }
+    }
+
+    fn eval_cast_ahead(&mut self, system: &mut System) -> Result<bool, Error> {
+        if !self.starts_type_ahead(system)? {
+            return Ok(false);
+        }
+        let start = self.cpp_record(system)?;
+        let mut is_cast = true;
+        let mut depth = 0u32;
+        let mut angles = 0u32;
+        let mut after_colons = false;
+        while self.t.kind != Kind::End {
+            if depth == 0 && angles == 0 && self.is(b")") {
+                break;
+            }
+            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                depth += 1;
+                after_colons = false;
+            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                depth = depth.saturating_sub(1);
+                after_colons = false;
+            } else if depth == 0 && self.is(b"<") {
+                angles += 1;
+                after_colons = false;
+            } else if depth == 0 && angles > 0 && self.is(b">") {
+                angles -= 1;
+                after_colons = false;
+            } else if depth == 0 && angles > 0 && self.is(b">>") {
+                angles = angles.saturating_sub(2);
+                after_colons = false;
+            } else if depth == 0 && angles == 0 {
+                if self.is(b"&&")
+                    || self.is(b"||")
+                    || self.is(b"==")
+                    || self.is(b"!=")
+                    || self.is(b"<=")
+                    || self.is(b">=")
+                    || self.is(b"+")
+                    || self.is(b"-")
+                    || self.is(b"/")
+                    || self.is(b"%")
+                    || self.is(b"?")
+                    || self.is(b"|")
+                    || self.is(b"^")
+                    || self.is(b",")
+                    || self.is(b"<<")
+                {
+                    is_cast = false;
+                    break;
+                }
+                if self.is(b":") {
+                    self.advance(system)?;
+                    if self.is(b":") {
+                        after_colons = true;
+                        self.advance(system)?;
+                        continue;
+                    }
+                    is_cast = false;
+                    break;
+                }
+                if after_colons && self.is_name() && self.text() == b"value" {
+                    is_cast = false;
+                    break;
+                }
+                after_colons = false;
+            }
+            self.advance(system)?;
+        }
+        let r = self.cpp_range(start);
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(is_cast)
     }
 
     fn eval_class_member(
@@ -1022,1908 +3832,6 @@ impl Parser {
         }
     }
 
-    pub(crate) fn cpp_constexpr_variable(
-        &mut self,
-        system: &mut System,
-        var_name: &[u8],
-        ty: &[u8],
-    ) -> Result<(), Error> {
-        self.cpp.evaluation.folded = false;
-        let s = self.cpp.evaluation.specifier;
-        if (s != CONSTEXPR && s != CONSTINIT) || !self.is(b"=") {
-            return Ok(());
-        }
-        let kind = self.integer_kind(system, ty)?;
-        let is_array = super::declarations::find(ty, b"array<").is_some()
-            || super::declarations::find(ty, b"(array ").is_some()
-            || super::declarations::find(ty, b".array").is_some();
-        let mut ty_canon = Line::new();
-        self.canonical_types(ty, &mut ty_canon, 0);
-        let mut ts_strip = ty_canon.get();
-        while (ts_strip.starts_with(b"(const ") || ts_strip.starts_with(b"(volatile "))
-            && ts_strip.ends_with(b")")
-        {
-            let pref = if ts_strip.starts_with(b"(const ") {
-                7
-            } else {
-                10
-            };
-            ts_strip = &ts_strip[pref..ts_strip.len() - 1];
-        }
-        let struct_cls = if kind.is_none() && !is_array {
-            self.cpp.class(ts_strip)
-        } else {
-            NONE
-        };
-        let is_auto = kind.is_none()
-            && (super::declarations::find(ty, b"__auto_type").is_some()
-                || super::declarations::find(ty, b"PermissionSet").is_some()
-                || is_array
-                || struct_cls != NONE);
-        if kind.is_none() && !is_auto {
-            return Ok(());
-        }
-        let start = self.cpp_record(system)?;
-        self.advance(system)?;
-        let first = self.cpp.last;
-        let is_braced = self.is(b"{");
-        let is_lambda = is_auto && !is_array && self.is(b"[");
-        self.cpp_skip_until(system, b",", b";")?;
-        let r = self.cpp_range(start);
-        let mut is_iife = false;
-        if is_lambda {
-            let lam_range = Range {
-                start: first,
-                end: r.end,
-            };
-            let ldepth = self.cpp_replay(system, lam_range.start, lam_range.end, NONE)?;
-            let mut parsed: Option<Constexpr> = None;
-            if self.is(b"[") {
-                let _ = self.advance(system);
-                let _ = self.cpp_skip_until(system, b"]", b"]");
-                let _ = self.advance(system);
-                let mut row = Constexpr {
-                    name: NO_NAME,
-                    namespace: self.cpp.namespace,
-                    params: [NO_NAME; PARAMS],
-                    kinds: [Value {
-                        v: 0,
-                        bits: 0,
-                        signed: false,
-                    }; PARAMS],
-                    count: 0,
-                    result: Value {
-                        v: 0,
-                        bits: 0,
-                        signed: false,
-                    },
-                    body: Range::new(),
-                    ref_mask: 0,
-                    is_void: true,
-                    is_consteval: false,
-                    str_mask: 0,
-                    default_str: [0; 32],
-                    default_str_len: 0,
-                    mangled: [0; 128],
-                    mangled_len: 0,
-                };
-                let mut ok = true;
-                if self.is(b"(") {
-                    let _ = self.advance(system);
-                    if !self.is(b")") {
-                        loop {
-                            let mut is_ref = false;
-                            let mut last_name = NO_NAME;
-                            let mut pdepth = 0u32;
-                            while self.t.kind != Kind::End && self.cpp.frame_count > ldepth {
-                                if pdepth == 0 && (self.is(b",") || self.is(b")")) {
-                                    break;
-                                }
-                                if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                                    pdepth += 1;
-                                } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                                    pdepth = pdepth.saturating_sub(1);
-                                } else if pdepth == 0 && self.is(b"&") {
-                                    is_ref = true;
-                                } else if pdepth == 0 && self.is_name() {
-                                    let (pw, pn) = self.cpp_word();
-                                    last_name = self.pp.intern(system, &pw[..pn])?;
-                                }
-                                let _ = self.advance(system);
-                            }
-                            if row.count < PARAMS && last_name != NO_NAME {
-                                row.params[row.count] = last_name;
-                                if is_ref && row.count < 32 {
-                                    row.ref_mask |= 1u32 << row.count;
-                                }
-                                row.count += 1;
-                            } else {
-                                ok = false;
-                            }
-                            if !self.is(b",") {
-                                break;
-                            }
-                            let _ = self.advance(system);
-                        }
-                    }
-                    if self.is(b")") {
-                        let _ = self.advance(system);
-                    } else {
-                        ok = false;
-                    }
-                }
-                while ok
-                    && !self.is(b"{")
-                    && self.t.kind != Kind::End
-                    && self.cpp.frame_count > ldepth
-                {
-                    if self.is(b"(") {
-                        let _ = self.skip_balanced(system);
-                    } else if self.is(b"[") {
-                        let _ = self.advance(system);
-                        let _ = self.cpp_skip_until(system, b"]", b"]");
-                        let _ = self.advance(system);
-                    } else {
-                        let _ = self.advance(system);
-                    }
-                }
-                if ok && self.is(b"{") {
-                    let bstart = self.cpp_record(system)?;
-                    if self.skip_balanced(system).is_ok() {
-                        if self.is(b"(") && struct_cls != NONE {
-                            is_iife = true;
-                        } else {
-                            row.body = self.cpp_range(bstart);
-                            parsed = Some(row);
-                        }
-                    } else {
-                        self.cpp_stop();
-                    }
-                }
-            }
-            self.cpp_abandon(system, ldepth)?;
-            if !is_iife {
-                if let Some(mut ce) = parsed
-                    && !var_name.is_empty()
-                {
-                    let index = self.pp.intern(system, var_name)?;
-                    let namespace = self.cpp.namespace;
-                    ce.name = index;
-                    ce.namespace = namespace;
-                    let e = &mut self.cpp.evaluation;
-                    let mut replaced = false;
-                    let mut fi = e.function_count;
-                    while fi > 0 {
-                        fi -= 1;
-                        if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
-                            e.functions[fi] = ce;
-                            replaced = true;
-                            break;
-                        }
-                    }
-                    if !replaced && e.function_count < CONSTEXPRS {
-                        e.functions[e.function_count] = ce;
-                        e.function_count += 1;
-                    }
-                }
-                self.cpp_replay(system, r.start, r.end, NONE)?;
-                return Ok(());
-            }
-        }
-        if struct_cls != NONE && is_braced {
-            let init_range = Range {
-                start: first,
-                end: r.end,
-            };
-            if let Ok(Some(mut cs)) = self.cpp_eval_struct_in(system, struct_cls, init_range, NONE)
-                && !var_name.is_empty()
-            {
-                cs.name = self.pp.intern(system, var_name)?;
-                cs.owner = self.cpp.class;
-                self.record_const_struct(cs);
-            }
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            return Ok(());
-        }
-        if !((is_auto && !is_array && struct_cls == NONE) && is_braced) {
-            let saved_frames = self.cpp.frame_count;
-            let saved_floor = self.cpp.floor;
-            let saved_t = self.t;
-            let saved_spell = self.cpp_keep_spelling();
-            let saved_out = self.mark();
-            let saved_vars = self.cpp.variable_count;
-            let saved_usings = self.cpp.using_count;
-            let entered_scope = self.scope.enter(&self.t).is_ok();
-            self.cpp.evaluation.last_struct = None;
-            let eval_res = self.cpp_evaluate(
-                system,
-                Range {
-                    start: first,
-                    end: r.end,
-                },
-            );
-            self.out.truncate(saved_out);
-            self.cpp.variable_count = saved_vars;
-            self.cpp.using_count = saved_usings;
-            if entered_scope {
-                let _ = self.scope.leave(system);
-            }
-            self.cpp.drop_typedefs(self.scope.depth);
-            match eval_res {
-                Ok(Some(v)) => {
-                    if let Some(mut cs) = self.cpp.evaluation.last_struct {
-                        if struct_cls != NONE && cs.class == NONE {
-                            cs.class = struct_cls;
-                        }
-                        if (cs.class != NONE || cs.count > 0) && !var_name.is_empty() {
-                            if cs.class != NONE {
-                                let fc = self.cpp_class_field_count(cs.class);
-                                if cs.count < fc && fc <= STRUCT_FIELDS {
-                                    cs.count = fc;
-                                }
-                            }
-                            cs.name = self.pp.intern(system, var_name)?;
-                            cs.owner = self.cpp.class;
-                            self.record_const_struct(cs);
-                        }
-                    }
-                    if let Some(k) = kind {
-                        self.cpp.evaluation.fold = convert(v.v, k.0, k.1);
-                        self.cpp.evaluation.folded = true;
-                        self.cpp.evaluation.non_scalar = false;
-                    } else if struct_cls != NONE || self.cpp.evaluation.last_struct.is_some() {
-                        self.cpp.evaluation.fold = v;
-                        self.cpp.evaluation.folded = true;
-                        self.cpp.evaluation.non_scalar = true;
-                    } else if !is_iife {
-                        self.cpp.evaluation.fold = v;
-                        self.cpp.evaluation.folded = true;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if !is_auto {
-                        return Err(e);
-                    }
-                    self.cpp.frame_count = saved_frames;
-                    self.cpp.floor = saved_floor;
-                    self.t = saved_t;
-                    self.cpp_restore_spelling(&saved_spell);
-                }
-            }
-        }
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        Ok(())
-    }
-
-    pub(crate) fn cpp_fold(
-        &mut self,
-        system: &mut System,
-        name: &[u8],
-        start: u64,
-    ) -> Result<(), Error> {
-        if self.cpp.evaluation.pending_lambda.is_some() {
-            let index = self.pp.intern(system, name)?;
-            let namespace = self.cpp.namespace;
-            let e = &mut self.cpp.evaluation;
-            if let Some(mut ce) = e.pending_lambda {
-                e.pending_lambda = None;
-                e.folded = false;
-                e.non_scalar = false;
-                ce.name = index;
-                ce.namespace = namespace;
-                let mut replaced = false;
-                let mut fi = e.function_count;
-                while fi > 0 {
-                    fi -= 1;
-                    if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
-                        e.functions[fi] = ce;
-                        replaced = true;
-                        break;
-                    }
-                }
-                if !replaced && e.function_count < CONSTEXPRS {
-                    e.functions[e.function_count] = ce;
-                    e.function_count += 1;
-                }
-            }
-            return Ok(());
-        }
-        if !self.cpp.evaluation.folded {
-            return Ok(());
-        }
-        self.cpp.evaluation.folded = false;
-        let non_scalar = self.cpp.evaluation.non_scalar;
-        self.cpp.evaluation.non_scalar = false;
-        let v = self.cpp.evaluation.fold;
-        if !non_scalar {
-            self.out.truncate(start);
-            let mut line = Line::new();
-            if v.bits == 1 {
-                line.put(if v.v != 0 { b"true" } else { b"false" });
-            } else if v.v < 0 {
-                line.put(b"-");
-                line.number((-v.v) as u64);
-            } else if !v.signed && v.bits == 32 && v.v > i32::MAX as i128 {
-                line.put(b"(the unsigned ");
-                line.number(v.v as u64);
-                line.put(b")");
-            } else {
-                line.number(v.v as u64);
-            }
-            self.write(system, line.get())?;
-        } else if (self.scope.depth == 0
-            || self.cpp.evaluation.specifier == CONSTEXPR
-            || self.cpp.evaluation.specifier == CONSTINIT)
-            && self.cpp.evaluation.last_array_len == 0
-        {
-            let mut cs_opt = None;
-            if let Ok(id) = self.pp.intern(system, name) {
-                cs_opt = self.lookup_const_struct(id, self.cpp.class);
-            }
-            if cs_opt.is_none() {
-                cs_opt = self.cpp.evaluation.last_struct;
-            }
-            if let Some(cs) = cs_opt
-                && cs.class != NONE
-                && cs.count > 0
-            {
-                let mut first_byte = [0u8; 1];
-                let has_first = self.out.copy(system, start, &mut first_byte).unwrap_or(0) == 1;
-                if !has_first || first_byte[0] != b'[' {
-                    let mut line = Line::new();
-                    let mut fi = 0usize;
-                    if self.cpp_emit_const_struct(cs.class, &cs, &mut fi, &mut line, 0)
-                        && fi == cs.count
-                        && !line.overflow
-                    {
-                        self.out.truncate(start);
-                        if self.cpp.full_count > 0
-                            && self.cpp.fulls[self.cpp.full_count - 1].at == start
-                        {
-                            let f = self.cpp.fulls[self.cpp.full_count - 1];
-                            self.cpp.temp_count = f.first;
-                            if self.scope.depth == 0 {
-                                self.cpp.full_count -= 1;
-                            }
-                        }
-                        self.cpp.operand.at = u64::MAX;
-                        self.write(system, line.get())?;
-                    }
-                }
-            }
-        }
-        let e = &mut self.cpp.evaluation;
-        if e.constant_count == CONSTANTS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"too many `constexpr` variables in scope (CONSTANTS)"],
-            ));
-        }
-        let index = self.pp.intern(system, name)?;
-        let depth = self.scope.depth;
-        let namespace = self.cpp.namespace;
-        let e = &mut self.cpp.evaluation;
-        if let Some(mut ce) = e.pending_lambda {
-            e.pending_lambda = None;
-            ce.name = index;
-            ce.namespace = namespace;
-            let mut replaced = false;
-            let mut fi = e.function_count;
-            while fi > 0 {
-                fi -= 1;
-                if e.functions[fi].name == index && e.functions[fi].namespace == namespace {
-                    e.functions[fi] = ce;
-                    replaced = true;
-                    break;
-                }
-            }
-            if !replaced && e.function_count < CONSTEXPRS {
-                e.functions[e.function_count] = ce;
-                e.function_count += 1;
-            }
-        }
-        if non_scalar && e.last_array_len > 0 {
-            let mut ai = e.const_array_count;
-            let mut replaced = false;
-            while ai > 0 {
-                ai -= 1;
-                if e.const_arrays[ai].0 == index {
-                    e.const_arrays[ai] = (index, e.last_array, e.last_array_len);
-                    e.const_array_classes[ai] = e.last_array_class;
-                    replaced = true;
-                    break;
-                }
-            }
-            if !replaced && e.const_array_count < e.const_arrays.len() {
-                let ca = e.const_array_count;
-                e.const_arrays[ca] = (index, e.last_array, e.last_array_len);
-                e.const_array_classes[ca] = e.last_array_class;
-                e.const_array_count = ca + 1;
-            }
-            e.last_array_len = 0;
-            e.last_array_class = NONE;
-        }
-        e.constants[e.constant_count] = Constant {
-            name: index,
-            namespace,
-            depth,
-            value: v,
-        };
-        e.constant_count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn cpp_constexpr_function(
-        &mut self,
-        system: &mut System,
-        l: &Lisp,
-        form: usize,
-        params: usize,
-        result: usize,
-    ) -> Result<(), Error> {
-        let mut s = self.cpp.evaluation.specifier;
-        if s != CONSTEXPR && s != CONSTEVAL {
-            let map = l.nth(form, 2);
-            if map != NIL && l.shape(map) == Shape::Map {
-                let mut k = l.first(map);
-                while k != NIL {
-                    let v = l.next(k);
-                    if v != NIL && l.bytes(k) == b":cpp/constexpr" {
-                        let b = l.bytes(v);
-                        if b == b"\"constexpr\"" {
-                            s = CONSTEXPR;
-                        } else if b == b"\"consteval\"" {
-                            s = CONSTEVAL;
-                        }
-                    }
-                    k = if v == NIL { NIL } else { l.next(v) };
-                }
-            }
-        }
-        if (s != CONSTEXPR && s != CONSTEVAL)
-            || self.cpp.class != NONE
-            || self.cpp.instance != NONE
-            || self.cpp.qualified.found
-            || self.cpp.recording
-        {
-            return Ok(());
-        }
-        if self.cpp.evaluation.function_count == CONSTEXPRS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"too many `constexpr` functions (CONSTEXPRS)"],
-            ));
-        }
-        let mut short: &[u8] = l.bytes(l.nth(form, 1));
-        let map = l.nth(form, 2);
-        if map != NIL && l.shape(map) == Shape::Map {
-            let mut k = l.first(map);
-            while k != NIL {
-                let v = l.next(k);
-                if v != NIL && l.bytes(k) == b":cpp/name" {
-                    let mut b = l.bytes(v);
-                    if b.len() >= 2 && b[0] == b'"' {
-                        b = &b[1..b.len() - 1];
-                    }
-                    let mut i = b.len();
-                    while i > 0 && b[i - 1] != b'.' {
-                        i -= 1;
-                    }
-                    short = &b[i..];
-                }
-                k = if v == NIL { NIL } else { l.next(v) };
-            }
-        }
-        let mangled_bytes = l.bytes(l.nth(form, 1));
-        let mut row = Constexpr {
-            name: self.pp.intern(system, short)?,
-            namespace: self.cpp.namespace,
-            params: [NO_NAME; PARAMS],
-            kinds: [Value::int(0); PARAMS],
-            count: 0,
-            result: Value::int(0),
-            body: Range::new(),
-            ref_mask: 0,
-            is_void: false,
-            is_consteval: s == CONSTEVAL,
-            str_mask: 0,
-            default_str: [0; 32],
-            default_str_len: 0,
-            mangled: [0; 128],
-            mangled_len: 0,
-        };
-        let ml = mangled_bytes.len().min(row.mangled.len());
-        row.mangled[..ml].copy_from_slice(&mangled_bytes[..ml]);
-        row.mangled_len = ml;
-        let mut evaluable = true;
-        if result != NIL {
-            match self.integer_kind(system, l.bytes(result))? {
-                Some((bits, signed)) => row.result = Value { v: 0, bits, signed },
-                None => evaluable = false,
-            }
-        }
-        let mut p = if params == NIL { NIL } else { l.first(params) };
-        while p != NIL {
-            let (ty, next) = super::lisp::parameter(l, p);
-            if ty == NIL || row.count == PARAMS {
-                evaluable = false;
-                break;
-            }
-            match self.integer_kind(system, l.bytes(ty))? {
-                Some((bits, signed)) => row.kinds[row.count] = Value { v: 0, bits, signed },
-                None if super::declarations::find(l.bytes(ty), b"initializer_list<").is_some() => {
-                    row.kinds[row.count] = Value {
-                        v: 0,
-                        bits: 0,
-                        signed: false,
-                    };
-                }
-                None if super::declarations::find(l.bytes(ty), b"basic_string_view<").is_some()
-                    || super::declarations::find(l.bytes(ty), b"string_view").is_some()
-                    || super::declarations::find(l.bytes(ty), b"(ptr (const char))").is_some()
-                    || super::declarations::find(l.bytes(ty), b"(ptr char)").is_some() =>
-                {
-                    row.kinds[row.count] = Value {
-                        v: 0,
-                        bits: 64,
-                        signed: false,
-                    };
-                    if row.count < 32 {
-                        row.str_mask |= 1u32 << row.count;
-                    }
-                    let pmap = l.next(ty);
-                    if pmap != NIL && l.shape(pmap) == Shape::Map {
-                        let mut mk = l.first(pmap);
-                        while mk != NIL {
-                            let mv = l.next(mk);
-                            if mv != NIL && l.bytes(mk) == b":cpp/default" {
-                                let raw = l.bytes(mv);
-                                let mut qi = 0usize;
-                                while qi < raw.len() && raw[qi] != b'"' {
-                                    qi += 1;
-                                }
-                                if qi < raw.len() {
-                                    let sstart = qi + 1;
-                                    let mut send = sstart;
-                                    while send < raw.len() && raw[send] != b'"' {
-                                        if raw[send] == b'\\' && send + 1 < raw.len() {
-                                            send += 2;
-                                        } else {
-                                            send += 1;
-                                        }
-                                    }
-                                    if send < raw.len() {
-                                        let inner = &raw[sstart..send];
-                                        let dl = inner.len().min(row.default_str.len());
-                                        row.default_str[..dl].copy_from_slice(&inner[..dl]);
-                                        row.default_str_len = dl;
-                                    }
-                                }
-                            }
-                            mk = if mv == NIL { NIL } else { l.next(mv) };
-                        }
-                    }
-                }
-                None => evaluable = false,
-            }
-            row.params[row.count] = self.pp.intern(system, l.bytes(p))?;
-            row.count += 1;
-            p = next;
-        }
-        if !evaluable {
-            return Ok(());
-        }
-        let start = self.cpp_record(system)?;
-        self.cpp_skip_balanced(system)?;
-        row.body = self.cpp_range(start);
-        let e = &mut self.cpp.evaluation;
-        e.functions[e.function_count] = row;
-        e.function_count += 1;
-        self.cpp_replay(system, row.body.start, row.body.end, NONE)?;
-        Ok(())
-    }
-
-    pub fn static_assertion(&mut self, system: &mut System, in_class: bool) -> Result<(), Error> {
-        let start = self.cpp_record(system)?;
-        let at = self.t;
-        self.advance(system)?;
-        if !self.is(b"(") {
-            self.cpp_stop();
-            return Err(self.expected(b"`(`"));
-        }
-        self.advance(system)?;
-        let first = self.cpp.last;
-        self.cpp_skip_until(system, b",", b")")?;
-        let condition_end = self.cpp.last;
-        self.cpp_skip_until(system, b")", b")")?;
-        self.advance(system)?;
-        if !self.is(b";") {
-            self.cpp_stop();
-            return Err(self.expected(b"`;`"));
-        }
-        let r = self.cpp_range(start);
-        if self.cpp.dependent || self.cpp.generic {
-            return self.advance(system);
-        }
-        let header = self.cpp_in_header(&at);
-        let snap = self.cpp_snapshot();
-        let out_mark = self.mark();
-        let hoisted_mark = self.hoisted.length();
-        let after = self.cpp_keep_current(system)?;
-        let eval = self.cpp_evaluate(
-            system,
-            Range {
-                start: first,
-                end: condition_end,
-            },
-        );
-        let v = match eval {
-            Ok(v) => v,
-            Err(e) if header && (e.code == b"X005" || e.code == b"X006") => {
-                self.cpp_restore(system, &snap)?;
-                self.out.truncate(out_mark);
-                self.hoisted.truncate(hoisted_mark);
-                self.cpp_resume_at(system, after)?;
-                let n = e.detail_length.min(160);
-                let mut what = [0u8; 160];
-                what[..n].copy_from_slice(&e.detail[..n]);
-                self.cpp_warn(
-                    b"W017",
-                    &at,
-                    &[b"a header `static_assert` is left out: ", &what[..n]],
-                );
-                return self.advance(system);
-            }
-            Err(e) => return Err(e),
-        };
-        match v {
-            Some(v) if v.truth() => {}
-            Some(_) => return Err(Error::at(b"X006", &at, &[b"static assertion failed"])),
-            None if header => {
-                self.cpp_warn(
-                    b"W017",
-                    &at,
-                    &[b"a header `static_assert` could not be evaluated"],
-                );
-                return self.advance(system);
-            }
-            None if in_class => return Err(self.cpp_unknown(b"a `static_assert` in a class")),
-            None => {
-                self.cpp_replay(system, r.start, r.end, NONE)?;
-                self.static_assert_declaration(system)?;
-                return self.write(system, b"\n");
-            }
-        }
-        self.advance(system)
-    }
-
-    pub fn if_constexpr(&mut self, system: &mut System) -> Result<(), Error> {
-        self.advance(system)?;
-        self.expect(system, b"(")?;
-        let start = self.cpp_record(system)?;
-        self.cpp_skip_until(system, b")", b")")?;
-        let r = self.cpp_range(start);
-        let v = match self.cpp_evaluate(system, r)? {
-            Some(v) => v,
-            None if self.cpp.dependent => return self.if_constexpr_generic(system, r),
-            None => return Err(self.cpp_unknown(b"an `if constexpr` condition")),
-        };
-        self.expect(system, b")")?;
-        if v.truth() {
-            self.statement(system)?;
-            if self.is_keyword(Keyword::Else) {
-                self.advance(system)?;
-                self.cpp_skip_statement(system)?;
-            }
-        } else {
-            self.cpp_skip_statement(system)?;
-            if self.is_keyword(Keyword::Else) {
-                self.advance(system)?;
-                self.statement(system)?;
-            } else {
-                self.write(system, b"(begin)")?;
-            }
-        }
-        Ok(())
-    }
-
-    fn if_constexpr_generic(&mut self, system: &mut System, r: Range) -> Result<(), Error> {
-        self.write(system, b"(if-constexpr ")?;
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        self.expression(system)?;
-        self.expect(system, b")")?;
-        self.write(system, b" ")?;
-        self.statement(system)?;
-        self.write(system, b" ")?;
-        if self.is_keyword(Keyword::Else) {
-            self.advance(system)?;
-            self.statement(system)?;
-        } else {
-            self.write(system, b"(begin)")?;
-        }
-        self.write(system, b")")
-    }
-
-    pub fn trait_call(&mut self, system: &mut System, word: &[u8]) -> Result<(), Error> {
-        if self.cpp.dependent
-            && word != b"__builtin_is_constant_evaluated"
-            && word != b"__builtin_constant_p"
-        {
-            let start = self.cpp_record(system)?;
-            let mut w = [0u8; 64];
-            let k = if word.len() < 64 { word.len() } else { 64 };
-            w[..k].copy_from_slice(&word[..k]);
-            self.advance(system)?;
-            self.expect(system, b"(")?;
-            if word == b"__array_extent" {
-                let ty = self.eval_type(system)?;
-                self.expect(system, b",")?;
-                let _ = self.eval_assignment(system, false)?;
-                self.expect(system, b")")?;
-                let _ = self.cpp_range(start);
-                let mut line = Line::new();
-                line.put(b"(call __array_extent ");
-                line.put(ty.get());
-                line.put(b")");
-                return self.cpp_write_line(system, &line);
-            }
-            let (types, count) = self.trait_types(system)?;
-            let r = self.cpp_range(start);
-            let mut i = 0;
-            let mut dependent = false;
-            while i < count {
-                dependent = dependent || self.cpp_names_parameter(system, types[i].get())?;
-                i += 1;
-            }
-            if dependent {
-                let mut line = Line::new();
-                line.put(b"(call ");
-                line.put(&w[..k]);
-                i = 0;
-                while i < count {
-                    line.put(b" ");
-                    line.put(types[i].get());
-                    i += 1;
-                }
-                line.put(b")");
-                return self.cpp_write_line(system, &line);
-            }
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-        }
-        let saved = self.cpp.evaluation.unknown;
-        self.cpp.evaluation.unknown = None;
-        let v = self.eval_trait(system, true, word)?;
-        if self.cpp.evaluation.unknown.is_some() {
-            return Err(self.cpp_unknown(b"a type trait"));
-        }
-        self.cpp.evaluation.unknown = saved;
-        self.write(system, if v.truth() { b"true" } else { b"false" })
-    }
-
-    pub(crate) fn cpp_array_bound(&mut self, system: &mut System) -> Result<bool, Error> {
-        if self.cpp.recording
-            || (self.cpp_namespace_here() == NONE
-                && (self.t.kind != Kind::Identifier
-                    || (self.eval_function(self.t.name, NONE) == NONE
-                        && self.eval_constant(self.t.name, NONE).is_none())))
-        {
-            return Ok(false);
-        }
-        let start = self.cpp_record(system)?;
-        if let Err(e) = self.cpp_skip_until(system, b"]", b"]") {
-            self.cpp_stop();
-            return Err(e);
-        }
-        let r = self.cpp_range(start);
-        if let Some(v) = self.cpp_evaluate(system, r)? {
-            let mut line = Line::new();
-            if v.v < 0 {
-                line.put(b"-");
-                line.number((-v.v) as u64);
-            } else {
-                line.number(v.v as u64);
-            }
-            self.write(system, line.get())?;
-            return Ok(true);
-        }
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        Ok(false)
-    }
-
-    pub(crate) fn cpp_consteval_call_named(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        word: &[u8],
-    ) -> Result<bool, Error> {
-        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
-        {
-            return Ok(false);
-        }
-        let mut f = NONE;
-        if let Ok(cid) = self.pp.intern(system, word) {
-            let cand = self.eval_function(cid, NONE);
-            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
-                f = cand;
-            }
-        }
-        if f == NONE {
-            return Ok(false);
-        }
-        self.cpp_consteval_eval(system, m, f)
-    }
-
-    pub(crate) fn cpp_consteval_call(
-        &mut self,
-        system: &mut System,
-        m: u64,
-    ) -> Result<bool, Error> {
-        if !self.is(b"(") || self.cpp.recording || self.cpp.dependent || self.cpp.evaluation.active
-        {
-            return Ok(false);
-        }
-        let end_m = self.mark();
-        if end_m <= m || end_m - m > 256 {
-            return Ok(false);
-        }
-        let mut callee = Line::new();
-        self.cpp_copy(system, m, end_m, &mut callee)?;
-        let cb = callee.get();
-        let mut f = NONE;
-        if let Ok(cid) = self.pp.intern(system, cb) {
-            let cand = self.eval_function(cid, NONE);
-            if cand != NONE && self.cpp.evaluation.functions[cand].is_consteval {
-                f = cand;
-            }
-        }
-        if f == NONE {
-            let mut i = self.cpp.evaluation.function_count;
-            while i > 0 {
-                i -= 1;
-                let row = self.cpp.evaluation.functions[i];
-                if row.is_consteval
-                    && row.mangled_len > 0
-                    && (&row.mangled[..row.mangled_len] == cb
-                        || (cb.starts_with(b"(overload ")
-                            && super::declarations::find(cb, &row.mangled[..row.mangled_len])
-                                .is_some()))
-                {
-                    f = i;
-                    break;
-                }
-            }
-        }
-        if f == NONE {
-            return Ok(false);
-        }
-        self.cpp_consteval_eval(system, m, f)
-    }
-
-    fn cpp_consteval_eval(&mut self, system: &mut System, m: u64, f: usize) -> Result<bool, Error> {
-        let start = self.cpp_record(system)?;
-        if let Err(e) = self.advance(system) {
-            self.cpp_stop();
-            return Err(e);
-        }
-        if let Err(e) = self.cpp_skip_until(system, b")", b")") {
-            self.cpp_stop();
-            return Err(e);
-        }
-        if let Err(e) = self.advance(system) {
-            self.cpp_stop();
-            return Err(e);
-        }
-        let r = self.cpp_range(start);
-        let row = self.cpp.evaluation.functions[f];
-        let outer = self.cpp.evaluation.active;
-        let specifier = self.cpp.evaluation.specifier;
-        self.cpp.evaluation.active = true;
-        self.cpp.evaluation.unknown = None;
-        self.cpp.evaluation.non_scalar = false;
-        if !outer {
-            self.cpp.evaluation.steps = 0;
-        }
-        let floor = self.cpp_bounded(system, r, NONE)?;
-        let v = self.eval_call(system, true, f);
-        let _ = self.cpp_bounded_end(system, floor, v.is_ok(), b"a `consteval` call");
-        let unknown = self.cpp.evaluation.unknown.is_some();
-        self.cpp.evaluation.active = outer;
-        self.cpp.evaluation.specifier = specifier;
-        if let Ok(val) = v
-            && !unknown
-        {
-            self.out.truncate(m);
-            let mut line = Line::new();
-            line.put(b"(the ");
-            if row.result.bits == 64 {
-                line.put(if row.result.signed {
-                    b"long-long "
-                } else {
-                    b"unsigned-long-long "
-                });
-            } else if row.result.bits == 32 && !row.result.signed {
-                line.put(b"unsigned ");
-            } else {
-                line.put(b"int ");
-            }
-            if val.v < 0 {
-                line.put(b"-");
-                line.number((-val.v) as u64);
-            } else {
-                line.number(val.v as u64);
-            }
-            line.put(b")");
-            self.write(system, line.get())?;
-            self.cpp.operand.at = u64::MAX;
-            return Ok(true);
-        }
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        Ok(false)
-    }
-
-    pub(crate) fn cpp_evaluate(
-        &mut self,
-        system: &mut System,
-        r: Range,
-    ) -> Result<Option<Value>, Error> {
-        self.cpp_evaluate_in(system, r, NONE)
-    }
-
-    pub(crate) fn cpp_evaluate_in(
-        &mut self,
-        system: &mut System,
-        r: Range,
-        row: usize,
-    ) -> Result<Option<Value>, Error> {
-        if self.cpp.recording {
-            let mark = self.cpp.tokens()?.length();
-            let instances = self.cpp.instance_count;
-            let kept = self.cpp_suspend();
-            let v = self.cpp_evaluate_in(system, r, row);
-            self.cpp_resume(kept);
-            let mut reached = false;
-            let mut f = 0;
-            while f < self.cpp.frame_count {
-                let frame = self.cpp.frames[f];
-                reached |= frame.at < frame.end && frame.end > mark;
-                f += 1;
-            }
-            if !reached && self.cpp.instance_count == instances {
-                self.cpp.tokens()?.truncate(mark);
-            }
-            return v;
-        }
-        let outer = self.cpp.evaluation.active;
-        let specifier = self.cpp.evaluation.specifier;
-        self.cpp.evaluation.active = true;
-        self.cpp.evaluation.unknown = None;
-        self.cpp.evaluation.non_scalar = false;
-        if !outer {
-            self.cpp.evaluation.steps = 0;
-        }
-        let floor = self.cpp_bounded(system, r, row)?;
-        let v = self.eval_assignment(system, true);
-        let end = self.cpp_bounded_end(system, floor, v.is_ok(), b"a constant expression");
-        self.cpp.evaluation.active = outer;
-        self.cpp.evaluation.specifier = specifier;
-        let v = v?;
-        end?;
-        if self.cpp.evaluation.unknown.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(v))
-    }
-
-    pub(crate) fn cpp_eval_alignas(
-        &mut self,
-        system: &mut System,
-        r: Range,
-        row: usize,
-    ) -> Result<Option<u32>, Error> {
-        if r.end <= r.start {
-            return Ok(None);
-        }
-        if self.cpp.recording {
-            let mark = self.cpp.tokens()?.length();
-            let instances = self.cpp.instance_count;
-            let kept = self.cpp_suspend();
-            let v = self.cpp_eval_alignas(system, r, row);
-            self.cpp_resume(kept);
-            let mut reached = false;
-            let mut f = 0;
-            while f < self.cpp.frame_count {
-                let frame = self.cpp.frames[f];
-                reached |= frame.at < frame.end && frame.end > mark;
-                f += 1;
-            }
-            if !reached && self.cpp.instance_count == instances {
-                self.cpp.tokens()?.truncate(mark);
-            }
-            return v;
-        }
-        let outer = self.cpp.evaluation.active;
-        let specifier = self.cpp.evaluation.specifier;
-        self.cpp.evaluation.active = true;
-        self.cpp.evaluation.unknown = None;
-        self.cpp.evaluation.non_scalar = false;
-        if !outer {
-            self.cpp.evaluation.steps = 0;
-        }
-        let was_end = self.t.kind == Kind::End;
-        let saved_end_tok = self.t;
-        let floor = self.cpp_bounded(system, r, row)?;
-        let mine = self.cpp.floor;
-        let mut ans: Option<u32> = None;
-        if self.starts_type() {
-            if let Ok(ty) = self.eval_type(system)
-                && ty.length > 0
-                && !ty.overflow
-                && let Ok(Some((_, a))) = self.cpp_size(system, ty.get(), 0)
-                && a > 0
-                && a <= 4096
-                && (a & (a - 1)) == 0
-            {
-                ans = Some(a as u32);
-            }
-        } else if let Ok(v) = self.eval_assignment(system, true)
-            && self.cpp.evaluation.unknown.is_none()
-            && v.v > 0
-            && v.v <= 4096
-            && (v.v & (v.v - 1)) == 0
-        {
-            ans = Some(v.v as u32);
-        }
-        self.cpp.floor = floor;
-        if was_end {
-            if self.cpp.frame_count > mine - 2 {
-                self.cpp.frame_count = mine - 2;
-            }
-            self.t = saved_end_tok;
-        } else {
-            self.cpp_abandon(system, mine - 1)?;
-        }
-        self.cpp.evaluation.active = outer;
-        self.cpp.evaluation.specifier = specifier;
-        Ok(ans)
-    }
-
-    fn cpp_unknown(&self, what: &[u8]) -> Error {
-        let why: &[u8] = match self.cpp.evaluation.unknown {
-            Some(w) => w,
-            None => b"something not constant",
-        };
-        Error::at(
-            b"X005",
-            &self.t,
-            &[
-                what,
-                b" that needs ",
-                why,
-                b" is not in the covered C++ subset (specification section 11.4)",
-            ],
-        )
-    }
-
-    pub(crate) fn eval_unknown(&mut self, why: &'static [u8]) {
-        if self.cpp.evaluation.unknown.is_none() {
-            self.cpp.evaluation.unknown = Some(why);
-        }
-    }
-
-    pub(crate) fn cpp_skip_until(
-        &mut self,
-        system: &mut System,
-        a: &[u8],
-        b: &[u8],
-    ) -> Result<(), Error> {
-        let mut depth = 0usize;
-        let mut angles = 0usize;
-        let mut prev_template = false;
-        loop {
-            if self.t.kind == Kind::End {
-                return Err(self.expected(b"the end of a constant expression"));
-            }
-            if depth == 0 {
-                if self.is(b";") && (a == b";" || b == b";") {
-                    return Ok(());
-                }
-                if angles == 0 && (self.is(a) || self.is(b)) {
-                    return Ok(());
-                }
-            }
-            let is_tmpl_head = self.t.kind == Kind::TypedefName
-                || (self.t.kind == Kind::Identifier
-                    && (self.cpp.class_template(self.text()) != NONE
-                        || self.cpp.variable_template(self.text()) != NONE
-                        || self.cpp.concept(self.text()) != NONE
-                        || self.cpp_is_poisoned(self.text())
-                        || self.cpp.is_left_out_any(self.text())));
-            if self.is(b"[[") {
-                depth += 2;
-            } else if self.is(b"]]") {
-                depth = depth.saturating_sub(2);
-            } else if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                depth += 1;
-            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                if depth == 0 {
-                    return Err(self.expected(b"the end of a constant expression"));
-                }
-                depth -= 1;
-            } else if depth == 0 && self.is(b"<") && (angles > 0 || prev_template) {
-                angles += 1;
-            } else if depth == 0 && angles > 0 && self.is(b">") {
-                angles -= 1;
-            } else if depth == 0 && angles > 0 && self.is(b">>") {
-                angles = angles.saturating_sub(2);
-            }
-            prev_template = is_tmpl_head;
-            self.advance(system)?;
-        }
-    }
-
-    fn cpp_skip_balanced(&mut self, system: &mut System) -> Result<(), Error> {
-        if !self.is(b"{") {
-            return Err(self.expected(b"`{`"));
-        }
-        self.advance(system)?;
-        self.cpp_skip_until(system, b"}", b"}")?;
-        self.advance(system)
-    }
-
-    fn cpp_skip_statement(&mut self, system: &mut System) -> Result<(), Error> {
-        if self.is(b"{") {
-            return self.cpp_skip_balanced(system);
-        }
-        if self.is_keyword(Keyword::If)
-            || self.is_keyword(Keyword::While)
-            || self.is_keyword(Keyword::For)
-            || self.is_keyword(Keyword::Switch)
-        {
-            let iff = self.is_keyword(Keyword::If);
-            self.advance(system)?;
-            if self.cpp_is(b"constexpr") {
-                self.advance(system)?;
-            }
-            self.expect(system, b"(")?;
-            self.cpp_skip_until(system, b")", b")")?;
-            self.advance(system)?;
-            self.cpp_skip_statement(system)?;
-            if iff && self.is_keyword(Keyword::Else) {
-                self.advance(system)?;
-                self.cpp_skip_statement(system)?;
-            }
-            return Ok(());
-        }
-        if self.is_keyword(Keyword::Do) {
-            self.advance(system)?;
-            self.cpp_skip_statement(system)?;
-            self.cpp_skip_until(system, b";", b";")?;
-            return self.advance(system);
-        }
-        self.cpp_skip_until(system, b";", b";")?;
-        self.advance(system)
-    }
-
-    fn cpp_type_node(&self, ty: &[u8], l: &mut Lisp) -> Option<usize> {
-        let mut c = Line::new();
-        self.canonical_types(ty, &mut c, 0);
-        if c.overflow {
-            return None;
-        }
-        let mut n = l.read(c.get())?;
-        while l.is(n, b"const") || l.is(n, b"volatile") {
-            n = l.nth(n, 1);
-            if n == NIL {
-                return None;
-            }
-        }
-        Some(n)
-    }
-
-    fn integer_kind(
-        &mut self,
-        _system: &mut System,
-        ty: &[u8],
-    ) -> Result<Option<(u8, bool)>, Error> {
-        let mut l = Lisp::new();
-        let n = match self.cpp_type_node(ty, &mut l) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        if l.shape(n) != Shape::Atom {
-            return Ok(None);
-        }
-        Ok(self.scalar_kind(l.bytes(n)))
-    }
-
-    pub(crate) fn cpp_converted(
-        &mut self,
-        system: &mut System,
-        v: Value,
-        ty: &[u8],
-    ) -> Result<Value, Error> {
-        Ok(match self.integer_kind(system, ty)? {
-            Some((1, _)) => Value::boolean(v.v != 0),
-            Some((bits, signed)) => convert(v.v, bits, signed),
-            None => v,
-        })
-    }
-
-    pub(crate) fn cpp_value_in(
-        &mut self,
-        system: &mut System,
-        v: Value,
-        ty: &[u8],
-    ) -> Result<i128, Error> {
-        Ok(match self.integer_kind(system, ty)? {
-            Some((bits, signed)) => convert(v.v, bits, signed).v,
-            None => v.v,
-        })
-    }
-
-    pub(crate) fn scalar_kind(&self, t: &[u8]) -> Option<(u8, bool)> {
-        let long: u8 = if self.long64 { 64 } else { 32 };
-        Some(match t {
-            b"_Bool" | b"bool" => (1, false),
-            b"char" => (8, self.pp.signed_char),
-            b"signed-char" | b"i8" => (8, true),
-            b"unsigned-char" | b"u8" | b"char8_t" => (8, false),
-            b"short" | b"i16" => (16, true),
-            b"unsigned-short" | b"u16" | b"char16_t" => (16, false),
-            b"wchar_t" if self.pp.short_wchar() => (16, false),
-            b"int" | b"i32" | b"wchar_t" => (32, true),
-            b"unsigned" | b"u32" | b"char32_t" => (32, false),
-            b"long" | b"isize" => (long, true),
-            b"unsigned-long" | b"usize" => (long, false),
-            b"intcap" | b"__intcap" | b"__intcap_t" => (if self.long64 { 128 } else { 64 }, true),
-            b"uintcap" | b"__uintcap" | b"__uintcap_t" | b"unsigned-__intcap" => {
-                (if self.long64 { 128 } else { 64 }, false)
-            }
-            b"long-long" | b"i64" => (64, true),
-            b"unsigned-long-long" | b"u64" => (64, false),
-            _ if t.starts_with(b"enum.") || self.cpp_is_enum_lisp(t) => (32, true),
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn cpp_is_enum_lisp(&self, t: &[u8]) -> bool {
-        self.cpp_enum_tag_from_lisp(t) != NONE
-    }
-
-    pub(crate) fn cpp_enum_tag_from_lisp(&self, ty: &[u8]) -> usize {
-        let mut t = ty;
-        loop {
-            if t.starts_with(b"(const ") && t.ends_with(b")") {
-                t = &t[7..t.len() - 1];
-            } else if t.starts_with(b"(volatile ") && t.ends_with(b")") {
-                t = &t[10..t.len() - 1];
-            } else {
-                break;
-            }
-        }
-        let mut i = 0;
-        while i < self.cpp.tag_count {
-            if self.cpp.tags[i].1 == b"enum." {
-                let mut line = Line::new();
-                self.cpp_tag_lisp(i, &mut line);
-                if line.get() == t {
-                    return i;
-                }
-            }
-            i += 1;
-        }
-        NONE
-    }
-
-    pub(crate) fn cpp_enum_distinct_entries(
-        &self,
-        tag_row: usize,
-        names: &mut [[u8; 64]; 64],
-        lens: &mut [usize; 64],
-        vals: &mut [i128; 64],
-    ) -> usize {
-        let key = 0x4000_0000 | tag_row;
-        let mut count = 0usize;
-        let mut i = 0;
-        while i < self.cpp.class_enumerator_count && count < 64 {
-            let e = self.cpp.class_enum_at(i);
-            if e.class == key && e.known {
-                let mut dup = false;
-                let mut j = 0;
-                while j < count {
-                    if vals[j] == e.value {
-                        dup = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !dup {
-                    let n = e.length.min(64);
-                    names[count][..n].copy_from_slice(&e.name[..n]);
-                    lens[count] = n;
-                    vals[count] = e.value;
-                    count += 1;
-                }
-            }
-            i += 1;
-        }
-        count
-    }
-
-    fn cpp_pointer_bytes(&mut self, system: &mut System) -> Result<u64, Error> {
-        let pure = self.pp.lookup(system, b"__CHERI_PURE_CAPABILITY__")?;
-        if pure != NO_NAME && self.pp.macros.find(system, pure)?.is_some() {
-            let cheriot = self.pp.lookup(system, b"__CHERIOT__")?;
-            let small = cheriot != NO_NAME && self.pp.macros.find(system, cheriot)?.is_some();
-            return Ok(if small { 8 } else { 16 });
-        }
-        Ok(if self.long64 { 8 } else { 4 })
-    }
-
-    fn cpp_size(
-        &mut self,
-        system: &mut System,
-        ty: &[u8],
-        nesting: usize,
-    ) -> Result<Option<(u64, u64)>, Error> {
-        if nesting == NESTING {
-            return Ok(None);
-        }
-        let mut l = Lisp::new();
-        let n = match self.cpp_type_node(ty, &mut l) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        if l.shape(n) == Shape::Atom {
-            let t = l.bytes(n);
-            if t.starts_with(b"enum.") || self.cpp_is_enum_lisp(t) {
-                let bare = t.strip_prefix(b"enum.").unwrap_or(t);
-                let mut found = (0u64, 0u64);
-                let mut ti = self.cpp.tag_count;
-                while ti > 0 {
-                    ti -= 1;
-                    if self.cpp.tags[ti].1 == b"enum." {
-                        let mut lisp = Line::new();
-                        self.cpp_tag_lisp(ti, &mut lisp);
-                        let tag_name = &self.cpp.tags[ti].0[..self.cpp.tags[ti].2];
-                        if lisp.get() == t || tag_name == bare || tag_name == t {
-                            found = self.cpp.tag_underlying[ti];
-                            if found.1 > found.0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if found.1 > found.0 {
-                    let mut u = Line::new();
-                    self.cpp_get(system, found, &mut u)?;
-                    return self.cpp_size(system, u.get(), nesting + 1);
-                }
-                return Ok(Some((4, 4)));
-            }
-            if let Some((bits, _)) = self.scalar_kind(t) {
-                let b = if bits == 1 { 1 } else { bits as u64 / 8 };
-                return Ok(Some((b, b)));
-            }
-            match t {
-                b"float" => return Ok(Some((4, 4))),
-                b"double" => return Ok(Some((8, 8))),
-                b"long-double" => return Ok(Some((16, 16))),
-                _ => {}
-            }
-            let c = self.cpp.class(t);
-            if c == NONE || !self.cpp.class_at(c).complete {
-                return Ok(None);
-            }
-            return self.cpp_class_size(system, c, nesting);
-        }
-        if l.is(n, b"ptr") || l.is(n, b"own") || l.is(n, b"lease") {
-            let p = self.cpp_pointer_bytes(system)?;
-            return Ok(Some((p, p)));
-        }
-        if l.is(n, b"array") {
-            let e = l.nth(n, 1);
-            let k = l.nth(n, 2);
-            if e == NIL || k == NIL {
-                return Ok(None);
-            }
-            let kn = if l.is(k, b"the") && l.nth(k, 2) != NIL {
-                l.nth(k, 2)
-            } else {
-                k
-            };
-            let count = match Literal::integer(l.bytes(kn)) {
-                Some(i) => i.value,
-                None => return Ok(None),
-            };
-            let mut et = Line::new();
-            et.put(l.bytes(e));
-            return Ok(match self.cpp_size(system, et.get(), nesting + 1)? {
-                Some((s, a)) => Some((s * count, a)),
-                None => None,
-            });
-        }
-        Ok(None)
-    }
-
-    fn cpp_class_empty(&self, c: usize, depth: usize) -> bool {
-        if c == NONE || depth > 8 {
-            return false;
-        }
-        let k = self.cpp.class_at(c);
-        if k.vptr {
-            return false;
-        }
-        if k.base != NONE && !self.cpp_class_empty(k.base, depth + 1) {
-            return false;
-        }
-        let mut i = 0;
-        while i < self.cpp.member_count {
-            let m = self.cpp.member_at(i);
-            if m.class == c && m.role == Role::Field {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    fn cpp_class_size(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        nesting: usize,
-    ) -> Result<Option<(u64, u64)>, Error> {
-        let k = self.cpp.class_at(c);
-        let mut cur_bit = 0u64;
-        let mut union_size = 0u64;
-        let mut align = 1u64;
-        if k.vptr {
-            let p = self.cpp_pointer_bytes(system)?;
-            cur_bit = p * 8;
-            align = p;
-        }
-        if k.base != NONE && !self.cpp_class_empty(k.base, 0) {
-            let mut b = Line::new();
-            let base_cl = self.cpp.class_at(k.base);
-            b.put(base_cl.lisp());
-            match self.cpp_size(system, b.get(), nesting + 1)? {
-                Some((s, a)) => {
-                    let ba = if k.packed { 1 } else { a };
-                    let off = cur_bit.div_ceil(8).div_ceil(ba) * ba;
-                    cur_bit = (off + s) * 8;
-                    align = if ba > align { ba } else { align };
-                }
-                None => return Ok(None),
-            }
-        }
-        let mut i = 0;
-        while i < self.cpp.member_count {
-            let m = self.cpp.member_at(i);
-            if m.class == c && m.role == Role::Field {
-                let mut t = Line::new();
-                self.cpp_get(system, m.signature, &mut t)?;
-                let bits = if i < super::state::HASH_CAP {
-                    self.cpp.member_bits[i]
-                } else {
-                    0
-                };
-                match self.cpp_size(system, t.get(), nesting + 1)? {
-                    Some((s, a)) => {
-                        if k.union {
-                            if s > union_size {
-                                union_size = s;
-                            }
-                            if a > align {
-                                align = a;
-                            }
-                        } else if bits == 255 {
-                            let unit_bits = a * 8;
-                            if unit_bits > 0 {
-                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
-                            }
-                        } else if bits > 0 {
-                            let w = bits as u64;
-                            let unit_bits = s * 8;
-                            if unit_bits > 0 && cur_bit / unit_bits != (cur_bit + w - 1) / unit_bits
-                            {
-                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
-                            }
-                            cur_bit += w;
-                            if a > align {
-                                align = a;
-                            }
-                        } else {
-                            let fa = if k.packed { 1 } else { a };
-                            let off = cur_bit.div_ceil(8).div_ceil(fa) * fa;
-                            cur_bit = (off + s) * 8;
-                            if fa > align {
-                                align = fa;
-                            }
-                        }
-                    }
-                    None => return Ok(None),
-                }
-            }
-            i += 1;
-        }
-        let size = if k.union {
-            union_size
-        } else {
-            cur_bit.div_ceil(8)
-        };
-        if size == 0 {
-            return Ok(Some((1, 1)));
-        }
-        Ok(Some((size.div_ceil(align) * align, align)))
-    }
-
-    fn cpp_class_offsetof(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        field: &[u8],
-        nesting: usize,
-    ) -> Result<Option<u64>, Error> {
-        let k = self.cpp.class_at(c);
-        let mut cur_bit = 0u64;
-        if k.vptr {
-            cur_bit = self.cpp_pointer_bytes(system)? * 8;
-        }
-        if k.base != NONE && !self.cpp_class_empty(k.base, 0) {
-            if let Some(off) = self.cpp_class_offsetof(system, k.base, field, nesting + 1)? {
-                let mut b = Line::new();
-                b.put(self.cpp.class_at(k.base).lisp());
-                if let Some((_, a)) = self.cpp_size(system, b.get(), nesting + 1)? {
-                    return Ok(Some(cur_bit.div_ceil(8).div_ceil(a) * a + off));
-                }
-            }
-            let mut b = Line::new();
-            b.put(self.cpp.class_at(k.base).lisp());
-            match self.cpp_size(system, b.get(), nesting + 1)? {
-                Some((s, a)) => {
-                    let off = cur_bit.div_ceil(8).div_ceil(a) * a;
-                    cur_bit = (off + s) * 8;
-                }
-                None => return Ok(None),
-            }
-        }
-        let mut i = 0;
-        while i < self.cpp.member_count {
-            let m = self.cpp.member_at(i);
-            if m.class == c && m.role == Role::Field {
-                let mut t = Line::new();
-                self.cpp_get(system, m.signature, &mut t)?;
-                let bits = if i < super::state::HASH_CAP {
-                    self.cpp.member_bits[i]
-                } else {
-                    0
-                };
-                match self.cpp_size(system, t.get(), nesting + 1)? {
-                    Some((s, a)) => {
-                        if k.union {
-                            if m.name() == field {
-                                return Ok(Some(0));
-                            }
-                        } else if bits == 255 {
-                            let unit_bits = a * 8;
-                            if unit_bits > 0 {
-                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
-                            }
-                        } else if bits > 0 {
-                            let w = bits as u64;
-                            let unit_bits = s * 8;
-                            if unit_bits > 0 && cur_bit / unit_bits != (cur_bit + w - 1) / unit_bits
-                            {
-                                cur_bit = cur_bit.div_ceil(unit_bits) * unit_bits;
-                            }
-                            if m.name() == field {
-                                return Ok(Some(cur_bit / 8));
-                            }
-                            cur_bit += w;
-                        } else {
-                            let off = cur_bit.div_ceil(8).div_ceil(a) * a;
-                            if m.name() == field {
-                                return Ok(Some(off));
-                            }
-                            cur_bit = (off + s) * 8;
-                        }
-                    }
-                    None => return Ok(None),
-                }
-            }
-            i += 1;
-        }
-        Ok(None)
-    }
-
-    fn eval_type(&mut self, system: &mut System) -> Result<Line, Error> {
-        let m = self.mark();
-        self.type_name(system)?;
-        let mut t = Line::new();
-        let end = self.mark();
-        self.cpp_copy(system, m, end, &mut t)?;
-        self.out.truncate(m);
-        Ok(t)
-    }
-
-    fn eval_step(&mut self) -> Result<(), Error> {
-        self.cpp.evaluation.steps += 1;
-        if self.cpp.evaluation.steps > STEPS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"constant evaluation ran more than STEPS steps"],
-            ));
-        }
-        Ok(())
-    }
-
-    fn eval_statement(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
-        if live {
-            self.eval_step()?;
-        }
-        if self.is(b"{") {
-            return self.eval_compound(system, live);
-        }
-        if self.is(b";") {
-            self.advance(system)?;
-            return Ok(Flow::Normal);
-        }
-        if self.t.kind == Kind::Keyword {
-            match self.t.keyword {
-                Keyword::If => return self.eval_if(system, live),
-                Keyword::While => return self.eval_while(system, live),
-                Keyword::For => return self.eval_for(system, live),
-                Keyword::Return => {
-                    self.advance(system)?;
-                    if !self.is(b";") {
-                        if self.is(b"{") {
-                            let cs = self.eval_struct_brace(system, NONE, live)?;
-                            if live {
-                                self.cpp.evaluation.last_struct = Some(cs);
-                                self.cpp.evaluation.returned = if cs.count > 0 {
-                                    cs.fields[0]
-                                } else {
-                                    Value::int(0)
-                                };
-                            }
-                        } else {
-                            let v = self.eval_assignment(system, live)?;
-                            if live {
-                                self.cpp.evaluation.returned = v;
-                            }
-                        }
-                    }
-                    self.expect(system, b";")?;
-                    return Ok(if live { Flow::Return } else { Flow::Normal });
-                }
-                Keyword::Break | Keyword::Continue => {
-                    let brk = self.is_keyword(Keyword::Break);
-                    self.advance(system)?;
-                    self.expect(system, b";")?;
-                    return Ok(match (live, brk) {
-                        (false, _) => Flow::Normal,
-                        (true, true) => Flow::Break,
-                        (true, false) => Flow::Continue,
-                    });
-                }
-                Keyword::Do => {
-                    self.advance(system)?;
-                    let start = self.cpp_record(system)?;
-                    self.eval_statement(system, false)?;
-                    self.expect_keyword(system, Keyword::While, b"while")?;
-                    self.expect(system, b"(")?;
-                    self.eval_assignment(system, false)?;
-                    self.expect(system, b")")?;
-                    self.expect(system, b";")?;
-                    let r = self.cpp_range(start);
-                    if !live {
-                        return Ok(Flow::Normal);
-                    }
-                    loop {
-                        self.eval_step()?;
-                        self.cpp_replay(system, r.start, r.end, NONE)?;
-                        let f = self.eval_statement(system, true)?;
-                        if f == Flow::Return {
-                            return Ok(Flow::Return);
-                        }
-                        if f == Flow::Break {
-                            return Ok(Flow::Normal);
-                        }
-                        self.expect_keyword(system, Keyword::While, b"while")?;
-                        self.expect(system, b"(")?;
-                        let c = self.eval_assignment(system, true)?;
-                        self.expect(system, b")")?;
-                        self.expect(system, b";")?;
-                        if !c.truth() {
-                            return Ok(Flow::Normal);
-                        }
-                    }
-                }
-                Keyword::Switch => {
-                    self.advance(system)?;
-                    self.expect(system, b"(")?;
-                    let target = self.eval_assignment(system, live)?;
-                    self.expect(system, b")")?;
-                    self.expect(system, b"{")?;
-                    let mut matched = false;
-                    let mut flow = Flow::Normal;
-                    while !self.is(b"}") && self.t.kind != Kind::End {
-                        if self.is_keyword(Keyword::Case) {
-                            self.advance(system)?;
-                            let cv = self.eval_assignment(system, live)?;
-                            self.expect(system, b":")?;
-                            if live && cv.v == target.v {
-                                matched = true;
-                            }
-                            continue;
-                        }
-                        if self.is_keyword(Keyword::Default) {
-                            self.advance(system)?;
-                            self.expect(system, b":")?;
-                            if live {
-                                matched = true;
-                            }
-                            continue;
-                        }
-                        let f =
-                            self.eval_statement(system, live && matched && flow == Flow::Normal)?;
-                        if f == Flow::Return {
-                            flow = Flow::Return;
-                        } else if f == Flow::Break {
-                            matched = false;
-                        }
-                    }
-                    self.expect(system, b"}")?;
-                    return Ok(if flow == Flow::Return {
-                        Flow::Return
-                    } else {
-                        Flow::Normal
-                    });
-                }
-                Keyword::Goto => {
-                    self.advance(system)?;
-                    if self.is_name() {
-                        self.advance(system)?;
-                    }
-                    self.expect(system, b";")?;
-                    if live {
-                        self.eval_unknown(b"`goto` in constant evaluation");
-                    }
-                    return Ok(Flow::Normal);
-                }
-                _ => {}
-            }
-        }
-        if self.cpp_is(b"using") {
-            self.advance(system)?;
-            if self.cpp_is(b"namespace") {
-                self.using_directive(system)?;
-                self.expect(system, b";")?;
-                return Ok(Flow::Normal);
-            }
-            if self.is_keyword(Keyword::Enum) {
-                self.advance(system)?;
-                let ety = self.eval_type(system)?;
-                self.expect(system, b";")?;
-                let mut ecanon = Line::new();
-                self.canonical_types(ety.get(), &mut ecanon, 0);
-                let tag_row = self.cpp_enum_tag_from_lisp(ecanon.get());
-                if tag_row != NONE {
-                    let key = 0x4000_0000 | tag_row;
-                    let mut ei = 0usize;
-                    while ei < self.cpp.class_enumerator_count {
-                        let en = self.cpp.class_enum_at(ei);
-                        if en.class == key && en.known {
-                            let id = self.pp.intern(system, &en.name[..en.length])?;
-                            if self.cpp.evaluation.local_count < LOCALS {
-                                let lc = self.cpp.evaluation.local_count;
-                                self.cpp.evaluation.locals[lc] = Local {
-                                    name: id,
-                                    value: Value::int(en.value),
-                                };
-                                self.cpp.evaluation.local_count = lc + 1;
-                            }
-                        }
-                        ei += 1;
-                    }
-                }
-                return Ok(Flow::Normal);
-            }
-            if self.is_name() {
-                let at = self.t;
-                let (w, n) = self.cpp_word();
-                self.advance(system)?;
-                if self.is(b"=") {
-                    self.advance(system)?;
-                    let m = self.mark();
-                    let tr = self.type_name(system);
-                    if tr.is_ok() {
-                        let end = self.mark();
-                        self.cpp_typedef(system, &w[..n], &at, m, end)?;
-                        let id = self.pp.intern(system, &w[..n])?;
-                        self.scope.bind(system, id, true)?;
-                    }
-                    self.out.truncate(m);
-                    tr?;
-                    self.expect(system, b";")?;
-                    return Ok(Flow::Normal);
-                }
-            }
-            self.cpp_skip_until(system, b";", b";")?;
-            self.advance(system)?;
-            return Ok(Flow::Normal);
-        }
-        if self.cpp_is(b"static_assert") {
-            let at = self.t;
-            let saved_last = self.cpp.evaluation.last_struct;
-            self.advance(system)?;
-            self.expect(system, b"(")?;
-            let v = self.eval_assignment(system, live)?;
-            self.cpp_skip_until(system, b")", b")")?;
-            self.advance(system)?;
-            self.expect(system, b";")?;
-            self.cpp.evaluation.last_struct = saved_last;
-            if live && !v.truth() && self.cpp.evaluation.unknown.is_none() {
-                return Err(Error::at(b"X006", &at, &[b"static assertion failed"]));
-            }
-            return Ok(Flow::Normal);
-        }
-        let mut is_decl = self.constexpr_specifier(system)? || self.starts_declaration();
-        if is_decl && self.t.kind == Kind::TypedefName {
-            let rec = self.cpp_record(system)?;
-            self.advance(system)?;
-            if self.is(b":") || self.is(b"<") || self.is(b"(") || self.is(b"{") {
-                if self.is(b"<") {
-                    let _ = self.skip_angles(system);
-                }
-                while self.is(b":") {
-                    self.advance(system)?;
-                    if !self.is(b":") {
-                        break;
-                    }
-                    self.advance(system)?;
-                    if self.cpp_is(b"template") {
-                        self.advance(system)?;
-                    }
-                    if self.is_name() {
-                        self.advance(system)?;
-                    }
-                    if self.is(b"<") {
-                        let _ = self.skip_angles(system);
-                    }
-                }
-                if !self.is_name()
-                    && !self.is(b"*")
-                    && !self.is(b"&")
-                    && !self.is(b"&&")
-                    && !self.is_keyword(Keyword::Const)
-                    && !self.is_keyword(Keyword::Volatile)
-                {
-                    is_decl = false;
-                }
-            }
-            let r = self.cpp_range(rec);
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-        }
-        if is_decl {
-            self.eval_declaration(system, live)?;
-            return Ok(Flow::Normal);
-        }
-        let mut ev = self.eval_assignment(system, live)?;
-        while self.is(b",") {
-            self.advance(system)?;
-            ev = self.eval_assignment(system, live)?;
-        }
-        self.cpp.evaluation.last_expr_val = ev;
-        self.expect(system, b";")?;
-        Ok(Flow::Normal)
-    }
-
     fn eval_compound(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
         self.expect(system, b"{")?;
         let mark = self.cpp.evaluation.local_count;
@@ -2942,461 +3850,72 @@ impl Parser {
         Ok(flow)
     }
 
-    fn eval_if(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
-        self.advance(system)?;
-        let neg_consteval = if self.is(b"!") {
-            let start = self.cpp_record(system)?;
-            self.advance(system)?;
-            let is_ce = self.cpp_is(b"consteval");
-            let r = self.cpp_range(start);
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            is_ce
-        } else {
-            false
-        };
-        if neg_consteval || self.cpp_is(b"consteval") {
-            if neg_consteval {
-                self.advance(system)?;
-            }
-            self.advance(system)?;
-            let taken = live && !neg_consteval;
-            let a = self.eval_statement(system, taken)?;
-            let mut b = Flow::Normal;
-            if self.is_keyword(Keyword::Else) {
-                self.advance(system)?;
-                b = self.eval_statement(system, live && neg_consteval)?;
-            }
-            return Ok(if taken { a } else { b });
-        }
-        if self.cpp_is(b"constexpr") {
-            self.advance(system)?;
-        }
-        self.expect(system, b"(")?;
-        let c = self.eval_assignment(system, live)?;
-        self.expect(system, b")")?;
-        let taken = live && c.truth();
-        let a = self.eval_statement(system, taken)?;
-        let mut b = Flow::Normal;
-        if self.is_keyword(Keyword::Else) {
-            self.advance(system)?;
-            b = self.eval_statement(system, live && !c.truth())?;
-        }
-        Ok(if taken { a } else { b })
-    }
-
-    fn eval_while(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
-        self.advance(system)?;
-        let start = self.cpp_record(system)?;
-        self.expect(system, b"(")?;
-        self.eval_assignment(system, false)?;
-        self.expect(system, b")")?;
-        self.eval_statement(system, false)?;
-        let r = self.cpp_range(start);
+    fn eval_concept_id(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        c: usize,
+    ) -> Result<Value, Error> {
         if !live {
-            return Ok(Flow::Normal);
+            self.skip_angles(system)?;
+            return Ok(Value::boolean(false));
         }
-        loop {
-            self.eval_step()?;
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            self.expect(system, b"(")?;
-            let c = self.eval_assignment(system, true)?;
-            self.expect(system, b")")?;
-            let f = self.eval_statement(system, c.truth())?;
-            if !c.truth() || f == Flow::Break {
-                return Ok(Flow::Normal);
-            }
-            if f == Flow::Return {
-                return Ok(Flow::Return);
-            }
+        let at = self.t;
+        let mut types = Line::new();
+        self.cpp.arguments_of = c;
+        self.template_arguments(system, super::state::PARAMETERS, &mut types)?;
+        if types.overflow {
+            return Err(self.cpp_long());
         }
+        Ok(match self.cpp_template_value(system, c, &types, &at)? {
+            Some(v) => v,
+            None => {
+                self.eval_unknown(
+                    b"a concept-id or variable template the parse pass cannot answer",
+                );
+                Value::int(0)
+            }
+        })
     }
 
-    fn eval_for(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
+    fn eval_conditional(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
+        let c = self.eval_binary(system, live, 0)?;
+        if !self.is(b"?") {
+            return Ok(c);
+        }
         self.advance(system)?;
-        self.expect(system, b"(")?;
-        let mark = self.cpp.evaluation.local_count;
-        if let Some(flow) = self.eval_range_for(system, live)? {
-            self.cpp.evaluation.local_count = mark;
-            return Ok(flow);
-        }
-        if self.is(b";") {
-            self.advance(system)?;
-        } else if self.constexpr_specifier(system)? || self.starts_declaration() {
-            self.eval_declaration(system, live)?;
-        } else {
-            self.eval_assignment(system, live)?;
-            self.expect(system, b";")?;
-        }
-        let start = self.cpp_record(system)?;
-        if !self.is(b";") {
-            self.eval_assignment(system, false)?;
-        }
-        self.expect(system, b";")?;
-        let step_start = self.cpp_record(system)?;
-        if !self.is(b")") {
-            self.eval_assignment(system, false)?;
-            while self.is(b",") {
-                self.advance(system)?;
-                self.eval_assignment(system, false)?;
-            }
-        }
-        let step = self.cpp_range(step_start);
-        self.expect(system, b")")?;
-        self.eval_statement(system, false)?;
-        let r = self.cpp_range(start);
-        let mut flow = Flow::Normal;
-        if live {
-            loop {
-                self.eval_step()?;
-                self.cpp_replay(system, r.start, r.end, NONE)?;
-                let c = if self.is(b";") {
-                    Value::boolean(true)
-                } else {
-                    self.eval_assignment(system, true)?
-                };
-                self.expect(system, b";")?;
-                if !self.is(b")") {
-                    self.eval_assignment(system, false)?;
-                    while self.is(b",") {
-                        self.advance(system)?;
-                        self.eval_assignment(system, false)?;
-                    }
-                }
-                self.expect(system, b")")?;
-                let f = self.eval_statement(system, c.truth())?;
-                if !c.truth() || f == Flow::Break {
-                    break;
-                }
-                if f == Flow::Return {
-                    flow = Flow::Return;
-                    break;
-                }
-                if step.end > step.start {
-                    let depth = self.cpp_replay(system, step.start, step.end, NONE)?;
-                    self.eval_assignment(system, true)?;
-                    while self.is(b",") {
-                        self.advance(system)?;
-                        self.eval_assignment(system, true)?;
-                    }
-                    if self.cpp.frame_count > depth {
-                        return Err(Error::at(
-                            b"X006",
-                            &self.t,
-                            &[b"unexpected tokens in a `for` step"],
-                        ));
-                    }
-                }
-            }
-        }
-        self.cpp.evaluation.local_count = mark;
-        Ok(flow)
-    }
-
-    fn eval_range_for(&mut self, system: &mut System, live: bool) -> Result<Option<Flow>, Error> {
-        let start = self.cpp_record(system)?;
-        let mut is_range = false;
-        let mut depth = 0u32;
-        while self.t.kind != Kind::End {
-            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                depth += 1;
-            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            } else if depth == 0 && self.is(b";") {
-                break;
-            } else if depth == 0 && self.is(b":") {
-                self.advance(system)?;
-                if !self.is(b":") {
-                    is_range = true;
-                    break;
-                }
-            }
-            self.advance(system)?;
-        }
-        let header = self.cpp_range(start);
-        self.cpp_replay(system, header.start, header.end, NONE)?;
-        if !is_range {
-            return Ok(None);
-        }
-        let mut var_buf = [0u8; 64];
-        let mut var_len = 0usize;
-        while !self.is(b":") && self.t.kind != Kind::End {
-            if self.is_name() {
-                let (w, n) = self.cpp_word();
-                if &w[..n] != b"const" && &w[..n] != b"auto" && &w[..n] != b"volatile" {
-                    let k = n.min(64);
-                    var_buf[..k].copy_from_slice(&w[..k]);
-                    var_len = k;
-                }
-            }
-            self.advance(system)?;
-        }
+        let a = self.eval_assignment(system, live && c.truth())?;
         self.expect(system, b":")?;
-        let (rw, rn) = self.cpp_word();
-        let mut range_buf = [0u8; 64];
-        let range_len = rn.min(64);
-        range_buf[..range_len].copy_from_slice(&rw[..range_len]);
-        let mut magic_enum_tag = NONE;
-        if &range_buf[..range_len] == b"magic_enum" {
-            self.advance(system)?;
-            if self.is(b":") {
-                self.advance(system)?;
-                if self.is(b":") {
-                    self.advance(system)?;
-                    if self.text() == b"enum_values" {
-                        self.advance(system)?;
-                        if self.is(b"<") {
-                            self.advance(system)?;
-                            let ety = self.eval_type(system)?;
-                            self.close_angle(system)?;
-                            let mut canon = Line::new();
-                            self.canonical_types(ety.get(), &mut canon, 0);
-                            magic_enum_tag = self.cpp_enum_tag_from_lisp(canon.get());
-                            if self.is(b"(") {
-                                self.skip_balanced(system)?;
-                            }
-                        }
-                    }
-                }
+        let b = self.eval_conditional(system, live && !c.truth())?;
+        self.cpp.evaluation.place = NONE;
+        let (bits, signed) = common(a, b);
+        let pick = if c.truth() { a } else { b };
+        Ok(if a.bits == 1 && b.bits == 1 {
+            pick
+        } else {
+            convert(pick.v, bits, signed)
+        })
+    }
+
+    fn eval_constant(&self, name: u32, within: usize) -> Option<Value> {
+        if name == NO_NAME {
+            return None;
+        }
+        let e = &self.cpp.evaluation;
+        let mut i = e.constant_count;
+        while i > 0 {
+            i -= 1;
+            let c = &e.constants[i];
+            if c.name == name && self.eval_finds(c.namespace, c.depth, within) {
+                return Some(c.value);
             }
         }
-        let mut pdepth = 0u32;
-        while self.t.kind != Kind::End {
-            if self.is(b"(") {
-                pdepth += 1;
-            } else if self.is(b")") {
-                if pdepth == 0 {
-                    break;
-                }
-                pdepth -= 1;
-            }
-            self.advance(system)?;
-        }
-        self.expect(system, b")")?;
-        let body_start = self.cpp_record(system)?;
-        self.eval_statement(system, false)?;
-        let body = self.cpp_range(body_start);
-        if !live {
-            return Ok(Some(Flow::Normal));
-        }
-        if magic_enum_tag != NONE {
-            let var_id = self.pp.intern(system, &var_buf[..var_len])?;
-            let mut names = [[0u8; 64]; 64];
-            let mut lens = [0usize; 64];
-            let mut vals = [0i128; 64];
-            let count =
-                self.cpp_enum_distinct_entries(magic_enum_tag, &mut names, &mut lens, &mut vals);
-            let mut flow = Flow::Normal;
-            let mut idx = 0usize;
-            while idx < count {
-                let mark = self.cpp.evaluation.local_count;
-                if mark < LOCALS {
-                    self.cpp.evaluation.locals[mark] = Local {
-                        name: var_id,
-                        value: Value::int(vals[idx]),
-                    };
-                    self.cpp.evaluation.local_count = mark + 1;
-                }
-                self.eval_step()?;
-                self.cpp_replay(system, body.start, body.end, NONE)?;
-                let bflow = self.eval_statement(system, true)?;
-                self.cpp.evaluation.local_count = mark;
-                match bflow {
-                    Flow::Return => {
-                        flow = Flow::Return;
-                        break;
-                    }
-                    Flow::Break => break,
-                    Flow::Continue | Flow::Normal => {}
-                }
-                idx += 1;
-            }
-            return Ok(Some(flow));
-        }
-        let range_id = self.pp.intern(system, &range_buf[..range_len])?;
-        {
-            let mut found_arr = NONE;
-            let mut ai = self.cpp.evaluation.const_array_count;
-            while ai > 0 {
-                ai -= 1;
-                if self.cpp.evaluation.const_arrays[ai].0 == range_id {
-                    found_arr = ai;
-                    break;
-                }
-            }
-            if found_arr != NONE {
-                let var_id = self.pp.intern(system, &var_buf[..var_len])?;
-                let vals = self.cpp.evaluation.const_arrays[found_arr].1;
-                let count = self.cpp.evaluation.const_arrays[found_arr].2;
-                let mut flow = Flow::Normal;
-                let mut idx = 0usize;
-                while idx < count {
-                    let mark = self.cpp.evaluation.local_count;
-                    if mark < LOCALS {
-                        self.cpp.evaluation.locals[mark] = Local {
-                            name: var_id,
-                            value: vals[idx],
-                        };
-                        self.cpp.evaluation.local_count = mark + 1;
-                    }
-                    self.eval_step()?;
-                    self.cpp_replay(system, body.start, body.end, NONE)?;
-                    let bflow = self.eval_statement(system, true)?;
-                    self.cpp.evaluation.local_count = mark;
-                    match bflow {
-                        Flow::Return => {
-                            flow = Flow::Return;
-                            break;
-                        }
-                        Flow::Break => break,
-                        Flow::Continue | Flow::Normal => {}
-                    }
-                    idx += 1;
-                }
-                return Ok(Some(flow));
-            }
-        }
-        if range_id == self.cpp.evaluation.init_list_param
-            && self.cpp.evaluation.init_list_param != NO_NAME
-        {
-            let var_id = self.pp.intern(system, &var_buf[..var_len])?;
-            let count = self.cpp.evaluation.init_list_len;
-            let vals = self.cpp.evaluation.init_list_vals;
-            let mut flow = Flow::Normal;
-            let mut idx = 0usize;
-            while idx < count {
-                let mark = self.cpp.evaluation.local_count;
-                if mark < LOCALS {
-                    self.cpp.evaluation.locals[mark] = Local {
-                        name: var_id,
-                        value: vals[idx],
-                    };
-                    self.cpp.evaluation.local_count = mark + 1;
-                }
-                self.eval_step()?;
-                self.cpp_replay(system, body.start, body.end, NONE)?;
-                let bflow = self.eval_statement(system, true)?;
-                self.cpp.evaluation.local_count = mark;
-                match bflow {
-                    Flow::Return => {
-                        flow = Flow::Return;
-                        break;
-                    }
-                    Flow::Break => break,
-                    Flow::Continue | Flow::Normal => {}
-                }
-                idx += 1;
-            }
-            return Ok(Some(flow));
-        }
-        let mut ce_idx = NONE;
-        if self.cpp.class != NONE {
-            ce_idx = self
-                .cpp
-                .class_constant(self.cpp.class, &range_buf[..range_len]);
-        }
-        if ce_idx == NONE {
-            self.eval_unknown(b"range-for over unknown array in constant evaluation");
-            return Ok(Some(Flow::Normal));
-        }
-        let ce = self.cpp.class_enum_at(ce_idx);
-        if ce.init_tokens.is_empty() || ce.elem_class == NONE {
-            self.eval_unknown(b"range-for over non-aggregate array in constant evaluation");
-            return Ok(Some(Flow::Normal));
-        }
-        let mut fields = [[0u8; 64]; 16];
-        let mut field_lens = [0usize; 16];
-        let mut field_count = 0usize;
-        let mut mi = 0;
-        while mi < self.cpp.member_count && field_count < 16 {
-            let m = self.cpp.member_at(mi);
-            if m.class == ce.elem_class && m.role == super::state::Role::Field {
-                let fnm = m.name();
-                let k = fnm.len().min(64);
-                fields[field_count][..k].copy_from_slice(&fnm[..k]);
-                field_lens[field_count] = k;
-                field_count += 1;
-            }
-            mi += 1;
-        }
-        let floor = self.cpp_bounded(system, ce.init_tokens, NONE)?;
-        let mut flow = Flow::Normal;
-        if self.is(b"{") {
-            self.advance(system)?;
-            while !self.is(b"}") && self.t.kind != Kind::End {
-                if self.is(b"{") {
-                    self.advance(system)?;
-                    let iter_mark = self.cpp.evaluation.local_count;
-                    let var_id = self.pp.intern(system, &var_buf[..var_len])?;
-                    if self.cpp.evaluation.local_count < LOCALS {
-                        let lc = self.cpp.evaluation.local_count;
-                        self.cpp.evaluation.locals[lc] = Local {
-                            name: var_id,
-                            value: Value::int(0),
-                        };
-                        self.cpp.evaluation.local_count += 1;
-                    }
-                    let mut fi = 0usize;
-                    while !self.is(b"}") && self.t.kind != Kind::End {
-                        let fv = self.eval_assignment(system, true)?;
-                        if fi < field_count {
-                            let mut syn = [0u8; 130];
-                            let mut pos = 0usize;
-                            syn[..var_len].copy_from_slice(&var_buf[..var_len]);
-                            pos += var_len;
-                            syn[pos] = b'.';
-                            pos += 1;
-                            let fl = field_lens[fi];
-                            syn[pos..pos + fl].copy_from_slice(&fields[fi][..fl]);
-                            pos += fl;
-                            let syn_id = self.pp.intern(system, &syn[..pos])?;
-                            if self.cpp.evaluation.local_count < LOCALS {
-                                let lc = self.cpp.evaluation.local_count;
-                                self.cpp.evaluation.locals[lc] = Local {
-                                    name: syn_id,
-                                    value: fv,
-                                };
-                                self.cpp.evaluation.local_count += 1;
-                            }
-                        }
-                        fi += 1;
-                        if self.is(b",") {
-                            self.advance(system)?;
-                        }
-                    }
-                    if self.is(b"}") {
-                        self.advance(system)?;
-                    }
-                    self.cpp_replay(system, body.start, body.end, NONE)?;
-                    let f = self.eval_statement(system, true)?;
-                    self.cpp.evaluation.local_count = iter_mark;
-                    if f == Flow::Break {
-                        break;
-                    }
-                    if f == Flow::Return {
-                        flow = Flow::Return;
-                        break;
-                    }
-                } else {
-                    self.advance(system)?;
-                }
-                if self.is(b",") {
-                    self.advance(system)?;
-                }
-            }
-            if self.is(b"}") {
-                self.advance(system)?;
-            }
-        }
-        let _ = self.cpp_bounded_end(system, floor, true, b"a range-for initializer");
-        Ok(Some(flow))
+        None
     }
 
     fn eval_declaration(&mut self, system: &mut System, live: bool) -> Result<(), Error> {
         let m = self.mark();
-        let mut s = crate::parse::declarations::Specifiers::new(m);
+        let mut s = crate::parse::specifiers::Specifiers::new(m);
         self.declaration_specifiers(system, &mut s)?;
         let mut ty = Line::new();
         self.cpp_copy(system, s.type_start, s.end, &mut ty)?;
@@ -3626,680 +4145,761 @@ impl Parser {
         self.expect(system, b";")
     }
 
-    pub(crate) fn eval_assignment(
-        &mut self,
-        system: &mut System,
-        live: bool,
-    ) -> Result<Value, Error> {
-        self.cpp.evaluation.place = NONE;
-        self.cpp.evaluation.field_place = (NO_NAME, NONE);
-        let v = self.eval_conditional(system, live)?;
-        let place = self.cpp.evaluation.place;
-        let lhs_struct = self.cpp.evaluation.last_struct;
-        let lhs_field = self.cpp.evaluation.field_place;
-        let mut op = NONE;
-        let mut i = 0;
-        while i < ASSIGNMENTS.len() {
-            if self.is(ASSIGNMENTS[i].0) {
-                op = i;
-            }
-            i += 1;
+    fn eval_decltype_member(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
+        let mut s = crate::parse::specifiers::Specifiers::new(self.mark());
+        let m = self.mark();
+        let d_res = self.decltype_specifier(system, &mut s);
+        let mut ty = Line::new();
+        if d_res.is_ok() {
+            let end = self.mark();
+            self.cpp_copy(system, m, end, &mut ty)?;
         }
-        if op == NONE {
-            return Ok(v);
-        }
-        self.advance(system)?;
-        self.cpp.evaluation.last_struct = None;
-        let r = self.eval_assignment(system, live)?;
-        let rhs_struct = self.cpp.evaluation.last_struct;
-        self.cpp.evaluation.place = NONE;
-        self.cpp.evaluation.field_place = (NO_NAME, NONE);
+        self.out.truncate(m);
+        d_res?;
         if !live {
-            return Ok(r);
-        }
-        if let Some(ps) = lhs_struct
-            && ps.is_proxy
-            && ASSIGNMENTS[op].1 == 0
-        {
-            let min = ps.fields[1].v as u32;
-            let max = ps.fields[2].v as u32;
-            let width = max.saturating_sub(min) + 1;
-            let vmask: i128 = if width >= 64 {
-                !0u64 as i128
-            } else {
-                (1i128 << width) - 1
-            };
-            let fmask = vmask << min;
-            let rhs_v = if let Some(rs) = rhs_struct
-                && rs.count > 0
-            {
-                rs.fields[0].v
-            } else {
-                r.v
-            };
-            let new_storage = (ps.fields[0].v & !fmask) | ((rhs_v & vmask) << min);
-            let new_val = Value {
-                v: new_storage,
-                bits: 32,
-                signed: false,
-            };
-            self.write_back_bitpack(ps.parent_var, ps.parent_field, new_val);
-            return Ok(Value {
-                v: rhs_v & vmask,
-                bits: 32,
-                signed: false,
-            });
-        }
-        if lhs_field.0 != NO_NAME && lhs_field.1 != NONE && ASSIGNMENTS[op].1 == 0 {
-            self.write_back_bitpack(lhs_field.0, lhs_field.1, r);
-            return Ok(r);
-        }
-        if place == NONE {
-            self.eval_unknown(b"assignment through non-local lvalue in constant evaluation");
-            return Ok(r);
-        }
-        let old = self.cpp.evaluation.locals[place].value;
-        let new = if ASSIGNMENTS[op].1 == 0 {
-            r
-        } else {
-            self.combine(ASSIGNMENTS[op].1, old, r)?
-        };
-        let new = convert(new.v, old.bits, old.signed);
-        self.cpp.evaluation.locals[place].value = new;
-        if let Some(mut rs) = rhs_struct {
-            rs.name = self.cpp.evaluation.locals[place].name;
-            rs.owner = NONE;
-            self.record_const_struct(rs);
-        }
-        Ok(new)
-    }
-
-    fn eval_conditional(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
-        let c = self.eval_binary(system, live, 0)?;
-        if !self.is(b"?") {
-            return Ok(c);
-        }
-        self.advance(system)?;
-        let a = self.eval_assignment(system, live && c.truth())?;
-        self.expect(system, b":")?;
-        let b = self.eval_conditional(system, live && !c.truth())?;
-        self.cpp.evaluation.place = NONE;
-        let (bits, signed) = common(a, b);
-        let pick = if c.truth() { a } else { b };
-        Ok(if a.bits == 1 && b.bits == 1 {
-            pick
-        } else {
-            convert(pick.v, bits, signed)
-        })
-    }
-
-    fn binary_operator(&self, level: usize) -> u8 {
-        if self.t.kind != Kind::Punctuator {
-            return 0;
-        }
-        let mut i = 0;
-        while i < OPERATORS.len() {
-            if OPERATORS[i].2 == level && self.text() == OPERATORS[i].0 {
-                return OPERATORS[i].1;
-            }
-            i += 1;
-        }
-        0
-    }
-
-    fn eval_binary(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        level: usize,
-    ) -> Result<Value, Error> {
-        if level == LEVELS {
-            return self.eval_unary(system, live);
-        }
-        self.cpp.evaluation.last_struct = None;
-        let mut a = self.eval_binary(system, live, level + 1)?;
-        loop {
-            let mut op = self.binary_operator(level);
-            if op == 0 {
-                return Ok(a);
-            }
-            let left_struct = self.cpp.evaluation.last_struct;
-            self.advance(system)?;
-            if op == LE && self.is(b">") {
-                op = SPACESHIP;
+            while self.is(b":") {
                 self.advance(system)?;
-            }
-            let right = live
-                && match op {
-                    OR => !a.truth(),
-                    AND => a.truth(),
-                    _ => true,
-                };
-            self.cpp.evaluation.last_struct = None;
-            let b = self.eval_binary(system, right, level + 1)?;
-            let right_struct = self.cpp.evaluation.last_struct;
-            if live {
-                if (op == EQ || op == NE)
-                    && let (Some(ls), Some(rs)) = (left_struct, right_struct)
-                    && !ls.is_proxy
-                    && !rs.is_proxy
-                {
-                    let mut eq = ls.count == rs.count;
-                    let mut fi = 0usize;
-                    while eq && fi < ls.count {
-                        if ls.fields[fi].v != rs.fields[fi].v {
-                            eq = false;
-                        }
-                        fi += 1;
-                    }
-                    a = Value::boolean(if op == EQ { eq } else { !eq });
-                    self.cpp.evaluation.last_struct = None;
-                } else {
-                    a = match op {
-                        OR => Value::boolean(a.truth() || b.truth()),
-                        AND => Value::boolean(a.truth() && b.truth()),
-                        _ => self.combine(op, a, b)?,
-                    };
-                    self.cpp.evaluation.last_struct = None;
-                }
-            }
-            self.cpp.evaluation.place = NONE;
-        }
-    }
-
-    fn combine(&self, op: u8, a: Value, b: Value) -> Result<Value, Error> {
-        let (bits, signed) = if op == SHL || op == SHR {
-            (promote(a).bits, promote(a).signed)
-        } else {
-            common(a, b)
-        };
-        let x = convert(a.v, bits, signed).v;
-        let y = if op == SHL || op == SHR {
-            b.v
-        } else {
-            convert(b.v, bits, signed).v
-        };
-        let r: i128 = match op {
-            EQ => return Ok(Value::boolean(x == y)),
-            NE => return Ok(Value::boolean(x != y)),
-            LT => return Ok(Value::boolean(x < y)),
-            GT => return Ok(Value::boolean(x > y)),
-            LE => return Ok(Value::boolean(x <= y)),
-            GE => return Ok(Value::boolean(x >= y)),
-            SPACESHIP => {
-                return Ok(Value::int(if x < y {
-                    -1
-                } else if x > y {
-                    1
-                } else {
-                    0
-                }));
-            }
-            BIT_OR => x | y,
-            XOR => x ^ y,
-            BIT_AND => x & y,
-            ADD => x + y,
-            SUB => x - y,
-            MUL => x * y,
-            DIV | REM => {
-                if y == 0 {
-                    return Err(self.ub(b"division by zero"));
-                }
-                if op == DIV { x / y } else { x % y }
-            }
-            SHL | SHR => {
-                if y < 0 || y >= bits as i128 {
-                    return Err(self.ub(b"a shift by more than the width"));
-                }
-                if op == SHL { x << y } else { x >> y }
-            }
-            _ => return Err(self.ub(b"an unknown operator")),
-        };
-        if signed {
-            let max: i128 = (1i128 << (bits - 1)) - 1;
-            if r > max || r < -max - 1 {
-                if op == SHL {
-                    return Ok(convert(r, bits, signed));
-                }
-                return Err(self.ub(b"signed overflow"));
-            }
-        }
-        Ok(convert(r, bits, signed))
-    }
-
-    fn ub(&self, what: &[u8]) -> Error {
-        Error::at(
-            b"X006",
-            &self.t,
-            &[b"undefined behaviour in a constant expression: ", what],
-        )
-    }
-
-    fn eval_unary(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
-        if self.t.kind == Kind::Punctuator {
-            let p = self.text();
-            if p == b"!" || p == b"~" || p == b"-" || p == b"+" {
-                let c = p[0];
-                self.advance(system)?;
-                let v = self.eval_unary(system, live)?;
-                self.cpp.evaluation.place = NONE;
-                if !live {
-                    return Ok(v);
-                }
-                let w = promote(v);
-                return Ok(match c {
-                    b'!' => Value::boolean(!v.truth()),
-                    b'~' => convert(!w.v, w.bits, w.signed),
-                    b'-' => self.combine(
-                        SUB,
-                        Value {
-                            v: 0,
-                            bits: w.bits,
-                            signed: w.signed,
-                        },
-                        w,
-                    )?,
-                    _ => w,
-                });
-            }
-            if p == b"++" || p == b"--" {
-                let delta = if p == b"++" { ADD } else { SUB };
-                self.advance(system)?;
-                self.eval_unary(system, live)?;
-                return self.eval_increment(delta, live, false);
-            }
-            if p == b"*" {
-                self.advance(system)?;
-                return self.eval_unary(system, live);
-            }
-            if p == b"(" {
-                self.advance(system)?;
-                if self.is(b"{") {
-                    self.advance(system)?;
-                    let saved_locals = self.cpp.evaluation.local_count;
-                    let saved_usings = self.cpp.using_count;
-                    self.scope.enter(&self.t)?;
-                    let mut last_v = Value::int(0);
-                    let mut last_s = None;
-                    let mut body_res = Ok(());
-                    while !self.is(b"}") && self.t.kind != Kind::End {
-                        self.cpp.evaluation.last_struct = None;
-                        if let Err(e) = self.eval_statement(system, live) {
-                            body_res = Err(e);
-                            break;
-                        }
-                        last_v = self.cpp.evaluation.last_expr_val;
-                        last_s = self.cpp.evaluation.last_struct;
-                    }
-                    let leave_res = self.scope.leave(system);
-                    self.cpp.evaluation.local_count = saved_locals;
-                    self.cpp.drop_typedefs(self.scope.depth);
-                    self.cpp.using_count = saved_usings;
-                    body_res?;
-                    leave_res?;
-                    self.expect(system, b"}")?;
-                    self.expect(system, b")")?;
-                    self.cpp.evaluation.last_struct = last_s;
-                    return self.eval_postfix(system, live, last_v);
-                }
-                if self.eval_cast_ahead(system)? {
-                    let t = self.eval_type(system)?;
-                    self.expect(system, b")")?;
-                    let v = self.eval_unary(system, live)?;
-                    return self.eval_cast(system, t.get(), v, live);
-                }
-                let mut v = self.eval_assignment(system, live)?;
-                while self.is(b",") {
-                    self.advance(system)?;
-                    v = self.eval_assignment(system, live)?;
-                }
-                self.expect(system, b")")?;
-                return self.eval_postfix(system, live, v);
-            }
-        }
-        if self.is_keyword(Keyword::BuiltinOffsetof) || self.cpp_is(b"__builtin_offsetof") {
-            self.advance(system)?;
-            self.expect(system, b"(")?;
-            let t = self.eval_type(system)?;
-            self.expect(system, b",")?;
-            let (fw, fn_) = self.cpp_word();
-            self.advance(system)?;
-            while self.is(b".") || self.is(b"[") {
-                if self.is(b".") {
-                    self.advance(system)?;
-                    self.advance(system)?;
-                } else {
-                    self.skip_balanced(system)?;
-                }
-            }
-            self.expect(system, b")")?;
-            let bits: u8 = if self.long64 { 64 } else { 32 };
-            if !live {
-                return Ok(Value {
-                    v: 0,
-                    bits,
-                    signed: false,
-                });
-            }
-            let mut l = Lisp::new();
-            let c = if let Some(n) = self.cpp_type_node(t.get(), &mut l) {
-                if l.shape(n) == Shape::Atom {
-                    self.cpp.class(l.bytes(n))
-                } else {
-                    NONE
-                }
-            } else {
-                NONE
-            };
-            if c != NONE
-                && self.cpp.class_at(c).complete
-                && let Some(off) = self.cpp_class_offsetof(system, c, &fw[..fn_], 0)?
-            {
-                return Ok(Value {
-                    v: off as i128,
-                    bits,
-                    signed: false,
-                });
-            }
-            self.eval_unknown(b"the layout of a type for `__builtin_offsetof`");
-            return Ok(Value {
-                v: 0,
-                bits,
-                signed: false,
-            });
-        }
-        if self.is_keyword(Keyword::Sizeof)
-            || self.is_keyword(Keyword::Alignof)
-            || self.cpp_is(b"alignof")
-        {
-            let is_align = self.is_keyword(Keyword::Alignof) || self.cpp_is(b"alignof");
-            self.advance(system)?;
-            if !is_align && self.is(b"...") {
-                self.advance(system)?;
-                self.expect(system, b"(")?;
-                self.cpp_skip_until(system, b")", b")")?;
-                self.expect(system, b")")?;
-                if live {
-                    self.eval_unknown(b"`sizeof...` of an unexpanded pack");
-                }
-                return Ok(Value::int(0));
-            }
-            self.cpp.evaluation.place = NONE;
-            if self.is(b"(") {
-                self.advance(system)?;
-                if self.starts_declaration() {
-                    let t = self.eval_type(system)?;
-                    self.expect(system, b")")?;
-                    if !live {
-                        return Ok(Value::int(0));
-                    }
-                    let bits: u8 = if self.long64 { 64 } else { 32 };
-                    return Ok(match self.cpp_size(system, t.get(), 0)? {
-                        Some((s, a)) => Value {
-                            v: if is_align { a } else { s } as i128,
-                            bits,
-                            signed: false,
-                        },
-                        None => {
-                            self.eval_unknown(
-                                b"the layout of a type the type pass lays out (`sizeof`)",
-                            );
-                            Value {
-                                v: 1,
-                                bits,
-                                signed: false,
-                            }
-                        }
-                    });
-                }
-                let mut expr_size: Option<(u64, u64)> = None;
-                let deref = self.is(b"*");
-                if deref {
+                self.expect(system, b":")?;
+                if self.cpp_is(b"template") || self.cpp_is(b"typename") {
                     self.advance(system)?;
                 }
                 if self.is_name() {
-                    let (w, n) = self.cpp_word();
-                    let name_id = self.t.name;
                     self.advance(system)?;
-                    if self.is(b")") && live {
-                        let mut ty_line = Line::new();
-                        if self.cpp.class != NONE {
-                            let (mk, _) = self.cpp.member(self.cpp.class, &w[..n]);
-                            if mk != NONE {
-                                let mem = self.cpp.member_at(mk);
-                                if mem.role == super::state::Role::Field {
-                                    self.cpp_get(system, mem.signature, &mut ty_line)?;
-                                }
-                            }
-                        }
-                        if ty_line.length == 0 && name_id != crate::lex::token::NO_NAME {
-                            let mut vi = self.cpp.variable_count;
-                            while vi > 0 {
-                                vi -= 1;
-                                if self.cpp.variables[vi].name == name_id {
-                                    let r = self.cpp.variables[vi].ty;
-                                    if r.0 != r.1 {
-                                        self.cpp_get(system, r, &mut ty_line)?;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        if ty_line.length > 0 {
-                            let mut l = super::lisp::Lisp::new();
-                            if let Some(mut node) = l.read(ty_line.get()) {
-                                if deref {
-                                    while (l.is(node, b"const") || l.is(node, b"volatile"))
-                                        && l.nth(node, 1) != super::lisp::NIL
-                                    {
-                                        node = l.nth(node, 1);
-                                    }
-                                    if l.is(node, b"ptr") && l.nth(node, 1) != super::lisp::NIL {
-                                        node = l.nth(node, 1);
-                                        expr_size = self.cpp_size(system, l.bytes(node), 0)?;
-                                    }
-                                } else {
-                                    expr_size = self.cpp_size(system, l.bytes(node), 0)?;
-                                }
-                            }
-                        }
-                    } else if !deref && self.is(b"<") && live && self.cpp.class != NONE {
-                        let smt = self.cpp.static_member_template(self.cpp.class, &w[..n]);
-                        if smt != NONE {
-                            let mut targs = Line::new();
-                            self.cpp.arguments_of = smt;
-                            if self
-                                .template_arguments(system, super::state::PARAMETERS, &mut targs)
-                                .is_ok()
-                            {
-                                if self.is(b"(") {
-                                    let _ = self.skip_balanced(system);
-                                }
-                                let mut al = super::lisp::Lisp::new();
-                                if let Some(afirst) = al.read(targs.get()) {
-                                    let mut specific_ret = Line::new();
-                                    let mut fallback_ret = Line::new();
-                                    let cur_cls = self.cpp.class;
-                                    let mut ti = 0usize;
-                                    while ti < self.cpp.template_count {
-                                        let tp = self.cpp.template_at(ti);
-                                        if tp.owner == cur_cls
-                                            && tp.member == NONE
-                                            && !tp.class
-                                            && tp.name() == &w[..n]
-                                            && tp.signature.1 > tp.signature.0
-                                        {
-                                            let mut raw_sig = Line::new();
-                                            if self
-                                                .cpp_get(system, tp.signature, &mut raw_sig)
-                                                .is_ok()
-                                            {
-                                                let mut sl = super::lisp::Lisp::new();
-                                                if let Some(sf) = sl.read(raw_sig.get()) {
-                                                    let ps = super::classes::fn_parameters(&sl, sf);
-                                                    let ret = if ps == super::lisp::NIL {
-                                                        super::lisp::NIL
-                                                    } else {
-                                                        sl.next(ps)
-                                                    };
-                                                    if ps != super::lisp::NIL
-                                                        && ret != super::lisp::NIL
-                                                    {
-                                                        let ps_bytes = sl.bytes(ps);
-                                                        if super::declarations::find(
-                                                            ps_bytes, b"...",
-                                                        )
-                                                        .is_some()
-                                                        {
-                                                            fallback_ret.clear();
-                                                            fallback_ret.put(sl.bytes(ret));
-                                                        } else {
-                                                            let mut sub = Line::new();
-                                                            if self
-                                                                .instance_signature(
-                                                                    system, ps_bytes, &tp, &al,
-                                                                    afirst, &mut sub,
-                                                                )
-                                                                .is_ok()
-                                                            {
-                                                                let mut real = Line::new();
-                                                                if self
-                                                                    .realise(
-                                                                        system,
-                                                                        sub.get(),
-                                                                        &mut real,
-                                                                        &self.t.clone(),
-                                                                    )
-                                                                    .is_ok()
-                                                                {
-                                                                    self.cpp_member_types(
-                                                                        &mut real,
-                                                                    );
-                                                                    if super::declarations::find(
-                                                                        real.get(),
-                                                                        b"(member-type ",
-                                                                    )
-                                                                    .is_none()
-                                                                    {
-                                                                        specific_ret.clear();
-                                                                        specific_ret
-                                                                            .put(sl.bytes(ret));
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        ti += 1;
-                                    }
-                                    let pick = if specific_ret.length > 0 {
-                                        specific_ret.get()
-                                    } else {
-                                        fallback_ret.get()
-                                    };
-                                    if !pick.is_empty() {
-                                        expr_size = self.cpp_size(system, pick, 0)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
-                if !self.is(b")") {
-                    self.cpp_skip_until(system, b")", b")")?;
+                if self.is(b"<") {
+                    self.skip_angles(system)?;
                 }
-                self.advance(system)?;
-                if let Some((s, a)) = expr_size {
-                    let bits: u8 = if self.long64 { 64 } else { 32 };
-                    return Ok(Value {
-                        v: if is_align { a } else { s } as i128,
-                        bits,
-                        signed: false,
-                    });
+                if self.is(b"(") {
+                    self.skip_balanced(system)?;
                 }
+            }
+            return Ok(Value::int(0));
+        }
+        let mut raw_cur = ty.get();
+        loop {
+            if raw_cur.starts_with(b"(const ") && raw_cur.ends_with(b")") {
+                raw_cur = &raw_cur[7..raw_cur.len() - 1];
+            } else if raw_cur.starts_with(b"(volatile ") && raw_cur.ends_with(b")") {
+                raw_cur = &raw_cur[10..raw_cur.len() - 1];
+            } else if raw_cur.starts_with(b"(lease read ") && raw_cur.ends_with(b")") {
+                raw_cur = &raw_cur[12..raw_cur.len() - 1];
+            } else if raw_cur.starts_with(b"(lease write ") && raw_cur.ends_with(b")") {
+                raw_cur = &raw_cur[13..raw_cur.len() - 1];
+            } else if raw_cur.starts_with(b"(rref ") && raw_cur.ends_with(b")") {
+                raw_cur = &raw_cur[6..raw_cur.len() - 1];
             } else {
-                self.eval_unary(system, false)?;
-            }
-            if live {
-                self.eval_unknown(b"the type of an expression (`sizeof e`)");
-            }
-            return Ok(Value::int(1));
-        }
-        let v = self.eval_primary(system, live)?;
-        self.eval_postfix(system, live, v)
-    }
-
-    fn eval_cast_ahead(&mut self, system: &mut System) -> Result<bool, Error> {
-        if !self.starts_type_ahead(system)? {
-            return Ok(false);
-        }
-        let start = self.cpp_record(system)?;
-        let mut is_cast = true;
-        let mut depth = 0u32;
-        let mut angles = 0u32;
-        let mut after_colons = false;
-        while self.t.kind != Kind::End {
-            if depth == 0 && angles == 0 && self.is(b")") {
                 break;
             }
-            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                depth += 1;
-                after_colons = false;
-            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                depth = depth.saturating_sub(1);
-                after_colons = false;
-            } else if depth == 0 && self.is(b"<") {
-                angles += 1;
-                after_colons = false;
-            } else if depth == 0 && angles > 0 && self.is(b">") {
-                angles -= 1;
-                after_colons = false;
-            } else if depth == 0 && angles > 0 && self.is(b">>") {
-                angles = angles.saturating_sub(2);
-                after_colons = false;
-            } else if depth == 0 && angles == 0 {
-                if self.is(b"&&")
-                    || self.is(b"||")
-                    || self.is(b"==")
-                    || self.is(b"!=")
-                    || self.is(b"<=")
-                    || self.is(b">=")
-                    || self.is(b"+")
-                    || self.is(b"-")
-                    || self.is(b"/")
-                    || self.is(b"%")
-                    || self.is(b"?")
-                    || self.is(b"|")
-                    || self.is(b"^")
-                    || self.is(b",")
-                    || self.is(b"<<")
-                {
-                    is_cast = false;
+        }
+        let mut c = self.cpp.class(raw_cur);
+        if c == NONE {
+            let mut canon = Line::new();
+            self.canonical_types(ty.get(), &mut canon, 0);
+            let mut cur = canon.get();
+            loop {
+                if cur.starts_with(b"(const ") && cur.ends_with(b")") {
+                    cur = &cur[7..cur.len() - 1];
+                } else if cur.starts_with(b"(volatile ") && cur.ends_with(b")") {
+                    cur = &cur[10..cur.len() - 1];
+                } else if cur.starts_with(b"(lease read ") && cur.ends_with(b")") {
+                    cur = &cur[12..cur.len() - 1];
+                } else if cur.starts_with(b"(lease write ") && cur.ends_with(b")") {
+                    cur = &cur[13..cur.len() - 1];
+                } else if cur.starts_with(b"(rref ") && cur.ends_with(b")") {
+                    cur = &cur[6..cur.len() - 1];
+                } else {
                     break;
                 }
-                if self.is(b":") {
-                    self.advance(system)?;
-                    if self.is(b":") {
-                        after_colons = true;
-                        self.advance(system)?;
-                        continue;
+            }
+            c = self.cpp.class(cur);
+            if c == NONE && cur.starts_with(b"(instance ") {
+                let tok = self.t;
+                let mut realised = Line::new();
+                if self.realise(system, cur, &mut realised, &tok).is_ok() && !realised.overflow {
+                    c = self.cpp.class(realised.get());
+                }
+            }
+        }
+        while self.is(b":") {
+            self.advance(system)?;
+            self.expect(system, b":")?;
+            if self.cpp_is(b"template") || self.cpp_is(b"typename") {
+                self.advance(system)?;
+            }
+            if !self.is_name() {
+                break;
+            }
+            let (w, n) = self.cpp_word();
+            let word = &w[..n];
+            self.advance(system)?;
+            if self.is(b":") && c != NONE {
+                let td = self.cpp.member_typedef_visible(c, word);
+                if td != NONE {
+                    let mut tbuf = [0u8; super::state::TYPE];
+                    let tl = self.cpp.typedef_type(td, &mut tbuf);
+                    let mut tc = Line::new();
+                    self.canonical_types(&tbuf[..tl], &mut tc, 0);
+                    let mut ts = tc.get();
+                    while (ts.starts_with(b"(const ") || ts.starts_with(b"(volatile "))
+                        && ts.ends_with(b")")
+                    {
+                        let pref = if ts.starts_with(b"(const ") { 7 } else { 10 };
+                        ts = &ts[pref..ts.len() - 1];
                     }
-                    is_cast = false;
+                    let next_c = self.cpp.class(ts);
+                    let outer = self.cpp.enclosing_of(c);
+                    if next_c != NONE {
+                        c = next_c;
+                    } else if outer != NONE && self.cpp.class_at(outer).name() == word {
+                        c = outer;
+                    } else {
+                        c = NONE;
+                    }
+                    continue;
+                }
+                let nc = self.cpp.nested_class_visible(c, word);
+                if nc != NONE {
+                    c = nc;
+                    continue;
+                }
+                let outer = self.cpp.enclosing_of(c);
+                if outer != NONE && self.cpp.class_at(outer).name() == word {
+                    c = outer;
+                    continue;
+                }
+            }
+            if c != NONE {
+                if self.is(b"<") {
+                    let smt = self.cpp.static_member_template(c, word);
+                    if smt != NONE {
+                        return self.eval_static_member_template_call(system, live, c, smt);
+                    }
+                    let vt = self.cpp.class_variable_template(c, word);
+                    if vt != NONE {
+                        return self.eval_concept_id(system, live, vt);
+                    }
+                }
+                let mn = self.pp.intern(system, word)?;
+                if let Some(cs) = self.lookup_const_struct(mn, c) {
+                    self.cpp.evaluation.last_struct = Some(cs);
+                    self.cpp.evaluation.non_scalar = true;
+                    return Ok(if cs.count > 0 {
+                        cs.fields[0]
+                    } else {
+                        Value::int(0)
+                    });
+                }
+                if let Some(v) = self.cpp_class_enumerator_value(c, word) {
+                    return Ok(Value::int(v));
+                }
+            }
+            self.eval_unknown(b"decltype member in constant evaluation");
+            return Ok(Value::int(0));
+        }
+        if c != NONE && (self.is(b"{") || self.is(b"(")) {
+            let cs = if self.is(b"{") {
+                self.eval_struct_brace(system, c, live)?
+            } else {
+                self.advance(system)?;
+                let mut cs = ConstStruct::empty();
+                cs.class = c;
+                if !self.is(b")") {
+                    loop {
+                        let elem = self.eval_assignment(system, live)?;
+                        if cs.count < STRUCT_FIELDS {
+                            cs.fields[cs.count] = elem;
+                            cs.count += 1;
+                        }
+                        if !self.is(b",") {
+                            break;
+                        }
+                        self.advance(system)?;
+                    }
+                }
+                self.expect(system, b")")?;
+                let fc = self.cpp_class_field_count(c);
+                if cs.count < fc && fc <= STRUCT_FIELDS {
+                    cs.count = fc;
+                }
+                cs
+            };
+            self.cpp.evaluation.last_struct = Some(cs);
+            self.cpp.evaluation.non_scalar = true;
+            return Ok(if cs.count > 0 {
+                cs.fields[0]
+            } else {
+                Value::int(0)
+            });
+        }
+        self.eval_unknown(b"decltype in constant evaluation");
+        Ok(Value::int(0))
+    }
+
+    fn eval_extract_first_targ(
+        &mut self,
+        system: &mut System,
+        r: Range,
+        out: &mut Line,
+    ) -> Result<(), Error> {
+        let floor = self.cpp_bounded(system, r, NONE)?;
+        let mut ok = false;
+        if self.expect(system, b"<").is_ok() {
+            if let Ok(ty) = self.eval_type(system) {
+                out.put(ty.get());
+                ok = true;
+            }
+            while self.t.kind != Kind::End {
+                if self.advance(system).is_err() {
+                    ok = false;
                     break;
                 }
-                if after_colons && self.is_name() && self.text() == b"value" {
-                    is_cast = false;
+            }
+        }
+        let _ = self.cpp_bounded_end(system, floor, ok, b"a template argument");
+        Ok(())
+    }
+
+    fn eval_finds(&self, ns: usize, depth: usize, within: usize) -> bool {
+        if within != NONE {
+            return depth == 0 && self.cpp.member_of(ns, within);
+        }
+        depth > 0 || self.cpp.visible_from(ns, self.cpp.namespace)
+    }
+
+    fn eval_for(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
+        self.advance(system)?;
+        self.expect(system, b"(")?;
+        let mark = self.cpp.evaluation.local_count;
+        if let Some(flow) = self.eval_range_for(system, live)? {
+            self.cpp.evaluation.local_count = mark;
+            return Ok(flow);
+        }
+        if self.is(b";") {
+            self.advance(system)?;
+        } else if self.constexpr_specifier(system)? || self.starts_declaration() {
+            self.eval_declaration(system, live)?;
+        } else {
+            self.eval_assignment(system, live)?;
+            self.expect(system, b";")?;
+        }
+        let start = self.cpp_record(system)?;
+        if !self.is(b";") {
+            self.eval_assignment(system, false)?;
+        }
+        self.expect(system, b";")?;
+        let step_start = self.cpp_record(system)?;
+        if !self.is(b")") {
+            self.eval_assignment(system, false)?;
+            while self.is(b",") {
+                self.advance(system)?;
+                self.eval_assignment(system, false)?;
+            }
+        }
+        let step = self.cpp_range(step_start);
+        self.expect(system, b")")?;
+        self.eval_statement(system, false)?;
+        let r = self.cpp_range(start);
+        let mut flow = Flow::Normal;
+        if live {
+            loop {
+                self.eval_step()?;
+                self.cpp_replay(system, r.start, r.end, NONE)?;
+                let c = if self.is(b";") {
+                    Value::boolean(true)
+                } else {
+                    self.eval_assignment(system, true)?
+                };
+                self.expect(system, b";")?;
+                if !self.is(b")") {
+                    self.eval_assignment(system, false)?;
+                    while self.is(b",") {
+                        self.advance(system)?;
+                        self.eval_assignment(system, false)?;
+                    }
+                }
+                self.expect(system, b")")?;
+                let f = self.eval_statement(system, c.truth())?;
+                if !c.truth() || f == Flow::Break {
                     break;
                 }
-                after_colons = false;
+                if f == Flow::Return {
+                    flow = Flow::Return;
+                    break;
+                }
+                if step.end > step.start {
+                    let depth = self.cpp_replay(system, step.start, step.end, NONE)?;
+                    self.eval_assignment(system, true)?;
+                    while self.is(b",") {
+                        self.advance(system)?;
+                        self.eval_assignment(system, true)?;
+                    }
+                    if self.cpp.frame_count > depth {
+                        return Err(Error::at(
+                            b"X006",
+                            &self.t,
+                            &[b"unexpected tokens in a `for` step"],
+                        ));
+                    }
+                }
+            }
+        }
+        self.cpp.evaluation.local_count = mark;
+        Ok(flow)
+    }
+
+    fn eval_function(&self, name: u32, within: usize) -> usize {
+        let e = &self.cpp.evaluation;
+        let mut i = e.function_count;
+        while i > 0 {
+            i -= 1;
+            let f = &e.functions[i];
+            if f.name == name && self.eval_finds(f.namespace, 0, within) {
+                return i;
+            }
+        }
+        NONE
+    }
+
+    fn eval_if(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
+        self.advance(system)?;
+        let neg_consteval = if self.is(b"!") {
+            let start = self.cpp_record(system)?;
+            self.advance(system)?;
+            let is_ce = self.cpp_is(b"consteval");
+            let r = self.cpp_range(start);
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            is_ce
+        } else {
+            false
+        };
+        if neg_consteval || self.cpp_is(b"consteval") {
+            if neg_consteval {
+                self.advance(system)?;
             }
             self.advance(system)?;
+            let taken = live && !neg_consteval;
+            let a = self.eval_statement(system, taken)?;
+            let mut b = Flow::Normal;
+            if self.is_keyword(Keyword::Else) {
+                self.advance(system)?;
+                b = self.eval_statement(system, live && neg_consteval)?;
+            }
+            return Ok(if taken { a } else { b });
         }
-        let r = self.cpp_range(start);
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        Ok(is_cast)
+        if self.cpp_is(b"constexpr") {
+            self.advance(system)?;
+        }
+        self.expect(system, b"(")?;
+        let c = self.eval_assignment(system, live)?;
+        self.expect(system, b")")?;
+        let taken = live && c.truth();
+        let a = self.eval_statement(system, taken)?;
+        let mut b = Flow::Normal;
+        if self.is_keyword(Keyword::Else) {
+            self.advance(system)?;
+            b = self.eval_statement(system, live && !c.truth())?;
+        }
+        Ok(if taken { a } else { b })
+    }
+
+    fn eval_increment(&mut self, delta: u8, live: bool, post: bool) -> Result<Value, Error> {
+        let place = self.cpp.evaluation.place;
+        self.cpp.evaluation.place = NONE;
+        if !live {
+            return Ok(Value::int(0));
+        }
+        if place == NONE {
+            self.eval_unknown(b"`++`/`--` on non-local lvalue in constant evaluation");
+            return Ok(Value::int(0));
+        }
+        let old = self.cpp.evaluation.locals[place].value;
+        let new = if old.bits == 1 {
+            Value::boolean(delta == ADD)
+        } else {
+            let one = Value {
+                v: 1,
+                bits: old.bits,
+                signed: old.signed,
+            };
+            convert(self.combine(delta, old, one)?.v, old.bits, old.signed)
+        };
+        self.cpp.evaluation.locals[place].value = new;
+        Ok(if post { old } else { new })
+    }
+
+    fn eval_lambda_call(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
+        self.advance(system)?;
+        let mut can_eval = true;
+        if !self.is(b"]") {
+            let default_only = self.is(b"&") || self.is(b"=");
+            if default_only {
+                self.advance(system)?;
+                if !self.is(b"]") {
+                    can_eval = false;
+                    self.cpp_skip_until(system, b"]", b"]")?;
+                }
+            } else {
+                can_eval = false;
+                self.cpp_skip_until(system, b"]", b"]")?;
+            }
+        }
+        self.expect(system, b"]")?;
+        let mut pnames = [NO_NAME; PARAMS];
+        let mut prefs = [false; PARAMS];
+        let mut pcount = 0usize;
+        if self.is(b"(") {
+            self.advance(system)?;
+            while !self.is(b")") && self.t.kind != Kind::End {
+                let mut last_id = NO_NAME;
+                let mut is_ref = false;
+                let mut depth = 0u32;
+                while self.t.kind != Kind::End {
+                    if depth == 0 && (self.is(b",") || self.is(b")")) {
+                        break;
+                    }
+                    if self.is(b"(") || self.is(b"[") || self.is(b"<") {
+                        depth += 1;
+                    } else if (self.is(b")") || self.is(b"]") || self.is(b">")) && depth > 0 {
+                        depth -= 1;
+                    } else if depth == 0 && (self.is(b"&") || self.is(b"&&")) {
+                        is_ref = true;
+                    } else if depth == 0
+                        && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
+                    {
+                        last_id = if self.t.name != NO_NAME {
+                            self.t.name
+                        } else {
+                            let mut buf = [0u8; 64];
+                            let n = self.text().len().min(64);
+                            buf[..n].copy_from_slice(&self.text()[..n]);
+                            self.pp.intern(system, &buf[..n])?
+                        };
+                    }
+                    self.advance(system)?;
+                }
+                if pcount < PARAMS {
+                    pnames[pcount] = last_id;
+                    prefs[pcount] = is_ref;
+                    pcount += 1;
+                }
+                if self.is(b",") {
+                    self.advance(system)?;
+                }
+            }
+            self.expect(system, b")")?;
+        }
+        while !self.is(b"{") && self.t.kind != Kind::End {
+            if self.is(b"(") || self.is(b"[") {
+                self.skip_balanced(system)?;
+            } else {
+                self.advance(system)?;
+            }
+        }
+        if pcount == 0 {
+            let saved_returned = self.cpp.evaluation.returned;
+            let saved_locals = self.cpp.evaluation.local_count;
+            let saved_structs = self.cpp.evaluation.const_struct_count;
+            let saved_vars = self.cpp.variable_count;
+            let saved_usings = self.cpp.using_count;
+            let entered_scope = self.scope.enter(&self.t).is_ok();
+            let run = live && can_eval;
+            let flow_res = self.eval_statement(system, run);
+            let ret = self.cpp.evaluation.returned;
+            self.cpp.evaluation.returned = saved_returned;
+            self.cpp.evaluation.local_count = saved_locals;
+            self.pop_local_const_structs(saved_structs);
+            self.cpp.variable_count = saved_vars;
+            self.cpp.using_count = saved_usings;
+            if entered_scope {
+                let _ = self.scope.leave(system);
+            }
+            self.cpp.drop_typedefs(self.scope.depth);
+            let flow = flow_res?;
+            if self.is(b"(") {
+                self.skip_balanced(system)?;
+            }
+            if !run {
+                if live {
+                    self.eval_unknown(b"lambda with captures in constant evaluation");
+                }
+                return Ok(Value::int(0));
+            }
+            return Ok(if flow == Flow::Return {
+                ret
+            } else {
+                Value::int(0)
+            });
+        }
+        let body_start = self.cpp_record(system)?;
+        self.skip_balanced(system)?;
+        let body = self.cpp_range(body_start);
+        if !self.is(b"(") {
+            if live {
+                self.eval_unknown(b"uninvoked lambda in constant evaluation");
+            }
+            return Ok(Value::int(0));
+        }
+        self.advance(system)?;
+        let mut arg_vals = [Value::int(0); PARAMS];
+        let mut arg_structs: [Option<ConstStruct>; PARAMS] = [None; PARAMS];
+        let mut argc = 0usize;
+        while !self.is(b")") && self.t.kind != Kind::End {
+            if argc > 0 {
+                self.expect(system, b",")?;
+            }
+            self.cpp.evaluation.last_struct = None;
+            let av = self.eval_assignment(system, live)?;
+            if argc < PARAMS {
+                arg_vals[argc] = av;
+                arg_structs[argc] = self.cpp.evaluation.last_struct;
+                argc += 1;
+            }
+        }
+        self.expect(system, b")")?;
+        if !live || !can_eval {
+            if live {
+                self.eval_unknown(b"lambda with captures in constant evaluation");
+            }
+            return Ok(Value::int(0));
+        }
+        let saved_returned = self.cpp.evaluation.returned;
+        let saved_locals = self.cpp.evaluation.local_count;
+        let saved_structs = self.cpp.evaluation.const_struct_count;
+        let saved_vars = self.cpp.variable_count;
+        let mut pi = 0usize;
+        while pi < pcount && pi < argc {
+            let pname = pnames[pi];
+            if pname != NO_NAME {
+                let loc = self.cpp.evaluation.local_count;
+                if loc < LOCALS {
+                    self.cpp.evaluation.locals[loc] = Local {
+                        name: pname,
+                        value: arg_vals[pi],
+                    };
+                    self.cpp.evaluation.local_count = loc + 1;
+                }
+                if let Some(mut cs) = arg_structs[pi] {
+                    cs.name = pname;
+                    cs.owner = NONE;
+                    self.record_const_struct(cs);
+                    if cs.class != NONE && self.cpp.variable_count < super::state::VARIABLES {
+                        let mut ty_line = Line::new();
+                        ty_line.put(self.cpp.class_at(cs.class).lisp());
+                        let ty_span = self.cpp_put(system, ty_line.get())?;
+                        self.cpp.variables[self.cpp.variable_count] = super::state::Variable {
+                            name: pname,
+                            depth: self.scope.depth,
+                            class: cs.class,
+                            reach: super::state::Reach::Value,
+                            destroy: false,
+                            ty: ty_span,
+                            namespace: self.cpp.namespace,
+                            static_symbol: (0, 0),
+                            const_val: None,
+                            local_fn: NONE,
+                        };
+                        self.cpp.variable_count += 1;
+                    }
+                }
+            }
+            pi += 1;
+        }
+        self.cpp_replay(system, body.start, body.end, NONE)?;
+        let flow = self.eval_statement(system, true)?;
+        let ret = self.cpp.evaluation.returned;
+        let mut updated_refs: [Option<ConstStruct>; PARAMS] = [None; PARAMS];
+        let mut rpi = 0usize;
+        while rpi < pcount && rpi < argc {
+            if prefs[rpi] && pnames[rpi] != NO_NAME {
+                updated_refs[rpi] = self.lookup_const_struct(pnames[rpi], NONE);
+            }
+            rpi += 1;
+        }
+        self.cpp.evaluation.returned = saved_returned;
+        self.cpp.evaluation.local_count = saved_locals;
+        self.pop_local_const_structs(saved_structs);
+        self.cpp.variable_count = saved_vars;
+        rpi = 0;
+        while rpi < pcount && rpi < argc {
+            if prefs[rpi]
+                && let Some(orig) = arg_structs[rpi]
+                && orig.name != NO_NAME
+                && let Some(mut upd) = updated_refs[rpi]
+            {
+                upd.name = orig.name;
+                upd.owner = orig.owner;
+                self.record_const_struct(upd);
+            }
+            rpi += 1;
+        }
+        if flow == Flow::Return {
+            Ok(ret)
+        } else {
+            Ok(Value::int(0))
+        }
+    }
+
+    fn eval_lambda_with_one_arg(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        arg_v: Value,
+        arg_s: Option<ConstStruct>,
+    ) -> Result<Value, Error> {
+        self.advance(system)?;
+        if !self.is(b"]") {
+            self.cpp_skip_until(system, b"]", b"]")?;
+        }
+        self.expect(system, b"]")?;
+        let mut pname = NO_NAME;
+        if self.is(b"(") {
+            self.advance(system)?;
+            let mut depth = 0u32;
+            while self.t.kind != Kind::End {
+                if depth == 0 && self.is(b")") {
+                    break;
+                }
+                if self.is(b"(") || self.is(b"[") || self.is(b"<") {
+                    depth += 1;
+                } else if (self.is(b")") || self.is(b"]") || self.is(b">")) && depth > 0 {
+                    depth -= 1;
+                } else if depth == 0
+                    && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
+                {
+                    pname = if self.t.name != NO_NAME {
+                        self.t.name
+                    } else {
+                        let mut buf = [0u8; 64];
+                        let n = self.text().len().min(64);
+                        buf[..n].copy_from_slice(&self.text()[..n]);
+                        self.pp.intern(system, &buf[..n])?
+                    };
+                }
+                self.advance(system)?;
+            }
+            self.expect(system, b")")?;
+        }
+        while !self.is(b"{") && self.t.kind != Kind::End {
+            if self.is(b"(") || self.is(b"[") {
+                self.skip_balanced(system)?;
+            } else {
+                self.advance(system)?;
+            }
+        }
+        let body_start = self.cpp_record(system)?;
+        self.skip_balanced(system)?;
+        let body = self.cpp_range(body_start);
+        if !live {
+            return Ok(Value::int(0));
+        }
+        let saved_returned = self.cpp.evaluation.returned;
+        let saved_locals = self.cpp.evaluation.local_count;
+        let saved_structs = self.cpp.evaluation.const_struct_count;
+        let saved_vars = self.cpp.variable_count;
+        if pname != NO_NAME {
+            let loc = self.cpp.evaluation.local_count;
+            if loc < LOCALS {
+                self.cpp.evaluation.locals[loc] = Local {
+                    name: pname,
+                    value: arg_v,
+                };
+                self.cpp.evaluation.local_count = loc + 1;
+            }
+            if let Some(mut cs) = arg_s {
+                cs.name = pname;
+                cs.owner = NONE;
+                self.record_const_struct(cs);
+                if cs.class != NONE && self.cpp.variable_count < super::state::VARIABLES {
+                    let mut ty_line = Line::new();
+                    ty_line.put(self.cpp.class_at(cs.class).lisp());
+                    let ty_span = self.cpp_put(system, ty_line.get())?;
+                    self.cpp.variables[self.cpp.variable_count] = super::state::Variable {
+                        name: pname,
+                        depth: self.scope.depth,
+                        class: cs.class,
+                        reach: super::state::Reach::Value,
+                        destroy: false,
+                        ty: ty_span,
+                        namespace: self.cpp.namespace,
+                        static_symbol: (0, 0),
+                        const_val: None,
+                        local_fn: NONE,
+                    };
+                    self.cpp.variable_count += 1;
+                }
+            }
+        }
+        let floor = self.cpp_bounded(system, body, NONE)?;
+        let flow = self.eval_statement(system, true);
+        let _ = self.cpp_bounded_end(system, floor, flow.is_ok(), b"lambda argument body");
+        let ret = self.cpp.evaluation.returned;
+        self.cpp.evaluation.returned = saved_returned;
+        self.cpp.evaluation.local_count = saved_locals;
+        self.pop_local_const_structs(saved_structs);
+        self.cpp.variable_count = saved_vars;
+        if flow? == Flow::Return {
+            Ok(ret)
+        } else {
+            Ok(Value::int(0))
+        }
+    }
+
+    fn eval_member_constexpr(
+        &mut self,
+        system: &mut System,
+        mk: usize,
+    ) -> Result<Option<Constexpr>, Error> {
+        let mem = self.cpp.member_at(mk);
+        let mut sig = Line::new();
+        self.cpp_get(system, mem.signature, &mut sig)?;
+        let mut l = Lisp::new();
+        let form = match l.read(sig.get()) {
+            Some(f) if f != NIL => f,
+            _ => return Ok(None),
+        };
+        let params = super::classes::fn_parameters(&l, form);
+        let result = if params == NIL { NIL } else { l.next(params) };
+        let mut row = Constexpr {
+            name: self.pp.intern(system, mem.name())?,
+            namespace: self.cpp.class_at(mem.class).namespace,
+            params: [NO_NAME; PARAMS],
+            kinds: [Value::int(0); PARAMS],
+            count: 0,
+            result: Value::int(0),
+            body: Range {
+                start: mem.body.0,
+                end: mem.body.1,
+            },
+            ref_mask: 0,
+            is_void: false,
+            is_consteval: false,
+            str_mask: 0,
+            default_str: [0; 32],
+            default_str_len: 0,
+            mangled: [0; 128],
+            mangled_len: 0,
+        };
+        if result != NIL {
+            match self.integer_kind(system, l.bytes(result))? {
+                Some((bits, signed)) => row.result = Value { v: 0, bits, signed },
+                None => return Ok(None),
+            }
+        }
+        let mut p = if params == NIL { NIL } else { l.first(params) };
+        while p != NIL {
+            let (ty, next) = super::lisp::parameter(&l, p);
+            if ty == NIL || row.count == PARAMS {
+                return Ok(None);
+            }
+            match self.integer_kind(system, l.bytes(ty))? {
+                Some((bits, signed)) => row.kinds[row.count] = Value { v: 0, bits, signed },
+                None => return Ok(None),
+            }
+            row.params[row.count] = self.pp.intern(system, l.bytes(p))?;
+            row.count += 1;
+            p = next;
+        }
+        Ok(Some(row))
     }
 
     fn eval_postfix(
@@ -4900,93 +5500,6 @@ impl Parser {
                 continue;
             }
             return Ok(v);
-        }
-    }
-
-    fn eval_increment(&mut self, delta: u8, live: bool, post: bool) -> Result<Value, Error> {
-        let place = self.cpp.evaluation.place;
-        self.cpp.evaluation.place = NONE;
-        if !live {
-            return Ok(Value::int(0));
-        }
-        if place == NONE {
-            self.eval_unknown(b"`++`/`--` on non-local lvalue in constant evaluation");
-            return Ok(Value::int(0));
-        }
-        let old = self.cpp.evaluation.locals[place].value;
-        let new = if old.bits == 1 {
-            Value::boolean(delta == ADD)
-        } else {
-            let one = Value {
-                v: 1,
-                bits: old.bits,
-                signed: old.signed,
-            };
-            convert(self.combine(delta, old, one)?.v, old.bits, old.signed)
-        };
-        self.cpp.evaluation.locals[place].value = new;
-        Ok(if post { old } else { new })
-    }
-
-    fn eval_cast(
-        &mut self,
-        system: &mut System,
-        t: &[u8],
-        v: Value,
-        live: bool,
-    ) -> Result<Value, Error> {
-        self.cpp.evaluation.place = NONE;
-        if !live {
-            return Ok(v);
-        }
-        if t == b"void" {
-            return Ok(Value::int(0));
-        }
-        match self.integer_kind(system, t)? {
-            Some((bits, signed)) => {
-                self.cpp.evaluation.last_struct = None;
-                Ok(convert(v.v, bits, signed))
-            }
-            None => {
-                let mut canon = Line::new();
-                self.canonical_types(t, &mut canon, 0);
-                let mut s = canon.get();
-                loop {
-                    if s.starts_with(b"(const ") && s.ends_with(b")") {
-                        s = &s[7..s.len() - 1];
-                    } else if s.starts_with(b"(volatile ") && s.ends_with(b")") {
-                        s = &s[10..s.len() - 1];
-                    } else if s.starts_with(b"(lease read ") && s.ends_with(b")") {
-                        s = &s[12..s.len() - 1];
-                    } else if s.starts_with(b"(lease write ") && s.ends_with(b")") {
-                        s = &s[13..s.len() - 1];
-                    } else if s.starts_with(b"(rref ") && s.ends_with(b")") {
-                        s = &s[6..s.len() - 1];
-                    } else {
-                        break;
-                    }
-                }
-                let cls = self.cpp.class(s);
-                if cls != NONE {
-                    if let Some(existing) = self.cpp.evaluation.last_struct
-                        && existing.class == cls
-                    {
-                        self.cpp.evaluation.last_struct = Some(existing);
-                        self.cpp.evaluation.non_scalar = true;
-                        return Ok(v);
-                    }
-                    let mut cs = ConstStruct::empty();
-                    cs.class = cls;
-                    let fc = self.cpp_class_field_count(cls);
-                    cs.count = if fc > 0 { fc.min(STRUCT_FIELDS) } else { 1 };
-                    cs.fields[0] = v;
-                    self.cpp.evaluation.last_struct = Some(cs);
-                    self.cpp.evaluation.non_scalar = true;
-                    return Ok(v);
-                }
-                self.eval_unknown(b"a conversion to a type that is not an integer");
-                Ok(v)
-            }
         }
     }
 
@@ -6279,216 +6792,973 @@ impl Parser {
         }
     }
 
-    fn eval_lambda_call(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
-        self.advance(system)?;
-        let mut can_eval = true;
-        if !self.is(b"]") {
-            let default_only = self.is(b"&") || self.is(b"=");
-            if default_only {
-                self.advance(system)?;
-                if !self.is(b"]") {
-                    can_eval = false;
-                    self.cpp_skip_until(system, b"]", b"]")?;
+    fn eval_range_for(&mut self, system: &mut System, live: bool) -> Result<Option<Flow>, Error> {
+        let start = self.cpp_record(system)?;
+        let mut is_range = false;
+        let mut depth = 0u32;
+        while self.t.kind != Kind::End {
+            if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                depth += 1;
+            } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                if depth == 0 {
+                    break;
                 }
-            } else {
-                can_eval = false;
-                self.cpp_skip_until(system, b"]", b"]")?;
+                depth -= 1;
+            } else if depth == 0 && self.is(b";") {
+                break;
+            } else if depth == 0 && self.is(b":") {
+                self.advance(system)?;
+                if !self.is(b":") {
+                    is_range = true;
+                    break;
+                }
+            }
+            self.advance(system)?;
+        }
+        let header = self.cpp_range(start);
+        self.cpp_replay(system, header.start, header.end, NONE)?;
+        if !is_range {
+            return Ok(None);
+        }
+        let mut var_buf = [0u8; 64];
+        let mut var_len = 0usize;
+        while !self.is(b":") && self.t.kind != Kind::End {
+            if self.is_name() {
+                let (w, n) = self.cpp_word();
+                if &w[..n] != b"const" && &w[..n] != b"auto" && &w[..n] != b"volatile" {
+                    let k = n.min(64);
+                    var_buf[..k].copy_from_slice(&w[..k]);
+                    var_len = k;
+                }
+            }
+            self.advance(system)?;
+        }
+        self.expect(system, b":")?;
+        let (rw, rn) = self.cpp_word();
+        let mut range_buf = [0u8; 64];
+        let range_len = rn.min(64);
+        range_buf[..range_len].copy_from_slice(&rw[..range_len]);
+        let mut magic_enum_tag = NONE;
+        if &range_buf[..range_len] == b"magic_enum" {
+            self.advance(system)?;
+            if self.is(b":") {
+                self.advance(system)?;
+                if self.is(b":") {
+                    self.advance(system)?;
+                    if self.text() == b"enum_values" {
+                        self.advance(system)?;
+                        if self.is(b"<") {
+                            self.advance(system)?;
+                            let ety = self.eval_type(system)?;
+                            self.close_angle(system)?;
+                            let mut canon = Line::new();
+                            self.canonical_types(ety.get(), &mut canon, 0);
+                            magic_enum_tag = self.cpp_enum_tag_from_lisp(canon.get());
+                            if self.is(b"(") {
+                                self.skip_balanced(system)?;
+                            }
+                        }
+                    }
+                }
             }
         }
-        self.expect(system, b"]")?;
-        let mut pnames = [NO_NAME; PARAMS];
-        let mut prefs = [false; PARAMS];
-        let mut pcount = 0usize;
+        let mut pdepth = 0u32;
+        while self.t.kind != Kind::End {
+            if self.is(b"(") {
+                pdepth += 1;
+            } else if self.is(b")") {
+                if pdepth == 0 {
+                    break;
+                }
+                pdepth -= 1;
+            }
+            self.advance(system)?;
+        }
+        self.expect(system, b")")?;
+        let body_start = self.cpp_record(system)?;
+        self.eval_statement(system, false)?;
+        let body = self.cpp_range(body_start);
+        if !live {
+            return Ok(Some(Flow::Normal));
+        }
+        if magic_enum_tag != NONE {
+            let var_id = self.pp.intern(system, &var_buf[..var_len])?;
+            let mut names = [[0u8; 64]; 64];
+            let mut lens = [0usize; 64];
+            let mut vals = [0i128; 64];
+            let count =
+                self.cpp_enum_distinct_entries(magic_enum_tag, &mut names, &mut lens, &mut vals);
+            let mut flow = Flow::Normal;
+            let mut idx = 0usize;
+            while idx < count {
+                let mark = self.cpp.evaluation.local_count;
+                if mark < LOCALS {
+                    self.cpp.evaluation.locals[mark] = Local {
+                        name: var_id,
+                        value: Value::int(vals[idx]),
+                    };
+                    self.cpp.evaluation.local_count = mark + 1;
+                }
+                self.eval_step()?;
+                self.cpp_replay(system, body.start, body.end, NONE)?;
+                let bflow = self.eval_statement(system, true)?;
+                self.cpp.evaluation.local_count = mark;
+                match bflow {
+                    Flow::Return => {
+                        flow = Flow::Return;
+                        break;
+                    }
+                    Flow::Break => break,
+                    Flow::Continue | Flow::Normal => {}
+                }
+                idx += 1;
+            }
+            return Ok(Some(flow));
+        }
+        let range_id = self.pp.intern(system, &range_buf[..range_len])?;
+        {
+            let mut found_arr = NONE;
+            let mut ai = self.cpp.evaluation.const_array_count;
+            while ai > 0 {
+                ai -= 1;
+                if self.cpp.evaluation.const_arrays[ai].0 == range_id {
+                    found_arr = ai;
+                    break;
+                }
+            }
+            if found_arr != NONE {
+                let var_id = self.pp.intern(system, &var_buf[..var_len])?;
+                let vals = self.cpp.evaluation.const_arrays[found_arr].1;
+                let count = self.cpp.evaluation.const_arrays[found_arr].2;
+                let mut flow = Flow::Normal;
+                let mut idx = 0usize;
+                while idx < count {
+                    let mark = self.cpp.evaluation.local_count;
+                    if mark < LOCALS {
+                        self.cpp.evaluation.locals[mark] = Local {
+                            name: var_id,
+                            value: vals[idx],
+                        };
+                        self.cpp.evaluation.local_count = mark + 1;
+                    }
+                    self.eval_step()?;
+                    self.cpp_replay(system, body.start, body.end, NONE)?;
+                    let bflow = self.eval_statement(system, true)?;
+                    self.cpp.evaluation.local_count = mark;
+                    match bflow {
+                        Flow::Return => {
+                            flow = Flow::Return;
+                            break;
+                        }
+                        Flow::Break => break,
+                        Flow::Continue | Flow::Normal => {}
+                    }
+                    idx += 1;
+                }
+                return Ok(Some(flow));
+            }
+        }
+        if range_id == self.cpp.evaluation.init_list_param
+            && self.cpp.evaluation.init_list_param != NO_NAME
+        {
+            let var_id = self.pp.intern(system, &var_buf[..var_len])?;
+            let count = self.cpp.evaluation.init_list_len;
+            let vals = self.cpp.evaluation.init_list_vals;
+            let mut flow = Flow::Normal;
+            let mut idx = 0usize;
+            while idx < count {
+                let mark = self.cpp.evaluation.local_count;
+                if mark < LOCALS {
+                    self.cpp.evaluation.locals[mark] = Local {
+                        name: var_id,
+                        value: vals[idx],
+                    };
+                    self.cpp.evaluation.local_count = mark + 1;
+                }
+                self.eval_step()?;
+                self.cpp_replay(system, body.start, body.end, NONE)?;
+                let bflow = self.eval_statement(system, true)?;
+                self.cpp.evaluation.local_count = mark;
+                match bflow {
+                    Flow::Return => {
+                        flow = Flow::Return;
+                        break;
+                    }
+                    Flow::Break => break,
+                    Flow::Continue | Flow::Normal => {}
+                }
+                idx += 1;
+            }
+            return Ok(Some(flow));
+        }
+        let mut ce_idx = NONE;
+        if self.cpp.class != NONE {
+            ce_idx = self
+                .cpp
+                .class_constant(self.cpp.class, &range_buf[..range_len]);
+        }
+        if ce_idx == NONE {
+            self.eval_unknown(b"range-for over unknown array in constant evaluation");
+            return Ok(Some(Flow::Normal));
+        }
+        let ce = self.cpp.class_enum_at(ce_idx);
+        if ce.init_tokens.is_empty() || ce.elem_class == NONE {
+            self.eval_unknown(b"range-for over non-aggregate array in constant evaluation");
+            return Ok(Some(Flow::Normal));
+        }
+        let mut fields = [[0u8; 64]; 16];
+        let mut field_lens = [0usize; 16];
+        let mut field_count = 0usize;
+        let mut mi = 0;
+        while mi < self.cpp.member_count && field_count < 16 {
+            let m = self.cpp.member_at(mi);
+            if m.class == ce.elem_class && m.role == super::state::Role::Field {
+                let fnm = m.name();
+                let k = fnm.len().min(64);
+                fields[field_count][..k].copy_from_slice(&fnm[..k]);
+                field_lens[field_count] = k;
+                field_count += 1;
+            }
+            mi += 1;
+        }
+        let floor = self.cpp_bounded(system, ce.init_tokens, NONE)?;
+        let mut flow = Flow::Normal;
+        if self.is(b"{") {
+            self.advance(system)?;
+            while !self.is(b"}") && self.t.kind != Kind::End {
+                if self.is(b"{") {
+                    self.advance(system)?;
+                    let iter_mark = self.cpp.evaluation.local_count;
+                    let var_id = self.pp.intern(system, &var_buf[..var_len])?;
+                    if self.cpp.evaluation.local_count < LOCALS {
+                        let lc = self.cpp.evaluation.local_count;
+                        self.cpp.evaluation.locals[lc] = Local {
+                            name: var_id,
+                            value: Value::int(0),
+                        };
+                        self.cpp.evaluation.local_count += 1;
+                    }
+                    let mut fi = 0usize;
+                    while !self.is(b"}") && self.t.kind != Kind::End {
+                        let fv = self.eval_assignment(system, true)?;
+                        if fi < field_count {
+                            let mut syn = [0u8; 130];
+                            let mut pos = 0usize;
+                            syn[..var_len].copy_from_slice(&var_buf[..var_len]);
+                            pos += var_len;
+                            syn[pos] = b'.';
+                            pos += 1;
+                            let fl = field_lens[fi];
+                            syn[pos..pos + fl].copy_from_slice(&fields[fi][..fl]);
+                            pos += fl;
+                            let syn_id = self.pp.intern(system, &syn[..pos])?;
+                            if self.cpp.evaluation.local_count < LOCALS {
+                                let lc = self.cpp.evaluation.local_count;
+                                self.cpp.evaluation.locals[lc] = Local {
+                                    name: syn_id,
+                                    value: fv,
+                                };
+                                self.cpp.evaluation.local_count += 1;
+                            }
+                        }
+                        fi += 1;
+                        if self.is(b",") {
+                            self.advance(system)?;
+                        }
+                    }
+                    if self.is(b"}") {
+                        self.advance(system)?;
+                    }
+                    self.cpp_replay(system, body.start, body.end, NONE)?;
+                    let f = self.eval_statement(system, true)?;
+                    self.cpp.evaluation.local_count = iter_mark;
+                    if f == Flow::Break {
+                        break;
+                    }
+                    if f == Flow::Return {
+                        flow = Flow::Return;
+                        break;
+                    }
+                } else {
+                    self.advance(system)?;
+                }
+                if self.is(b",") {
+                    self.advance(system)?;
+                }
+            }
+            if self.is(b"}") {
+                self.advance(system)?;
+            }
+        }
+        let _ = self.cpp_bounded_end(system, floor, true, b"a range-for initializer");
+        Ok(Some(flow))
+    }
+
+    fn eval_statement(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
+        if live {
+            self.eval_step()?;
+        }
+        if self.is(b"{") {
+            return self.eval_compound(system, live);
+        }
+        if self.is(b";") {
+            self.advance(system)?;
+            return Ok(Flow::Normal);
+        }
+        if self.t.kind == Kind::Keyword {
+            match self.t.keyword {
+                Keyword::If => return self.eval_if(system, live),
+                Keyword::While => return self.eval_while(system, live),
+                Keyword::For => return self.eval_for(system, live),
+                Keyword::Return => {
+                    self.advance(system)?;
+                    if !self.is(b";") {
+                        if self.is(b"{") {
+                            let cs = self.eval_struct_brace(system, NONE, live)?;
+                            if live {
+                                self.cpp.evaluation.last_struct = Some(cs);
+                                self.cpp.evaluation.returned = if cs.count > 0 {
+                                    cs.fields[0]
+                                } else {
+                                    Value::int(0)
+                                };
+                            }
+                        } else {
+                            let v = self.eval_assignment(system, live)?;
+                            if live {
+                                self.cpp.evaluation.returned = v;
+                            }
+                        }
+                    }
+                    self.expect(system, b";")?;
+                    return Ok(if live { Flow::Return } else { Flow::Normal });
+                }
+                Keyword::Break | Keyword::Continue => {
+                    let brk = self.is_keyword(Keyword::Break);
+                    self.advance(system)?;
+                    self.expect(system, b";")?;
+                    return Ok(match (live, brk) {
+                        (false, _) => Flow::Normal,
+                        (true, true) => Flow::Break,
+                        (true, false) => Flow::Continue,
+                    });
+                }
+                Keyword::Do => {
+                    self.advance(system)?;
+                    let start = self.cpp_record(system)?;
+                    self.eval_statement(system, false)?;
+                    self.expect_keyword(system, Keyword::While, b"while")?;
+                    self.expect(system, b"(")?;
+                    self.eval_assignment(system, false)?;
+                    self.expect(system, b")")?;
+                    self.expect(system, b";")?;
+                    let r = self.cpp_range(start);
+                    if !live {
+                        return Ok(Flow::Normal);
+                    }
+                    loop {
+                        self.eval_step()?;
+                        self.cpp_replay(system, r.start, r.end, NONE)?;
+                        let f = self.eval_statement(system, true)?;
+                        if f == Flow::Return {
+                            return Ok(Flow::Return);
+                        }
+                        if f == Flow::Break {
+                            return Ok(Flow::Normal);
+                        }
+                        self.expect_keyword(system, Keyword::While, b"while")?;
+                        self.expect(system, b"(")?;
+                        let c = self.eval_assignment(system, true)?;
+                        self.expect(system, b")")?;
+                        self.expect(system, b";")?;
+                        if !c.truth() {
+                            return Ok(Flow::Normal);
+                        }
+                    }
+                }
+                Keyword::Switch => {
+                    self.advance(system)?;
+                    self.expect(system, b"(")?;
+                    let target = self.eval_assignment(system, live)?;
+                    self.expect(system, b")")?;
+                    self.expect(system, b"{")?;
+                    let mut matched = false;
+                    let mut flow = Flow::Normal;
+                    while !self.is(b"}") && self.t.kind != Kind::End {
+                        if self.is_keyword(Keyword::Case) {
+                            self.advance(system)?;
+                            let cv = self.eval_assignment(system, live)?;
+                            self.expect(system, b":")?;
+                            if live && cv.v == target.v {
+                                matched = true;
+                            }
+                            continue;
+                        }
+                        if self.is_keyword(Keyword::Default) {
+                            self.advance(system)?;
+                            self.expect(system, b":")?;
+                            if live {
+                                matched = true;
+                            }
+                            continue;
+                        }
+                        let f =
+                            self.eval_statement(system, live && matched && flow == Flow::Normal)?;
+                        if f == Flow::Return {
+                            flow = Flow::Return;
+                        } else if f == Flow::Break {
+                            matched = false;
+                        }
+                    }
+                    self.expect(system, b"}")?;
+                    return Ok(if flow == Flow::Return {
+                        Flow::Return
+                    } else {
+                        Flow::Normal
+                    });
+                }
+                Keyword::Goto => {
+                    self.advance(system)?;
+                    if self.is_name() {
+                        self.advance(system)?;
+                    }
+                    self.expect(system, b";")?;
+                    if live {
+                        self.eval_unknown(b"`goto` in constant evaluation");
+                    }
+                    return Ok(Flow::Normal);
+                }
+                _ => {}
+            }
+        }
+        if self.cpp_is(b"using") {
+            self.advance(system)?;
+            if self.cpp_is(b"namespace") {
+                self.using_directive(system)?;
+                self.expect(system, b";")?;
+                return Ok(Flow::Normal);
+            }
+            if self.is_keyword(Keyword::Enum) {
+                self.advance(system)?;
+                let ety = self.eval_type(system)?;
+                self.expect(system, b";")?;
+                let mut ecanon = Line::new();
+                self.canonical_types(ety.get(), &mut ecanon, 0);
+                let tag_row = self.cpp_enum_tag_from_lisp(ecanon.get());
+                if tag_row != NONE {
+                    let key = 0x4000_0000 | tag_row;
+                    let mut ei = 0usize;
+                    while ei < self.cpp.class_enumerator_count {
+                        let en = self.cpp.class_enum_at(ei);
+                        if en.class == key && en.known {
+                            let id = self.pp.intern(system, &en.name[..en.length])?;
+                            if self.cpp.evaluation.local_count < LOCALS {
+                                let lc = self.cpp.evaluation.local_count;
+                                self.cpp.evaluation.locals[lc] = Local {
+                                    name: id,
+                                    value: Value::int(en.value),
+                                };
+                                self.cpp.evaluation.local_count = lc + 1;
+                            }
+                        }
+                        ei += 1;
+                    }
+                }
+                return Ok(Flow::Normal);
+            }
+            if self.is_name() {
+                let at = self.t;
+                let (w, n) = self.cpp_word();
+                self.advance(system)?;
+                if self.is(b"=") {
+                    self.advance(system)?;
+                    let m = self.mark();
+                    let tr = self.type_name(system);
+                    if tr.is_ok() {
+                        let end = self.mark();
+                        self.cpp_typedef(system, &w[..n], &at, m, end)?;
+                        let id = self.pp.intern(system, &w[..n])?;
+                        self.scope.bind(system, id, true)?;
+                    }
+                    self.out.truncate(m);
+                    tr?;
+                    self.expect(system, b";")?;
+                    return Ok(Flow::Normal);
+                }
+            }
+            self.cpp_skip_until(system, b";", b";")?;
+            self.advance(system)?;
+            return Ok(Flow::Normal);
+        }
+        if self.cpp_is(b"static_assert") {
+            let at = self.t;
+            let saved_last = self.cpp.evaluation.last_struct;
+            self.advance(system)?;
+            self.expect(system, b"(")?;
+            let v = self.eval_assignment(system, live)?;
+            self.cpp_skip_until(system, b")", b")")?;
+            self.advance(system)?;
+            self.expect(system, b";")?;
+            self.cpp.evaluation.last_struct = saved_last;
+            if live && !v.truth() && self.cpp.evaluation.unknown.is_none() {
+                return Err(Error::at(b"X006", &at, &[b"static assertion failed"]));
+            }
+            return Ok(Flow::Normal);
+        }
+        let mut is_decl = self.constexpr_specifier(system)? || self.starts_declaration();
+        if is_decl && self.t.kind == Kind::TypedefName {
+            let rec = self.cpp_record(system)?;
+            self.advance(system)?;
+            if self.is(b":") || self.is(b"<") || self.is(b"(") || self.is(b"{") {
+                if self.is(b"<") {
+                    let _ = self.skip_angles(system);
+                }
+                while self.is(b":") {
+                    self.advance(system)?;
+                    if !self.is(b":") {
+                        break;
+                    }
+                    self.advance(system)?;
+                    if self.cpp_is(b"template") {
+                        self.advance(system)?;
+                    }
+                    if self.is_name() {
+                        self.advance(system)?;
+                    }
+                    if self.is(b"<") {
+                        let _ = self.skip_angles(system);
+                    }
+                }
+                if !self.is_name()
+                    && !self.is(b"*")
+                    && !self.is(b"&")
+                    && !self.is(b"&&")
+                    && !self.is_keyword(Keyword::Const)
+                    && !self.is_keyword(Keyword::Volatile)
+                {
+                    is_decl = false;
+                }
+            }
+            let r = self.cpp_range(rec);
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+        }
+        if is_decl {
+            self.eval_declaration(system, live)?;
+            return Ok(Flow::Normal);
+        }
+        let mut ev = self.eval_assignment(system, live)?;
+        while self.is(b",") {
+            self.advance(system)?;
+            ev = self.eval_assignment(system, live)?;
+        }
+        self.cpp.evaluation.last_expr_val = ev;
+        self.expect(system, b";")?;
+        Ok(Flow::Normal)
+    }
+
+    fn eval_static_member_template_call(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        c: usize,
+        smt: usize,
+    ) -> Result<Value, Error> {
+        let tp = self.cpp.template_at(smt);
+        let mut types = Line::new();
+        self.cpp.arguments_of = smt;
+        let _ = self.template_arguments(system, tp.count, &mut types)?;
         if self.is(b"(") {
             self.advance(system)?;
             while !self.is(b")") && self.t.kind != Kind::End {
-                let mut last_id = NO_NAME;
-                let mut is_ref = false;
-                let mut depth = 0u32;
-                while self.t.kind != Kind::End {
-                    if depth == 0 && (self.is(b",") || self.is(b")")) {
-                        break;
-                    }
-                    if self.is(b"(") || self.is(b"[") || self.is(b"<") {
-                        depth += 1;
-                    } else if (self.is(b")") || self.is(b"]") || self.is(b">")) && depth > 0 {
-                        depth -= 1;
-                    } else if depth == 0 && (self.is(b"&") || self.is(b"&&")) {
-                        is_ref = true;
-                    } else if depth == 0
-                        && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
-                    {
-                        last_id = if self.t.name != NO_NAME {
-                            self.t.name
-                        } else {
-                            let mut buf = [0u8; 64];
-                            let n = self.text().len().min(64);
-                            buf[..n].copy_from_slice(&self.text()[..n]);
-                            self.pp.intern(system, &buf[..n])?
-                        };
-                    }
-                    self.advance(system)?;
-                }
-                if pcount < PARAMS {
-                    pnames[pcount] = last_id;
-                    prefs[pcount] = is_ref;
-                    pcount += 1;
-                }
+                let _ = self.eval_assignment(system, false)?;
                 if self.is(b",") {
                     self.advance(system)?;
                 }
             }
             self.expect(system, b")")?;
         }
-        while !self.is(b"{") && self.t.kind != Kind::End {
-            if self.is(b"(") || self.is(b"[") {
-                self.skip_balanced(system)?;
-            } else {
-                self.advance(system)?;
-            }
-        }
-        if pcount == 0 {
-            let saved_returned = self.cpp.evaluation.returned;
-            let saved_locals = self.cpp.evaluation.local_count;
-            let saved_structs = self.cpp.evaluation.const_struct_count;
-            let saved_vars = self.cpp.variable_count;
-            let saved_usings = self.cpp.using_count;
-            let entered_scope = self.scope.enter(&self.t).is_ok();
-            let run = live && can_eval;
-            let flow_res = self.eval_statement(system, run);
-            let ret = self.cpp.evaluation.returned;
-            self.cpp.evaluation.returned = saved_returned;
-            self.cpp.evaluation.local_count = saved_locals;
-            self.pop_local_const_structs(saved_structs);
-            self.cpp.variable_count = saved_vars;
-            self.cpp.using_count = saved_usings;
-            if entered_scope {
-                let _ = self.scope.leave(system);
-            }
-            self.cpp.drop_typedefs(self.scope.depth);
-            let flow = flow_res?;
-            if self.is(b"(") {
-                self.skip_balanced(system)?;
-            }
-            if !run {
-                if live {
-                    self.eval_unknown(b"lambda with captures in constant evaluation");
-                }
-                return Ok(Value::int(0));
-            }
-            return Ok(if flow == Flow::Return {
-                ret
-            } else {
-                Value::int(0)
-            });
-        }
-        let body_start = self.cpp_record(system)?;
-        self.skip_balanced(system)?;
-        let body = self.cpp_range(body_start);
-        if !self.is(b"(") {
-            if live {
-                self.eval_unknown(b"uninvoked lambda in constant evaluation");
-            }
+        if !live {
             return Ok(Value::int(0));
         }
-        self.advance(system)?;
-        let mut arg_vals = [Value::int(0); PARAMS];
-        let mut arg_structs: [Option<ConstStruct>; PARAMS] = [None; PARAMS];
-        let mut argc = 0usize;
-        while !self.is(b")") && self.t.kind != Kind::End {
-            if argc > 0 {
-                self.expect(system, b",")?;
-            }
-            self.cpp.evaluation.last_struct = None;
-            let av = self.eval_assignment(system, live)?;
-            if argc < PARAMS {
-                arg_vals[argc] = av;
-                arg_structs[argc] = self.cpp.evaluation.last_struct;
-                argc += 1;
-            }
-        }
-        self.expect(system, b")")?;
-        if !live || !can_eval {
-            if live {
-                self.eval_unknown(b"lambda with captures in constant evaluation");
-            }
-            return Ok(Value::int(0));
-        }
-        let saved_returned = self.cpp.evaluation.returned;
-        let saved_locals = self.cpp.evaluation.local_count;
-        let saved_structs = self.cpp.evaluation.const_struct_count;
-        let saved_vars = self.cpp.variable_count;
-        let mut pi = 0usize;
-        while pi < pcount && pi < argc {
-            let pname = pnames[pi];
-            if pname != NO_NAME {
-                let loc = self.cpp.evaluation.local_count;
-                if loc < LOCALS {
-                    self.cpp.evaluation.locals[loc] = Local {
-                        name: pname,
-                        value: arg_vals[pi],
-                    };
-                    self.cpp.evaluation.local_count = loc + 1;
-                }
-                if let Some(mut cs) = arg_structs[pi] {
-                    cs.name = pname;
-                    cs.owner = NONE;
-                    self.record_const_struct(cs);
-                    if cs.class != NONE && self.cpp.variable_count < super::state::VARIABLES {
-                        let mut ty_line = Line::new();
-                        ty_line.put(self.cpp.class_at(cs.class).lisp());
-                        let ty_span = self.cpp_put(system, ty_line.get())?;
-                        self.cpp.variables[self.cpp.variable_count] = super::state::Variable {
-                            name: pname,
-                            depth: self.scope.depth,
-                            class: cs.class,
-                            reach: super::state::Reach::Value,
-                            destroy: false,
-                            ty: ty_span,
-                            namespace: self.cpp.namespace,
-                            static_symbol: (0, 0),
-                            const_val: None,
-                            local_fn: NONE,
-                        };
-                        self.cpp.variable_count += 1;
+        let mut want = Line::new();
+        self.canonical_types(types.get(), &mut want, 0);
+        let mut chosen = NONE;
+        let mut cur_c = c;
+        let mut steps = 0usize;
+        while cur_c != NONE && steps < 16 && chosen == NONE {
+            let mut ti = self.cpp.template_count;
+            while ti > 0 {
+                ti -= 1;
+                let s = self.cpp.template_at(ti);
+                if s.owner == cur_c && s.specialises != NONE && s.name() == tp.name() {
+                    let mut pat_c = Line::new();
+                    self.canonical_types(s.pattern(), &mut pat_c, 0);
+                    if !want.overflow && !pat_c.overflow && want.get() == pat_c.get() {
+                        chosen = ti;
+                        break;
                     }
                 }
             }
-            pi += 1;
+            cur_c = self.cpp.class_at(cur_c).base;
+            steps += 1;
         }
-        self.cpp_replay(system, body.start, body.end, NONE)?;
-        let flow = self.eval_statement(system, true)?;
-        let ret = self.cpp.evaluation.returned;
-        let mut updated_refs: [Option<ConstStruct>; PARAMS] = [None; PARAMS];
-        let mut rpi = 0usize;
-        while rpi < pcount && rpi < argc {
-            if prefs[rpi] && pnames[rpi] != NO_NAME {
-                updated_refs[rpi] = self.lookup_const_struct(pnames[rpi], NONE);
+        if chosen == NONE {
+            chosen = smt;
+        }
+        let spec = self.cpp.template_at(chosen);
+        if spec.tokens.start >= spec.tokens.end {
+            self.eval_unknown(b"static member template without body in constant evaluation");
+            return Ok(Value::int(0));
+        }
+        let saved_class = self.cpp.class;
+        let saved_locals = self.cpp.evaluation.local_count;
+        let saved_returned = self.cpp.evaluation.returned;
+        self.cpp.class = spec.owner;
+        self.cpp.evaluation.returned = Value::int(0);
+        self.cpp.evaluation.last_struct = None;
+        let floor = self.cpp_bounded(system, spec.tokens, NONE)?;
+        while !self.is(b"{") && !self.is(b";") && self.t.kind != Kind::End {
+            self.advance(system)?;
+        }
+        let res = if self.is(b"{") {
+            let r = self.eval_statement(system, live);
+            while self.is(b";") {
+                let _ = self.advance(system);
             }
-            rpi += 1;
-        }
-        self.cpp.evaluation.returned = saved_returned;
-        self.cpp.evaluation.local_count = saved_locals;
-        self.pop_local_const_structs(saved_structs);
-        self.cpp.variable_count = saved_vars;
-        rpi = 0;
-        while rpi < pcount && rpi < argc {
-            if prefs[rpi]
-                && let Some(orig) = arg_structs[rpi]
-                && orig.name != NO_NAME
-                && let Some(mut upd) = updated_refs[rpi]
-            {
-                upd.name = orig.name;
-                upd.owner = orig.owner;
-                self.record_const_struct(upd);
-            }
-            rpi += 1;
-        }
-        if flow == Flow::Return {
-            Ok(ret)
+            r
         } else {
-            Ok(Value::int(0))
+            if self.is(b";") {
+                let _ = self.advance(system);
+            }
+            self.eval_unknown(b"deleted static member template in constant evaluation");
+            Ok(Flow::Normal)
+        };
+        let end =
+            self.cpp_bounded_end(system, floor, res.is_ok(), b"a static member template body");
+        let ret = self.cpp.evaluation.returned;
+        self.cpp.class = saved_class;
+        self.cpp.evaluation.local_count = saved_locals;
+        self.cpp.evaluation.returned = saved_returned;
+        res?;
+        end?;
+        Ok(ret)
+    }
+
+    fn eval_step(&mut self) -> Result<(), Error> {
+        self.cpp.evaluation.steps += 1;
+        if self.cpp.evaluation.steps > STEPS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"constant evaluation ran more than STEPS steps"],
+            ));
         }
+        Ok(())
+    }
+
+    fn eval_struct_brace(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        live: bool,
+    ) -> Result<ConstStruct, Error> {
+        self.expect(system, b"{")?;
+        let mut cs = ConstStruct::empty();
+        cs.class = c;
+        if !self.is(b"}") {
+            loop {
+                let elem = self.eval_assignment(system, live)?;
+                if cs.count < STRUCT_FIELDS {
+                    cs.fields[cs.count] = elem;
+                    cs.count += 1;
+                }
+                if !self.is(b",") {
+                    break;
+                }
+                self.advance(system)?;
+                if self.is(b"}") {
+                    break;
+                }
+            }
+        }
+        self.expect(system, b"}")?;
+        let fc = self.cpp_class_field_count(c);
+        if cs.count < fc && fc <= STRUCT_FIELDS {
+            cs.count = fc;
+        }
+        Ok(cs)
+    }
+
+    fn eval_struct_method(
+        &mut self,
+        system: &mut System,
+        live: bool,
+        cs: ConstStruct,
+        method_name: &[u8],
+        args: &[Value],
+        argc: usize,
+    ) -> Result<Option<Value>, Error> {
+        let (mk, _) = self.cpp.member(cs.class, method_name);
+        if mk == NONE {
+            return Ok(None);
+        }
+        let m = self.cpp.member_at(mk);
+        if m.body.1 <= m.body.0 {
+            return Ok(None);
+        }
+        if self.cpp.evaluation.calls == CALLS {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"constant evaluation calls nested more than CALLS deep"],
+            ));
+        }
+        let saved_locals = self.cpp.evaluation.local_count;
+        let saved_structs = self.cpp.evaluation.const_struct_count;
+        let saved_returned = self.cpp.evaluation.returned;
+        let saved_this = self.cpp.evaluation.this_struct;
+        let saved_last = self.cpp.evaluation.last_struct;
+        let saved_class = self.cpp.class;
+        self.cpp.evaluation.calls += 1;
+        self.cpp.evaluation.this_struct = Some(cs);
+        self.cpp.evaluation.last_struct = None;
+        self.cpp.evaluation.returned = Value::int(0);
+        self.cpp.class = m.class;
+        let mut temp_inst = NONE;
+        let mut eval_inst = m.instance;
+        if m.explicit_this && m.template != NONE && m.instance == NONE {
+            let inst = super::state::Instance::new(m.template, self.t);
+            if let Some(row) = self.cpp.push_instance(&inst) {
+                let mut self_ty = Line::new();
+                self_ty.put(self.cpp.class_at(cs.class).lisp());
+                let tok = self.t;
+                if self.bind_types(system, row, self_ty.get(), 0, &tok).is_ok() {
+                    temp_inst = row;
+                    eval_inst = row;
+                } else if self.cpp.instance_count == row + 1 {
+                    self.cpp.instance_count = row;
+                }
+            }
+        }
+        let mut chain = [NONE; 16];
+        let mut depth = 0usize;
+        let mut cur = cs.class;
+        while cur != NONE && depth < 16 {
+            chain[depth] = cur;
+            depth += 1;
+            cur = self.cpp.class_at(cur).base;
+        }
+        let mut fi = 0usize;
+        let mut di = depth;
+        while di > 0 {
+            di -= 1;
+            let cls = chain[di];
+            let mut mi = 0usize;
+            while mi < self.cpp.member_count {
+                let fm = self.cpp.member_at(mi);
+                if fm.class == cls && fm.role == Role::Field && fm.instance == NONE {
+                    if fi < cs.count && self.cpp.evaluation.local_count < LOCALS {
+                        let fname = self.pp.intern(system, fm.name())?;
+                        let lc = self.cpp.evaluation.local_count;
+                        self.cpp.evaluation.locals[lc] = Local {
+                            name: fname,
+                            value: cs.fields[fi],
+                        };
+                        self.cpp.evaluation.local_count = lc + 1;
+                    }
+                    fi += 1;
+                }
+                mi += 1;
+            }
+        }
+        let mut self_param_id = NO_NAME;
+        if (argc > 0 || m.explicit_this) && m.signature.1 > m.signature.0 {
+            let mut sig = Line::new();
+            self.cpp_get(system, m.signature, &mut sig)?;
+            let mut l = Lisp::new();
+            if let Some(form) = l.read(sig.get()) {
+                let params = super::classes::fn_parameters(&l, form);
+                if params != NIL {
+                    let mut p = l.first(params);
+                    let mut ai = 0usize;
+                    let mut pi = 0usize;
+                    while p != NIL {
+                        let pname = l.bytes(p);
+                        let (_, next_p) = super::lisp::parameter(&l, p);
+                        if m.explicit_this && pi == 0 {
+                            let pid = self.pp.intern(system, pname)?;
+                            self_param_id = pid;
+                            let mut self_cs = cs;
+                            self_cs.name = pid;
+                            self_cs.owner = NONE;
+                            self.record_const_struct(self_cs);
+                            if self.cpp.evaluation.local_count < LOCALS {
+                                let lc = self.cpp.evaluation.local_count;
+                                self.cpp.evaluation.locals[lc] = Local {
+                                    name: pid,
+                                    value: if cs.count > 0 {
+                                        cs.fields[0]
+                                    } else {
+                                        Value::int(0)
+                                    },
+                                };
+                                self.cpp.evaluation.local_count = lc + 1;
+                            }
+                        } else if pname != b"this" && ai < argc {
+                            if self.cpp.evaluation.local_count < LOCALS {
+                                let pid = self.pp.intern(system, pname)?;
+                                let lc = self.cpp.evaluation.local_count;
+                                self.cpp.evaluation.locals[lc] = Local {
+                                    name: pid,
+                                    value: args[ai],
+                                };
+                                self.cpp.evaluation.local_count = lc + 1;
+                            }
+                            ai += 1;
+                        }
+                        pi += 1;
+                        p = next_p;
+                    }
+                }
+            }
+        }
+        let range = Range {
+            start: m.body.0,
+            end: m.body.1,
+        };
+        let floor = self.cpp_bounded(system, range, eval_inst)?;
+        let res = self.eval_statement(system, live);
+        let end = self.cpp_bounded_end(system, floor, res.is_ok(), b"a constexpr method body");
+        if temp_inst != NONE && self.cpp.instance_count == temp_inst + 1 {
+            self.cpp.instance_count = temp_inst;
+        }
+        let ret = self.cpp.evaluation.returned;
+        let mut ret_struct = self.cpp.evaluation.last_struct;
+        if self_param_id != NO_NAME
+            && let Some(updated_self) = self.lookup_const_struct(self_param_id, NONE)
+        {
+            if cs.name != NO_NAME {
+                let mut wb = updated_self;
+                wb.name = cs.name;
+                wb.owner = cs.owner;
+                self.record_const_struct(wb);
+            }
+            if let Some(mut rs) = ret_struct
+                && rs.name == self_param_id
+            {
+                rs = updated_self;
+                rs.name = cs.name;
+                rs.owner = cs.owner;
+                ret_struct = Some(rs);
+            }
+        }
+        self.pop_local_const_structs(saved_structs);
+        self.cpp.evaluation.calls -= 1;
+        self.cpp.evaluation.local_count = saved_locals;
+        self.cpp.evaluation.returned = saved_returned;
+        self.cpp.evaluation.this_struct = saved_this;
+        self.cpp.evaluation.last_struct = if ret_struct.is_some() {
+            ret_struct
+        } else {
+            saved_last
+        };
+        self.cpp.class = saved_class;
+        res?;
+        end?;
+        Ok(Some(ret))
+    }
+
+    fn eval_template_body(
+        &mut self,
+        system: &mut System,
+        name: &[u8],
+        mark: usize,
+        args: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        if self.cpp_is(b"requires") {
+            self.cpp_requires_clause(system)?;
+        }
+        let mut named = false;
+        let mut is_void = false;
+        loop {
+            if self.t.kind == Kind::End || self.is(b"{") || self.is(b";") {
+                return Ok(None);
+            }
+            if named && self.is(b"<") {
+                self.skip_angles(system)?;
+                continue;
+            }
+            if named && self.is(b"(") {
+                break;
+            }
+            if !named && self.is_keyword(Keyword::Void) {
+                is_void = true;
+            }
+            named = self.t.kind != Kind::Punctuator && self.text() == name;
+            self.advance(system)?;
+        }
+        self.advance(system)?;
+        let mut count = 0;
+        let mut last = NO_NAME;
+        let mut depth = 0usize;
+        let mut defaulted = false;
+        loop {
+            if self.t.kind == Kind::End {
+                return Ok(None);
+            }
+            if depth == 0 && (self.is(b",") || self.is(b")")) {
+                if last != NO_NAME {
+                    if count == args.len() || mark + count >= LOCALS {
+                        return Ok(None);
+                    }
+                    self.cpp.evaluation.locals[mark + count] = Local {
+                        name: last,
+                        value: args[count],
+                    };
+                    count += 1;
+                }
+                last = NO_NAME;
+                defaulted = false;
+                if self.is(b")") {
+                    break;
+                }
+            } else if self.is(b"(") || self.is(b"[") || self.is(b"<") {
+                depth += 1;
+            } else if self.is(b")") || self.is(b"]") || self.is(b">") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && self.is(b"=") {
+                defaulted = true;
+            } else if depth == 0
+                && !defaulted
+                && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
+            {
+                last = self.t.name;
+            }
+            self.advance(system)?;
+        }
+        if count != args.len() {
+            return Ok(None);
+        }
+        self.advance(system)?;
+        while !self.is(b"{") {
+            if self.t.kind == Kind::End || self.is(b";") {
+                return Ok(None);
+            }
+            self.advance(system)?;
+        }
+        self.cpp.evaluation.local_count = mark + count;
+        let flow = self.eval_compound(system, true)?;
+        if flow != Flow::Return {
+            if is_void {
+                return Ok(Some(Value::int(0)));
+            }
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"a `constexpr` function ended without returning a value"],
+            ));
+        }
+        Ok(Some(self.cpp.evaluation.returned))
     }
 
     fn eval_template_call(
@@ -6693,443 +7963,6 @@ impl Parser {
         }
     }
 
-    fn eval_template_body(
-        &mut self,
-        system: &mut System,
-        name: &[u8],
-        mark: usize,
-        args: &[Value],
-    ) -> Result<Option<Value>, Error> {
-        if self.cpp_is(b"requires") {
-            self.cpp_requires_clause(system)?;
-        }
-        let mut named = false;
-        let mut is_void = false;
-        loop {
-            if self.t.kind == Kind::End || self.is(b"{") || self.is(b";") {
-                return Ok(None);
-            }
-            if named && self.is(b"<") {
-                self.skip_angles(system)?;
-                continue;
-            }
-            if named && self.is(b"(") {
-                break;
-            }
-            if !named && self.is_keyword(Keyword::Void) {
-                is_void = true;
-            }
-            named = self.t.kind != Kind::Punctuator && self.text() == name;
-            self.advance(system)?;
-        }
-        self.advance(system)?;
-        let mut count = 0;
-        let mut last = NO_NAME;
-        let mut depth = 0usize;
-        let mut defaulted = false;
-        loop {
-            if self.t.kind == Kind::End {
-                return Ok(None);
-            }
-            if depth == 0 && (self.is(b",") || self.is(b")")) {
-                if last != NO_NAME {
-                    if count == args.len() || mark + count >= LOCALS {
-                        return Ok(None);
-                    }
-                    self.cpp.evaluation.locals[mark + count] = Local {
-                        name: last,
-                        value: args[count],
-                    };
-                    count += 1;
-                }
-                last = NO_NAME;
-                defaulted = false;
-                if self.is(b")") {
-                    break;
-                }
-            } else if self.is(b"(") || self.is(b"[") || self.is(b"<") {
-                depth += 1;
-            } else if self.is(b")") || self.is(b"]") || self.is(b">") {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && self.is(b"=") {
-                defaulted = true;
-            } else if depth == 0
-                && !defaulted
-                && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
-            {
-                last = self.t.name;
-            }
-            self.advance(system)?;
-        }
-        if count != args.len() {
-            return Ok(None);
-        }
-        self.advance(system)?;
-        while !self.is(b"{") {
-            if self.t.kind == Kind::End || self.is(b";") {
-                return Ok(None);
-            }
-            self.advance(system)?;
-        }
-        self.cpp.evaluation.local_count = mark + count;
-        let flow = self.eval_compound(system, true)?;
-        if flow != Flow::Return {
-            if is_void {
-                return Ok(Some(Value::int(0)));
-            }
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"a `constexpr` function ended without returning a value"],
-            ));
-        }
-        Ok(Some(self.cpp.evaluation.returned))
-    }
-
-    fn eval_concept_id(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        c: usize,
-    ) -> Result<Value, Error> {
-        if !live {
-            self.skip_angles(system)?;
-            return Ok(Value::boolean(false));
-        }
-        let at = self.t;
-        let mut types = Line::new();
-        self.cpp.arguments_of = c;
-        self.template_arguments(system, super::state::PARAMETERS, &mut types)?;
-        if types.overflow {
-            return Err(self.cpp_long());
-        }
-        Ok(match self.cpp_template_value(system, c, &types, &at)? {
-            Some(v) => v,
-            None => {
-                self.eval_unknown(
-                    b"a concept-id or variable template the parse pass cannot answer",
-                );
-                Value::int(0)
-            }
-        })
-    }
-
-    pub(crate) fn cpp_expression_template_in(&self, word: &[u8], within: usize) -> usize {
-        let h = super::state::name_hash(word);
-        let mut i = self.cpp.template_count;
-        while i > 0 {
-            i -= 1;
-            if i < super::state::HASH_CAP && self.cpp.template_hashes[i] != h {
-                continue;
-            }
-            let t = self.cpp.template_at(i);
-            if (t.concept || t.variable)
-                && t.primary == NONE
-                && t.name() == word
-                && self.eval_finds(t.namespace, 0, within)
-            {
-                return i;
-            }
-        }
-        NONE
-    }
-
-    fn eval_constant(&self, name: u32, within: usize) -> Option<Value> {
-        if name == NO_NAME {
-            return None;
-        }
-        let e = &self.cpp.evaluation;
-        let mut i = e.constant_count;
-        while i > 0 {
-            i -= 1;
-            let c = &e.constants[i];
-            if c.name == name && self.eval_finds(c.namespace, c.depth, within) {
-                return Some(c.value);
-            }
-        }
-        None
-    }
-
-    fn eval_function(&self, name: u32, within: usize) -> usize {
-        let e = &self.cpp.evaluation;
-        let mut i = e.function_count;
-        while i > 0 {
-            i -= 1;
-            let f = &e.functions[i];
-            if f.name == name && self.eval_finds(f.namespace, 0, within) {
-                return i;
-            }
-        }
-        NONE
-    }
-
-    fn eval_finds(&self, ns: usize, depth: usize, within: usize) -> bool {
-        if within != NONE {
-            return depth == 0 && self.cpp.member_of(ns, within);
-        }
-        depth > 0 || self.cpp.visible_from(ns, self.cpp.namespace)
-    }
-
-    fn eval_member_constexpr(
-        &mut self,
-        system: &mut System,
-        mk: usize,
-    ) -> Result<Option<Constexpr>, Error> {
-        let mem = self.cpp.member_at(mk);
-        let mut sig = Line::new();
-        self.cpp_get(system, mem.signature, &mut sig)?;
-        let mut l = Lisp::new();
-        let form = match l.read(sig.get()) {
-            Some(f) if f != NIL => f,
-            _ => return Ok(None),
-        };
-        let params = super::classes::fn_parameters(&l, form);
-        let result = if params == NIL { NIL } else { l.next(params) };
-        let mut row = Constexpr {
-            name: self.pp.intern(system, mem.name())?,
-            namespace: self.cpp.class_at(mem.class).namespace,
-            params: [NO_NAME; PARAMS],
-            kinds: [Value::int(0); PARAMS],
-            count: 0,
-            result: Value::int(0),
-            body: Range {
-                start: mem.body.0,
-                end: mem.body.1,
-            },
-            ref_mask: 0,
-            is_void: false,
-            is_consteval: false,
-            str_mask: 0,
-            default_str: [0; 32],
-            default_str_len: 0,
-            mangled: [0; 128],
-            mangled_len: 0,
-        };
-        if result != NIL {
-            match self.integer_kind(system, l.bytes(result))? {
-                Some((bits, signed)) => row.result = Value { v: 0, bits, signed },
-                None => return Ok(None),
-            }
-        }
-        let mut p = if params == NIL { NIL } else { l.first(params) };
-        while p != NIL {
-            let (ty, next) = super::lisp::parameter(&l, p);
-            if ty == NIL || row.count == PARAMS {
-                return Ok(None);
-            }
-            match self.integer_kind(system, l.bytes(ty))? {
-                Some((bits, signed)) => row.kinds[row.count] = Value { v: 0, bits, signed },
-                None => return Ok(None),
-            }
-            row.params[row.count] = self.pp.intern(system, l.bytes(p))?;
-            row.count += 1;
-            p = next;
-        }
-        Ok(Some(row))
-    }
-
-    fn eval_call(&mut self, system: &mut System, live: bool, f: usize) -> Result<Value, Error> {
-        let row = self.cpp.evaluation.functions[f];
-        self.eval_call_row(system, live, row, NONE, NONE)
-    }
-
-    fn eval_call_row(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        row: Constexpr,
-        class: usize,
-        instance: usize,
-    ) -> Result<Value, Error> {
-        self.advance(system)?;
-        let mut args = [Value::int(0); PARAMS];
-        let mut arg_places = [NONE; PARAMS];
-        let mut init_vals = [Value::int(0); 32];
-        let mut init_len = 0usize;
-        let mut init_arg_idx = NONE;
-        let mut str_arg = [0u8; 64];
-        let mut str_arg_len = 0usize;
-        let mut str_arg_idx = NONE;
-        let mut n = 0;
-        if !self.is(b")") {
-            loop {
-                if self.is(b"{") {
-                    self.advance(system)?;
-                    init_arg_idx = n;
-                    init_len = 0;
-                    while !self.is(b"}") && self.t.kind != Kind::End {
-                        let elem = self.eval_assignment(system, live)?;
-                        if init_len < 32 {
-                            init_vals[init_len] = elem;
-                            init_len += 1;
-                        }
-                        if self.is(b",") {
-                            self.advance(system)?;
-                        }
-                    }
-                    self.expect(system, b"}")?;
-                    if n < PARAMS {
-                        args[n] = Value::int(0);
-                    }
-                } else if self.t.kind == Kind::StringLiteral
-                    && n < 32
-                    && (row.str_mask & (1u32 << n)) != 0
-                {
-                    str_arg_idx = n;
-                    str_arg_len = 0;
-                    while self.t.kind == Kind::StringLiteral {
-                        let raw = self.text();
-                        if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
-                            let inner = &raw[1..raw.len() - 1];
-                            let mut j = 0usize;
-                            while j < inner.len() && str_arg_len < str_arg.len() {
-                                str_arg[str_arg_len] = inner[j];
-                                str_arg_len += 1;
-                                j += 1;
-                            }
-                        }
-                        self.advance(system)?;
-                    }
-                    if n < PARAMS {
-                        args[n] = Value {
-                            v: STR_PTR_BASE,
-                            bits: 64,
-                            signed: false,
-                        };
-                    }
-                } else {
-                    let a = self.eval_assignment(system, live)?;
-                    if n < PARAMS {
-                        args[n] = a;
-                        arg_places[n] = self.cpp.evaluation.place;
-                    }
-                }
-                n += 1;
-                if !self.is(b",") {
-                    break;
-                }
-                self.advance(system)?;
-            }
-        }
-        self.expect(system, b")")?;
-        self.cpp.evaluation.place = NONE;
-        if !live {
-            return Ok(Value::int(0));
-        }
-        if n < row.count && n < 32 && (row.str_mask & (1u32 << n)) != 0 && row.default_str_len > 0 {
-            str_arg_idx = n;
-            str_arg_len = row.default_str_len.min(str_arg.len());
-            str_arg[..str_arg_len].copy_from_slice(&row.default_str[..str_arg_len]);
-            if n < PARAMS {
-                args[n] = Value {
-                    v: STR_PTR_BASE,
-                    bits: 64,
-                    signed: false,
-                };
-            }
-            n += 1;
-        }
-        if n != row.count {
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"a `constexpr` function called with the wrong number of arguments"],
-            ));
-        }
-        if self.cpp.evaluation.calls == CALLS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"`constexpr` calls nested too deeply (CALLS)"],
-            ));
-        }
-        let mark = self.cpp.evaluation.local_count;
-        if mark + n > LOCALS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"too many locals in constant evaluation (LOCALS)"],
-            ));
-        }
-        let mut i = 0;
-        while i < n {
-            let k = row.kinds[i];
-            self.cpp.evaluation.locals[mark + i] = Local {
-                name: row.params[i],
-                value: if k.bits == 0 {
-                    args[i]
-                } else {
-                    convert(args[i].v, k.bits, k.signed)
-                },
-            };
-            i += 1;
-        }
-        let saved_il_param = self.cpp.evaluation.init_list_param;
-        let saved_il_vals = self.cpp.evaluation.init_list_vals;
-        let saved_il_len = self.cpp.evaluation.init_list_len;
-        let saved_str_param = self.cpp.evaluation.str_param;
-        let saved_str_buf = self.cpp.evaluation.str_buf;
-        let saved_str_len = self.cpp.evaluation.str_len;
-        if init_arg_idx < n {
-            self.cpp.evaluation.init_list_param = row.params[init_arg_idx];
-            self.cpp.evaluation.init_list_vals = init_vals;
-            self.cpp.evaluation.init_list_len = init_len;
-        }
-        if str_arg_idx < n {
-            self.cpp.evaluation.str_param = row.params[str_arg_idx];
-            self.cpp.evaluation.str_buf = str_arg;
-            self.cpp.evaluation.str_len = str_arg_len;
-        }
-        self.cpp.evaluation.local_count = mark + n;
-        self.cpp.evaluation.calls += 1;
-        self.eval_step()?;
-        self.cpp_replay(system, row.body.start, row.body.end, instance)?;
-        let here = self.cpp.namespace;
-        let saved_class = self.cpp.class;
-        self.cpp.namespace = row.namespace;
-        if class != NONE {
-            self.cpp.class = class;
-        }
-        let flow = self.eval_compound(system, true);
-        self.cpp.namespace = here;
-        self.cpp.class = saved_class;
-        self.cpp.evaluation.init_list_param = saved_il_param;
-        self.cpp.evaluation.init_list_vals = saved_il_vals;
-        self.cpp.evaluation.init_list_len = saved_il_len;
-        self.cpp.evaluation.str_param = saved_str_param;
-        self.cpp.evaluation.str_buf = saved_str_buf;
-        self.cpp.evaluation.str_len = saved_str_len;
-        let flow = flow?;
-        let mut ri = 0;
-        while ri < n && ri < 32 {
-            if (row.ref_mask & (1u32 << ri)) != 0 && arg_places[ri] != NONE && arg_places[ri] < mark
-            {
-                self.cpp.evaluation.locals[arg_places[ri]].value =
-                    self.cpp.evaluation.locals[mark + ri].value;
-            }
-            ri += 1;
-        }
-        self.cpp.evaluation.calls -= 1;
-        self.cpp.evaluation.local_count = mark;
-        self.cpp.evaluation.place = NONE;
-        if flow != Flow::Return {
-            if row.is_void {
-                return Ok(Value::int(0));
-            }
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"a `constexpr` function ended without returning a value"],
-            ));
-        }
-        let r = self.cpp.evaluation.returned;
-        if row.result.bits == 0 {
-            Ok(r)
-        } else {
-            Ok(convert(r.v, row.result.bits, row.result.signed))
-        }
-    }
-
     fn eval_trait(&mut self, system: &mut System, live: bool, word: &[u8]) -> Result<Value, Error> {
         let mut w = [0u8; 64];
         let k = if word.len() < 64 { word.len() } else { 64 };
@@ -7225,24 +8058,568 @@ impl Parser {
         })
     }
 
-    fn trait_types(&mut self, system: &mut System) -> Result<([Line; 3], usize), Error> {
-        let mut types = [Line::new(), Line::new(), Line::new()];
-        let mut count = 0;
-        if !self.is(b")") {
-            loop {
-                if count == types.len() {
-                    return Err(self.cpp_not_covered(b"type traits of more than three types"));
-                }
-                types[count] = self.eval_type(system)?;
-                count += 1;
-                if !self.is(b",") {
-                    break;
-                }
+    fn eval_type(&mut self, system: &mut System) -> Result<Line, Error> {
+        let m = self.mark();
+        self.type_name(system)?;
+        let mut t = Line::new();
+        let end = self.mark();
+        self.cpp_copy(system, m, end, &mut t)?;
+        self.out.truncate(m);
+        Ok(t)
+    }
+
+    fn eval_unary(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
+        if self.t.kind == Kind::Punctuator {
+            let p = self.text();
+            if p == b"!" || p == b"~" || p == b"-" || p == b"+" {
+                let c = p[0];
                 self.advance(system)?;
+                let v = self.eval_unary(system, live)?;
+                self.cpp.evaluation.place = NONE;
+                if !live {
+                    return Ok(v);
+                }
+                let w = promote(v);
+                return Ok(match c {
+                    b'!' => Value::boolean(!v.truth()),
+                    b'~' => convert(!w.v, w.bits, w.signed),
+                    b'-' => self.combine(
+                        SUB,
+                        Value {
+                            v: 0,
+                            bits: w.bits,
+                            signed: w.signed,
+                        },
+                        w,
+                    )?,
+                    _ => w,
+                });
+            }
+            if p == b"++" || p == b"--" {
+                let delta = if p == b"++" { ADD } else { SUB };
+                self.advance(system)?;
+                self.eval_unary(system, live)?;
+                return self.eval_increment(delta, live, false);
+            }
+            if p == b"*" {
+                self.advance(system)?;
+                return self.eval_unary(system, live);
+            }
+            if p == b"(" {
+                self.advance(system)?;
+                if self.is(b"{") {
+                    self.advance(system)?;
+                    let saved_locals = self.cpp.evaluation.local_count;
+                    let saved_usings = self.cpp.using_count;
+                    self.scope.enter(&self.t)?;
+                    let mut last_v = Value::int(0);
+                    let mut last_s = None;
+                    let mut body_res = Ok(());
+                    while !self.is(b"}") && self.t.kind != Kind::End {
+                        self.cpp.evaluation.last_struct = None;
+                        if let Err(e) = self.eval_statement(system, live) {
+                            body_res = Err(e);
+                            break;
+                        }
+                        last_v = self.cpp.evaluation.last_expr_val;
+                        last_s = self.cpp.evaluation.last_struct;
+                    }
+                    let leave_res = self.scope.leave(system);
+                    self.cpp.evaluation.local_count = saved_locals;
+                    self.cpp.drop_typedefs(self.scope.depth);
+                    self.cpp.using_count = saved_usings;
+                    body_res?;
+                    leave_res?;
+                    self.expect(system, b"}")?;
+                    self.expect(system, b")")?;
+                    self.cpp.evaluation.last_struct = last_s;
+                    return self.eval_postfix(system, live, last_v);
+                }
+                if self.eval_cast_ahead(system)? {
+                    let t = self.eval_type(system)?;
+                    self.expect(system, b")")?;
+                    let v = self.eval_unary(system, live)?;
+                    return self.eval_cast(system, t.get(), v, live);
+                }
+                let mut v = self.eval_assignment(system, live)?;
+                while self.is(b",") {
+                    self.advance(system)?;
+                    v = self.eval_assignment(system, live)?;
+                }
+                self.expect(system, b")")?;
+                return self.eval_postfix(system, live, v);
             }
         }
+        if self.is_keyword(Keyword::BuiltinOffsetof) || self.cpp_is(b"__builtin_offsetof") {
+            self.advance(system)?;
+            self.expect(system, b"(")?;
+            let t = self.eval_type(system)?;
+            self.expect(system, b",")?;
+            let (fw, fn_) = self.cpp_word();
+            self.advance(system)?;
+            while self.is(b".") || self.is(b"[") {
+                if self.is(b".") {
+                    self.advance(system)?;
+                    self.advance(system)?;
+                } else {
+                    self.skip_balanced(system)?;
+                }
+            }
+            self.expect(system, b")")?;
+            let bits: u8 = if self.long64 { 64 } else { 32 };
+            if !live {
+                return Ok(Value {
+                    v: 0,
+                    bits,
+                    signed: false,
+                });
+            }
+            let mut l = Lisp::new();
+            let c = if let Some(n) = self.cpp_type_node(t.get(), &mut l) {
+                if l.shape(n) == Shape::Atom {
+                    self.cpp.class(l.bytes(n))
+                } else {
+                    NONE
+                }
+            } else {
+                NONE
+            };
+            if c != NONE
+                && self.cpp.class_at(c).complete
+                && let Some(off) = self.cpp_class_offsetof(system, c, &fw[..fn_], 0)?
+            {
+                return Ok(Value {
+                    v: off as i128,
+                    bits,
+                    signed: false,
+                });
+            }
+            self.eval_unknown(b"the layout of a type for `__builtin_offsetof`");
+            return Ok(Value {
+                v: 0,
+                bits,
+                signed: false,
+            });
+        }
+        if self.is_keyword(Keyword::Sizeof)
+            || self.is_keyword(Keyword::Alignof)
+            || self.cpp_is(b"alignof")
+        {
+            let is_align = self.is_keyword(Keyword::Alignof) || self.cpp_is(b"alignof");
+            self.advance(system)?;
+            if !is_align && self.is(b"...") {
+                self.advance(system)?;
+                self.expect(system, b"(")?;
+                self.cpp_skip_until(system, b")", b")")?;
+                self.expect(system, b")")?;
+                if live {
+                    self.eval_unknown(b"`sizeof...` of an unexpanded pack");
+                }
+                return Ok(Value::int(0));
+            }
+            self.cpp.evaluation.place = NONE;
+            if self.is(b"(") {
+                self.advance(system)?;
+                if self.starts_declaration() {
+                    let t = self.eval_type(system)?;
+                    self.expect(system, b")")?;
+                    if !live {
+                        return Ok(Value::int(0));
+                    }
+                    let bits: u8 = if self.long64 { 64 } else { 32 };
+                    return Ok(match self.cpp_size(system, t.get(), 0)? {
+                        Some((s, a)) => Value {
+                            v: if is_align { a } else { s } as i128,
+                            bits,
+                            signed: false,
+                        },
+                        None => {
+                            self.eval_unknown(
+                                b"the layout of a type the type pass lays out (`sizeof`)",
+                            );
+                            Value {
+                                v: 1,
+                                bits,
+                                signed: false,
+                            }
+                        }
+                    });
+                }
+                let mut expr_size: Option<(u64, u64)> = None;
+                let deref = self.is(b"*");
+                if deref {
+                    self.advance(system)?;
+                }
+                if self.is_name() {
+                    let (w, n) = self.cpp_word();
+                    let name_id = self.t.name;
+                    self.advance(system)?;
+                    if self.is(b")") && live {
+                        let mut ty_line = Line::new();
+                        if self.cpp.class != NONE {
+                            let (mk, _) = self.cpp.member(self.cpp.class, &w[..n]);
+                            if mk != NONE {
+                                let mem = self.cpp.member_at(mk);
+                                if mem.role == super::state::Role::Field {
+                                    self.cpp_get(system, mem.signature, &mut ty_line)?;
+                                }
+                            }
+                        }
+                        if ty_line.length == 0 && name_id != crate::lex::token::NO_NAME {
+                            let mut vi = self.cpp.variable_count;
+                            while vi > 0 {
+                                vi -= 1;
+                                if self.cpp.variables[vi].name == name_id {
+                                    let r = self.cpp.variables[vi].ty;
+                                    if r.0 != r.1 {
+                                        self.cpp_get(system, r, &mut ty_line)?;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if ty_line.length > 0 {
+                            let mut l = super::lisp::Lisp::new();
+                            if let Some(mut node) = l.read(ty_line.get()) {
+                                if deref {
+                                    while (l.is(node, b"const") || l.is(node, b"volatile"))
+                                        && l.nth(node, 1) != super::lisp::NIL
+                                    {
+                                        node = l.nth(node, 1);
+                                    }
+                                    if l.is(node, b"ptr") && l.nth(node, 1) != super::lisp::NIL {
+                                        node = l.nth(node, 1);
+                                        expr_size = self.cpp_size(system, l.bytes(node), 0)?;
+                                    }
+                                } else {
+                                    expr_size = self.cpp_size(system, l.bytes(node), 0)?;
+                                }
+                            }
+                        }
+                    } else if !deref && self.is(b"<") && live && self.cpp.class != NONE {
+                        let smt = self.cpp.static_member_template(self.cpp.class, &w[..n]);
+                        if smt != NONE {
+                            let mut targs = Line::new();
+                            self.cpp.arguments_of = smt;
+                            if self
+                                .template_arguments(system, super::state::PARAMETERS, &mut targs)
+                                .is_ok()
+                            {
+                                if self.is(b"(") {
+                                    let _ = self.skip_balanced(system);
+                                }
+                                let mut al = super::lisp::Lisp::new();
+                                if let Some(afirst) = al.read(targs.get()) {
+                                    let mut specific_ret = Line::new();
+                                    let mut fallback_ret = Line::new();
+                                    let cur_cls = self.cpp.class;
+                                    let mut ti = 0usize;
+                                    while ti < self.cpp.template_count {
+                                        let tp = self.cpp.template_at(ti);
+                                        if tp.owner == cur_cls
+                                            && tp.member == NONE
+                                            && !tp.class
+                                            && tp.name() == &w[..n]
+                                            && tp.signature.1 > tp.signature.0
+                                        {
+                                            let mut raw_sig = Line::new();
+                                            if self
+                                                .cpp_get(system, tp.signature, &mut raw_sig)
+                                                .is_ok()
+                                            {
+                                                let mut sl = super::lisp::Lisp::new();
+                                                if let Some(sf) = sl.read(raw_sig.get()) {
+                                                    let ps = super::classes::fn_parameters(&sl, sf);
+                                                    let ret = if ps == super::lisp::NIL {
+                                                        super::lisp::NIL
+                                                    } else {
+                                                        sl.next(ps)
+                                                    };
+                                                    if ps != super::lisp::NIL
+                                                        && ret != super::lisp::NIL
+                                                    {
+                                                        let ps_bytes = sl.bytes(ps);
+                                                        if super::declarations::find(
+                                                            ps_bytes, b"...",
+                                                        )
+                                                        .is_some()
+                                                        {
+                                                            fallback_ret.clear();
+                                                            fallback_ret.put(sl.bytes(ret));
+                                                        } else {
+                                                            let mut sub = Line::new();
+                                                            if self
+                                                                .instance_signature(
+                                                                    system, ps_bytes, &tp, &al,
+                                                                    afirst, &mut sub,
+                                                                )
+                                                                .is_ok()
+                                                            {
+                                                                let mut real = Line::new();
+                                                                if self
+                                                                    .realise(
+                                                                        system,
+                                                                        sub.get(),
+                                                                        &mut real,
+                                                                        &self.t.clone(),
+                                                                    )
+                                                                    .is_ok()
+                                                                {
+                                                                    self.cpp_member_types(
+                                                                        &mut real,
+                                                                    );
+                                                                    if super::declarations::find(
+                                                                        real.get(),
+                                                                        b"(member-type ",
+                                                                    )
+                                                                    .is_none()
+                                                                    {
+                                                                        specific_ret.clear();
+                                                                        specific_ret
+                                                                            .put(sl.bytes(ret));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ti += 1;
+                                    }
+                                    let pick = if specific_ret.length > 0 {
+                                        specific_ret.get()
+                                    } else {
+                                        fallback_ret.get()
+                                    };
+                                    if !pick.is_empty() {
+                                        expr_size = self.cpp_size(system, pick, 0)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.is(b")") {
+                    self.cpp_skip_until(system, b")", b")")?;
+                }
+                self.advance(system)?;
+                if let Some((s, a)) = expr_size {
+                    let bits: u8 = if self.long64 { 64 } else { 32 };
+                    return Ok(Value {
+                        v: if is_align { a } else { s } as i128,
+                        bits,
+                        signed: false,
+                    });
+                }
+            } else {
+                self.eval_unary(system, false)?;
+            }
+            if live {
+                self.eval_unknown(b"the type of an expression (`sizeof e`)");
+            }
+            return Ok(Value::int(1));
+        }
+        let v = self.eval_primary(system, live)?;
+        self.eval_postfix(system, live, v)
+    }
+
+    pub(crate) fn eval_unknown(&mut self, why: &'static [u8]) {
+        if self.cpp.evaluation.unknown.is_none() {
+            self.cpp.evaluation.unknown = Some(why);
+        }
+    }
+
+    fn eval_while(&mut self, system: &mut System, live: bool) -> Result<Flow, Error> {
+        self.advance(system)?;
+        let start = self.cpp_record(system)?;
+        self.expect(system, b"(")?;
+        self.eval_assignment(system, false)?;
         self.expect(system, b")")?;
-        Ok((types, count))
+        self.eval_statement(system, false)?;
+        let r = self.cpp_range(start);
+        if !live {
+            return Ok(Flow::Normal);
+        }
+        loop {
+            self.eval_step()?;
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            self.expect(system, b"(")?;
+            let c = self.eval_assignment(system, true)?;
+            self.expect(system, b")")?;
+            let f = self.eval_statement(system, c.truth())?;
+            if !c.truth() || f == Flow::Break {
+                return Ok(Flow::Normal);
+            }
+            if f == Flow::Return {
+                return Ok(Flow::Return);
+            }
+        }
+    }
+
+    fn if_constexpr_generic(&mut self, system: &mut System, r: Range) -> Result<(), Error> {
+        self.write(system, b"(if-constexpr ")?;
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        self.expression(system)?;
+        self.expect(system, b")")?;
+        self.write(system, b" ")?;
+        self.statement(system)?;
+        self.write(system, b" ")?;
+        if self.is_keyword(Keyword::Else) {
+            self.advance(system)?;
+            self.statement(system)?;
+        } else {
+            self.write(system, b"(begin)")?;
+        }
+        self.write(system, b")")
+    }
+
+    fn integer_kind(
+        &mut self,
+        _system: &mut System,
+        ty: &[u8],
+    ) -> Result<Option<(u8, bool)>, Error> {
+        let mut l = Lisp::new();
+        let n = match self.cpp_type_node(ty, &mut l) {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        if l.shape(n) != Shape::Atom {
+            return Ok(None);
+        }
+        Ok(self.scalar_kind(l.bytes(n)))
+    }
+
+    pub(crate) fn lookup_const_struct(&self, name: u32, owner: usize) -> Option<ConstStruct> {
+        if name == NO_NAME {
+            return None;
+        }
+        let e = &self.cpp.evaluation;
+        if owner != NONE {
+            let mut cur = owner;
+            let mut steps = 0usize;
+            while cur != NONE && steps < 16 {
+                let mut i = e.const_struct_count;
+                while i > 0 {
+                    i -= 1;
+                    if e.const_structs[i].name == name && e.const_structs[i].owner == cur {
+                        return Some(e.const_structs[i]);
+                    }
+                }
+                cur = self.cpp.class_at(cur).base;
+                steps += 1;
+            }
+            return None;
+        }
+        let mut i = e.const_struct_count;
+        while i > 0 {
+            i -= 1;
+            if e.const_structs[i].name == name && e.const_structs[i].owner == NONE {
+                return Some(e.const_structs[i]);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn parse_struct_nttp(&self, bl: &[u8]) -> Option<ConstStruct> {
+        let spos = super::declarations::find(bl, b" (struct ")?;
+        if !bl.starts_with(b"(the ") || !bl.ends_with(b"))") {
+            return None;
+        }
+        let ty_slice = &bl[5..spos];
+        let cls = self.cpp.class(ty_slice);
+        if cls == NONE {
+            return None;
+        }
+        let vals_str = &bl[spos + 9..bl.len() - 2];
+        let mut cs = ConstStruct::empty();
+        cs.class = cls;
+        let mut vi = 0usize;
+        while vi < vals_str.len() && cs.count < STRUCT_FIELDS {
+            while vi < vals_str.len() && vals_str[vi] == b' ' {
+                vi += 1;
+            }
+            if vi >= vals_str.len() {
+                break;
+            }
+            let neg = vals_str[vi] == b'-';
+            if neg {
+                vi += 1;
+            }
+            let mut num: i128 = 0;
+            while vi < vals_str.len() && vals_str[vi].is_ascii_digit() {
+                num = num * 10 + (vals_str[vi] - b'0') as i128;
+                vi += 1;
+            }
+            cs.fields[cs.count] = Value::int(if neg { -num } else { num });
+            cs.count += 1;
+        }
+        let fc = self.cpp_class_field_count(cls);
+        if cs.count < fc && fc <= STRUCT_FIELDS {
+            cs.count = fc;
+        }
+        Some(cs)
+    }
+
+    fn pop_local_const_structs(&mut self, saved: usize) {
+        let e = &mut self.cpp.evaluation;
+        let mut dst = saved;
+        let mut src = saved;
+        while src < e.const_struct_count {
+            if e.const_structs[src].owner != NONE {
+                if dst != src {
+                    e.const_structs[dst] = e.const_structs[src];
+                }
+                dst += 1;
+            }
+            src += 1;
+        }
+        e.const_struct_count = dst;
+    }
+
+    pub(crate) fn record_const_struct(&mut self, cs: ConstStruct) {
+        if cs.name == NO_NAME {
+            return;
+        }
+        let e = &mut self.cpp.evaluation;
+        let mut i = e.const_struct_count;
+        while i > 0 {
+            i -= 1;
+            if e.const_structs[i].name == cs.name && e.const_structs[i].owner == cs.owner {
+                e.const_structs[i] = cs;
+                return;
+            }
+        }
+        if e.const_struct_count < CONST_STRUCTS {
+            let slot = e.const_struct_count;
+            e.const_structs[slot] = cs;
+            e.const_struct_count = slot + 1;
+        }
+    }
+
+    pub(crate) fn scalar_kind(&self, t: &[u8]) -> Option<(u8, bool)> {
+        let long: u8 = if self.long64 { 64 } else { 32 };
+        Some(match t {
+            b"_Bool" | b"bool" => (1, false),
+            b"char" => (8, self.pp.signed_char),
+            b"signed-char" | b"i8" => (8, true),
+            b"unsigned-char" | b"u8" | b"char8_t" => (8, false),
+            b"short" | b"i16" => (16, true),
+            b"unsigned-short" | b"u16" | b"char16_t" => (16, false),
+            b"wchar_t" if self.pp.short_wchar() => (16, false),
+            b"int" | b"i32" | b"wchar_t" => (32, true),
+            b"unsigned" | b"u32" | b"char32_t" => (32, false),
+            b"long" | b"isize" => (long, true),
+            b"unsigned-long" | b"usize" => (long, false),
+            b"intcap" | b"__intcap" | b"__intcap_t" => (if self.long64 { 128 } else { 64 }, true),
+            b"uintcap" | b"__uintcap" | b"__uintcap_t" | b"unsigned-__intcap" => {
+                (if self.long64 { 128 } else { 64 }, false)
+            }
+            b"long-long" | b"i64" => (64, true),
+            b"unsigned-long-long" | b"u64" => (64, false),
+            _ if t.starts_with(b"enum.") || self.cpp_is_enum_lisp(t) => (32, true),
+            _ => return None,
+        })
     }
 
     fn trait_answer(
@@ -7697,1174 +9074,32 @@ impl Parser {
         }))
     }
 
-    pub(crate) fn converts(
-        &mut self,
-        system: &mut System,
-        from: &[u8],
-        to: &[u8],
-    ) -> Result<Option<bool>, Error> {
-        let mut l = Lisp::new();
-        let mut m = Lisp::new();
-        let mut f = match self.cpp_type_node(from, &mut l) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        let mut t = match self.cpp_type_node(to, &mut m) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        while (l.is(f, b"lease") || l.is(f, b"rref"))
-            && l.nth(f, if l.is(f, b"lease") { 2 } else { 1 }) != NIL
-        {
-            f = l.nth(f, if l.is(f, b"lease") { 2 } else { 1 });
-        }
-        while (l.is(f, b"const") || l.is(f, b"volatile")) && l.nth(f, 1) != NIL {
-            f = l.nth(f, 1);
-        }
-        let mut to_mut_ref = false;
-        if m.is(t, b"lease") && m.nth(t, 2) != NIL {
-            let mode = m.nth(t, 1);
-            to_mut_ref = mode != NIL && m.bytes(mode) == b"write";
-            t = m.nth(t, 2);
-        } else if m.is(t, b"rref") && m.nth(t, 1) != NIL {
-            t = m.nth(t, 1);
-        }
-        while (m.is(t, b"const") || m.is(t, b"volatile")) && m.nth(t, 1) != NIL {
-            t = m.nth(t, 1);
-        }
-        if l.bytes(f) == m.bytes(t) {
-            return Ok(Some(true));
-        }
-        let fa = l.shape(f) == Shape::Atom;
-        let ta = m.shape(t) == Shape::Atom;
-        let fb: &[u8] = if fa { l.bytes(f) } else { b"" };
-        let tb: &[u8] = if ta { m.bytes(t) } else { b"" };
-        let fnum = fa && (self.scalar_kind(fb).is_some() || is_floating(fb));
-        let tnum = ta && (self.scalar_kind(tb).is_some() || is_floating(tb));
-        if fnum && tnum {
-            return Ok(Some(!to_mut_ref));
-        }
-        if fa && (fb.starts_with(b"enum.") || self.cpp_is_enum_lisp(fb)) && tnum {
-            return Ok(Some(!to_mut_ref));
-        }
-        let f_sealed = l.is(f, b"sealed-cap") && l.nth(f, 1) != NIL;
-        let t_sealed = m.is(t, b"sealed-cap") && m.nth(t, 1) != NIL;
-        let f_ptr = if f_sealed { l.nth(f, 1) } else { f };
-        let t_ptr = if t_sealed { m.nth(t, 1) } else { t };
-        if fa && (fb == b"nullptr_t" || fb.ends_with(b".nullptr_t")) && m.is(t_ptr, b"ptr") {
-            return Ok(Some(true));
-        }
-        if l.is(f_ptr, b"ptr") && ta && tb == b"_Bool" && !to_mut_ref {
-            return Ok(Some(true));
-        }
-        if l.is(f_ptr, b"ptr") && m.is(t_ptr, b"ptr") {
-            let mut fe = l.nth(f_ptr, 1);
-            let mut te = m.nth(t_ptr, 1);
-            while fe != NIL && (l.is(fe, b"const") || l.is(fe, b"volatile")) && l.nth(fe, 1) != NIL
-            {
-                fe = l.nth(fe, 1);
-            }
-            while te != NIL && (m.is(te, b"const") || m.is(te, b"volatile")) && m.nth(te, 1) != NIL
-            {
-                te = m.nth(te, 1);
-            }
-            if te != NIL && m.shape(te) == Shape::Atom && m.bytes(te) == b"void" {
-                return Ok(Some(true));
-            }
-            if f_sealed != t_sealed {
-                return Ok(Some(false));
-            }
-            if fe != NIL && l.shape(fe) == Shape::Atom && l.bytes(fe) == b"void" {
-                return Ok(Some(false));
-            }
-            if fe != NIL && te != NIL {
-                if l.bytes(fe) == m.bytes(te) {
-                    return Ok(Some(true));
-                }
-                if l.shape(fe) == Shape::Atom && m.shape(te) == Shape::Atom {
-                    let fc = self.cpp.class(l.bytes(fe));
-                    let tc = self.cpp.class(m.bytes(te));
-                    if fc != NONE && tc != NONE && self.base_steps(fc, tc) > 0 {
-                        return Ok(Some(true));
-                    }
-                }
-            }
-            return Ok(Some(false));
-        }
-        let mut fc = if fa { self.cpp.class(fb) } else { NONE };
-        if fc == NONE && l.is(f, b"instance") {
-            let at = self.t;
-            let mut r = Line::new();
-            if self.realise(system, l.bytes(f), &mut r, &at).is_ok() && !r.overflow {
-                fc = self.cpp.class(r.get());
-            }
-        }
-        let mut tc = if ta { self.cpp.class(tb) } else { NONE };
-        if tc == NONE && m.is(t, b"instance") {
-            let at = self.t;
-            let mut r = Line::new();
-            if self.realise(system, m.bytes(t), &mut r, &at).is_ok() && !r.overflow {
-                tc = self.cpp.class(r.get());
-            }
-        }
-        if fc != NONE && tc != NONE && self.base_steps(fc, tc) > 0 {
-            return Ok(Some(true));
-        }
-        if fc != NONE {
-            let mut cur = fc;
-            let mut steps = 0usize;
-            while cur != NONE && steps < 8 {
-                let mut mi = 0usize;
-                while mi < self.cpp.member_count {
-                    let mem = self.cpp.member_at(mi);
-                    if mem.class == cur
-                        && mem.role == Role::Method
-                        && !mem.explicit_
-                        && !mem.deleted
-                        && mem.name().starts_with(b"operator ")
-                    {
-                        if mem.template == NONE {
-                            let mut msig = Line::new();
-                            self.cpp_get(system, mem.signature, &mut msig)?;
-                            let mut ml = Lisp::new();
-                            if let Some(mf) = ml.read(msig.get()) {
-                                let mps = super::classes::fn_parameters(&ml, mf);
-                                let mres = if mps != NIL { ml.next(mps) } else { NIL };
-                                if mres != NIL {
-                                    let mut cres = Line::new();
-                                    self.canonical_types(ml.bytes(mres), &mut cres, 0);
-                                    if !cres.overflow {
-                                        if cres.get() == m.bytes(t) {
-                                            return Ok(Some(true));
-                                        }
-                                        if cres.get() != from
-                                            && self.cpp.class(cres.get()) == NONE
-                                            && self.converts(system, cres.get(), to)? == Some(true)
-                                        {
-                                            return Ok(Some(true));
-                                        }
-                                    }
-                                }
-                            }
-                        } else if m.is(t, b"ptr") && m.nth(t, 1) != NIL {
-                            let tp = self.cpp.template_at(mem.template);
-                            let sig_span = if mem.signature.1 > mem.signature.0 {
-                                mem.signature
-                            } else {
-                                tp.signature
-                            };
-                            if tp.count == 1 && sig_span.1 > sig_span.0 {
-                                let mut msig = Line::new();
-                                self.cpp_get(system, sig_span, &mut msig)?;
-                                let mut ml = Lisp::new();
-                                if let Some(mf) = ml.read(msig.get()) {
-                                    let mps = super::classes::fn_parameters(&ml, mf);
-                                    let mres = if mps != NIL { ml.next(mps) } else { NIL };
-                                    if mres != NIL && ml.is(mres, b"ptr") {
-                                        let mut tline = Line::new();
-                                        tline.put(m.bytes(m.nth(t, 1)));
-                                        if !tline.overflow {
-                                            let saved_cls = self.cpp.class;
-                                            let saved_ns = self.cpp.namespace;
-                                            self.cpp.class = cur;
-                                            self.cpp.namespace = self.cpp.class_at(cur).namespace;
-                                            let holds = self.cpp_constraints_hold(
-                                                system,
-                                                mem.template,
-                                                &tline,
-                                                &tp.token,
-                                            );
-                                            self.cpp.class = saved_cls;
-                                            self.cpp.namespace = saved_ns;
-                                            if let Ok(true) = holds {
-                                                return Ok(Some(true));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    mi += 1;
-                }
-                cur = self.cpp.class_at(cur).base;
-                steps += 1;
-            }
-        }
-        if tc != NONE && !to_mut_ref {
-            let mut mi = 0usize;
-            while mi < self.cpp.member_count {
-                let mem = self.cpp.member_at(mi);
-                if mem.class == tc
-                    && mem.role == Role::Constructor
-                    && !mem.explicit_
-                    && !mem.deleted
-                {
-                    if mem.template == NONE {
-                        let mut msig = Line::new();
-                        self.cpp_get(system, mem.signature, &mut msig)?;
-                        let mut ml = Lisp::new();
-                        if let Some(mf) = ml.read(msig.get()) {
-                            let mps = super::classes::fn_parameters(&ml, mf);
-                            if mps != NIL {
-                                let p0 = ml.first(mps);
-                                let p_arg = if p0 != NIL && ml.bytes(p0) == b"this" {
-                                    super::lisp::parameter(&ml, p0).1
-                                } else {
-                                    p0
-                                };
-                                if p_arg != NIL {
-                                    let (p1_ty, after_p1) = super::lisp::parameter(&ml, p_arg);
-                                    let rest_default = after_p1 == NIL
-                                        || super::choose::default_of(&ml, ml.next(after_p1)) != NIL;
-                                    if p1_ty != NIL && rest_default {
-                                        let mut cp = Line::new();
-                                        self.canonical_types(ml.bytes(p1_ty), &mut cp, 0);
-                                        if !cp.overflow {
-                                            let mut pl = Lisp::new();
-                                            if let Some(mut pn) = pl.read(cp.get()) {
-                                                if pl.is(pn, b"lease") && pl.nth(pn, 2) != NIL {
-                                                    pn = pl.nth(pn, 2);
-                                                }
-                                                while (pl.is(pn, b"const")
-                                                    || pl.is(pn, b"volatile"))
-                                                    && pl.nth(pn, 1) != NIL
-                                                {
-                                                    pn = pl.nth(pn, 1);
-                                                }
-                                                if pl.bytes(pn) == l.bytes(f)
-                                                    || (fnum
-                                                        && pl.shape(pn) == Shape::Atom
-                                                        && (self
-                                                            .scalar_kind(pl.bytes(pn))
-                                                            .is_some()
-                                                            || is_floating(pl.bytes(pn))))
-                                                {
-                                                    return Ok(Some(true));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let tp = self.cpp.template_at(mem.template);
-                        let sig_span = if mem.signature.1 > mem.signature.0 {
-                            mem.signature
-                        } else {
-                            tp.signature
-                        };
-                        if sig_span.1 > sig_span.0 && tp.pack == NONE {
-                            let mut msig = Line::new();
-                            self.cpp_get(system, sig_span, &mut msig)?;
-                            let mut ps = self.params(system, mem.template)?;
-                            let mut dargs = super::deduce::Arguments::new();
-                            dargs.types.put(from);
-                            dargs.count = 1;
-                            let mut deduced = Line::new();
-                            let none = Line::new();
-                            let saved_cls = self.cpp.class;
-                            let saved_ns = self.cpp.namespace;
-                            self.cpp.class = tc;
-                            self.cpp.namespace = self.cpp.class_at(tc).namespace;
-                            let ded = self.cpp_deduce(
-                                system,
-                                &mut ps,
-                                msig.get(),
-                                &dargs,
-                                (&none, 0),
-                                mem.template,
-                                &tp.token,
-                                &mut deduced,
-                            );
-                            let ok = if ded.is_ok() {
-                                if super::concepts::constrained(&tp) {
-                                    match self.cpp_constraints_hold(
-                                        system,
-                                        mem.template,
-                                        &deduced,
-                                        &tp.token,
-                                    ) {
-                                        Ok(true) => true,
-                                        _ => false,
-                                    }
-                                } else {
-                                    true
-                                }
-                            } else {
-                                false
-                            };
-                            self.cpp.class = saved_cls;
-                            self.cpp.namespace = saved_ns;
-                            if ok {
-                                return Ok(Some(true));
-                            }
-                        }
-                    }
-                }
-                mi += 1;
-            }
-        }
-        Ok(Some(false))
-    }
-
-    fn class_has_pure(&self, c: usize) -> bool {
-        let mut i = 0;
-        while i < self.cpp.member_count {
-            let m = self.cpp.member_at(i);
-            if m.class == c && m.pure {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    fn class_has_field(&self, c: usize) -> bool {
-        let mut i = 0;
-        while i < self.cpp.member_count {
-            let m = self.cpp.member_at(i);
-            if m.class == c && m.role == Role::Field {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    fn class_virtual_destructor(&self, c: usize) -> bool {
-        let mut x = c;
-        while x != NONE {
-            let d = self.cpp.special(x, Role::Destructor);
-            if d != NONE && self.cpp.member_at(d).virtual_ {
-                return true;
-            }
-            x = self.cpp.class_at(x).base;
-        }
-        false
-    }
-
-    pub(crate) fn cpp_class_field_count(&self, c: usize) -> usize {
-        if c == NONE {
-            return 0;
-        }
-        let mut chain = [NONE; 16];
-        let mut depth = 0usize;
-        let mut cur = c;
-        while cur != NONE && depth < 16 {
-            chain[depth] = cur;
-            depth += 1;
-            cur = self.cpp.class_at(cur).base;
-        }
-        let mut count = 0usize;
-        let mut di = depth;
-        while di > 0 {
-            di -= 1;
-            let cls = chain[di];
-            let mut mi = 0usize;
-            while mi < self.cpp.member_count {
-                let m = self.cpp.member_at(mi);
-                if m.class == cls && m.role == Role::Field && m.instance == NONE {
-                    count += 1;
-                }
-                mi += 1;
-            }
-        }
-        count
-    }
-
-    pub(crate) fn cpp_class_field_index(&self, c: usize, field: &[u8]) -> Option<usize> {
-        if c == NONE {
-            return None;
-        }
-        let mut chain = [NONE; 16];
-        let mut depth = 0usize;
-        let mut cur = c;
-        while cur != NONE && depth < 16 {
-            chain[depth] = cur;
-            depth += 1;
-            cur = self.cpp.class_at(cur).base;
-        }
-        let mut idx = 0usize;
-        let mut di = depth;
-        while di > 0 {
-            di -= 1;
-            let cls = chain[di];
-            let mut mi = 0usize;
-            while mi < self.cpp.member_count {
-                let m = self.cpp.member_at(mi);
-                if m.class == cls && m.role == Role::Field && m.instance == NONE {
-                    if m.name() == field {
-                        return Some(idx);
-                    }
-                    idx += 1;
-                }
-                mi += 1;
-            }
-        }
-        None
-    }
-
-    fn cpp_emit_const_struct(
-        &self,
-        c: usize,
-        cs: &ConstStruct,
-        fi: &mut usize,
-        out: &mut Line,
-        depth: usize,
-    ) -> bool {
-        if depth > 8 || out.overflow {
-            return false;
-        }
-        let cl = self.cpp.class_at(c);
-        if cl.base_count > 1 || cl.union {
-            return false;
-        }
-        out.put(b"(make ");
-        out.put(cl.lisp());
-        out.put(b" {");
-        let mut wrote = 0usize;
-        if cl.base != NONE {
-            out.put(b":__base ");
-            if !self.cpp_emit_const_struct(cl.base, cs, fi, out, depth + 1) {
-                return false;
-            }
-            wrote += 1;
-        }
-        let mut mi = 0usize;
-        while mi < self.cpp.member_count {
-            let m = self.cpp.member_at(mi);
-            if m.class == c && m.role == super::state::Role::Field && m.instance == NONE {
-                if wrote > 0 {
-                    out.put(b", ");
-                }
-                out.put(b":");
-                out.put(m.name());
-                out.put(b" ");
-                if m.field_class != NONE && m.field_reach == super::state::Reach::Value {
-                    if !self.cpp_emit_const_struct(m.field_class, cs, fi, out, depth + 1) {
-                        return false;
-                    }
-                } else if m.field_reach == super::state::Reach::Plain
-                    || m.field_reach == super::state::Reach::Value
-                {
-                    if *fi >= cs.count {
-                        return false;
-                    }
-                    let fv = cs.fields[*fi];
-                    *fi += 1;
-                    if fv.bits == 1 {
-                        out.put(if fv.v != 0 { b"true" } else { b"false" });
-                    } else if fv.v < 0 {
-                        out.put(b"(the int -");
-                        out.number(fv.v.unsigned_abs() as u64);
-                        out.put(b")");
-                    } else if fv.v > i32::MAX as i128 {
-                        out.put(b"(the unsigned ");
-                        out.number(fv.v as u64);
-                        out.put(b")");
-                    } else {
-                        out.put(b"(the int ");
-                        out.number(fv.v as u64);
-                        out.put(b")");
-                    }
-                } else {
-                    return false;
-                }
-                wrote += 1;
-            }
-            mi += 1;
-        }
-        out.put(b"})");
-        !out.overflow && wrote > 0
-    }
-
-    fn pop_local_const_structs(&mut self, saved: usize) {
-        let e = &mut self.cpp.evaluation;
-        let mut dst = saved;
-        let mut src = saved;
-        while src < e.const_struct_count {
-            if e.const_structs[src].owner != NONE {
-                if dst != src {
-                    e.const_structs[dst] = e.const_structs[src];
-                }
-                dst += 1;
-            }
-            src += 1;
-        }
-        e.const_struct_count = dst;
-    }
-
-    pub(crate) fn record_const_struct(&mut self, cs: ConstStruct) {
-        if cs.name == NO_NAME {
-            return;
-        }
-        let e = &mut self.cpp.evaluation;
-        let mut i = e.const_struct_count;
-        while i > 0 {
-            i -= 1;
-            if e.const_structs[i].name == cs.name && e.const_structs[i].owner == cs.owner {
-                e.const_structs[i] = cs;
-                return;
-            }
-        }
-        if e.const_struct_count < CONST_STRUCTS {
-            let slot = e.const_struct_count;
-            e.const_structs[slot] = cs;
-            e.const_struct_count = slot + 1;
-        }
-    }
-
-    pub(crate) fn lookup_const_struct(&self, name: u32, owner: usize) -> Option<ConstStruct> {
-        if name == NO_NAME {
-            return None;
-        }
-        let e = &self.cpp.evaluation;
-        if owner != NONE {
-            let mut cur = owner;
-            let mut steps = 0usize;
-            while cur != NONE && steps < 16 {
-                let mut i = e.const_struct_count;
-                while i > 0 {
-                    i -= 1;
-                    if e.const_structs[i].name == name && e.const_structs[i].owner == cur {
-                        return Some(e.const_structs[i]);
-                    }
-                }
-                cur = self.cpp.class_at(cur).base;
-                steps += 1;
-            }
-            return None;
-        }
-        let mut i = e.const_struct_count;
-        while i > 0 {
-            i -= 1;
-            if e.const_structs[i].name == name && e.const_structs[i].owner == NONE {
-                return Some(e.const_structs[i]);
-            }
-        }
-        None
-    }
-
-    pub(crate) fn parse_struct_nttp(&self, bl: &[u8]) -> Option<ConstStruct> {
-        let spos = super::declarations::find(bl, b" (struct ")?;
-        if !bl.starts_with(b"(the ") || !bl.ends_with(b"))") {
-            return None;
-        }
-        let ty_slice = &bl[5..spos];
-        let cls = self.cpp.class(ty_slice);
-        if cls == NONE {
-            return None;
-        }
-        let vals_str = &bl[spos + 9..bl.len() - 2];
-        let mut cs = ConstStruct::empty();
-        cs.class = cls;
-        let mut vi = 0usize;
-        while vi < vals_str.len() && cs.count < STRUCT_FIELDS {
-            while vi < vals_str.len() && vals_str[vi] == b' ' {
-                vi += 1;
-            }
-            if vi >= vals_str.len() {
-                break;
-            }
-            let neg = vals_str[vi] == b'-';
-            if neg {
-                vi += 1;
-            }
-            let mut num: i128 = 0;
-            while vi < vals_str.len() && vals_str[vi].is_ascii_digit() {
-                num = num * 10 + (vals_str[vi] - b'0') as i128;
-                vi += 1;
-            }
-            cs.fields[cs.count] = Value::int(if neg { -num } else { num });
-            cs.count += 1;
-        }
-        let fc = self.cpp_class_field_count(cls);
-        if cs.count < fc && fc <= STRUCT_FIELDS {
-            cs.count = fc;
-        }
-        Some(cs)
-    }
-
-    fn eval_struct_brace(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        live: bool,
-    ) -> Result<ConstStruct, Error> {
-        self.expect(system, b"{")?;
-        let mut cs = ConstStruct::empty();
-        cs.class = c;
-        if !self.is(b"}") {
+    fn trait_types(&mut self, system: &mut System) -> Result<([Line; 3], usize), Error> {
+        let mut types = [Line::new(), Line::new(), Line::new()];
+        let mut count = 0;
+        if !self.is(b")") {
             loop {
-                let elem = self.eval_assignment(system, live)?;
-                if cs.count < STRUCT_FIELDS {
-                    cs.fields[cs.count] = elem;
-                    cs.count += 1;
+                if count == types.len() {
+                    return Err(self.cpp_not_covered(b"type traits of more than three types"));
                 }
+                types[count] = self.eval_type(system)?;
+                count += 1;
                 if !self.is(b",") {
                     break;
                 }
                 self.advance(system)?;
-                if self.is(b"}") {
-                    break;
-                }
             }
         }
-        self.expect(system, b"}")?;
-        let fc = self.cpp_class_field_count(c);
-        if cs.count < fc && fc <= STRUCT_FIELDS {
-            cs.count = fc;
-        }
-        Ok(cs)
+        self.expect(system, b")")?;
+        Ok((types, count))
     }
 
-    pub(crate) fn cpp_eval_struct_in(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        r: Range,
-        row: usize,
-    ) -> Result<Option<ConstStruct>, Error> {
-        if r.start >= r.end {
-            return Ok(None);
-        }
-        if self.cpp.recording {
-            let mark = self.cpp.tokens()?.length();
-            let instances = self.cpp.instance_count;
-            let kept = self.cpp_suspend();
-            let v = self.cpp_eval_struct_in(system, c, r, row);
-            self.cpp_resume(kept);
-            let mut reached = false;
-            let mut f = 0;
-            while f < self.cpp.frame_count {
-                let frame = self.cpp.frames[f];
-                reached |= frame.at < frame.end && frame.end > mark;
-                f += 1;
-            }
-            if !reached && self.cpp.instance_count == instances {
-                self.cpp.tokens()?.truncate(mark);
-            }
-            return v;
-        }
-        let saved_active = self.cpp.evaluation.active;
-        let saved_spec = self.cpp.evaluation.specifier;
-        let saved_unknown = self.cpp.evaluation.unknown;
-        let saved_last = self.cpp.evaluation.last_struct;
-        let saved_steps = self.cpp.evaluation.steps;
-        self.cpp.evaluation.active = true;
-        self.cpp.evaluation.unknown = None;
-        self.cpp.evaluation.last_struct = None;
-        if !saved_active {
-            self.cpp.evaluation.steps = 0;
-        }
-        let floor = self.cpp_bounded(system, r, row)?;
-        let res = if self.is(b"{") {
-            match self.eval_struct_brace(system, c, true) {
-                Ok(cs) => Ok(Some(cs)),
-                Err(e) => Err(e),
-            }
-        } else {
-            match self.eval_assignment(system, true) {
-                Ok(_) => Ok(self.cpp.evaluation.last_struct),
-                Err(e) => Err(e),
-            }
-        };
-        let end = self.cpp_bounded_end(system, floor, res.is_ok(), b"a structural NTTP");
-        let end_ok = self.cpp.evaluation.unknown.is_none() && end.is_ok();
-        self.cpp.evaluation.active = saved_active;
-        self.cpp.evaluation.specifier = saved_spec;
-        self.cpp.evaluation.unknown = saved_unknown;
-        self.cpp.evaluation.last_struct = saved_last;
-        self.cpp.evaluation.steps = saved_steps;
-        if !end_ok {
-            return Ok(None);
-        }
-        match res {
-            Ok(Some(mut cs)) => {
-                if cs.class == NONE {
-                    cs.class = c;
-                }
-                let fc = self.cpp_class_field_count(c);
-                if cs.count < fc && fc <= STRUCT_FIELDS {
-                    cs.count = fc;
-                }
-                Ok(Some(cs))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn eval_struct_method(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        cs: ConstStruct,
-        method_name: &[u8],
-        args: &[Value],
-        argc: usize,
-    ) -> Result<Option<Value>, Error> {
-        let (mk, _) = self.cpp.member(cs.class, method_name);
-        if mk == NONE {
-            return Ok(None);
-        }
-        let m = self.cpp.member_at(mk);
-        if m.body.1 <= m.body.0 {
-            return Ok(None);
-        }
-        if self.cpp.evaluation.calls == CALLS {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"constant evaluation calls nested more than CALLS deep"],
-            ));
-        }
-        let saved_locals = self.cpp.evaluation.local_count;
-        let saved_structs = self.cpp.evaluation.const_struct_count;
-        let saved_returned = self.cpp.evaluation.returned;
-        let saved_this = self.cpp.evaluation.this_struct;
-        let saved_last = self.cpp.evaluation.last_struct;
-        let saved_class = self.cpp.class;
-        self.cpp.evaluation.calls += 1;
-        self.cpp.evaluation.this_struct = Some(cs);
-        self.cpp.evaluation.last_struct = None;
-        self.cpp.evaluation.returned = Value::int(0);
-        self.cpp.class = m.class;
-        let mut temp_inst = NONE;
-        let mut eval_inst = m.instance;
-        if m.explicit_this && m.template != NONE && m.instance == NONE {
-            let inst = super::state::Instance::new(m.template, self.t);
-            if let Some(row) = self.cpp.push_instance(&inst) {
-                let mut self_ty = Line::new();
-                self_ty.put(self.cpp.class_at(cs.class).lisp());
-                let tok = self.t;
-                if self.bind_types(system, row, self_ty.get(), 0, &tok).is_ok() {
-                    temp_inst = row;
-                    eval_inst = row;
-                } else if self.cpp.instance_count == row + 1 {
-                    self.cpp.instance_count = row;
-                }
-            }
-        }
-        let mut chain = [NONE; 16];
-        let mut depth = 0usize;
-        let mut cur = cs.class;
-        while cur != NONE && depth < 16 {
-            chain[depth] = cur;
-            depth += 1;
-            cur = self.cpp.class_at(cur).base;
-        }
-        let mut fi = 0usize;
-        let mut di = depth;
-        while di > 0 {
-            di -= 1;
-            let cls = chain[di];
-            let mut mi = 0usize;
-            while mi < self.cpp.member_count {
-                let fm = self.cpp.member_at(mi);
-                if fm.class == cls && fm.role == Role::Field && fm.instance == NONE {
-                    if fi < cs.count && self.cpp.evaluation.local_count < LOCALS {
-                        let fname = self.pp.intern(system, fm.name())?;
-                        let lc = self.cpp.evaluation.local_count;
-                        self.cpp.evaluation.locals[lc] = Local {
-                            name: fname,
-                            value: cs.fields[fi],
-                        };
-                        self.cpp.evaluation.local_count = lc + 1;
-                    }
-                    fi += 1;
-                }
-                mi += 1;
-            }
-        }
-        let mut self_param_id = NO_NAME;
-        if (argc > 0 || m.explicit_this) && m.signature.1 > m.signature.0 {
-            let mut sig = Line::new();
-            self.cpp_get(system, m.signature, &mut sig)?;
-            let mut l = Lisp::new();
-            if let Some(form) = l.read(sig.get()) {
-                let params = super::classes::fn_parameters(&l, form);
-                if params != NIL {
-                    let mut p = l.first(params);
-                    let mut ai = 0usize;
-                    let mut pi = 0usize;
-                    while p != NIL {
-                        let pname = l.bytes(p);
-                        let (_, next_p) = super::lisp::parameter(&l, p);
-                        if m.explicit_this && pi == 0 {
-                            let pid = self.pp.intern(system, pname)?;
-                            self_param_id = pid;
-                            let mut self_cs = cs;
-                            self_cs.name = pid;
-                            self_cs.owner = NONE;
-                            self.record_const_struct(self_cs);
-                            if self.cpp.evaluation.local_count < LOCALS {
-                                let lc = self.cpp.evaluation.local_count;
-                                self.cpp.evaluation.locals[lc] = Local {
-                                    name: pid,
-                                    value: if cs.count > 0 {
-                                        cs.fields[0]
-                                    } else {
-                                        Value::int(0)
-                                    },
-                                };
-                                self.cpp.evaluation.local_count = lc + 1;
-                            }
-                        } else if pname != b"this" && ai < argc {
-                            if self.cpp.evaluation.local_count < LOCALS {
-                                let pid = self.pp.intern(system, pname)?;
-                                let lc = self.cpp.evaluation.local_count;
-                                self.cpp.evaluation.locals[lc] = Local {
-                                    name: pid,
-                                    value: args[ai],
-                                };
-                                self.cpp.evaluation.local_count = lc + 1;
-                            }
-                            ai += 1;
-                        }
-                        pi += 1;
-                        p = next_p;
-                    }
-                }
-            }
-        }
-        let range = Range {
-            start: m.body.0,
-            end: m.body.1,
-        };
-        let floor = self.cpp_bounded(system, range, eval_inst)?;
-        let res = self.eval_statement(system, live);
-        let end = self.cpp_bounded_end(system, floor, res.is_ok(), b"a constexpr method body");
-        if temp_inst != NONE && self.cpp.instance_count == temp_inst + 1 {
-            self.cpp.instance_count = temp_inst;
-        }
-        let ret = self.cpp.evaluation.returned;
-        let mut ret_struct = self.cpp.evaluation.last_struct;
-        if self_param_id != NO_NAME
-            && let Some(updated_self) = self.lookup_const_struct(self_param_id, NONE)
-        {
-            if cs.name != NO_NAME {
-                let mut wb = updated_self;
-                wb.name = cs.name;
-                wb.owner = cs.owner;
-                self.record_const_struct(wb);
-            }
-            if let Some(mut rs) = ret_struct
-                && rs.name == self_param_id
-            {
-                rs = updated_self;
-                rs.name = cs.name;
-                rs.owner = cs.owner;
-                ret_struct = Some(rs);
-            }
-        }
-        self.pop_local_const_structs(saved_structs);
-        self.cpp.evaluation.calls -= 1;
-        self.cpp.evaluation.local_count = saved_locals;
-        self.cpp.evaluation.returned = saved_returned;
-        self.cpp.evaluation.this_struct = saved_this;
-        self.cpp.evaluation.last_struct = if ret_struct.is_some() {
-            ret_struct
-        } else {
-            saved_last
-        };
-        self.cpp.class = saved_class;
-        res?;
-        end?;
-        Ok(Some(ret))
-    }
-
-    fn eval_static_member_template_call(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        c: usize,
-        smt: usize,
-    ) -> Result<Value, Error> {
-        let tp = self.cpp.template_at(smt);
-        let mut types = Line::new();
-        self.cpp.arguments_of = smt;
-        let _ = self.template_arguments(system, tp.count, &mut types)?;
-        if self.is(b"(") {
-            self.advance(system)?;
-            while !self.is(b")") && self.t.kind != Kind::End {
-                let _ = self.eval_assignment(system, false)?;
-                if self.is(b",") {
-                    self.advance(system)?;
-                }
-            }
-            self.expect(system, b")")?;
-        }
-        if !live {
-            return Ok(Value::int(0));
-        }
-        let mut want = Line::new();
-        self.canonical_types(types.get(), &mut want, 0);
-        let mut chosen = NONE;
-        let mut cur_c = c;
-        let mut steps = 0usize;
-        while cur_c != NONE && steps < 16 && chosen == NONE {
-            let mut ti = self.cpp.template_count;
-            while ti > 0 {
-                ti -= 1;
-                let s = self.cpp.template_at(ti);
-                if s.owner == cur_c && s.specialises != NONE && s.name() == tp.name() {
-                    let mut pat_c = Line::new();
-                    self.canonical_types(s.pattern(), &mut pat_c, 0);
-                    if !want.overflow && !pat_c.overflow && want.get() == pat_c.get() {
-                        chosen = ti;
-                        break;
-                    }
-                }
-            }
-            cur_c = self.cpp.class_at(cur_c).base;
-            steps += 1;
-        }
-        if chosen == NONE {
-            chosen = smt;
-        }
-        let spec = self.cpp.template_at(chosen);
-        if spec.tokens.start >= spec.tokens.end {
-            self.eval_unknown(b"static member template without body in constant evaluation");
-            return Ok(Value::int(0));
-        }
-        let saved_class = self.cpp.class;
-        let saved_locals = self.cpp.evaluation.local_count;
-        let saved_returned = self.cpp.evaluation.returned;
-        self.cpp.class = spec.owner;
-        self.cpp.evaluation.returned = Value::int(0);
-        self.cpp.evaluation.last_struct = None;
-        let floor = self.cpp_bounded(system, spec.tokens, NONE)?;
-        while !self.is(b"{") && !self.is(b";") && self.t.kind != Kind::End {
-            self.advance(system)?;
-        }
-        let res = if self.is(b"{") {
-            let r = self.eval_statement(system, live);
-            while self.is(b";") {
-                let _ = self.advance(system);
-            }
-            r
-        } else {
-            if self.is(b";") {
-                let _ = self.advance(system);
-            }
-            self.eval_unknown(b"deleted static member template in constant evaluation");
-            Ok(Flow::Normal)
-        };
-        let end =
-            self.cpp_bounded_end(system, floor, res.is_ok(), b"a static member template body");
-        let ret = self.cpp.evaluation.returned;
-        self.cpp.class = saved_class;
-        self.cpp.evaluation.local_count = saved_locals;
-        self.cpp.evaluation.returned = saved_returned;
-        res?;
-        end?;
-        Ok(ret)
-    }
-
-    fn eval_decltype_member(&mut self, system: &mut System, live: bool) -> Result<Value, Error> {
-        let mut s = crate::parse::declarations::Specifiers::new(self.mark());
-        let m = self.mark();
-        let d_res = self.decltype_specifier(system, &mut s);
-        let mut ty = Line::new();
-        if d_res.is_ok() {
-            let end = self.mark();
-            self.cpp_copy(system, m, end, &mut ty)?;
-        }
-        self.out.truncate(m);
-        d_res?;
-        if !live {
-            while self.is(b":") {
-                self.advance(system)?;
-                self.expect(system, b":")?;
-                if self.cpp_is(b"template") || self.cpp_is(b"typename") {
-                    self.advance(system)?;
-                }
-                if self.is_name() {
-                    self.advance(system)?;
-                }
-                if self.is(b"<") {
-                    self.skip_angles(system)?;
-                }
-                if self.is(b"(") {
-                    self.skip_balanced(system)?;
-                }
-            }
-            return Ok(Value::int(0));
-        }
-        let mut raw_cur = ty.get();
-        loop {
-            if raw_cur.starts_with(b"(const ") && raw_cur.ends_with(b")") {
-                raw_cur = &raw_cur[7..raw_cur.len() - 1];
-            } else if raw_cur.starts_with(b"(volatile ") && raw_cur.ends_with(b")") {
-                raw_cur = &raw_cur[10..raw_cur.len() - 1];
-            } else if raw_cur.starts_with(b"(lease read ") && raw_cur.ends_with(b")") {
-                raw_cur = &raw_cur[12..raw_cur.len() - 1];
-            } else if raw_cur.starts_with(b"(lease write ") && raw_cur.ends_with(b")") {
-                raw_cur = &raw_cur[13..raw_cur.len() - 1];
-            } else if raw_cur.starts_with(b"(rref ") && raw_cur.ends_with(b")") {
-                raw_cur = &raw_cur[6..raw_cur.len() - 1];
-            } else {
-                break;
-            }
-        }
-        let mut c = self.cpp.class(raw_cur);
-        if c == NONE {
-            let mut canon = Line::new();
-            self.canonical_types(ty.get(), &mut canon, 0);
-            let mut cur = canon.get();
-            loop {
-                if cur.starts_with(b"(const ") && cur.ends_with(b")") {
-                    cur = &cur[7..cur.len() - 1];
-                } else if cur.starts_with(b"(volatile ") && cur.ends_with(b")") {
-                    cur = &cur[10..cur.len() - 1];
-                } else if cur.starts_with(b"(lease read ") && cur.ends_with(b")") {
-                    cur = &cur[12..cur.len() - 1];
-                } else if cur.starts_with(b"(lease write ") && cur.ends_with(b")") {
-                    cur = &cur[13..cur.len() - 1];
-                } else if cur.starts_with(b"(rref ") && cur.ends_with(b")") {
-                    cur = &cur[6..cur.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            c = self.cpp.class(cur);
-            if c == NONE && cur.starts_with(b"(instance ") {
-                let tok = self.t;
-                let mut realised = Line::new();
-                if self.realise(system, cur, &mut realised, &tok).is_ok() && !realised.overflow {
-                    c = self.cpp.class(realised.get());
-                }
-            }
-        }
-        while self.is(b":") {
-            self.advance(system)?;
-            self.expect(system, b":")?;
-            if self.cpp_is(b"template") || self.cpp_is(b"typename") {
-                self.advance(system)?;
-            }
-            if !self.is_name() {
-                break;
-            }
-            let (w, n) = self.cpp_word();
-            let word = &w[..n];
-            self.advance(system)?;
-            if self.is(b":") && c != NONE {
-                let td = self.cpp.member_typedef_visible(c, word);
-                if td != NONE {
-                    let mut tbuf = [0u8; super::state::TYPE];
-                    let tl = self.cpp.typedef_type(td, &mut tbuf);
-                    let mut tc = Line::new();
-                    self.canonical_types(&tbuf[..tl], &mut tc, 0);
-                    let mut ts = tc.get();
-                    while (ts.starts_with(b"(const ") || ts.starts_with(b"(volatile "))
-                        && ts.ends_with(b")")
-                    {
-                        let pref = if ts.starts_with(b"(const ") { 7 } else { 10 };
-                        ts = &ts[pref..ts.len() - 1];
-                    }
-                    let next_c = self.cpp.class(ts);
-                    let outer = self.cpp.enclosing_of(c);
-                    if next_c != NONE {
-                        c = next_c;
-                    } else if outer != NONE && self.cpp.class_at(outer).name() == word {
-                        c = outer;
-                    } else {
-                        c = NONE;
-                    }
-                    continue;
-                }
-                let nc = self.cpp.nested_class_visible(c, word);
-                if nc != NONE {
-                    c = nc;
-                    continue;
-                }
-                let outer = self.cpp.enclosing_of(c);
-                if outer != NONE && self.cpp.class_at(outer).name() == word {
-                    c = outer;
-                    continue;
-                }
-            }
-            if c != NONE {
-                if self.is(b"<") {
-                    let smt = self.cpp.static_member_template(c, word);
-                    if smt != NONE {
-                        return self.eval_static_member_template_call(system, live, c, smt);
-                    }
-                    let vt = self.cpp.class_variable_template(c, word);
-                    if vt != NONE {
-                        return self.eval_concept_id(system, live, vt);
-                    }
-                }
-                let mn = self.pp.intern(system, word)?;
-                if let Some(cs) = self.lookup_const_struct(mn, c) {
-                    self.cpp.evaluation.last_struct = Some(cs);
-                    self.cpp.evaluation.non_scalar = true;
-                    return Ok(if cs.count > 0 {
-                        cs.fields[0]
-                    } else {
-                        Value::int(0)
-                    });
-                }
-                if let Some(v) = self.cpp_class_enumerator_value(c, word) {
-                    return Ok(Value::int(v));
-                }
-            }
-            self.eval_unknown(b"decltype member in constant evaluation");
-            return Ok(Value::int(0));
-        }
-        if c != NONE && (self.is(b"{") || self.is(b"(")) {
-            let cs = if self.is(b"{") {
-                self.eval_struct_brace(system, c, live)?
-            } else {
-                self.advance(system)?;
-                let mut cs = ConstStruct::empty();
-                cs.class = c;
-                if !self.is(b")") {
-                    loop {
-                        let elem = self.eval_assignment(system, live)?;
-                        if cs.count < STRUCT_FIELDS {
-                            cs.fields[cs.count] = elem;
-                            cs.count += 1;
-                        }
-                        if !self.is(b",") {
-                            break;
-                        }
-                        self.advance(system)?;
-                    }
-                }
-                self.expect(system, b")")?;
-                let fc = self.cpp_class_field_count(c);
-                if cs.count < fc && fc <= STRUCT_FIELDS {
-                    cs.count = fc;
-                }
-                cs
-            };
-            self.cpp.evaluation.last_struct = Some(cs);
-            self.cpp.evaluation.non_scalar = true;
-            return Ok(if cs.count > 0 {
-                cs.fields[0]
-            } else {
-                Value::int(0)
-            });
-        }
-        self.eval_unknown(b"decltype in constant evaluation");
-        Ok(Value::int(0))
-    }
-
-    fn cpp_is_bitpack(&self, c: usize) -> bool {
-        let mut cur = c;
-        let mut steps = 0usize;
-        while cur != NONE && steps < 16 {
-            let cl = self.cpp.class_at(cur);
-            if cl.name() == b"Bitpack" {
-                return true;
-            }
-            cur = cl.base;
-            steps += 1;
-        }
-        false
+    fn ub(&self, what: &[u8]) -> Error {
+        Error::at(
+            b"X006",
+            &self.t,
+            &[b"undefined behaviour in a constant expression: ", what],
+        )
     }
 
     fn write_back_bitpack(&mut self, var_name: u32, field_idx: usize, new_val: Value) {
@@ -8897,340 +9132,105 @@ impl Parser {
             }
         }
     }
+}
 
-    fn eval_extract_first_targ(
-        &mut self,
-        system: &mut System,
-        r: Range,
-        out: &mut Line,
-    ) -> Result<(), Error> {
-        let floor = self.cpp_bounded(system, r, NONE)?;
-        let mut ok = false;
-        if self.expect(system, b"<").is_ok() {
-            if let Ok(ty) = self.eval_type(system) {
-                out.put(ty.get());
-                ok = true;
-            }
-            while self.t.kind != Kind::End {
-                if self.advance(system).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
+impl Value {
+    pub(crate) fn boolean(b: bool) -> Value {
+        Value {
+            v: b as i128,
+            bits: 1,
+            signed: false,
         }
-        let _ = self.cpp_bounded_end(system, floor, ok, b"a template argument");
-        Ok(())
     }
 
-    fn eval_bitpack_field_info(
-        &mut self,
-        system: &mut System,
-        cls: usize,
-        type_lisp: &[u8],
-    ) -> Result<Option<(u8, u8)>, Error> {
-        let mut want = Line::new();
-        self.canonical_types(type_lisp, &mut want, 0);
-        let mut chosen = NONE;
-        let mut cur_c = cls;
-        let mut steps = 0usize;
-        while cur_c != NONE && steps < 16 && chosen == NONE {
-            let mut ti = self.cpp.template_count;
-            while ti > 0 {
-                ti -= 1;
-                let s = self.cpp.template_at(ti);
-                if s.owner == cur_c && s.specialises != NONE && s.name() == b"field_info_for_type" {
-                    let mut pat_c = Line::new();
-                    self.canonical_types(s.pattern(), &mut pat_c, 0);
-                    if !want.overflow && !pat_c.overflow && want.get() == pat_c.get() {
-                        chosen = ti;
-                        break;
-                    }
-                }
-            }
-            cur_c = self.cpp.class_at(cur_c).base;
-            steps += 1;
+    pub(crate) fn int(v: i128) -> Value {
+        Value {
+            v,
+            bits: 32,
+            signed: true,
         }
-        if chosen == NONE {
-            return Ok(None);
-        }
-        let spec = self.cpp.template_at(chosen);
-        if spec.tokens.start >= spec.tokens.end {
-            return Ok(None);
-        }
-        let saved_class = self.cpp.class;
-        let saved_locals = self.cpp.evaluation.local_count;
-        let saved_returned = self.cpp.evaluation.returned;
-        let saved_last = self.cpp.evaluation.last_struct;
-        self.cpp.class = spec.owner;
-        self.cpp.evaluation.returned = Value::int(0);
-        self.cpp.evaluation.last_struct = None;
-        let floor = self.cpp_bounded(system, spec.tokens, NONE)?;
-        while !self.is(b"{") && !self.is(b";") && self.t.kind != Kind::End {
-            self.advance(system)?;
-        }
-        let res = if self.is(b"{") {
-            let r = self.eval_statement(system, true);
-            while self.is(b";") {
-                let _ = self.advance(system);
-            }
-            r
-        } else {
-            Ok(Flow::Normal)
-        };
-        let _ = self.cpp_bounded_end(system, floor, res.is_ok(), b"field_info_for_type");
-        let got = self.cpp.evaluation.last_struct;
-        self.cpp.class = saved_class;
-        self.cpp.evaluation.local_count = saved_locals;
-        self.cpp.evaluation.returned = saved_returned;
-        self.cpp.evaluation.last_struct = saved_last;
-        if let Some(cs) = got
-            && cs.count >= 2
-        {
-            return Ok(Some((cs.fields[0].v as u8, cs.fields[1].v as u8)));
-        }
-        Ok(None)
     }
 
-    fn eval_bitpack_accessor_info(
-        &mut self,
-        system: &mut System,
-        cls: usize,
-        method: &[u8],
-    ) -> Result<Option<(u8, u8, usize)>, Error> {
-        let (mk, _) = self.cpp.member(cls, method);
-        if mk == NONE {
-            return Ok(None);
-        }
-        let mem = self.cpp.member_at(mk);
-        if mem.role != Role::Method || mem.body.1 <= mem.body.0 {
-            return Ok(None);
-        }
-        let saved_class = self.cpp.class;
-        self.cpp.class = mem.class;
-        let floor = self.cpp_bounded(
-            system,
-            Range {
-                start: mem.body.0,
-                end: mem.body.1,
-            },
-            mem.instance,
-        )?;
-        let mut info: Option<(u8, u8, usize)> = None;
-        let mut ok = true;
-        while self.t.kind != Kind::End {
-            if self.cpp_is(b"member") {
-                if self.advance(system).is_err() {
-                    ok = false;
-                    break;
-                }
-                if self.is(b"<") {
-                    if self.advance(system).is_err() {
-                        ok = false;
-                        break;
-                    }
-                    let fty = match self.eval_type(system) {
-                        Ok(t) => t,
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    };
-                    let mut fcanon = Line::new();
-                    self.canonical_types(fty.get(), &mut fcanon, 0);
-                    let fcls = {
-                        let c1 = self.cpp.class(fty.get());
-                        if c1 != NONE {
-                            c1
-                        } else {
-                            self.cpp.class(fcanon.get())
-                        }
-                    };
-                    if self.is(b",") {
-                        if self.advance(system).is_err() {
-                            ok = false;
-                            break;
-                        }
-                        if self.is(b"{") {
-                            if self.advance(system).is_err() {
-                                ok = false;
-                                break;
-                            }
-                            let min = match self.eval_assignment(system, true) {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            };
-                            if self.expect(system, b",").is_err() {
-                                ok = false;
-                                break;
-                            }
-                            let max = match self.eval_assignment(system, true) {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            };
-                            info = Some((min.v as u8, max.v as u8, fcls));
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            if self.is_name() {
-                let (w, n) = self.cpp_word();
-                let td = self.cpp.member_typedef_visible(mem.class, &w[..n]);
-                if td != NONE {
-                    let mut tbuf = [0u8; super::state::TYPE];
-                    let tl = self.cpp.typedef_type(td, &mut tbuf);
-                    let ffield_cls = self.cpp.class(&tbuf[..tl]);
-                    if ffield_cls != NONE
-                        && let Ok(info_id) = self.pp.intern(system, b"Info")
-                        && let Some(ics) = self.lookup_const_struct(info_id, ffield_cls)
-                        && ics.count >= 2
-                    {
-                        let t_td = self.cpp.member_typedef_visible(ffield_cls, b"Type");
-                        let fcls = if t_td != NONE {
-                            let mut tb = [0u8; super::state::TYPE];
-                            let tbl = self.cpp.typedef_type(t_td, &mut tb);
-                            self.cpp.class(&tb[..tbl])
-                        } else {
-                            NONE
-                        };
-                        info = Some((ics.fields[0].v as u8, ics.fields[1].v as u8, fcls));
-                        break;
-                    }
-                }
-            }
-            if self.advance(system).is_err() {
-                ok = false;
-                break;
-            }
-        }
-        while ok && self.t.kind != Kind::End {
-            if self.advance(system).is_err() {
-                ok = false;
-                break;
-            }
-        }
-        let _ = self.cpp_bounded_end(system, floor, ok, b"bitpack accessor");
-        self.cpp.class = saved_class;
-        Ok(info)
+    pub(crate) fn truth(&self) -> bool {
+        self.v != 0
     }
+}
 
-    fn eval_lambda_with_one_arg(
-        &mut self,
-        system: &mut System,
-        live: bool,
-        arg_v: Value,
-        arg_s: Option<ConstStruct>,
-    ) -> Result<Value, Error> {
-        self.advance(system)?;
-        if !self.is(b"]") {
-            self.cpp_skip_until(system, b"]", b"]")?;
-        }
-        self.expect(system, b"]")?;
-        let mut pname = NO_NAME;
-        if self.is(b"(") {
-            self.advance(system)?;
-            let mut depth = 0u32;
-            while self.t.kind != Kind::End {
-                if depth == 0 && self.is(b")") {
-                    break;
-                }
-                if self.is(b"(") || self.is(b"[") || self.is(b"<") {
-                    depth += 1;
-                } else if (self.is(b")") || self.is(b"]") || self.is(b">")) && depth > 0 {
-                    depth -= 1;
-                } else if depth == 0
-                    && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
+pub fn is_trait(word: &[u8]) -> bool {
+    if word.len() < 3 || word[0] != b'_' || word[1] != b'_' {
+        return false;
+    }
+    let table = crate::typing::builtins::BUILTINS;
+    let head: &[u8] = b"(builtin ";
+    let tail: &[u8] = b"{:kind :trait, :lisp :evaluate";
+    let mut at = 0;
+    while at + head.len() + word.len() + tail.len() <= table.len() {
+        if table[at] == b'(' && (at == 0 || table[at - 1] == b'\n') {
+            let n = at + head.len();
+            if &table[at..n] == head && &table[n..n + word.len()] == word {
+                let mut p = n + word.len();
+                let mut had_ws = false;
+                while p < table.len()
+                    && (table[p] == b' '
+                        || table[p] == b'\t'
+                        || table[p] == b'\n'
+                        || table[p] == b'\r')
                 {
-                    pname = if self.t.name != NO_NAME {
-                        self.t.name
-                    } else {
-                        let mut buf = [0u8; 64];
-                        let n = self.text().len().min(64);
-                        buf[..n].copy_from_slice(&self.text()[..n]);
-                        self.pp.intern(system, &buf[..n])?
-                    };
+                    had_ws = true;
+                    p += 1;
                 }
-                self.advance(system)?;
-            }
-            self.expect(system, b")")?;
-        }
-        while !self.is(b"{") && self.t.kind != Kind::End {
-            if self.is(b"(") || self.is(b"[") {
-                self.skip_balanced(system)?;
-            } else {
-                self.advance(system)?;
-            }
-        }
-        let body_start = self.cpp_record(system)?;
-        self.skip_balanced(system)?;
-        let body = self.cpp_range(body_start);
-        if !live {
-            return Ok(Value::int(0));
-        }
-        let saved_returned = self.cpp.evaluation.returned;
-        let saved_locals = self.cpp.evaluation.local_count;
-        let saved_structs = self.cpp.evaluation.const_struct_count;
-        let saved_vars = self.cpp.variable_count;
-        if pname != NO_NAME {
-            let loc = self.cpp.evaluation.local_count;
-            if loc < LOCALS {
-                self.cpp.evaluation.locals[loc] = Local {
-                    name: pname,
-                    value: arg_v,
-                };
-                self.cpp.evaluation.local_count = loc + 1;
-            }
-            if let Some(mut cs) = arg_s {
-                cs.name = pname;
-                cs.owner = NONE;
-                self.record_const_struct(cs);
-                if cs.class != NONE && self.cpp.variable_count < super::state::VARIABLES {
-                    let mut ty_line = Line::new();
-                    ty_line.put(self.cpp.class_at(cs.class).lisp());
-                    let ty_span = self.cpp_put(system, ty_line.get())?;
-                    self.cpp.variables[self.cpp.variable_count] = super::state::Variable {
-                        name: pname,
-                        depth: self.scope.depth,
-                        class: cs.class,
-                        reach: super::state::Reach::Value,
-                        destroy: false,
-                        ty: ty_span,
-                        namespace: self.cpp.namespace,
-                        static_symbol: (0, 0),
-                        const_val: None,
-                        local_fn: NONE,
-                    };
-                    self.cpp.variable_count += 1;
+                if had_ws && p + tail.len() <= table.len() && &table[p..p + tail.len()] == tail {
+                    return true;
                 }
             }
         }
-        let floor = self.cpp_bounded(system, body, NONE)?;
-        let flow = self.eval_statement(system, true);
-        let _ = self.cpp_bounded_end(system, floor, flow.is_ok(), b"lambda argument body");
-        let ret = self.cpp.evaluation.returned;
-        self.cpp.evaluation.returned = saved_returned;
-        self.cpp.evaluation.local_count = saved_locals;
-        self.pop_local_const_structs(saved_structs);
-        self.cpp.variable_count = saved_vars;
-        if flow? == Flow::Return {
-            Ok(ret)
-        } else {
-            Ok(Value::int(0))
-        }
+        at += 1;
     }
+    false
+}
+
+fn common(a: Value, b: Value) -> (u8, bool) {
+    let a = promote(a);
+    let b = promote(b);
+    if a.signed == b.signed {
+        return (if a.bits > b.bits { a.bits } else { b.bits }, a.signed);
+    }
+    let (u, s) = if a.signed { (b, a) } else { (a, b) };
+    if u.bits >= s.bits {
+        (u.bits, false)
+    } else {
+        (s.bits, true)
+    }
+}
+
+fn convert(v: i128, bits: u8, signed: bool) -> Value {
+    if bits == 1 {
+        return Value::boolean(v != 0);
+    }
+    let m: i128 = 1i128 << bits;
+    let mut r = v.rem_euclid(m);
+    if signed && r >= m / 2 {
+        r -= m;
+    }
+    Value { v: r, bits, signed }
+}
+
+fn find_text(hay: &[u8], needle: &[u8]) -> bool {
+    super::declarations::find(hay, needle).is_some()
 }
 
 fn is_floating(t: &[u8]) -> bool {
     t == b"float" || t == b"double" || t == b"long-double"
 }
 
-fn find_text(hay: &[u8], needle: &[u8]) -> bool {
-    super::declarations::find(hay, needle).is_some()
+fn promote(a: Value) -> Value {
+    if a.bits < 32 {
+        Value {
+            v: a.v,
+            bits: 32,
+            signed: true,
+        }
+    } else {
+        a
+    }
 }

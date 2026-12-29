@@ -21,46 +21,6 @@ pub struct Definition {
 }
 
 impl Definition {
-    pub fn new() -> Definition {
-        Definition {
-            function_like: false,
-            variadic: false,
-            parameters: 0,
-            builtin: Builtin::None,
-            file: 0,
-            line: 0,
-            column: 0,
-            offset: 0,
-            body: 0,
-            end: 0,
-        }
-    }
-
-    pub fn header(&self) -> [u8; HEADER] {
-        let mut h = [0u8; HEADER];
-        h[0] = self.function_like as u8;
-        h[1] = self.variadic as u8;
-        h[2] = self.parameters as u8;
-        h[3] = self.builtin.code();
-        let fields = [self.file, self.line, self.column];
-        let mut i = 0;
-        while i < 3 {
-            let mut k = 0;
-            while k < 4 {
-                h[4 + 4 * i + k] = (fields[i] >> (8 * k)) as u8;
-                k += 1;
-            }
-            i += 1;
-        }
-        let mut k = 0;
-        while k < 8 {
-            h[16 + k] = (self.end >> (8 * k)) as u8;
-            h[24 + k] = (self.offset >> (8 * k)) as u8;
-            k += 1;
-        }
-        h
-    }
-
     pub fn from_header(h: &[u8; HEADER], body: u64) -> Definition {
         let mut d = Definition::new();
         d.function_like = h[0] != 0;
@@ -88,5 +48,45 @@ impl Definition {
         }
         d.body = body;
         d
+    }
+
+    pub fn header(&self) -> [u8; HEADER] {
+        let mut h = [0u8; HEADER];
+        h[0] = self.function_like as u8;
+        h[1] = self.variadic as u8;
+        h[2] = self.parameters as u8;
+        h[3] = self.builtin.code();
+        let fields = [self.file, self.line, self.column];
+        let mut i = 0;
+        while i < 3 {
+            let mut k = 0;
+            while k < 4 {
+                h[4 + 4 * i + k] = (fields[i] >> (8 * k)) as u8;
+                k += 1;
+            }
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 8 {
+            h[16 + k] = (self.end >> (8 * k)) as u8;
+            h[24 + k] = (self.offset >> (8 * k)) as u8;
+            k += 1;
+        }
+        h
+    }
+
+    pub fn new() -> Definition {
+        Definition {
+            function_like: false,
+            variadic: false,
+            parameters: 0,
+            builtin: Builtin::None,
+            file: 0,
+            line: 0,
+            column: 0,
+            offset: 0,
+            body: 0,
+            end: 0,
+        }
     }
 }

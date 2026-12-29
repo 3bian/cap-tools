@@ -1,11 +1,13 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::state::{NONE, Role};
-use crate::error::Error;
-use crate::parse::declarations::Specifiers;
-use crate::parse::parser::Parser;
 use cap_common::system::system::System;
+
+use crate::error::Error;
+use crate::parse::parser::Parser;
+use crate::parse::specifiers::Specifiers;
+
+use super::state::{NONE, Role};
 
 pub(crate) const BIND: &[u8] = b"__cap_bind_";
 const NAMES: usize = 8;

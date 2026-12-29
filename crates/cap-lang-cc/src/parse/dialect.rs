@@ -1,25 +1,6 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub type Foreign = fn(&[u8]) -> bool;
-
-pub struct Dialect {
-    pub name: &'static [u8],
-    pub version: &'static [u8],
-    pub c11: bool,
-    pub gnu: bool,
-    pub foreign: Foreign,
-    pub cpp: bool,
-}
-
-fn cplusplus(word: &[u8]) -> bool {
-    match word {
-        b"class" | b"namespace" | b"template" | b"using" | b"public" | b"private"
-        | b"protected" | b"friend" | b"operator" => true,
-        _ => false,
-    }
-}
-
 pub const DEFAULT: usize = 3;
 
 pub static DIALECTS: [Dialect; 6] = [
@@ -73,6 +54,17 @@ pub static DIALECTS: [Dialect; 6] = [
     },
 ];
 
+pub type Foreign = fn(&[u8]) -> bool;
+
+pub struct Dialect {
+    pub name: &'static [u8],
+    pub version: &'static [u8],
+    pub c11: bool,
+    pub gnu: bool,
+    pub foreign: Foreign,
+    pub cpp: bool,
+}
+
 impl Dialect {
     pub fn find(name: &[u8]) -> Option<&'static Dialect> {
         let mut i = 0;
@@ -91,5 +83,13 @@ impl Dialect {
             i += 1;
         }
         None
+    }
+}
+
+fn cplusplus(word: &[u8]) -> bool {
+    match word {
+        b"class" | b"namespace" | b"template" | b"using" | b"public" | b"private"
+        | b"protected" | b"friend" | b"operator" => true,
+        _ => false,
     }
 }

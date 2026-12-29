@@ -1249,3 +1249,102 @@ fn operator_eq_nonconst_lref_falls_back_to_conversion_operator() {
         r.stdout
     );
 }
+
+#[test]
+fn defer_cross_tu_warnings_suppresses_header_w017_but_keeps_primary_w017_w018_and_x005() {
+    let dir = headers(
+        "defer-w017",
+        &[
+            (
+                "c_hdr.h",
+                "struct Incomplete;\nstruct Incomplete hdr_bad;\nextern int hdr_ok;\n",
+            ),
+            (
+                "cxx_hdr.hpp",
+                "template <typename... Ts> struct PackHolder {};\ninline int hdr_val() { return 7; }\n",
+            ),
+        ],
+    );
+
+    // 1. C included header uncovered declaration: suppressed under --defer-cross-tu-warnings,
+    //    ;; left out comment preserved in .lisp, and actual use still fails immediately with X005.
+    let c_def = cc(
+        &[
+            "-I",
+            dir.to_str().unwrap(),
+            "--defer-cross-tu-warnings",
+            "import",
+        ],
+        "#include \"c_hdr.h\"\nint main_fn(void) { return hdr_ok; }\n",
+    );
+    assert_eq!(c_def.status, 0, "{}", c_def.stderr);
+    assert!(
+        !c_def.stderr.contains("W017"),
+        "header W017 must be suppressed under --defer-cross-tu-warnings:\n{}",
+        c_def.stderr
+    );
+    assert!(
+        c_def
+            .stdout
+            .contains(";; left out, not covered: (def hdr_bad ..)"),
+        "emitted .lisp must still record left-out header item:\n{}",
+        c_def.stdout
+    );
+
+    let c_use = cc(
+        &[
+            "-I",
+            dir.to_str().unwrap(),
+            "--defer-cross-tu-warnings",
+            "import",
+        ],
+        "#include \"c_hdr.h\"\nvoid *use_bad(void) { return &hdr_bad; }\n",
+    );
+    assert_ne!(
+        c_use.status, 0,
+        "actual use of uncovered header item must fail immediately"
+    );
+    assert!(c_use.stderr.contains("X005"), "{}", c_use.stderr);
+
+    // 2. C++ included header W017 is emitted normally, suppressed under --defer-cross-tu-warnings,
+    //    while primary-file W017 remains immediate!
+    let cxx_hdr_normal = cc(
+        &["-I", dir.to_str().unwrap(), "--language", "c++", "import"],
+        "#include \"cxx_hdr.hpp\"\nint ok_fn() { return hdr_val(); }\n",
+    );
+    assert_eq!(cxx_hdr_normal.status, 0, "{}", cxx_hdr_normal.stderr);
+    assert!(
+        cxx_hdr_normal.stderr.contains("W017"),
+        "without --defer-cross-tu-warnings, C++ header uncovered declaration emits W017:\n{}",
+        cxx_hdr_normal.stderr
+    );
+
+    let cxx_hdr_only = cc(
+        &[
+            "-I",
+            dir.to_str().unwrap(),
+            "--language",
+            "c++",
+            "--defer-cross-tu-warnings",
+            "import",
+        ],
+        "#include \"cxx_hdr.hpp\"\nint ok_fn() { return hdr_val(); }\n",
+    );
+    assert_eq!(cxx_hdr_only.status, 0, "{}", cxx_hdr_only.stderr);
+    assert!(
+        !cxx_hdr_only.stderr.contains("W017"),
+        "C++ #include header W017 must be suppressed under --defer-cross-tu-warnings:\n{}",
+        cxx_hdr_only.stderr
+    );
+
+    let cxx_primary = cc(
+        &["--language", "c++", "--defer-cross-tu-warnings", "import"],
+        "template <typename... Ts> struct PrimaryPack {};\nint ok_fn() { return 0; }\n",
+    );
+    assert_eq!(cxx_primary.status, 0, "{}", cxx_primary.stderr);
+    assert!(
+        cxx_primary.stderr.contains("W017"),
+        "primary-file W017 must remain immediate under --defer-cross-tu-warnings:\n{}",
+        cxx_primary.stderr
+    );
+}

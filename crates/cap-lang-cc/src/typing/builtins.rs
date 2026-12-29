@@ -4,58 +4,10 @@
 pub const BUILTINS: &[u8] = include_bytes!("../../../../tables/cpp/builtins.lisp");
 pub const OPERATIONS: &[u8] = include_bytes!("../../../../tables/capability/operations.lisp");
 
-pub struct Capability {
+pub(crate) struct Capability {
     pub template: &'static [u8],
     pub operands: &'static [u8],
     pub result: &'static [u8],
-}
-
-pub fn capability(name: &[u8]) -> Option<Capability> {
-    let line = row(BUILTINS, b"(builtin ", name)?;
-    find(line, b":kind :capability")?;
-    let start = find(line, b":lisp (")? + 6;
-    let mut end = start;
-    while end < line.len() && line[end] != b')' {
-        end += 1;
-    }
-    let template = &line[start..end + 1];
-    let mut h = 1;
-    while h < template.len() && template[h] != b' ' && template[h] != b')' {
-        h += 1;
-    }
-    let op = row(OPERATIONS, b"(operation ", &template[1..h])?;
-    let open = find(op, b" [")? + 2;
-    let mut close = open;
-    while close < op.len() && op[close] != b']' {
-        close += 1;
-    }
-    let mut r = close + 2;
-    let result_start = r;
-    while r < op.len() && op[r] != b' ' && op[r] != b'\t' && op[r] != b'\n' && op[r] != b'\r' {
-        r += 1;
-    }
-    Some(Capability {
-        template,
-        operands: &op[open..close],
-        result: &op[result_start..r],
-    })
-}
-
-pub fn operand(c: &Capability, n: usize) -> &'static [u8] {
-    let mut k = 0;
-    let mut i = 0;
-    while i < c.operands.len() {
-        let mut j = i;
-        while j < c.operands.len() && c.operands[j] != b' ' {
-            j += 1;
-        }
-        if k == n {
-            return &c.operands[i..j];
-        }
-        k += 1;
-        i = j + 1;
-    }
-    b""
 }
 
 pub fn builtin_for(op: &[u8], count: usize) -> Option<&'static [u8]> {
@@ -91,6 +43,48 @@ pub fn builtin_for(op: &[u8], count: usize) -> Option<&'static [u8]> {
             n += 1;
         }
         return Some(&form[9..n]);
+    }
+    None
+}
+
+pub(crate) fn capability(name: &[u8]) -> Option<Capability> {
+    let line = row(BUILTINS, b"(builtin ", name)?;
+    find(line, b":kind :capability")?;
+    let start = find(line, b":lisp (")? + 6;
+    let mut end = start;
+    while end < line.len() && line[end] != b')' {
+        end += 1;
+    }
+    let template = &line[start..end + 1];
+    let mut h = 1;
+    while h < template.len() && template[h] != b' ' && template[h] != b')' {
+        h += 1;
+    }
+    let op = row(OPERATIONS, b"(operation ", &template[1..h])?;
+    let open = find(op, b" [")? + 2;
+    let mut close = open;
+    while close < op.len() && op[close] != b']' {
+        close += 1;
+    }
+    let mut r = close + 2;
+    let result_start = r;
+    while r < op.len() && op[r] != b' ' && op[r] != b'\t' && op[r] != b'\n' && op[r] != b'\r' {
+        r += 1;
+    }
+    Some(Capability {
+        template,
+        operands: &op[open..close],
+        result: &op[result_start..r],
+    })
+}
+
+fn find(line: &[u8], text: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + text.len() <= line.len() {
+        if &line[i..i + text.len()] == text {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -146,6 +140,23 @@ fn next_form(table: &'static [u8], mut at: usize) -> Option<(&'static [u8], usiz
     None
 }
 
+pub(crate) fn operand(c: &Capability, n: usize) -> &'static [u8] {
+    let mut k = 0;
+    let mut i = 0;
+    while i < c.operands.len() {
+        let mut j = i;
+        while j < c.operands.len() && c.operands[j] != b' ' {
+            j += 1;
+        }
+        if k == n {
+            return &c.operands[i..j];
+        }
+        k += 1;
+        i = j + 1;
+    }
+    b""
+}
+
 fn put(out: &mut [u8; 64], at: usize, part: &[u8]) -> usize {
     let mut at = at;
     let mut i = 0;
@@ -169,17 +180,6 @@ fn row(table: &'static [u8], prefix: &[u8], name: &[u8]) -> Option<&'static [u8]
         {
             return Some(form);
         }
-    }
-    None
-}
-
-fn find(line: &[u8], text: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + text.len() <= line.len() {
-        if &line[i..i + text.len()] == text {
-            return Some(i);
-        }
-        i += 1;
     }
     None
 }

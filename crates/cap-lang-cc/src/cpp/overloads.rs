@@ -1,20 +1,263 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+
+use crate::error::Error;
+use crate::lex::kind::Kind;
+use crate::lex::token::WORD;
+use crate::parse::name::Name;
+use crate::parse::parser::Parser;
+use crate::parse::specifiers::Specifiers;
+
 use super::state::{
     BY_COPY, BY_VALUE, Candidates, NO_PARAM, NONE, PARAMS, Reach, Role, USING_STEPS,
 };
 use super::support::Line;
-use crate::error::Error;
-use crate::lex::kind::Kind;
-use crate::lex::token::WORD;
-use crate::parse::declarations::{Name, Specifiers};
-use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
 pub type Next = fn(&mut Parser, &mut System) -> Result<(), Error>;
 
 impl Parser {
+    pub fn decltype_specifier(
+        &mut self,
+        system: &mut System,
+        s: &mut Specifiers,
+    ) -> Result<(), Error> {
+        self.advance(system)?;
+        self.expect(system, b"(")?;
+        if self.is_keyword(crate::lex::keyword::Keyword::Auto)
+            || self.is_keyword(crate::lex::keyword::Keyword::AutoType)
+        {
+            self.advance(system)?;
+            self.expect(system, b")")?;
+            s.auto_type += 1;
+            return Ok(());
+        }
+        if self.cpp.class != NONE
+            && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
+        {
+            let (w, n) = self.cpp_word();
+            let (mk, _) = self.cpp.member(self.cpp.class, &w[..n]);
+            if mk != NONE {
+                let mem = self.cpp.member_at(mk);
+                if mem.role == super::state::Role::Field && mem.signature.1 > mem.signature.0 {
+                    let rec = self.cpp_record(system)?;
+                    self.advance(system)?;
+                    let is_bare = self.is(b")");
+                    if is_bare {
+                        self.cpp_stop();
+                        self.advance(system)?;
+                        let mut ty = Line::new();
+                        self.cpp_get(system, mem.signature, &mut ty)?;
+                        if mem.capture == b'&'
+                            && ty.get().starts_with(b"(ptr ")
+                            && ty.get().ends_with(b")")
+                        {
+                            let mut inner = Line::new();
+                            inner.put(&ty.get()[5..ty.length - 1]);
+                            ty = inner;
+                        }
+                        return self.cpp_finish_decltype(system, s, &mut ty);
+                    }
+                    let r = self.cpp_range(rec);
+                    self.cpp_replay(system, r.start, r.end, NONE)?;
+                }
+            }
+        }
+        if self.t.kind == Kind::TypedefName {
+            let cls = self.cpp_class_or_typedef(self.text());
+            if cls != NONE {
+                let rec = self.cpp_record(system)?;
+                self.advance(system)?;
+                let mut resolved_member = NONE;
+                if self.is(b":") {
+                    self.advance(system)?;
+                    if self.is(b":") {
+                        self.advance(system)?;
+                        if self.is_name() {
+                            let (mw, mn) = self.cpp_word();
+                            let (mk, _) = self.cpp.member(cls, &mw[..mn]);
+                            self.advance(system)?;
+                            if mk != NONE && self.is(b")") {
+                                let mem = self.cpp.member_at(mk);
+                                if mem.role == super::state::Role::Field
+                                    && mem.signature.1 > mem.signature.0
+                                {
+                                    resolved_member = mk;
+                                }
+                            }
+                        }
+                    }
+                }
+                if resolved_member != NONE {
+                    self.cpp_stop();
+                    self.advance(system)?;
+                    let mem = self.cpp.member_at(resolved_member);
+                    let mut ty = Line::new();
+                    self.cpp_get(system, mem.signature, &mut ty)?;
+                    return self.cpp_finish_decltype(system, s, &mut ty);
+                }
+                let r = self.cpp_range(rec);
+                self.cpp_replay(system, r.start, r.end, NONE)?;
+            }
+        }
+        let at = self.mark();
+        self.write(system, b"(typeof ")?;
+        let start = self.mark();
+        let paren_lvalue = self.is(b"(");
+        let saved_floor = self.cpp.variable_floor;
+        self.cpp.variable_floor = 0;
+        let expr_res = self.expression(system);
+        self.cpp.variable_floor = saved_floor;
+        expr_res?;
+        self.expect(system, b")")?;
+        let end = self.mark();
+        let mut expr = Line::new();
+        self.cpp_copy(system, start, end, &mut expr)?;
+        if self.cpp.class != NONE && !expr.overflow {
+            let word = expr.get();
+            let mut simple = !word.is_empty();
+            let mut wi = 0;
+            while wi < word.len() {
+                if word[wi] == b' ' || word[wi] == b'(' || word[wi] == b')' {
+                    simple = false;
+                    break;
+                }
+                wi += 1;
+            }
+            if simple {
+                let (mk, _) = self.cpp.member(self.cpp.class, word);
+                if mk != NONE {
+                    let mem = self.cpp.member_at(mk);
+                    if mem.role == super::state::Role::Field && mem.signature.1 > mem.signature.0 {
+                        let mut ty = Line::new();
+                        self.cpp_get(system, mem.signature, &mut ty)?;
+                        if mem.capture == b'&'
+                            && ty.get().starts_with(b"(ptr ")
+                            && ty.get().ends_with(b")")
+                        {
+                            let mut inner = Line::new();
+                            inner.put(&ty.get()[5..ty.length - 1]);
+                            ty = inner;
+                        }
+                        self.out.truncate(at);
+                        return self.cpp_finish_decltype(system, s, &mut ty);
+                    }
+                }
+                let sm = self.cpp_static_member(self.cpp.class, word);
+                if sm != NONE {
+                    let mem = self.cpp.member_at(sm);
+                    if mem.signature.1 > mem.signature.0 {
+                        let mut ty = Line::new();
+                        self.cpp_get(system, mem.signature, &mut ty)?;
+                        if mem.capture == b'&'
+                            && ty.get().starts_with(b"(ptr ")
+                            && ty.get().ends_with(b")")
+                        {
+                            let mut inner = Line::new();
+                            inner.put(&ty.get()[5..ty.length - 1]);
+                            ty = inner;
+                        }
+                        self.out.truncate(at);
+                        return self.cpp_finish_decltype(system, s, &mut ty);
+                    }
+                }
+            }
+        }
+        if self.cpp.clause_parameters {
+            let mut word = expr.get();
+            if word.starts_with(b"(deref ") && word.ends_with(b")") {
+                word = &word[7..word.len() - 1];
+            }
+            let index = self.pp.intern(system, word)?;
+            let v = self.cpp.variable(index, self.scope.depth);
+            if v != NONE && self.cpp.variables[v].ty.1 > self.cpp.variables[v].ty.0 {
+                let mut ty = Line::new();
+                self.cpp_get(system, self.cpp.variables[v].ty, &mut ty)?;
+                self.out.truncate(at);
+                return self.cpp_finish_decltype(system, s, &mut ty);
+            }
+        } else if self.cpp.instance != NONE && !self.cpp.dependent && !expr.overflow {
+            let mut word = expr.get();
+            if word.starts_with(b"(deref ") && word.ends_with(b")") {
+                word = &word[7..word.len() - 1];
+            }
+            let sig = self.cpp.instance_at(self.cpp.instance).signature;
+            if sig.1 > sig.0 {
+                let mut sline = Line::new();
+                self.cpp_get(system, sig, &mut sline)?;
+                let mut l = super::lisp::Lisp::new();
+                if let Some(f) = l.read(sline.get()) {
+                    let mut params = l.first(f);
+                    while params != super::lisp::NIL
+                        && l.shape(params) != super::lisp::Shape::Vector
+                    {
+                        params = l.next(params);
+                    }
+                    if params != super::lisp::NIL {
+                        let mut p = l.first(params);
+                        while p != super::lisp::NIL {
+                            let (pt, next) = super::lisp::parameter(&l, p);
+                            if pt != super::lisp::NIL && l.bytes(p) == word {
+                                let mut ty = Line::new();
+                                ty.put(l.bytes(pt));
+                                self.out.truncate(at);
+                                return self.cpp_finish_decltype(system, s, &mut ty);
+                            }
+                            p = next;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.cpp.dependent && !expr.overflow {
+            let mut ty = Line::new();
+            let saved_floor = self.cpp.variable_floor;
+            self.cpp.variable_floor = 0;
+            let got = self.cpp_text_type(system, expr.get(), false, &mut ty);
+            self.cpp.variable_floor = saved_floor;
+            if let Ok(true) = got {
+                let concrete_in_generic = !self.cpp.generic
+                    || self.cpp.class(ty.get()) != NONE
+                    || self.cpp.typedef_by_full_name(ty.get()) != NONE;
+                if concrete_in_generic
+                    && !ty.overflow
+                    && ty.length > 0
+                    && ty.get() != b"__auto_type"
+                {
+                    if paren_lvalue {
+                        let eb = expr.get();
+                        let is_lval = eb.starts_with(b"(field ")
+                            || eb.starts_with(b"(deref ")
+                            || eb.starts_with(b"(index ")
+                            || (!eb.is_empty() && !eb.starts_with(b"("));
+                        let tb = ty.get();
+                        if is_lval && !tb.starts_with(b"(lease ") && !tb.starts_with(b"(rref ") {
+                            let mut wrapped = Line::new();
+                            if tb.starts_with(b"(const ") && tb.ends_with(b")") {
+                                wrapped.put(b"(lease read ");
+                                wrapped.put(&tb[7..tb.len() - 1]);
+                                wrapped.put(b")");
+                            } else {
+                                wrapped.put(b"(lease write ");
+                                wrapped.put(tb);
+                                wrapped.put(b")");
+                            }
+                            if !wrapped.overflow {
+                                ty = wrapped;
+                            }
+                        }
+                    }
+                    self.out.truncate(at);
+                    return self.cpp_finish_decltype(system, s, &mut ty);
+                }
+            }
+        }
+        self.write(system, b")")?;
+        s.written = true;
+        Ok(())
+    }
+
     pub fn operator_name(&mut self, system: &mut System, out: &mut Line) -> Result<(), Error> {
         out.put(b"operator");
         if self.is(b"(") {
@@ -390,246 +633,6 @@ impl Parser {
         ))
     }
 
-    pub fn decltype_specifier(
-        &mut self,
-        system: &mut System,
-        s: &mut Specifiers,
-    ) -> Result<(), Error> {
-        self.advance(system)?;
-        self.expect(system, b"(")?;
-        if self.is_keyword(crate::lex::keyword::Keyword::Auto)
-            || self.is_keyword(crate::lex::keyword::Keyword::AutoType)
-        {
-            self.advance(system)?;
-            self.expect(system, b")")?;
-            s.auto_type += 1;
-            return Ok(());
-        }
-        if self.cpp.class != NONE
-            && (self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName)
-        {
-            let (w, n) = self.cpp_word();
-            let (mk, _) = self.cpp.member(self.cpp.class, &w[..n]);
-            if mk != NONE {
-                let mem = self.cpp.member_at(mk);
-                if mem.role == super::state::Role::Field && mem.signature.1 > mem.signature.0 {
-                    let rec = self.cpp_record(system)?;
-                    self.advance(system)?;
-                    let is_bare = self.is(b")");
-                    if is_bare {
-                        self.cpp_stop();
-                        self.advance(system)?;
-                        let mut ty = Line::new();
-                        self.cpp_get(system, mem.signature, &mut ty)?;
-                        if mem.capture == b'&'
-                            && ty.get().starts_with(b"(ptr ")
-                            && ty.get().ends_with(b")")
-                        {
-                            let mut inner = Line::new();
-                            inner.put(&ty.get()[5..ty.length - 1]);
-                            ty = inner;
-                        }
-                        return self.cpp_finish_decltype(system, s, &mut ty);
-                    }
-                    let r = self.cpp_range(rec);
-                    self.cpp_replay(system, r.start, r.end, NONE)?;
-                }
-            }
-        }
-        if self.t.kind == Kind::TypedefName {
-            let cls = self.cpp_class_or_typedef(self.text());
-            if cls != NONE {
-                let rec = self.cpp_record(system)?;
-                self.advance(system)?;
-                let mut resolved_member = NONE;
-                if self.is(b":") {
-                    self.advance(system)?;
-                    if self.is(b":") {
-                        self.advance(system)?;
-                        if self.is_name() {
-                            let (mw, mn) = self.cpp_word();
-                            let (mk, _) = self.cpp.member(cls, &mw[..mn]);
-                            self.advance(system)?;
-                            if mk != NONE && self.is(b")") {
-                                let mem = self.cpp.member_at(mk);
-                                if mem.role == super::state::Role::Field
-                                    && mem.signature.1 > mem.signature.0
-                                {
-                                    resolved_member = mk;
-                                }
-                            }
-                        }
-                    }
-                }
-                if resolved_member != NONE {
-                    self.cpp_stop();
-                    self.advance(system)?;
-                    let mem = self.cpp.member_at(resolved_member);
-                    let mut ty = Line::new();
-                    self.cpp_get(system, mem.signature, &mut ty)?;
-                    return self.cpp_finish_decltype(system, s, &mut ty);
-                }
-                let r = self.cpp_range(rec);
-                self.cpp_replay(system, r.start, r.end, NONE)?;
-            }
-        }
-        let at = self.mark();
-        self.write(system, b"(typeof ")?;
-        let start = self.mark();
-        let paren_lvalue = self.is(b"(");
-        let saved_floor = self.cpp.variable_floor;
-        self.cpp.variable_floor = 0;
-        let expr_res = self.expression(system);
-        self.cpp.variable_floor = saved_floor;
-        expr_res?;
-        self.expect(system, b")")?;
-        let end = self.mark();
-        let mut expr = Line::new();
-        self.cpp_copy(system, start, end, &mut expr)?;
-        if self.cpp.class != NONE && !expr.overflow {
-            let word = expr.get();
-            let mut simple = !word.is_empty();
-            let mut wi = 0;
-            while wi < word.len() {
-                if word[wi] == b' ' || word[wi] == b'(' || word[wi] == b')' {
-                    simple = false;
-                    break;
-                }
-                wi += 1;
-            }
-            if simple {
-                let (mk, _) = self.cpp.member(self.cpp.class, word);
-                if mk != NONE {
-                    let mem = self.cpp.member_at(mk);
-                    if mem.role == super::state::Role::Field && mem.signature.1 > mem.signature.0 {
-                        let mut ty = Line::new();
-                        self.cpp_get(system, mem.signature, &mut ty)?;
-                        if mem.capture == b'&'
-                            && ty.get().starts_with(b"(ptr ")
-                            && ty.get().ends_with(b")")
-                        {
-                            let mut inner = Line::new();
-                            inner.put(&ty.get()[5..ty.length - 1]);
-                            ty = inner;
-                        }
-                        self.out.truncate(at);
-                        return self.cpp_finish_decltype(system, s, &mut ty);
-                    }
-                }
-                let sm = self.cpp_static_member(self.cpp.class, word);
-                if sm != NONE {
-                    let mem = self.cpp.member_at(sm);
-                    if mem.signature.1 > mem.signature.0 {
-                        let mut ty = Line::new();
-                        self.cpp_get(system, mem.signature, &mut ty)?;
-                        if mem.capture == b'&'
-                            && ty.get().starts_with(b"(ptr ")
-                            && ty.get().ends_with(b")")
-                        {
-                            let mut inner = Line::new();
-                            inner.put(&ty.get()[5..ty.length - 1]);
-                            ty = inner;
-                        }
-                        self.out.truncate(at);
-                        return self.cpp_finish_decltype(system, s, &mut ty);
-                    }
-                }
-            }
-        }
-        if self.cpp.clause_parameters {
-            let mut word = expr.get();
-            if word.starts_with(b"(deref ") && word.ends_with(b")") {
-                word = &word[7..word.len() - 1];
-            }
-            let index = self.pp.intern(system, word)?;
-            let v = self.cpp.variable(index, self.scope.depth);
-            if v != NONE && self.cpp.variables[v].ty.1 > self.cpp.variables[v].ty.0 {
-                let mut ty = Line::new();
-                self.cpp_get(system, self.cpp.variables[v].ty, &mut ty)?;
-                self.out.truncate(at);
-                return self.cpp_finish_decltype(system, s, &mut ty);
-            }
-        } else if self.cpp.instance != NONE && !self.cpp.dependent && !expr.overflow {
-            let mut word = expr.get();
-            if word.starts_with(b"(deref ") && word.ends_with(b")") {
-                word = &word[7..word.len() - 1];
-            }
-            let sig = self.cpp.instance_at(self.cpp.instance).signature;
-            if sig.1 > sig.0 {
-                let mut sline = Line::new();
-                self.cpp_get(system, sig, &mut sline)?;
-                let mut l = super::lisp::Lisp::new();
-                if let Some(f) = l.read(sline.get()) {
-                    let mut params = l.first(f);
-                    while params != super::lisp::NIL
-                        && l.shape(params) != super::lisp::Shape::Vector
-                    {
-                        params = l.next(params);
-                    }
-                    if params != super::lisp::NIL {
-                        let mut p = l.first(params);
-                        while p != super::lisp::NIL {
-                            let (pt, next) = super::lisp::parameter(&l, p);
-                            if pt != super::lisp::NIL && l.bytes(p) == word {
-                                let mut ty = Line::new();
-                                ty.put(l.bytes(pt));
-                                self.out.truncate(at);
-                                return self.cpp_finish_decltype(system, s, &mut ty);
-                            }
-                            p = next;
-                        }
-                    }
-                }
-            }
-        }
-        if !self.cpp.dependent && !expr.overflow {
-            let mut ty = Line::new();
-            let saved_floor = self.cpp.variable_floor;
-            self.cpp.variable_floor = 0;
-            let got = self.cpp_text_type(system, expr.get(), false, &mut ty);
-            self.cpp.variable_floor = saved_floor;
-            if let Ok(true) = got {
-                let concrete_in_generic = !self.cpp.generic
-                    || self.cpp.class(ty.get()) != NONE
-                    || self.cpp.typedef_by_full_name(ty.get()) != NONE;
-                if concrete_in_generic
-                    && !ty.overflow
-                    && ty.length > 0
-                    && ty.get() != b"__auto_type"
-                {
-                    if paren_lvalue {
-                        let eb = expr.get();
-                        let is_lval = eb.starts_with(b"(field ")
-                            || eb.starts_with(b"(deref ")
-                            || eb.starts_with(b"(index ")
-                            || (!eb.is_empty() && !eb.starts_with(b"("));
-                        let tb = ty.get();
-                        if is_lval && !tb.starts_with(b"(lease ") && !tb.starts_with(b"(rref ") {
-                            let mut wrapped = Line::new();
-                            if tb.starts_with(b"(const ") && tb.ends_with(b")") {
-                                wrapped.put(b"(lease read ");
-                                wrapped.put(&tb[7..tb.len() - 1]);
-                                wrapped.put(b")");
-                            } else {
-                                wrapped.put(b"(lease write ");
-                                wrapped.put(tb);
-                                wrapped.put(b")");
-                            }
-                            if !wrapped.overflow {
-                                ty = wrapped;
-                            }
-                        }
-                    }
-                    self.out.truncate(at);
-                    return self.cpp_finish_decltype(system, s, &mut ty);
-                }
-            }
-        }
-        self.write(system, b")")?;
-        s.written = true;
-        Ok(())
-    }
-
     fn cpp_finish_decltype(
         &mut self,
         system: &mut System,
@@ -764,22 +767,254 @@ impl Parser {
 }
 
 impl Parser {
-    pub(crate) fn cpp_type_word(&self) -> bool {
-        self.cpp_is(b"decltype")
-            || self.cpp_is(b"typename")
-            || self.cpp_is(b"__remove_cv")
-            || self.cpp_is(b"__remove_const")
-            || self.cpp_is(b"__remove_volatile")
-            || self.cpp_is(b"__underlying_type")
-            || self.cpp_is(b"__make_integer_seq")
-            || self.cpp_is(b"__type_pack_element")
-            || (self.cpp.class != NONE && self.param_depth > 0 && self.cpp_is(b"this"))
-            || (self.cpp.class != NONE
-                && self.t.kind == Kind::Identifier
-                && (self.cpp.member_typedef_visible(self.cpp.class, self.text()) != NONE
-                    || self.cpp.nested_class_visible(self.cpp.class, self.text()) != NONE
-                    || self.cpp.member_class_template(self.cpp.class, self.text()) != NONE
-                    || self.cpp.member_alias_template(self.cpp.class, self.text()) != NONE))
+    fn cpp_agreed(
+        &self,
+        word: &[u8],
+        found: &Candidates,
+    ) -> Result<(u32, u32, [u32; PARAMS]), Error> {
+        if found.count == 0 {
+            return Ok((0, 0, [NO_PARAM; PARAMS]));
+        }
+        let first = self.cpp.function_at(found.found[0]);
+        let mut classes = first.classes;
+        let mut i = 1;
+        while i < found.count {
+            let f = self.cpp.function_at(found.found[i]);
+            if f.references != first.references || f.reads != first.reads {
+                return Err(Error::at(
+                    b"X005",
+                    &self.t,
+                    &[
+                        b"overloads of `",
+                        word,
+                        b"` that differ in which parameters are references are not in the covered C++ subset",
+                    ],
+                ));
+            }
+            let mut k = 0;
+            while k < PARAMS {
+                if f.classes[k] != classes[k] {
+                    classes[k] = NO_PARAM;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        Ok((first.references, first.reads, classes))
+    }
+
+    fn cpp_agreed_result(
+        &mut self,
+        system: &mut System,
+        word: &[u8],
+        found: &Candidates,
+    ) -> Result<(u64, u64), Error> {
+        let mut leases = 0;
+        let mut kept = (0, 0);
+        let mut i = 0;
+        while i < found.count {
+            let r = self.cpp.function_at(found.found[i]).result;
+            if self.cpp_result_is_lease(system, r)? {
+                leases += 1;
+                kept = r;
+            }
+            i += 1;
+        }
+        if leases != 0 && leases != found.count {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[
+                    b"overloads of `",
+                    word,
+                    b"` that differ in returning a reference are not in the covered C++ subset",
+                ],
+            ));
+        }
+        if leases == 0 && found.count > 0 {
+            let first = self.cpp.function_at(found.found[0]).result;
+            if self.cpp_result_points_to_class(system, first)? {
+                let mut a = Line::new();
+                self.cpp_get(system, first, &mut a)?;
+                let mut same = true;
+                let mut i = 1;
+                while i < found.count && same {
+                    let mut b = Line::new();
+                    self.cpp_get(system, self.cpp.function_at(found.found[i]).result, &mut b)?;
+                    same = a.get() == b.get();
+                    i += 1;
+                }
+                if same {
+                    kept = first;
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    pub(crate) fn cpp_arguments(
+        &mut self,
+        system: &mut System,
+        refs: u32,
+        reads: u32,
+        classes: &[u32; PARAMS],
+        seen: &mut [usize; PARAMS],
+    ) -> Result<usize, Error> {
+        self.cpp_arguments_to(system, b")", refs, reads, classes, seen)
+    }
+
+    pub(crate) fn cpp_arguments_to(
+        &mut self,
+        system: &mut System,
+        close: &[u8],
+        refs: u32,
+        reads: u32,
+        classes: &[u32; PARAMS],
+        seen: &mut [usize; PARAMS],
+    ) -> Result<usize, Error> {
+        let mut i = 0u32;
+        let noting = self.cpp.noting_arguments;
+        self.cpp.noting_arguments = false;
+        let mut types = Line::new();
+        let mut bounds = [(0u64, 0u64); PARAMS];
+        let mut all_noted = true;
+        while !self.is(close) {
+            if i > 0 {
+                self.expect(system, b",")?;
+            }
+            self.write(system, b" ")?;
+            let lease = i < 32 && refs & (1 << i) != 0;
+            if lease {
+                if reads & (1 << i) != 0 {
+                    self.write(system, b"(borrow ")?;
+                } else {
+                    self.write(system, b"(borrow-mut ")?;
+                }
+            }
+            let start = self.mark();
+            if self.is(b"{") && (i as usize) < PARAMS && classes[i as usize] != NO_PARAM {
+                let cls = (classes[i as usize] & 0x00ff_ffff) as usize;
+                self.cpp_temporary_object_args(system, start, cls)?;
+            } else {
+                self.assignment_expression(system)?;
+            }
+            if noting && all_noted {
+                all_noted =
+                    self.cpp_note_argument(system, i as usize, start, 0, &mut types, &mut bounds)?;
+            }
+            if (i as usize) < PARAMS && bounds[i as usize].1 == 0 {
+                bounds[i as usize] = (start, self.mark());
+            }
+            if (i as usize) < PARAMS {
+                let o = self.cpp.operand;
+                if o.at == start
+                    && o.end == self.mark()
+                    && (o.reach == Reach::Value || o.reach == Reach::Reference)
+                {
+                    seen[i as usize] = o.class;
+                }
+                let class = classes[i as usize];
+                if class != NO_PARAM && class >> 24 == BY_COPY {
+                    self.cpp_copy_argument(system, start, (class & 0x00ff_ffff) as usize)?;
+                } else if class != NO_PARAM && class >> 24 == BY_VALUE {
+                    let target = (class & 0x00ff_ffff) as usize;
+                    let mut already = false;
+                    if o.at == start
+                        && o.end == self.mark()
+                        && (o.reach == Reach::Value || o.reach == Reach::Reference)
+                        && o.class != NONE
+                    {
+                        let mut cur = o.class;
+                        let mut steps = 0usize;
+                        while cur != NONE && steps < 16 {
+                            if cur == target {
+                                already = true;
+                                break;
+                            }
+                            cur = self.cpp.class_at(cur).base;
+                            steps += 1;
+                        }
+                    }
+                    if already {
+                        self.upcast(system, start, class)?;
+                    } else {
+                        let converted = if o.at == start
+                            && o.end == self.mark()
+                            && (o.reach == Reach::Value || o.reach == Reach::Reference)
+                            && o.class != NONE
+                        {
+                            self.cpp_implicit_convert_to(
+                                system,
+                                o.class,
+                                target,
+                                start,
+                                self.mark(),
+                            )?
+                        } else {
+                            false
+                        };
+                        if converted || self.cpp_implicit_construct(system, target, start)? {
+                            seen[i as usize] = target;
+                        } else {
+                            self.upcast(system, start, class)?;
+                        }
+                    }
+                } else {
+                    self.upcast(system, start, class)?;
+                }
+            }
+            if lease {
+                self.write(system, b")")?;
+            }
+            i += 1;
+        }
+        self.expect(system, close)?;
+        if noting {
+            if !all_noted {
+                types.clear();
+                types.put(b"?");
+            }
+            self.cpp_keep_arguments(&types, &bounds, i as usize);
+        }
+        Ok(i as usize)
+    }
+
+    fn cpp_callee(&self, word: &[u8], found: &Candidates, line: &mut Line) {
+        if found.count == 1 {
+            line.put(self.cpp.function_at(found.found[0]).mangled());
+            return;
+        }
+        line.put(b"(overload \"");
+        line.put(word);
+        line.put(b"\"");
+        let mut i = 0;
+        while i < found.count {
+            line.put(b" ");
+            line.put(self.cpp.function_at(found.found[i]).mangled());
+            i += 1;
+        }
+        line.put(b")");
+    }
+
+    fn cpp_chosen_function(
+        &mut self,
+        system: &mut System,
+        all: &Candidates,
+    ) -> Result<usize, Error> {
+        if all.count < 2 {
+            return Ok(if all.count == 1 { all.found[0] } else { NONE });
+        }
+        let mut signatures = [(0u64, 0u64); super::state::CANDIDATES];
+        let mut i = 0;
+        while i < all.count {
+            signatures[i] = self.cpp.function_at(all.found[i]).signature;
+            i += 1;
+        }
+        let choice = self.cpp_best(system, &signatures, all.count)?;
+        if choice.best == NONE || choice.tied != NONE || choice.unknown {
+            return Ok(NONE);
+        }
+        Ok(all.found[choice.best])
     }
 
     pub(crate) fn cpp_declarator_name(
@@ -827,82 +1062,6 @@ impl Parser {
             i += 1;
         }
         false
-    }
-
-    fn cpp_agreed(
-        &self,
-        word: &[u8],
-        found: &Candidates,
-    ) -> Result<(u32, u32, [u32; PARAMS]), Error> {
-        if found.count == 0 {
-            return Ok((0, 0, [NO_PARAM; PARAMS]));
-        }
-        let first = self.cpp.function_at(found.found[0]);
-        let mut classes = first.classes;
-        let mut i = 1;
-        while i < found.count {
-            let f = self.cpp.function_at(found.found[i]);
-            if f.references != first.references || f.reads != first.reads {
-                return Err(Error::at(
-                    b"X005",
-                    &self.t,
-                    &[
-                        b"overloads of `",
-                        word,
-                        b"` that differ in which parameters are references are not in the covered C++ subset",
-                    ],
-                ));
-            }
-            let mut k = 0;
-            while k < PARAMS {
-                if f.classes[k] != classes[k] {
-                    classes[k] = NO_PARAM;
-                }
-                k += 1;
-            }
-            i += 1;
-        }
-        Ok((first.references, first.reads, classes))
-    }
-
-    fn cpp_callee(&self, word: &[u8], found: &Candidates, line: &mut Line) {
-        if found.count == 1 {
-            line.put(self.cpp.function_at(found.found[0]).mangled());
-            return;
-        }
-        line.put(b"(overload \"");
-        line.put(word);
-        line.put(b"\"");
-        let mut i = 0;
-        while i < found.count {
-            line.put(b" ");
-            line.put(self.cpp.function_at(found.found[i]).mangled());
-            i += 1;
-        }
-        line.put(b")");
-    }
-
-    pub(crate) fn cpp_function_use(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        word: &[u8],
-        found: Candidates,
-        adl: bool,
-    ) -> Result<(), Error> {
-        self.advance(system)?;
-        self.cpp_function_after(system, m, word, found, adl)
-    }
-
-    pub(crate) fn cpp_function_found(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        word: &[u8],
-        found: Candidates,
-    ) -> Result<bool, Error> {
-        self.cpp_function_after(system, m, word, found, true)?;
-        Ok(true)
     }
 
     fn cpp_function_after(
@@ -1204,334 +1363,27 @@ impl Parser {
         Ok(())
     }
 
-    fn cpp_chosen_function(
-        &mut self,
-        system: &mut System,
-        all: &Candidates,
-    ) -> Result<usize, Error> {
-        if all.count < 2 {
-            return Ok(if all.count == 1 { all.found[0] } else { NONE });
-        }
-        let mut signatures = [(0u64, 0u64); super::state::CANDIDATES];
-        let mut i = 0;
-        while i < all.count {
-            signatures[i] = self.cpp.function_at(all.found[i]).signature;
-            i += 1;
-        }
-        let choice = self.cpp_best(system, &signatures, all.count)?;
-        if choice.best == NONE || choice.tied != NONE || choice.unknown {
-            return Ok(NONE);
-        }
-        Ok(all.found[choice.best])
-    }
-
-    pub(crate) fn cpp_result_is_lease(
-        &mut self,
-        system: &mut System,
-        result: (u64, u64),
-    ) -> Result<bool, Error> {
-        if result.1 <= result.0 {
-            return Ok(false);
-        }
-        let mut text = Line::new();
-        self.cpp_get(system, result, &mut text)?;
-        let bytes = text.get();
-        Ok(bytes.starts_with(b"(lease ") || bytes.starts_with(b"(rref "))
-    }
-
-    pub(crate) fn cpp_result_points_to_class(
-        &mut self,
-        system: &mut System,
-        result: (u64, u64),
-    ) -> Result<bool, Error> {
-        if result.1 <= result.0 {
-            return Ok(false);
-        }
-        let mut text = Line::new();
-        self.cpp_get(system, result, &mut text)?;
-        let mut l = super::lisp::Lisp::new();
-        let r = match l.read(text.get()) {
-            Some(r) => r,
-            None => return Ok(false),
-        };
-        let (class, reach) = self.cpp_reach(&l, r);
-        Ok(class != NONE && reach == Reach::Pointer)
-    }
-
-    fn cpp_agreed_result(
-        &mut self,
-        system: &mut System,
-        word: &[u8],
-        found: &Candidates,
-    ) -> Result<(u64, u64), Error> {
-        let mut leases = 0;
-        let mut kept = (0, 0);
-        let mut i = 0;
-        while i < found.count {
-            let r = self.cpp.function_at(found.found[i]).result;
-            if self.cpp_result_is_lease(system, r)? {
-                leases += 1;
-                kept = r;
-            }
-            i += 1;
-        }
-        if leases != 0 && leases != found.count {
-            return Err(Error::at(
-                b"X005",
-                &self.t,
-                &[
-                    b"overloads of `",
-                    word,
-                    b"` that differ in returning a reference are not in the covered C++ subset",
-                ],
-            ));
-        }
-        if leases == 0 && found.count > 0 {
-            let first = self.cpp.function_at(found.found[0]).result;
-            if self.cpp_result_points_to_class(system, first)? {
-                let mut a = Line::new();
-                self.cpp_get(system, first, &mut a)?;
-                let mut same = true;
-                let mut i = 1;
-                while i < found.count && same {
-                    let mut b = Line::new();
-                    self.cpp_get(system, self.cpp.function_at(found.found[i]).result, &mut b)?;
-                    same = a.get() == b.get();
-                    i += 1;
-                }
-                if same {
-                    kept = first;
-                }
-            }
-        }
-        Ok(kept)
-    }
-
-    pub(crate) fn cpp_arguments(
-        &mut self,
-        system: &mut System,
-        refs: u32,
-        reads: u32,
-        classes: &[u32; PARAMS],
-        seen: &mut [usize; PARAMS],
-    ) -> Result<usize, Error> {
-        self.cpp_arguments_to(system, b")", refs, reads, classes, seen)
-    }
-
-    pub(crate) fn cpp_arguments_to(
-        &mut self,
-        system: &mut System,
-        close: &[u8],
-        refs: u32,
-        reads: u32,
-        classes: &[u32; PARAMS],
-        seen: &mut [usize; PARAMS],
-    ) -> Result<usize, Error> {
-        let mut i = 0u32;
-        let noting = self.cpp.noting_arguments;
-        self.cpp.noting_arguments = false;
-        let mut types = Line::new();
-        let mut bounds = [(0u64, 0u64); PARAMS];
-        let mut all_noted = true;
-        while !self.is(close) {
-            if i > 0 {
-                self.expect(system, b",")?;
-            }
-            self.write(system, b" ")?;
-            let lease = i < 32 && refs & (1 << i) != 0;
-            if lease {
-                if reads & (1 << i) != 0 {
-                    self.write(system, b"(borrow ")?;
-                } else {
-                    self.write(system, b"(borrow-mut ")?;
-                }
-            }
-            let start = self.mark();
-            if self.is(b"{") && (i as usize) < PARAMS && classes[i as usize] != NO_PARAM {
-                let cls = (classes[i as usize] & 0x00ff_ffff) as usize;
-                self.cpp_temporary_object_args(system, start, cls)?;
-            } else {
-                self.assignment_expression(system)?;
-            }
-            if noting && all_noted {
-                all_noted =
-                    self.cpp_note_argument(system, i as usize, start, 0, &mut types, &mut bounds)?;
-            }
-            if (i as usize) < PARAMS && bounds[i as usize].1 == 0 {
-                bounds[i as usize] = (start, self.mark());
-            }
-            if (i as usize) < PARAMS {
-                let o = self.cpp.operand;
-                if o.at == start
-                    && o.end == self.mark()
-                    && (o.reach == Reach::Value || o.reach == Reach::Reference)
-                {
-                    seen[i as usize] = o.class;
-                }
-                let class = classes[i as usize];
-                if class != NO_PARAM && class >> 24 == BY_COPY {
-                    self.cpp_copy_argument(system, start, (class & 0x00ff_ffff) as usize)?;
-                } else if class != NO_PARAM && class >> 24 == BY_VALUE {
-                    let target = (class & 0x00ff_ffff) as usize;
-                    let mut already = false;
-                    if o.at == start
-                        && o.end == self.mark()
-                        && (o.reach == Reach::Value || o.reach == Reach::Reference)
-                        && o.class != NONE
-                    {
-                        let mut cur = o.class;
-                        let mut steps = 0usize;
-                        while cur != NONE && steps < 16 {
-                            if cur == target {
-                                already = true;
-                                break;
-                            }
-                            cur = self.cpp.class_at(cur).base;
-                            steps += 1;
-                        }
-                    }
-                    if already {
-                        self.upcast(system, start, class)?;
-                    } else {
-                        let converted = if o.at == start
-                            && o.end == self.mark()
-                            && (o.reach == Reach::Value || o.reach == Reach::Reference)
-                            && o.class != NONE
-                        {
-                            self.cpp_implicit_convert_to(
-                                system,
-                                o.class,
-                                target,
-                                start,
-                                self.mark(),
-                            )?
-                        } else {
-                            false
-                        };
-                        if converted || self.cpp_implicit_construct(system, target, start)? {
-                            seen[i as usize] = target;
-                        } else {
-                            self.upcast(system, start, class)?;
-                        }
-                    }
-                } else {
-                    self.upcast(system, start, class)?;
-                }
-            }
-            if lease {
-                self.write(system, b")")?;
-            }
-            i += 1;
-        }
-        self.expect(system, close)?;
-        if noting {
-            if !all_noted {
-                types.clear();
-                types.put(b"?");
-            }
-            self.cpp_keep_arguments(&types, &bounds, i as usize);
-        }
-        Ok(i as usize)
-    }
-
-    pub(crate) fn cpp_rhs_operator(
+    pub(crate) fn cpp_function_found(
         &mut self,
         system: &mut System,
         m: u64,
-        head_len: u64,
-        op: &[u8],
-        rhs_start: u64,
-        rhs_end: u64,
-        right: usize,
+        word: &[u8],
+        found: Candidates,
     ) -> Result<bool, Error> {
-        if op.is_empty() || self.cpp.generic || self.cpp.dependent {
-            return Ok(false);
-        }
-        let mut name = Line::new();
-        name.put(b"operator");
-        name.put(op);
-        let ns = self.cpp.class_at(right).namespace;
-        let mut t = self.cpp.template_in(ns, name.get());
-        if t == NONE {
-            t = self.cpp.template(name.get());
-        }
-        let lhs_start = m + head_len;
-        let lhs_end = if rhs_start > 0 {
-            rhs_start - 1
-        } else {
-            lhs_start
-        };
-        if t != NONE && lhs_end > lhs_start {
-            let mut lhs_text = Line::new();
-            self.cpp_copy(system, lhs_start, lhs_end, &mut lhs_text)?;
-            let mut lhs_ty = Line::new();
-            if !lhs_text.overflow
-                && self.cpp_text_type(system, lhs_text.get(), false, &mut lhs_ty)?
-                && lhs_ty.length > 0
-            {
-                let mut args = super::deduce::Arguments::new();
-                args.count = 2;
-                args.starts[0] = lhs_start;
-                args.ends[0] = lhs_end;
-                args.starts[1] = rhs_start;
-                args.ends[1] = rhs_end;
-                args.types.put(lhs_ty.get());
-                args.types.put(b" ");
-                args.types.put(self.cpp.class_at(right).lisp());
-                let none = Line::new();
-                let mut deduced = Line::new();
-                let at = self.t;
-                if let Ok((chosen, count)) =
-                    self.cpp_deduce_among(system, t, &args, (&none, 0), &at, &mut deduced)
-                {
-                    let (row, _) =
-                        self.function_instance_of(system, chosen, &at, true, count, &deduced)?;
-                    let tp = self.cpp.template_at(chosen);
-                    let it = self.cpp.instance_at(row);
-                    self.cpp_lease_arguments(system, &args, tp.references, tp.reads)?;
-                    let mut call_head = Line::new();
-                    call_head.put(b"(call ");
-                    call_head.put(it.mangled());
-                    call_head.put(b" ");
-                    self.out.remove(system, m, m + head_len)?;
-                    self.out.insert(system, m, call_head.get())?;
-                    self.write(system, b")")?;
-                    self.cpp_kept_lease_result(system, m, it.result)?;
-                    return Ok(true);
-                }
-            }
-        }
-        let mut found = self.cpp.lookup(name.get(), self.scope.depth);
-        self.cpp.associated(name.get(), &[right], 1, &mut found);
-        if found.count > 0 {
-            let mut fi = 0usize;
-            while fi < found.count {
-                let f = self.cpp.function_at(found.found[fi]);
-                if f.classes[1] != NO_PARAM {
-                    let p1 = (f.classes[1] & 0x00ff_ffff) as usize;
-                    if p1 == right || self.base_steps(right, p1) > 0 {
-                        let mut args = super::deduce::Arguments::new();
-                        args.count = 2;
-                        args.starts[0] = lhs_start;
-                        args.ends[0] = lhs_end;
-                        args.starts[1] = rhs_start;
-                        args.ends[1] = rhs_end;
-                        self.cpp_lease_arguments(system, &args, f.references, f.reads)?;
-                        let mut call_head = Line::new();
-                        call_head.put(b"(call ");
-                        call_head.put(f.mangled());
-                        call_head.put(b" ");
-                        self.out.remove(system, m, m + head_len)?;
-                        self.out.insert(system, m, call_head.get())?;
-                        self.write(system, b")")?;
-                        self.cpp_kept_lease_result(system, m, f.result)?;
-                        return Ok(true);
-                    }
-                }
-                fi += 1;
-            }
-        }
-        Ok(false)
+        self.cpp_function_after(system, m, word, found, true)?;
+        Ok(true)
+    }
+
+    pub(crate) fn cpp_function_use(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        word: &[u8],
+        found: Candidates,
+        adl: bool,
+    ) -> Result<(), Error> {
+        self.advance(system)?;
+        self.cpp_function_after(system, m, word, found, adl)
     }
 
     pub(crate) fn cpp_operator(
@@ -2155,9 +2007,298 @@ impl Parser {
         self.cpp_kept_lease_result(system, m, result)?;
         Ok(true)
     }
+
+    pub(crate) fn cpp_result_is_lease(
+        &mut self,
+        system: &mut System,
+        result: (u64, u64),
+    ) -> Result<bool, Error> {
+        if result.1 <= result.0 {
+            return Ok(false);
+        }
+        let mut text = Line::new();
+        self.cpp_get(system, result, &mut text)?;
+        let bytes = text.get();
+        Ok(bytes.starts_with(b"(lease ") || bytes.starts_with(b"(rref "))
+    }
+
+    pub(crate) fn cpp_result_points_to_class(
+        &mut self,
+        system: &mut System,
+        result: (u64, u64),
+    ) -> Result<bool, Error> {
+        if result.1 <= result.0 {
+            return Ok(false);
+        }
+        let mut text = Line::new();
+        self.cpp_get(system, result, &mut text)?;
+        let mut l = super::lisp::Lisp::new();
+        let r = match l.read(text.get()) {
+            Some(r) => r,
+            None => return Ok(false),
+        };
+        let (class, reach) = self.cpp_reach(&l, r);
+        Ok(class != NONE && reach == Reach::Pointer)
+    }
+
+    pub(crate) fn cpp_rhs_operator(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        head_len: u64,
+        op: &[u8],
+        rhs_start: u64,
+        rhs_end: u64,
+        right: usize,
+    ) -> Result<bool, Error> {
+        if op.is_empty() || self.cpp.generic || self.cpp.dependent {
+            return Ok(false);
+        }
+        let mut name = Line::new();
+        name.put(b"operator");
+        name.put(op);
+        let ns = self.cpp.class_at(right).namespace;
+        let mut t = self.cpp.template_in(ns, name.get());
+        if t == NONE {
+            t = self.cpp.template(name.get());
+        }
+        let lhs_start = m + head_len;
+        let lhs_end = if rhs_start > 0 {
+            rhs_start - 1
+        } else {
+            lhs_start
+        };
+        if t != NONE && lhs_end > lhs_start {
+            let mut lhs_text = Line::new();
+            self.cpp_copy(system, lhs_start, lhs_end, &mut lhs_text)?;
+            let mut lhs_ty = Line::new();
+            if !lhs_text.overflow
+                && self.cpp_text_type(system, lhs_text.get(), false, &mut lhs_ty)?
+                && lhs_ty.length > 0
+            {
+                let mut args = super::deduce::Arguments::new();
+                args.count = 2;
+                args.starts[0] = lhs_start;
+                args.ends[0] = lhs_end;
+                args.starts[1] = rhs_start;
+                args.ends[1] = rhs_end;
+                args.types.put(lhs_ty.get());
+                args.types.put(b" ");
+                args.types.put(self.cpp.class_at(right).lisp());
+                let none = Line::new();
+                let mut deduced = Line::new();
+                let at = self.t;
+                if let Ok((chosen, count)) =
+                    self.cpp_deduce_among(system, t, &args, (&none, 0), &at, &mut deduced)
+                {
+                    let (row, _) =
+                        self.function_instance_of(system, chosen, &at, true, count, &deduced)?;
+                    let tp = self.cpp.template_at(chosen);
+                    let it = self.cpp.instance_at(row);
+                    self.cpp_lease_arguments(system, &args, tp.references, tp.reads)?;
+                    let mut call_head = Line::new();
+                    call_head.put(b"(call ");
+                    call_head.put(it.mangled());
+                    call_head.put(b" ");
+                    self.out.remove(system, m, m + head_len)?;
+                    self.out.insert(system, m, call_head.get())?;
+                    self.write(system, b")")?;
+                    self.cpp_kept_lease_result(system, m, it.result)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let mut found = self.cpp.lookup(name.get(), self.scope.depth);
+        self.cpp.associated(name.get(), &[right], 1, &mut found);
+        if found.count > 0 {
+            let mut fi = 0usize;
+            while fi < found.count {
+                let f = self.cpp.function_at(found.found[fi]);
+                if f.classes[1] != NO_PARAM {
+                    let p1 = (f.classes[1] & 0x00ff_ffff) as usize;
+                    if p1 == right || self.base_steps(right, p1) > 0 {
+                        let mut args = super::deduce::Arguments::new();
+                        args.count = 2;
+                        args.starts[0] = lhs_start;
+                        args.ends[0] = lhs_end;
+                        args.starts[1] = rhs_start;
+                        args.ends[1] = rhs_end;
+                        self.cpp_lease_arguments(system, &args, f.references, f.reads)?;
+                        let mut call_head = Line::new();
+                        call_head.put(b"(call ");
+                        call_head.put(f.mangled());
+                        call_head.put(b" ");
+                        self.out.remove(system, m, m + head_len)?;
+                        self.out.insert(system, m, call_head.get())?;
+                        self.write(system, b")")?;
+                        self.cpp_kept_lease_result(system, m, f.result)?;
+                        return Ok(true);
+                    }
+                }
+                fi += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn cpp_type_word(&self) -> bool {
+        self.cpp_is(b"decltype")
+            || self.cpp_is(b"typename")
+            || self.cpp_is(b"__remove_cv")
+            || self.cpp_is(b"__remove_const")
+            || self.cpp_is(b"__remove_volatile")
+            || self.cpp_is(b"__underlying_type")
+            || self.cpp_is(b"__make_integer_seq")
+            || self.cpp_is(b"__type_pack_element")
+            || (self.cpp.class != NONE && self.in_params() && self.cpp_is(b"this"))
+            || (self.cpp.class != NONE
+                && self.t.kind == Kind::Identifier
+                && (self.cpp.member_typedef_visible(self.cpp.class, self.text()) != NONE
+                    || self.cpp.nested_class_visible(self.cpp.class, self.text()) != NONE
+                    || self.cpp.member_class_template(self.cpp.class, self.text()) != NONE
+                    || self.cpp.member_alias_template(self.cpp.class, self.text()) != NONE))
+    }
 }
 
 impl Parser {
+    pub(crate) fn cpp_assignment(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
+        let o = self.cpp.operand;
+        if o.at != m || o.end != self.mark() || o.class == NONE {
+            return self.cpp_operator(system, m, Parser::assignment_expression);
+        }
+        if o.reach != Reach::Value && o.reach != Reach::Reference {
+            return Ok(false);
+        }
+        let n = self.t.length;
+        if n > 3 {
+            return Ok(false);
+        }
+        let mut name = Line::new();
+        name.put(b"operator");
+        name.put(&self.pp.text[..n]);
+        let (k, _) = self.cpp.member(o.class, name.get());
+        let member = k != NONE && self.cpp.member_at(k).role == Role::Method;
+        if !member {
+            let mut found = self.cpp.lookup(name.get(), self.scope.depth);
+            let classes = [o.class];
+            self.cpp.associated(name.get(), &classes, 1, &mut found);
+            if found.count == 0 {
+                if name.get() == b"operator=" && self.cpp.class_at(o.class).destructor {
+                    self.cpp_made_assignment(system, m, o.class)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        self.cpp_operator(system, m, Parser::assignment_expression)
+    }
+
+    pub(crate) fn cpp_class_conversion(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        target: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, Error> {
+        let mut cur = c;
+        let mut steps = 0usize;
+        while cur != NONE && steps < 8 {
+            let mut i = 0;
+            while i < self.cpp.member_count {
+                let m = self.cpp.member_at(i);
+                if m.class == cur
+                    && m.role == Role::Method
+                    && m.template == NONE
+                    && m.name().starts_with(b"operator ")
+                {
+                    let mut sig = Line::new();
+                    self.cpp_get(system, m.signature, &mut sig)?;
+                    let mut l = super::lisp::Lisp::new();
+                    let matches_target = if let Some(form) = l.read(sig.get()) {
+                        let params = super::classes::fn_parameters(&l, form);
+                        let res = if params != super::lisp::NIL {
+                            l.next(params)
+                        } else {
+                            super::lisp::NIL
+                        };
+                        if res != super::lisp::NIL {
+                            let (rc, rr) = self.cpp_reach(&l, res);
+                            rc == target && rr == Reach::Value
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if matches_target {
+                        self.cpp.mark_member_used(i);
+                        let before_len = self.mark();
+                        self.cpp_materialize_this(system, c, start, end)?;
+                        let delta = self.mark() - before_len;
+                        let mut head = Line::new();
+                        head.put(b"(call ");
+                        head.put(m.mangled());
+                        head.put(b" ");
+                        if head.overflow {
+                            return Err(self.cpp_long());
+                        }
+                        self.out.insert(system, end + delta, b")")?;
+                        self.out.insert(system, start, head.get())?;
+                        return Ok(true);
+                    }
+                }
+                i += 1;
+            }
+            cur = self.cpp.class_at(cur).base;
+            steps += 1;
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn cpp_contextual_bool_conversion(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, Error> {
+        let mut cur = c;
+        let mut steps = 0usize;
+        while cur != NONE && steps < 8 {
+            let mut i = 0;
+            while i < self.cpp.member_count {
+                let m = self.cpp.member_at(i);
+                if m.class == cur
+                    && m.role == Role::Method
+                    && m.template == NONE
+                    && m.name().starts_with(b"operator ")
+                    && m.mangled().ends_with(b"cvbEv")
+                {
+                    self.cpp.mark_member_used(i);
+                    let before_len = self.mark();
+                    self.cpp_materialize_this(system, c, start, end)?;
+                    let delta = self.mark() - before_len;
+                    let mut head = Line::new();
+                    head.put(b"(call ");
+                    head.put(m.mangled());
+                    head.put(b" ");
+                    if head.overflow {
+                        return Err(self.cpp_long());
+                    }
+                    self.out.insert(system, end + delta, b")")?;
+                    self.out.insert(system, start, head.get())?;
+                    self.cpp.operand.at = u64::MAX;
+                    return Ok(true);
+                }
+                i += 1;
+            }
+            cur = self.cpp.class_at(cur).base;
+            steps += 1;
+        }
+        Ok(false)
+    }
+
     pub(crate) fn cpp_enum_operator(
         &mut self,
         system: &mut System,
@@ -2194,152 +2335,6 @@ impl Parser {
             i += 1;
         }
         Ok(None)
-    }
-
-    pub(crate) fn cpp_assignment(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
-        let o = self.cpp.operand;
-        if o.at != m || o.end != self.mark() || o.class == NONE {
-            return self.cpp_operator(system, m, Parser::assignment_expression);
-        }
-        if o.reach != Reach::Value && o.reach != Reach::Reference {
-            return Ok(false);
-        }
-        let n = self.t.length;
-        if n > 3 {
-            return Ok(false);
-        }
-        let mut name = Line::new();
-        name.put(b"operator");
-        name.put(&self.pp.text[..n]);
-        let (k, _) = self.cpp.member(o.class, name.get());
-        let member = k != NONE && self.cpp.member_at(k).role == Role::Method;
-        if !member {
-            let mut found = self.cpp.lookup(name.get(), self.scope.depth);
-            let classes = [o.class];
-            self.cpp.associated(name.get(), &classes, 1, &mut found);
-            if found.count == 0 {
-                if name.get() == b"operator=" && self.cpp.class_at(o.class).destructor {
-                    self.cpp_made_assignment(system, m, o.class)?;
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
-        }
-        self.cpp_operator(system, m, Parser::assignment_expression)
-    }
-
-    pub(crate) fn cpp_prefix(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        inner: u64,
-        op: &[u8],
-    ) -> Result<bool, Error> {
-        let mut name = Line::new();
-        name.put(b"operator");
-        name.put(op);
-        let o = self.cpp.operand;
-        let is_class = o.at == inner
-            && o.end == self.mark()
-            && o.class != NONE
-            && (o.reach == Reach::Value || o.reach == Reach::Reference);
-        let mut seeded = Candidates::new();
-        if !is_class {
-            match self.cpp_enum_operator(system, inner, name.get())? {
-                Some(found) => seeded = found,
-                None => return Ok(false),
-            }
-        }
-        let class = if is_class { o.class } else { NONE };
-        let (k, _) = if is_class {
-            self.cpp.member(class, name.get())
-        } else {
-            (NONE, 0)
-        };
-        if k != NONE && self.cpp.member_at(k).role == Role::Method {
-            let mut k = k;
-            if self.cpp.member_at(k).template != NONE {
-                let m0 = self.cpp.member_at(k);
-                let at = self.t;
-                let mut types = Line::new();
-                let saved_class = self.cpp.class;
-                self.cpp.class = m0.class;
-                let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
-                self.cpp.class = saved_class;
-                if let Ok(row) = def_res {
-                    if self.cpp.instance_count == row + 1 {
-                        self.cpp.instance_count = row;
-                    }
-                    k = self.cpp_member_instance_of(system, k, &types, &at)?;
-                }
-            }
-            let member = self.cpp.member_at(k);
-            self.cpp.mark_member_used(k);
-            if member.classes[0] != NO_PARAM || member.references != 0 {
-                return Err(self.cpp_not_covered(
-                    b"a prefix operator of a class that also has the binary one",
-                ));
-            }
-            self.out.remove(system, m, inner)?;
-            let end = self.mark();
-            self.cpp_materialize_this(system, class, m, end)?;
-            let mut head = Line::new();
-            head.put(b"(call ");
-            head.put(member.mangled());
-            head.put(b" ");
-            if head.overflow {
-                return Err(self.cpp_long());
-            }
-            self.wrap(system, m, head.get())?;
-            self.write(system, b")")?;
-            self.cpp.operand.at = u64::MAX;
-            self.cpp_reference_result(system, m, member.signature)?;
-            return Ok(true);
-        }
-        let mut found = self.cpp.lookup(name.get(), self.scope.depth);
-        let mut i = 0;
-        while i < seeded.count {
-            found.add(seeded.found[i]);
-            i += 1;
-        }
-        if is_class {
-            let classes = [class];
-            self.cpp.associated(name.get(), &classes, 1, &mut found);
-        }
-        if found.count == 0 {
-            if is_class && op == b"!" {
-                let end = self.mark();
-                let _ = self.cpp_contextual_bool_conversion(system, class, inner, end)?;
-            }
-            return Ok(false);
-        }
-        self.out.remove(system, m, inner)?;
-        let (refs, reads, _) = self.cpp_agreed(name.get(), &found)?;
-        if refs & 1 != 0 {
-            self.wrap(
-                system,
-                m,
-                if reads & 1 != 0 {
-                    b"(borrow "
-                } else {
-                    b"(borrow-mut "
-                },
-            )?;
-            self.write(system, b")")?;
-        }
-        let mut head = Line::new();
-        head.put(b"(call ");
-        self.cpp_callee(name.get(), &found, &mut head);
-        head.put(b" ");
-        if head.overflow {
-            return Err(self.cpp_long());
-        }
-        self.wrap(system, m, head.get())?;
-        self.write(system, b")")?;
-        self.cpp.operand.at = u64::MAX;
-        let result = self.cpp_agreed_result(system, name.get(), &found)?;
-        self.cpp_kept_lease_result(system, m, result)?;
-        Ok(true)
     }
 
     pub(crate) fn cpp_implicit_conversion(
@@ -2453,170 +2448,6 @@ impl Parser {
         Ok(false)
     }
 
-    pub(crate) fn cpp_contextual_bool_conversion(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        start: u64,
-        end: u64,
-    ) -> Result<bool, Error> {
-        let mut cur = c;
-        let mut steps = 0usize;
-        while cur != NONE && steps < 8 {
-            let mut i = 0;
-            while i < self.cpp.member_count {
-                let m = self.cpp.member_at(i);
-                if m.class == cur
-                    && m.role == Role::Method
-                    && m.template == NONE
-                    && m.name().starts_with(b"operator ")
-                    && m.mangled().ends_with(b"cvbEv")
-                {
-                    self.cpp.mark_member_used(i);
-                    let before_len = self.mark();
-                    self.cpp_materialize_this(system, c, start, end)?;
-                    let delta = self.mark() - before_len;
-                    let mut head = Line::new();
-                    head.put(b"(call ");
-                    head.put(m.mangled());
-                    head.put(b" ");
-                    if head.overflow {
-                        return Err(self.cpp_long());
-                    }
-                    self.out.insert(system, end + delta, b")")?;
-                    self.out.insert(system, start, head.get())?;
-                    self.cpp.operand.at = u64::MAX;
-                    return Ok(true);
-                }
-                i += 1;
-            }
-            cur = self.cpp.class_at(cur).base;
-            steps += 1;
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn cpp_class_conversion(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        target: usize,
-        start: u64,
-        end: u64,
-    ) -> Result<bool, Error> {
-        let mut cur = c;
-        let mut steps = 0usize;
-        while cur != NONE && steps < 8 {
-            let mut i = 0;
-            while i < self.cpp.member_count {
-                let m = self.cpp.member_at(i);
-                if m.class == cur
-                    && m.role == Role::Method
-                    && m.template == NONE
-                    && m.name().starts_with(b"operator ")
-                {
-                    let mut sig = Line::new();
-                    self.cpp_get(system, m.signature, &mut sig)?;
-                    let mut l = super::lisp::Lisp::new();
-                    let matches_target = if let Some(form) = l.read(sig.get()) {
-                        let params = super::classes::fn_parameters(&l, form);
-                        let res = if params != super::lisp::NIL {
-                            l.next(params)
-                        } else {
-                            super::lisp::NIL
-                        };
-                        if res != super::lisp::NIL {
-                            let (rc, rr) = self.cpp_reach(&l, res);
-                            rc == target && rr == Reach::Value
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if matches_target {
-                        self.cpp.mark_member_used(i);
-                        let before_len = self.mark();
-                        self.cpp_materialize_this(system, c, start, end)?;
-                        let delta = self.mark() - before_len;
-                        let mut head = Line::new();
-                        head.put(b"(call ");
-                        head.put(m.mangled());
-                        head.put(b" ");
-                        if head.overflow {
-                            return Err(self.cpp_long());
-                        }
-                        self.out.insert(system, end + delta, b")")?;
-                        self.out.insert(system, start, head.get())?;
-                        return Ok(true);
-                    }
-                }
-                i += 1;
-            }
-            cur = self.cpp.class_at(cur).base;
-            steps += 1;
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn cpp_implicit_pointer_conversion(
-        &mut self,
-        system: &mut System,
-        c: usize,
-        start: u64,
-        end: u64,
-    ) -> Result<bool, Error> {
-        let mut cur = c;
-        let mut steps = 0usize;
-        while cur != NONE && steps < 8 {
-            let mut i = 0;
-            while i < self.cpp.member_count {
-                let m = self.cpp.member_at(i);
-                if m.class == cur
-                    && m.role == Role::Method
-                    && !m.explicit_
-                    && m.template == NONE
-                    && m.name().starts_with(b"operator ")
-                {
-                    let mut sig = Line::new();
-                    self.cpp_get(system, m.signature, &mut sig)?;
-                    let mut l = super::lisp::Lisp::new();
-                    let is_ptr = if let Some(form) = l.read(sig.get()) {
-                        let params = super::classes::fn_parameters(&l, form);
-                        let res = if params != super::lisp::NIL {
-                            l.next(params)
-                        } else {
-                            super::lisp::NIL
-                        };
-                        res != super::lisp::NIL && (l.is(res, b"ptr") || l.is(res, b"sealed-cap"))
-                    } else {
-                        false
-                    };
-                    if is_ptr {
-                        self.cpp.mark_member_used(i);
-                        let before_len = self.mark();
-                        self.cpp_materialize_this(system, c, start, end)?;
-                        let delta = self.mark() - before_len;
-                        let mut head = Line::new();
-                        head.put(b"(call ");
-                        head.put(m.mangled());
-                        head.put(b" ");
-                        if head.overflow {
-                            return Err(self.cpp_long());
-                        }
-                        self.out.insert(system, end + delta, b")")?;
-                        self.out.insert(system, start, head.get())?;
-                        return Ok(true);
-                    }
-                }
-                i += 1;
-            }
-            cur = self.cpp.class_at(cur).base;
-            steps += 1;
-        }
-        Ok(false)
-    }
-
     pub(crate) fn cpp_implicit_convert_to(
         &mut self,
         system: &mut System,
@@ -2690,6 +2521,81 @@ impl Parser {
             steps += 1;
         }
         Ok(false)
+    }
+
+    pub(crate) fn cpp_implicit_pointer_conversion(
+        &mut self,
+        system: &mut System,
+        c: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, Error> {
+        let mut cur = c;
+        let mut steps = 0usize;
+        while cur != NONE && steps < 8 {
+            let mut i = 0;
+            while i < self.cpp.member_count {
+                let m = self.cpp.member_at(i);
+                if m.class == cur
+                    && m.role == Role::Method
+                    && !m.explicit_
+                    && m.template == NONE
+                    && m.name().starts_with(b"operator ")
+                {
+                    let mut sig = Line::new();
+                    self.cpp_get(system, m.signature, &mut sig)?;
+                    let mut l = super::lisp::Lisp::new();
+                    let is_ptr = if let Some(form) = l.read(sig.get()) {
+                        let params = super::classes::fn_parameters(&l, form);
+                        let res = if params != super::lisp::NIL {
+                            l.next(params)
+                        } else {
+                            super::lisp::NIL
+                        };
+                        res != super::lisp::NIL && (l.is(res, b"ptr") || l.is(res, b"sealed-cap"))
+                    } else {
+                        false
+                    };
+                    if is_ptr {
+                        self.cpp.mark_member_used(i);
+                        let before_len = self.mark();
+                        self.cpp_materialize_this(system, c, start, end)?;
+                        let delta = self.mark() - before_len;
+                        let mut head = Line::new();
+                        head.put(b"(call ");
+                        head.put(m.mangled());
+                        head.put(b" ");
+                        if head.overflow {
+                            return Err(self.cpp_long());
+                        }
+                        self.out.insert(system, end + delta, b")")?;
+                        self.out.insert(system, start, head.get())?;
+                        return Ok(true);
+                    }
+                }
+                i += 1;
+            }
+            cur = self.cpp.class_at(cur).base;
+            steps += 1;
+        }
+        Ok(false)
+    }
+
+    fn cpp_magic_copy(&mut self, system: &mut System, r: super::state::Range) -> Result<(), Error> {
+        let kept = self.cpp_keep_spelling();
+        let mut at = r.start;
+        let mut result = Ok(());
+        while at < r.end && result.is_ok() {
+            result = match self.cpp_load(system, at) {
+                Ok((t, next)) => {
+                    at = next;
+                    self.cpp_save(system, &t)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        self.cpp_restore_spelling(&kept);
+        result
     }
 
     fn cpp_magic_enum(&mut self, system: &mut System, m: u64, which: &[u8]) -> Result<(), Error> {
@@ -2989,48 +2895,6 @@ impl Parser {
         self.primary_expression(system)
     }
 
-    fn cpp_magic_save_enum_type(
-        &mut self,
-        system: &mut System,
-        like: &crate::lex::token::Token,
-        tag_row: usize,
-        e_range: super::state::Range,
-        val_range: super::state::Range,
-    ) -> Result<(), Error> {
-        if !e_range.is_empty() {
-            return self.cpp_magic_copy(system, e_range);
-        }
-        if self.cpp.tag_classes[tag_row] != NONE {
-            self.cpp_save_word(system, like, b"decltype", b"")?;
-            self.cpp_save_punctuator(system, like, b"(")?;
-            self.cpp_magic_copy(system, val_range)?;
-            return self.cpp_save_punctuator(system, like, b")");
-        }
-        let mut spaces = [0usize; 16];
-        let mut sc = 0usize;
-        let mut ns = self.cpp.tag_spaces[tag_row];
-        while ns != super::state::GLOBAL && sc < spaces.len() {
-            let sp = self.cpp.namespace_at(ns);
-            if !sp.anonymous && !sp.name().is_empty() {
-                spaces[sc] = ns;
-                sc += 1;
-            }
-            ns = sp.parent;
-        }
-        while sc > 0 {
-            sc -= 1;
-            let mut nbuf = [0u8; 128];
-            let sp = self.cpp.namespace_at(spaces[sc]);
-            let nl = sp.name().len().min(nbuf.len());
-            nbuf[..nl].copy_from_slice(&sp.name()[..nl]);
-            self.cpp_save_word(system, like, &nbuf[..nl], b"")?;
-            self.cpp_save_punctuator(system, like, b":")?;
-            self.cpp_save_punctuator(system, like, b":")?;
-        }
-        let (tname, _, tlen) = self.cpp.tags[tag_row];
-        self.cpp_save_word(system, like, &tname[..tlen], b"")
-    }
-
     fn cpp_magic_enum_switch(&mut self, system: &mut System, m: u64) -> Result<(), Error> {
         let at = self.t;
         self.advance(system)?;
@@ -3260,6 +3124,197 @@ impl Parser {
         self.primary_expression(system)
     }
 
+    fn cpp_magic_save_enum_type(
+        &mut self,
+        system: &mut System,
+        like: &crate::lex::token::Token,
+        tag_row: usize,
+        e_range: super::state::Range,
+        val_range: super::state::Range,
+    ) -> Result<(), Error> {
+        if !e_range.is_empty() {
+            return self.cpp_magic_copy(system, e_range);
+        }
+        if self.cpp.tag_classes[tag_row] != NONE {
+            self.cpp_save_word(system, like, b"decltype", b"")?;
+            self.cpp_save_punctuator(system, like, b"(")?;
+            self.cpp_magic_copy(system, val_range)?;
+            return self.cpp_save_punctuator(system, like, b")");
+        }
+        let mut spaces = [0usize; 16];
+        let mut sc = 0usize;
+        let mut ns = self.cpp.tag_spaces[tag_row];
+        while ns != super::state::GLOBAL && sc < spaces.len() {
+            let sp = self.cpp.namespace_at(ns);
+            if !sp.anonymous && !sp.name().is_empty() {
+                spaces[sc] = ns;
+                sc += 1;
+            }
+            ns = sp.parent;
+        }
+        while sc > 0 {
+            sc -= 1;
+            let mut nbuf = [0u8; 128];
+            let sp = self.cpp.namespace_at(spaces[sc]);
+            let nl = sp.name().len().min(nbuf.len());
+            nbuf[..nl].copy_from_slice(&sp.name()[..nl]);
+            self.cpp_save_word(system, like, &nbuf[..nl], b"")?;
+            self.cpp_save_punctuator(system, like, b":")?;
+            self.cpp_save_punctuator(system, like, b":")?;
+        }
+        let (tname, _, tlen) = self.cpp.tags[tag_row];
+        self.cpp_save_word(system, like, &tname[..tlen], b"")
+    }
+
+    fn cpp_magic_save_i128(
+        &mut self,
+        system: &mut System,
+        like: &crate::lex::token::Token,
+        v: i128,
+    ) -> Result<(), Error> {
+        let abs = if v < 0 {
+            self.cpp_save_punctuator(system, like, b"-")?;
+            (-v) as u64
+        } else {
+            v as u64
+        };
+        let mut digits = [0u8; 32];
+        let n = cap_common::text::number::decimal(abs, &mut digits);
+        let mut t = *like;
+        t.kind = Kind::Number;
+        self.cpp_save_spelled(system, &mut t, &digits[..n])
+    }
+
+    fn cpp_magic_save_string(
+        &mut self,
+        system: &mut System,
+        like: &crate::lex::token::Token,
+        s: &[u8],
+    ) -> Result<(), Error> {
+        let mut buf = [0u8; 80];
+        let n = s.len().min(78);
+        buf[0] = b'"';
+        buf[1..1 + n].copy_from_slice(&s[..n]);
+        buf[1 + n] = b'"';
+        let mut t = *like;
+        t.kind = Kind::StringLiteral;
+        self.cpp_save_spelled(system, &mut t, &buf[..n + 2])
+    }
+
+    pub(crate) fn cpp_prefix(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        inner: u64,
+        op: &[u8],
+    ) -> Result<bool, Error> {
+        let mut name = Line::new();
+        name.put(b"operator");
+        name.put(op);
+        let o = self.cpp.operand;
+        let is_class = o.at == inner
+            && o.end == self.mark()
+            && o.class != NONE
+            && (o.reach == Reach::Value || o.reach == Reach::Reference);
+        let mut seeded = Candidates::new();
+        if !is_class {
+            match self.cpp_enum_operator(system, inner, name.get())? {
+                Some(found) => seeded = found,
+                None => return Ok(false),
+            }
+        }
+        let class = if is_class { o.class } else { NONE };
+        let (k, _) = if is_class {
+            self.cpp.member(class, name.get())
+        } else {
+            (NONE, 0)
+        };
+        if k != NONE && self.cpp.member_at(k).role == Role::Method {
+            let mut k = k;
+            if self.cpp.member_at(k).template != NONE {
+                let m0 = self.cpp.member_at(k);
+                let at = self.t;
+                let mut types = Line::new();
+                let saved_class = self.cpp.class;
+                self.cpp.class = m0.class;
+                let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
+                self.cpp.class = saved_class;
+                if let Ok(row) = def_res {
+                    if self.cpp.instance_count == row + 1 {
+                        self.cpp.instance_count = row;
+                    }
+                    k = self.cpp_member_instance_of(system, k, &types, &at)?;
+                }
+            }
+            let member = self.cpp.member_at(k);
+            self.cpp.mark_member_used(k);
+            if member.classes[0] != NO_PARAM || member.references != 0 {
+                return Err(self.cpp_not_covered(
+                    b"a prefix operator of a class that also has the binary one",
+                ));
+            }
+            self.out.remove(system, m, inner)?;
+            let end = self.mark();
+            self.cpp_materialize_this(system, class, m, end)?;
+            let mut head = Line::new();
+            head.put(b"(call ");
+            head.put(member.mangled());
+            head.put(b" ");
+            if head.overflow {
+                return Err(self.cpp_long());
+            }
+            self.wrap(system, m, head.get())?;
+            self.write(system, b")")?;
+            self.cpp.operand.at = u64::MAX;
+            self.cpp_reference_result(system, m, member.signature)?;
+            return Ok(true);
+        }
+        let mut found = self.cpp.lookup(name.get(), self.scope.depth);
+        let mut i = 0;
+        while i < seeded.count {
+            found.add(seeded.found[i]);
+            i += 1;
+        }
+        if is_class {
+            let classes = [class];
+            self.cpp.associated(name.get(), &classes, 1, &mut found);
+        }
+        if found.count == 0 {
+            if is_class && op == b"!" {
+                let end = self.mark();
+                let _ = self.cpp_contextual_bool_conversion(system, class, inner, end)?;
+            }
+            return Ok(false);
+        }
+        self.out.remove(system, m, inner)?;
+        let (refs, reads, _) = self.cpp_agreed(name.get(), &found)?;
+        if refs & 1 != 0 {
+            self.wrap(
+                system,
+                m,
+                if reads & 1 != 0 {
+                    b"(borrow "
+                } else {
+                    b"(borrow-mut "
+                },
+            )?;
+            self.write(system, b")")?;
+        }
+        let mut head = Line::new();
+        head.put(b"(call ");
+        self.cpp_callee(name.get(), &found, &mut head);
+        head.put(b" ");
+        if head.overflow {
+            return Err(self.cpp_long());
+        }
+        self.wrap(system, m, head.get())?;
+        self.write(system, b")")?;
+        self.cpp.operand.at = u64::MAX;
+        let result = self.cpp_agreed_result(system, name.get(), &found)?;
+        self.cpp_kept_lease_result(system, m, result)?;
+        Ok(true)
+    }
+
     fn cpp_std_apply(&mut self, system: &mut System, m: u64) -> Result<(), Error> {
         let at = self.t;
         self.advance(system)?;
@@ -3447,58 +3502,6 @@ impl Parser {
         let inst = self.cpp.instance;
         self.cpp_replay(system, made, end, inst)?;
         self.primary_expression(system)
-    }
-
-    fn cpp_magic_copy(&mut self, system: &mut System, r: super::state::Range) -> Result<(), Error> {
-        let kept = self.cpp_keep_spelling();
-        let mut at = r.start;
-        let mut result = Ok(());
-        while at < r.end && result.is_ok() {
-            result = match self.cpp_load(system, at) {
-                Ok((t, next)) => {
-                    at = next;
-                    self.cpp_save(system, &t)
-                }
-                Err(e) => Err(e),
-            };
-        }
-        self.cpp_restore_spelling(&kept);
-        result
-    }
-
-    fn cpp_magic_save_i128(
-        &mut self,
-        system: &mut System,
-        like: &crate::lex::token::Token,
-        v: i128,
-    ) -> Result<(), Error> {
-        let abs = if v < 0 {
-            self.cpp_save_punctuator(system, like, b"-")?;
-            (-v) as u64
-        } else {
-            v as u64
-        };
-        let mut digits = [0u8; 32];
-        let n = cap_common::text::number::decimal(abs, &mut digits);
-        let mut t = *like;
-        t.kind = Kind::Number;
-        self.cpp_save_spelled(system, &mut t, &digits[..n])
-    }
-
-    fn cpp_magic_save_string(
-        &mut self,
-        system: &mut System,
-        like: &crate::lex::token::Token,
-        s: &[u8],
-    ) -> Result<(), Error> {
-        let mut buf = [0u8; 80];
-        let n = s.len().min(78);
-        buf[0] = b'"';
-        buf[1..1 + n].copy_from_slice(&s[..n]);
-        buf[1 + n] = b'"';
-        let mut t = *like;
-        t.kind = Kind::StringLiteral;
-        self.cpp_save_spelled(system, &mut t, &buf[..n + 2])
     }
 }
 

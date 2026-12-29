@@ -1,75 +1,32 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::lisp::{Lisp, NIL, Shape};
-use super::state::{BY_LEASE, BY_POINTER, BY_VALUE, NO_PARAM, NONE, PARAMS, Reach, WARNINGS};
+use cap_common::system::system::System;
+
+pub use crate::cpp::line::{LINE, Line};
 use crate::error::Error;
 use crate::lex::token::Token;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
-pub const LINE: usize = 4096;
+use super::lisp::{Lisp, NIL, Shape};
+use super::state::{BY_LEASE, BY_POINTER, BY_VALUE, NO_PARAM, NONE, PARAMS, Reach, WARNINGS};
 
-pub struct Line {
-    pub bytes: [u8; LINE],
-    pub length: usize,
-    pub overflow: bool,
-}
-
-impl Line {
-    pub fn new() -> Line {
-        Line {
-            bytes: [0; LINE],
-            length: 0,
-            overflow: false,
-        }
-    }
-
-    pub fn put(&mut self, b: &[u8]) {
-        if self.length + b.len() > LINE {
-            self.overflow = true;
-            return;
-        }
-        self.bytes[self.length..self.length + b.len()].copy_from_slice(b);
-        self.length += b.len();
-    }
-
-    pub fn number(&mut self, v: u64) {
-        let mut d = [0u8; 20];
-        let n = cap_common::text::number::decimal(v, &mut d);
-        self.put(&d[..n]);
-    }
-
-    pub fn get(&self) -> &[u8] {
-        &self.bytes[..self.length]
-    }
-
-    pub fn clear(&mut self) {
-        self.length = 0;
-        self.overflow = false;
-    }
+pub(crate) struct Snapshot {
+    depth: usize,
+    undo_mark: u64,
+    numbers: [usize; 16],
+    flags: [bool; 5],
+    direct_arguments: (u64, u64),
+    record_depth: u32,
+    tables: [usize; 16],
+    completed_count: usize,
+    written_log_count: usize,
+    forwards: usize,
 }
 
 impl Parser {
-    pub(crate) fn cpp_long(&self) -> Error {
-        Error::at(
-            b"R010",
-            &self.t,
-            &[b"a C++ declaration or call is too long"],
-        )
-    }
-
-    pub(crate) fn cpp_warn(&mut self, code: &'static [u8], at: &Token, parts: &[&[u8]]) {
-        if self.cpp.warning_count == WARNINGS {
-            self.cpp.warnings_dropped += 1;
-            if self.cpp.instance != super::state::NONE {
-                let slot = WARNINGS - 1 - ((self.cpp.warnings_dropped - 1) % 32);
-                self.cpp.warnings[slot] = Error::at(code, at, parts);
-            }
-            return;
-        }
-        self.cpp.warnings[self.cpp.warning_count] = Error::at(code, at, parts);
-        self.cpp.warning_count += 1;
+    pub(crate) fn cpp_colons(&self) -> bool {
+        self.is(b":") && !self.t.space && self.cpp.after_colon
     }
 
     pub(crate) fn cpp_copy(
@@ -100,25 +57,6 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn cpp_keep(&mut self, system: &mut System, from: u64) -> Result<(u64, u64), Error> {
-        let mut line = Line::new();
-        let end = self.mark();
-        self.cpp_copy(system, from, end, &mut line)?;
-        self.out.truncate(from);
-        self.cpp_put(system, line.get())
-    }
-
-    pub(crate) fn cpp_put(
-        &mut self,
-        system: &mut System,
-        bytes: &[u8],
-    ) -> Result<(u64, u64), Error> {
-        let text = self.cpp.text()?;
-        let start = text.length();
-        text.add(system, bytes)?;
-        Ok((start, text.length()))
-    }
-
     pub(crate) fn cpp_get(
         &mut self,
         system: &mut System,
@@ -145,6 +83,68 @@ impl Parser {
         }
         line.length += n;
         Ok(())
+    }
+
+    pub(crate) fn cpp_is(&self, word: &[u8]) -> bool {
+        self.t.kind == crate::lex::kind::Kind::Identifier && self.text() == word
+    }
+
+    pub(crate) fn cpp_keep(&mut self, system: &mut System, from: u64) -> Result<(u64, u64), Error> {
+        let mut line = Line::new();
+        let end = self.mark();
+        self.cpp_copy(system, from, end, &mut line)?;
+        self.out.truncate(from);
+        self.cpp_put(system, line.get())
+    }
+
+    pub(crate) fn cpp_long(&self) -> Error {
+        Error::at(
+            b"R010",
+            &self.t,
+            &[b"a C++ declaration or call is too long"],
+        )
+    }
+
+    pub(crate) fn cpp_noexcept(&mut self, system: &mut System) -> Result<bool, Error> {
+        if !self.cpp_is(b"noexcept") {
+            return Ok(false);
+        }
+        self.advance(system)?;
+        let mut is_noexcept = true;
+        if self.is(b"(") {
+            self.advance(system)?;
+            if self.cpp_is(b"false") {
+                is_noexcept = false;
+            }
+            self.cpp_skip_until(system, b")", b")")?;
+            self.expect(system, b")")?;
+        }
+        if is_noexcept && self.scope.depth == 0 {
+            self.cpp.fn_noexcept = true;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn cpp_not_covered(&self, what: &[u8]) -> Error {
+        Error::at(
+            b"X005",
+            &self.t,
+            &[
+                what,
+                b" are not in the covered C++ subset (specification section 11.4)",
+            ],
+        )
+    }
+
+    pub(crate) fn cpp_put(
+        &mut self,
+        system: &mut System,
+        bytes: &[u8],
+    ) -> Result<(u64, u64), Error> {
+        let text = self.cpp.text()?;
+        let start = text.length();
+        text.add(system, bytes)?;
+        Ok((start, text.length()))
     }
 
     pub(crate) fn cpp_reach(&self, l: &Lisp, n: usize) -> (usize, Reach) {
@@ -249,6 +249,25 @@ impl Parser {
         NONE
     }
 
+    pub(crate) fn cpp_temporary(&mut self, prefix: &[u8], line: &mut Line) {
+        self.cpp.temporaries += 1;
+        line.put(prefix);
+        line.number(self.cpp.temporaries);
+    }
+
+    pub(crate) fn cpp_warn(&mut self, code: &'static [u8], at: &Token, parts: &[&[u8]]) {
+        if self.cpp.warning_count == WARNINGS {
+            self.cpp.warnings_dropped += 1;
+            if self.cpp.instance != super::state::NONE {
+                let slot = WARNINGS - 1 - ((self.cpp.warnings_dropped - 1) % 32);
+                self.cpp.warnings[slot] = Error::at(code, at, parts);
+            }
+            return;
+        }
+        self.cpp.warnings[self.cpp.warning_count] = Error::at(code, at, parts);
+        self.cpp.warning_count += 1;
+    }
+
     pub(crate) fn cpp_word(&self) -> ([u8; 64], usize) {
         let mut w = [0u8; 64];
         let n = if self.t.length <= 64 {
@@ -259,151 +278,9 @@ impl Parser {
         w[..n].copy_from_slice(&self.pp.text[..n]);
         (w, n)
     }
-
-    pub(crate) fn cpp_is(&self, word: &[u8]) -> bool {
-        self.t.kind == crate::lex::kind::Kind::Identifier && self.text() == word
-    }
-
-    pub(crate) fn cpp_noexcept(&mut self, system: &mut System) -> Result<bool, Error> {
-        if !self.cpp_is(b"noexcept") {
-            return Ok(false);
-        }
-        self.advance(system)?;
-        let mut is_noexcept = true;
-        if self.is(b"(") {
-            self.advance(system)?;
-            if self.cpp_is(b"false") {
-                is_noexcept = false;
-            }
-            self.cpp_skip_until(system, b")", b")")?;
-            self.expect(system, b")")?;
-        }
-        if is_noexcept && self.scope.depth == 0 {
-            self.cpp.fn_noexcept = true;
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn cpp_colons(&self) -> bool {
-        self.is(b":") && !self.t.space && self.cpp.after_colon
-    }
-
-    pub(crate) fn cpp_not_covered(&self, what: &[u8]) -> Error {
-        Error::at(
-            b"X005",
-            &self.t,
-            &[
-                what,
-                b" are not in the covered C++ subset (specification section 11.4)",
-            ],
-        )
-    }
-
-    pub(crate) fn cpp_temporary(&mut self, prefix: &[u8], line: &mut Line) {
-        self.cpp.temporaries += 1;
-        line.put(prefix);
-        line.number(self.cpp.temporaries);
-    }
-}
-
-pub fn references(l: &Lisp, params: usize) -> (u32, u32) {
-    let mut refs = 0u32;
-    let mut reads = 0u32;
-    if params == NIL || l.shape(params) != Shape::Vector {
-        return (0, 0);
-    }
-    let mut p = l.first(params);
-    let mut i = 0;
-    while p != NIL && i < 32 {
-        let (ty, next) = super::lisp::parameter(l, p);
-        if ty != NIL && l.is(ty, b"lease") {
-            refs |= 1 << i;
-            if l.bytes(l.nth(ty, 1)) == b"read" {
-                reads |= 1 << i;
-            }
-        }
-        p = next;
-        i += 1;
-    }
-    (refs, reads)
-}
-
-pub fn references_with_rref(l: &Lisp, params: usize) -> (u32, u32) {
-    let mut refs = 0u32;
-    let mut reads = 0u32;
-    if params == NIL || l.shape(params) != Shape::Vector {
-        return (0, 0);
-    }
-    let mut p = l.first(params);
-    let mut i = 0;
-    while p != NIL && i < 32 {
-        let (ty, next) = super::lisp::parameter(l, p);
-        if ty != NIL && l.is(ty, b"lease") {
-            refs |= 1 << i;
-            if l.bytes(l.nth(ty, 1)) == b"read" {
-                reads |= 1 << i;
-            }
-        } else if ty != NIL && l.is(ty, b"rref") {
-            refs |= 1 << i;
-        }
-        p = next;
-        i += 1;
-    }
-    (refs, reads)
 }
 
 impl Parser {
-    fn parameter_class(&self, l: &Lisp, ty: usize) -> u32 {
-        let (kind, mut inner) = if ty == NIL {
-            return NO_PARAM;
-        } else if l.is(ty, b"ptr") {
-            (BY_POINTER, l.nth(ty, 1))
-        } else if l.is(ty, b"lease") {
-            (BY_LEASE, l.nth(ty, 2))
-        } else if l.is(ty, b"rref") {
-            (BY_LEASE, l.nth(ty, 1))
-        } else {
-            (BY_VALUE, ty)
-        };
-        while l.is(inner, b"const") || l.is(inner, b"volatile") {
-            inner = l.nth(inner, 1);
-        }
-        if inner == NIL || l.shape(inner) != Shape::Atom {
-            return NO_PARAM;
-        }
-        let c = self.class_through(l.bytes(inner));
-        if c == NONE {
-            return NO_PARAM;
-        }
-        c as u32 | (kind << 24)
-    }
-
-    pub(crate) fn parameter_classes(&self, l: &Lisp, params: usize) -> [u32; PARAMS] {
-        let mut out = [NO_PARAM; PARAMS];
-        if params == NIL || l.shape(params) != Shape::Vector {
-            return out;
-        }
-        let mut p = l.first(params);
-        let mut i = 0;
-        while p != NIL && i < PARAMS {
-            let (ty, next) = super::lisp::parameter(l, p);
-            out[i] = self.parameter_class(l, ty);
-            p = next;
-            i += 1;
-        }
-        out
-    }
-
-    pub(crate) fn base_steps(&self, from: usize, to: usize) -> usize {
-        let mut c = from;
-        let mut k = 0;
-        while c != NONE && c != to {
-            c = self.cpp.class_at(c).base;
-            k += 1;
-        }
-        if c == NONE { 0 } else { k }
-    }
-
     pub(crate) fn base_path(
         &self,
         from: usize,
@@ -443,6 +320,57 @@ impl Parser {
             i += 1;
         }
         0
+    }
+
+    pub(crate) fn base_steps(&self, from: usize, to: usize) -> usize {
+        let mut c = from;
+        let mut k = 0;
+        while c != NONE && c != to {
+            c = self.cpp.class_at(c).base;
+            k += 1;
+        }
+        if c == NONE { 0 } else { k }
+    }
+
+    fn parameter_class(&self, l: &Lisp, ty: usize) -> u32 {
+        let (kind, mut inner) = if ty == NIL {
+            return NO_PARAM;
+        } else if l.is(ty, b"ptr") {
+            (BY_POINTER, l.nth(ty, 1))
+        } else if l.is(ty, b"lease") {
+            (BY_LEASE, l.nth(ty, 2))
+        } else if l.is(ty, b"rref") {
+            (BY_LEASE, l.nth(ty, 1))
+        } else {
+            (BY_VALUE, ty)
+        };
+        while l.is(inner, b"const") || l.is(inner, b"volatile") {
+            inner = l.nth(inner, 1);
+        }
+        if inner == NIL || l.shape(inner) != Shape::Atom {
+            return NO_PARAM;
+        }
+        let c = self.class_through(l.bytes(inner));
+        if c == NONE {
+            return NO_PARAM;
+        }
+        c as u32 | (kind << 24)
+    }
+
+    pub(crate) fn parameter_classes(&self, l: &Lisp, params: usize) -> [u32; PARAMS] {
+        let mut out = [NO_PARAM; PARAMS];
+        if params == NIL || l.shape(params) != Shape::Vector {
+            return out;
+        }
+        let mut p = l.first(params);
+        let mut i = 0;
+        while p != NIL && i < PARAMS {
+            let (ty, next) = super::lisp::parameter(l, p);
+            out[i] = self.parameter_class(l, ty);
+            p = next;
+            i += 1;
+        }
+        out
     }
 
     pub(crate) fn upcast(
@@ -552,88 +480,7 @@ impl Parser {
     }
 }
 
-pub(crate) fn put_base_field_name(cl: &super::state::Class, bidx: usize, out: &mut Line) {
-    if bidx < super::state::BASES && cl.virtual_bases & (1u16 << bidx) != 0 {
-        out.put(b"__vbase_");
-        out.number(bidx as u64);
-    } else if bidx == 0 {
-        out.put(b"__base");
-    } else {
-        out.put(b"__base_");
-        out.number(bidx as u64);
-    }
-}
-
-pub(crate) struct Snapshot {
-    depth: usize,
-    undo_mark: u64,
-    numbers: [usize; 16],
-    flags: [bool; 5],
-    direct_arguments: (u64, u64),
-    record_depth: u32,
-    tables: [usize; 16],
-    completed_count: usize,
-    written_log_count: usize,
-    forwards: usize,
-}
-
 impl Parser {
-    pub(crate) fn cpp_snapshot(&self) -> Snapshot {
-        let c = &self.cpp;
-        Snapshot {
-            depth: self.scope.depth,
-            undo_mark: self.scope.mark(),
-            numbers: [
-                c.block_count,
-                c.namespace,
-                c.arguments_of,
-                c.method,
-                c.class,
-                c.instance,
-                c.making,
-                c.generic_owner,
-                c.function_depth,
-                c.member_typedef,
-                c.scoped_enum,
-                c.enum_owner,
-                c.declaring_count,
-                c.pattern_count,
-                c.full_count,
-                c.temp_count,
-            ],
-            flags: [
-                c.recording,
-                c.generic,
-                c.dependent,
-                c.member_of_type,
-                c.direct,
-            ],
-            direct_arguments: c.arguments,
-            record_depth: c.record_depth,
-            tables: [
-                c.class_enumerator_count,
-                c.class_count,
-                c.member_count,
-                c.function_count,
-                c.template_count,
-                c.instance_count,
-                c.variable_count,
-                c.namespace_count,
-                c.open_count,
-                c.using_count,
-                c.c_count,
-                c.typedef_count,
-                c.global_count,
-                c.tag_count,
-                c.left_out_count,
-                c.poisoned_count,
-            ],
-            completed_count: c.completed_count,
-            written_log_count: c.written_log_count,
-            forwards: c.forwards,
-        }
-    }
-
     pub(crate) fn cpp_restore(&mut self, system: &mut System, s: &Snapshot) -> Result<(), Error> {
         while self.scope.depth > s.depth {
             self.scope.leave(system)?;
@@ -727,5 +574,119 @@ impl Parser {
             c.poisoned_count,
         ] = s.tables;
         Ok(())
+    }
+
+    pub(crate) fn cpp_snapshot(&self) -> Snapshot {
+        let c = &self.cpp;
+        Snapshot {
+            depth: self.scope.depth,
+            undo_mark: self.scope.mark(),
+            numbers: [
+                c.block_count,
+                c.namespace,
+                c.arguments_of,
+                c.method,
+                c.class,
+                c.instance,
+                c.making,
+                c.generic_owner,
+                c.function_depth,
+                c.member_typedef,
+                c.scoped_enum,
+                c.enum_owner,
+                c.declaring_count,
+                c.pattern_count,
+                c.full_count,
+                c.temp_count,
+            ],
+            flags: [
+                c.recording,
+                c.generic,
+                c.dependent,
+                c.member_of_type,
+                c.direct,
+            ],
+            direct_arguments: c.arguments,
+            record_depth: c.record_depth,
+            tables: [
+                c.class_enumerator_count,
+                c.class_count,
+                c.member_count,
+                c.function_count,
+                c.template_count,
+                c.instance_count,
+                c.variable_count,
+                c.namespace_count,
+                c.open_count,
+                c.using_count,
+                c.c_count,
+                c.typedef_count,
+                c.global_count,
+                c.tag_count,
+                c.left_out_count,
+                c.poisoned_count,
+            ],
+            completed_count: c.completed_count,
+            written_log_count: c.written_log_count,
+            forwards: c.forwards,
+        }
+    }
+}
+
+pub fn references(l: &Lisp, params: usize) -> (u32, u32) {
+    let mut refs = 0u32;
+    let mut reads = 0u32;
+    if params == NIL || l.shape(params) != Shape::Vector {
+        return (0, 0);
+    }
+    let mut p = l.first(params);
+    let mut i = 0;
+    while p != NIL && i < 32 {
+        let (ty, next) = super::lisp::parameter(l, p);
+        if ty != NIL && l.is(ty, b"lease") {
+            refs |= 1 << i;
+            if l.bytes(l.nth(ty, 1)) == b"read" {
+                reads |= 1 << i;
+            }
+        }
+        p = next;
+        i += 1;
+    }
+    (refs, reads)
+}
+
+pub fn references_with_rref(l: &Lisp, params: usize) -> (u32, u32) {
+    let mut refs = 0u32;
+    let mut reads = 0u32;
+    if params == NIL || l.shape(params) != Shape::Vector {
+        return (0, 0);
+    }
+    let mut p = l.first(params);
+    let mut i = 0;
+    while p != NIL && i < 32 {
+        let (ty, next) = super::lisp::parameter(l, p);
+        if ty != NIL && l.is(ty, b"lease") {
+            refs |= 1 << i;
+            if l.bytes(l.nth(ty, 1)) == b"read" {
+                reads |= 1 << i;
+            }
+        } else if ty != NIL && l.is(ty, b"rref") {
+            refs |= 1 << i;
+        }
+        p = next;
+        i += 1;
+    }
+    (refs, reads)
+}
+
+pub(crate) fn put_base_field_name(cl: &super::state::Class, bidx: usize, out: &mut Line) {
+    if bidx < super::state::BASES && cl.virtual_bases & (1u16 << bidx) != 0 {
+        out.put(b"__vbase_");
+        out.number(bidx as u64);
+    } else if bidx == 0 {
+        out.put(b"__base");
+    } else {
+        out.put(b"__base_");
+        out.number(bidx as u64);
     }
 }

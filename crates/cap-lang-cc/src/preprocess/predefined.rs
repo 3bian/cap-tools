@@ -1,167 +1,21 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::parse::dialect::Dialect;
+pub mod conditions;
+pub mod row;
+pub mod switches;
+
 use cap_common::target::abi::Abi;
 use cap_common::target::capabilities::Format;
 use cap_common::target::environment::Environment;
-use cap_common::target::extensions::Extensions;
 use cap_common::target::model::Model;
 use cap_common::target::target::Target;
+use cap_common::text::byte_stream::ByteStream;
 
-pub const TEXT: usize = 65536;
-
-pub const TABLE: &[u8] = include_bytes!("../../../../tables/cpp/predefines.lisp");
-
-#[derive(Clone, Copy)]
-pub struct Switches {
-    pub short_wchar: bool,
-    pub signed_char: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct Conditions {
-    cheriot: bool,
-    pub capabilities: bool,
-    sixty_four: bool,
-    linux: bool,
-    hosted: bool,
-    short_wchar: bool,
-    gnu: bool,
-    signed_char: bool,
-    medany: bool,
-    float_double: bool,
-    float_single: bool,
-    rve: bool,
-    extensions: Extensions,
-}
-
-impl super::preprocessor::Preprocessor {
-    pub fn short_wchar(&self) -> bool {
-        match &self.has_conditions {
-            Some(c) => c.short_wchar,
-            None => false,
-        }
-    }
-}
-
-impl Conditions {
-    pub fn new(dialect: &Dialect, target: &Target, switches: Switches) -> Conditions {
-        let abi = match target.abi {
-            Some(a) => a,
-            None => Abi::Lp64,
-        };
-        let caps = target.capabilities;
-        let cheriot = caps.cheriot_hardware() && caps.purecap();
-        Conditions {
-            cheriot,
-            capabilities: caps.exist(),
-            sixty_four: abi.bits() == 64,
-            linux: target.environment != Environment::Freestanding && !cheriot,
-            hosted: target.environment == Environment::Hosted,
-            short_wchar: switches.short_wchar,
-            gnu: dialect.gnu,
-            signed_char: switches.signed_char,
-            medany: target.model == Model::Medany,
-            float_double: abi.float() == Some(b"d"),
-            float_single: abi.float() == Some(b"f"),
-            rve: abi.embedded(),
-            extensions: target.isa.extensions,
-        }
-    }
-
-    pub fn hold(&self, list: &[u8]) -> bool {
-        let mut at = 0;
-        while at < list.len() {
-            while at < list.len() && (list[at] == b' ' || list[at] == b':') {
-                at += 1;
-            }
-            let start = at;
-            while at < list.len() && list[at] != b' ' {
-                at += 1;
-            }
-            if start == at {
-                break;
-            }
-            let word = &list[start..at];
-            let (negated, fact) = if word.starts_with(b"no-") {
-                (true, &word[3..])
-            } else {
-                (false, word)
-            };
-            if self.fact(fact) == negated {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn fact(&self, fact: &[u8]) -> bool {
-        match fact {
-            b"cheriot" => self.cheriot,
-            b"64" => self.sixty_four,
-            b"linux" => self.linux,
-            b"hosted" => self.hosted,
-            b"short-wchar" => self.short_wchar,
-            b"gnu" => self.gnu,
-            b"signed-char" => self.signed_char,
-            b"medany" => self.medany,
-            b"float-double" => self.float_double,
-            b"float-single" => self.float_single,
-            b"rve" => self.rve,
-            _ => fact.starts_with(b"x/") && self.extensions.has(&fact[2..]),
-        }
-    }
-}
-
-pub struct Row {
-    pub head: &'static [u8],
-    pub name: &'static [u8],
-    pub conditions: &'static [u8],
-    pub rest: &'static [u8],
-    pub next: usize,
-}
-
-pub fn next_row(table: &'static [u8], mut at: usize) -> Option<Row> {
-    while at < table.len() {
-        let mut end = at;
-        while end < table.len() && table[end] != b'\n' {
-            end += 1;
-        }
-        let line: &'static [u8] = &table[at..end];
-        at = end + 1;
-        if line.first() != Some(&b'(') {
-            continue;
-        }
-        let mut space = 1;
-        while space < line.len() && line[space] != b' ' {
-            space += 1;
-        }
-        if space + 1 >= line.len() || line[space + 1] != b'"' {
-            continue;
-        }
-        let (name, after) = quoted(line, space + 1);
-        let mut open = after;
-        while open < line.len() && line[open] != b'[' {
-            open += 1;
-        }
-        let mut close = open;
-        while close < line.len() && line[close] != b']' {
-            close += 1;
-        }
-        if close >= line.len() {
-            continue;
-        }
-        return Some(Row {
-            head: &line[1..space],
-            name,
-            conditions: &line[open + 1..close],
-            rest: &line[close + 1..],
-            next: at,
-        });
-    }
-    None
-}
+use crate::parse::dialect::Dialect;
+pub use crate::preprocess::predefined::conditions::Conditions;
+pub use crate::preprocess::predefined::row::Row;
+pub use crate::preprocess::predefined::switches::Switches;
 
 pub const ATTRIBUTES: [&[u8]; 11] = [
     b"alias",
@@ -205,6 +59,9 @@ pub const BUILTINS: [&[u8]; 25] = [
     b"__builtin_va_start",
 ];
 
+pub const TABLE: &[u8] = include_bytes!("../../../../tables/cpp/predefines.lisp");
+pub const TEXT: usize = 65536;
+
 pub struct Predefined {
     pub text: [u8; TEXT],
     pub length: usize,
@@ -212,6 +69,22 @@ pub struct Predefined {
 }
 
 impl Predefined {
+    pub fn command_define(&mut self, given: &[u8]) {
+        let mut eq = 0;
+        while eq < given.len() && given[eq] != b'=' {
+            eq += 1;
+        }
+        if eq == given.len() {
+            self.define(given, b"1");
+        } else {
+            self.define(&given[..eq], &given[eq + 1..]);
+        }
+    }
+
+    pub fn command_undefine(&mut self, name: &[u8]) {
+        self.put(&[b"#undef ", name, b"\n"]);
+    }
+
     pub fn new() -> Predefined {
         Predefined {
             text: [0; TEXT],
@@ -232,31 +105,6 @@ impl Predefined {
             self.length += p.len();
             i += 1;
         }
-    }
-
-    fn define(&mut self, name: &[u8], value: &[u8]) {
-        self.put(&[b"#define ", name, b" ", value, b"\n"]);
-    }
-
-    pub fn command_define(&mut self, given: &[u8]) {
-        let mut eq = 0;
-        while eq < given.len() && given[eq] != b'=' {
-            eq += 1;
-        }
-        if eq == given.len() {
-            self.define(given, b"1");
-        } else {
-            self.define(&given[..eq], &given[eq + 1..]);
-        }
-    }
-
-    pub fn command_undefine(&mut self, name: &[u8]) {
-        self.put(&[b"#undef ", name, b"\n"]);
-    }
-
-    fn redefine(&mut self, name: &[u8], value: &[u8]) {
-        self.command_undefine(name);
-        self.define(name, value);
     }
 
     pub fn standard(
@@ -312,45 +160,6 @@ impl Predefined {
         }
     }
 
-    fn table(&mut self, conditions: &Conditions) {
-        self.table_for(conditions, true);
-    }
-
-    fn table_for(&mut self, conditions: &Conditions, cpp: bool) {
-        let mut last: &[u8] = b"";
-        let mut at = 0;
-        while let Some(row) = next_row(TABLE, at) {
-            at = row.next;
-            if row.name == last || !conditions.hold(row.conditions) {
-                continue;
-            }
-            last = row.name;
-            if !cpp && cxx_only(row.name) {
-                continue;
-            }
-            let mut value = 0;
-            while value < row.rest.len() && row.rest[value] != b'"' {
-                value += 1;
-            }
-            self.put(&[b"#define "]);
-            self.unescaped(row.name);
-            self.put(&[b" "]);
-            self.unescaped(quoted(row.rest, value).0);
-            self.put(&[b"\n"]);
-        }
-    }
-
-    fn unescaped(&mut self, text: &[u8]) {
-        let mut i = 0;
-        while i < text.len() {
-            if text[i] == b'\\' && i + 1 < text.len() {
-                i += 1;
-            }
-            self.put(&[&text[i..i + 1]]);
-            i += 1;
-        }
-    }
-
     fn c_standard(&mut self, dialect: &Dialect, target: &Target) {
         self.define(b"__STDC__", b"1");
         if dialect.cpp {
@@ -370,30 +179,6 @@ impl Predefined {
         }
         self.define(b"__STDC_NO_THREADS__", b"1");
         self.target(dialect, target);
-    }
-
-    fn extensions(&mut self, target: &Target, beside_table: bool) {
-        let mut i = 0;
-        while i < target.isa.extensions.length() {
-            let e = target.isa.extensions.get(i);
-            i += 1;
-            let mut name = [0u8; 48];
-            let prefix = b"__riscv_";
-            name[..prefix.len()].copy_from_slice(prefix);
-            let n = if e.len() < 40 { e.len() } else { 0 };
-            name[prefix.len()..prefix.len() + n].copy_from_slice(&e[..n]);
-            let name = &name[..prefix.len() + n];
-            if beside_table && in_table(name) {
-                continue;
-            }
-            let version: &[u8] = match e {
-                b"i" | b"a" => b"2001000",
-                b"f" | b"d" => b"2002000",
-                b"zaamo" | b"zalrsc" => b"1000000",
-                _ => b"2000000",
-            };
-            self.define(name, version);
-        }
     }
 
     fn capabilities(&mut self, target: &Target) {
@@ -452,6 +237,67 @@ impl Predefined {
                 }
                 self.define(b"__CHERIOT_PERMISSION_USER_PERM0", b"2048");
             }
+        }
+    }
+
+    fn define(&mut self, name: &[u8], value: &[u8]) {
+        self.put(&[b"#define ", name, b" ", value, b"\n"]);
+    }
+
+    fn extensions(&mut self, target: &Target, beside_table: bool) {
+        let mut i = 0;
+        while i < target.isa.extensions.length() {
+            let e = target.isa.extensions.get(i);
+            i += 1;
+            let mut name = [0u8; 48];
+            let prefix = b"__riscv_";
+            name[..prefix.len()].copy_from_slice(prefix);
+            let n = if e.len() < 40 { e.len() } else { 0 };
+            name[prefix.len()..prefix.len() + n].copy_from_slice(&e[..n]);
+            let name = &name[..prefix.len() + n];
+            if beside_table && in_table(name) {
+                continue;
+            }
+            let version: &[u8] = match e {
+                b"i" | b"a" => b"2001000",
+                b"f" | b"d" => b"2002000",
+                b"zaamo" | b"zalrsc" => b"1000000",
+                _ => b"2000000",
+            };
+            self.define(name, version);
+        }
+    }
+
+    fn redefine(&mut self, name: &[u8], value: &[u8]) {
+        self.command_undefine(name);
+        self.define(name, value);
+    }
+
+    fn table(&mut self, conditions: &Conditions) {
+        self.table_for(conditions, true);
+    }
+
+    fn table_for(&mut self, conditions: &Conditions, cpp: bool) {
+        let mut last: &[u8] = b"";
+        let mut at = 0;
+        while let Some(row) = next_row(TABLE, at) {
+            at = row.next;
+            if row.name == last || !conditions.hold(row.conditions) {
+                continue;
+            }
+            last = row.name;
+            if !cpp && cxx_only(row.name) {
+                continue;
+            }
+            let mut value = 0;
+            while value < row.rest.len() && row.rest[value] != b'"' {
+                value += 1;
+            }
+            self.put(&[b"#define "]);
+            self.unescaped(row.name);
+            self.put(&[b" "]);
+            self.unescaped(quoted(row.rest, value).0);
+            self.put(&[b"\n"]);
         }
     }
 
@@ -774,48 +620,58 @@ impl Predefined {
             }
         }
     }
-}
 
-fn in_table(name: &[u8]) -> bool {
-    let mut at = 0;
-    while let Some(row) = next_row(TABLE, at) {
-        if row.name == name {
-            return true;
+    fn unescaped(&mut self, text: &[u8]) {
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] == b'\\' && i + 1 < text.len() {
+                i += 1;
+            }
+            self.put(&[&text[i..i + 1]]);
+            i += 1;
         }
-        at = row.next;
     }
-    false
 }
 
-fn quoted(line: &'static [u8], at: usize) -> (&'static [u8], usize) {
-    let mut end = at + 1;
-    while end < line.len() && line[end] != b'"' {
-        if line[end] == b'\\' {
+pub fn next_row(table: &'static [u8], mut at: usize) -> Option<Row> {
+    while at < table.len() {
+        let mut end = at;
+        while end < table.len() && table[end] != b'\n' {
             end += 1;
         }
-        end += 1;
-    }
-    let end = if end < line.len() { end } else { line.len() };
-    let start = if at < end { at + 1 } else { end };
-    (&line[start..end], end + 1)
-}
-
-fn version_parts(v: &[u8]) -> [&[u8]; 3] {
-    let mut parts: [&[u8]; 3] = [b"0", b"0", b"0"];
-    let mut k = 0;
-    let mut start = 0;
-    let mut i = 0;
-    while i <= v.len() && k < 3 {
-        if i == v.len() || v[i] == b'.' {
-            if i > start {
-                parts[k] = &v[start..i];
-            }
-            k += 1;
-            start = i + 1;
+        let line: &'static [u8] = &table[at..end];
+        at = end + 1;
+        if line.first() != Some(&b'(') {
+            continue;
         }
-        i += 1;
+        let mut space = 1;
+        while space < line.len() && line[space] != b' ' {
+            space += 1;
+        }
+        if space + 1 >= line.len() || line[space + 1] != b'"' {
+            continue;
+        }
+        let (name, after) = quoted(line, space + 1);
+        let mut open = after;
+        while open < line.len() && line[open] != b'[' {
+            open += 1;
+        }
+        let mut close = open;
+        while close < line.len() && line[close] != b']' {
+            close += 1;
+        }
+        if close >= line.len() {
+            continue;
+        }
+        return Some(Row {
+            head: &line[1..space],
+            name,
+            conditions: &line[open + 1..close],
+            rest: &line[close + 1..],
+            next: at,
+        });
     }
-    parts
+    None
 }
 
 fn cxx_only(name: &[u8]) -> bool {
@@ -835,4 +691,49 @@ fn cxx_only(name: &[u8]) -> bool {
             | b"_GNU_SOURCE" => true,
             _ => false,
         }
+}
+
+fn in_table(name: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(row) = next_row(TABLE, at) {
+        if row.name == name {
+            return true;
+        }
+        at = row.next;
+    }
+    false
+}
+
+fn not_dot(b: u8) -> bool {
+    b != b'.'
+}
+
+fn quoted(line: &'static [u8], at: usize) -> (&'static [u8], usize) {
+    let mut end = at + 1;
+    while end < line.len() && line[end] != b'"' {
+        if line[end] == b'\\' {
+            end += 1;
+        }
+        end += 1;
+    }
+    let end = if end < line.len() { end } else { line.len() };
+    let start = if at < end { at + 1 } else { end };
+    (&line[start..end], end + 1)
+}
+
+fn version_parts(v: &[u8]) -> [&[u8]; 3] {
+    let mut parts: [&[u8]; 3] = [b"0", b"0", b"0"];
+    let mut s = ByteStream::new(v);
+    let mut k = 0;
+    while k < 3 {
+        let seg = s.take_while(not_dot);
+        if !seg.is_empty() {
+            parts[k] = seg;
+        }
+        if !s.eat_byte(b'.') {
+            break;
+        }
+        k += 1;
+    }
+    parts
 }

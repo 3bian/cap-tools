@@ -1,20 +1,19 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub const TEXT: usize = 4096;
+pub const NIL: usize = usize::MAX;
 pub const NODES: usize = 512;
+pub const TEXT: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Shape {
-    Atom,
-    List,
-    Vector,
-    Map,
-    Text,
+pub struct Lisp {
+    pub text: [u8; TEXT],
+    pub length: usize,
+    pub(crate) nodes: [Node; NODES],
+    pub count: usize,
 }
 
 #[derive(Clone, Copy)]
-pub struct Node {
+pub(crate) struct Node {
     pub shape: Shape,
     pub start: usize,
     pub end: usize,
@@ -22,16 +21,32 @@ pub struct Node {
     pub next: usize,
 }
 
-pub const NIL: usize = usize::MAX;
-
-pub struct Lisp {
-    pub text: [u8; TEXT],
-    pub length: usize,
-    pub nodes: [Node; NODES],
-    pub count: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Atom,
+    List,
+    Vector,
+    Map,
+    Text,
 }
 
 impl Lisp {
+    pub fn bytes(&self, n: usize) -> &[u8] {
+        &self.text[self.nodes[n].start..self.nodes[n].end]
+    }
+
+    pub fn first(&self, n: usize) -> usize {
+        self.nodes[n].first
+    }
+
+    pub fn is(&self, n: usize, head: &[u8]) -> bool {
+        if n == NIL || self.nodes[n].shape != Shape::List {
+            return false;
+        }
+        let f = self.nodes[n].first;
+        f != NIL && self.nodes[f].shape == Shape::Atom && self.bytes(f) == head
+    }
+
     pub fn new() -> Lisp {
         Lisp {
             text: [0; TEXT],
@@ -47,6 +62,20 @@ impl Lisp {
         }
     }
 
+    pub fn next(&self, n: usize) -> usize {
+        self.nodes[n].next
+    }
+
+    pub fn nth(&self, n: usize, i: usize) -> usize {
+        let mut c = self.first(n);
+        let mut k = 0;
+        while c != NIL && k < i {
+            c = self.next(c);
+            k += 1;
+        }
+        c
+    }
+
     pub fn read(&mut self, bytes: &[u8]) -> Option<usize> {
         if bytes.len() > TEXT {
             return None;
@@ -60,39 +89,6 @@ impl Lisp {
             return None;
         }
         Some(first)
-    }
-
-    fn sequence(&mut self, at: &mut usize, close: u8) -> Option<(usize, usize)> {
-        let mut first = NIL;
-        let mut last = NIL;
-        loop {
-            while *at < self.length
-                && (self.text[*at] == b' ' || self.text[*at] == b',' || self.text[*at] == b'\n')
-            {
-                *at += 1;
-            }
-            if *at >= self.length {
-                if close != 0 {
-                    return None;
-                }
-                return Some((first, last));
-            }
-            let c = self.text[*at];
-            if c == close {
-                *at += 1;
-                return Some((first, last));
-            }
-            if c == b')' || c == b']' || c == b'}' {
-                return None;
-            }
-            let n = self.node(at)?;
-            if first == NIL {
-                first = n;
-            } else {
-                self.nodes[last].next = n;
-            }
-            last = n;
-        }
     }
 
     fn make(&mut self, shape: Shape, start: usize) -> Option<usize> {
@@ -179,38 +175,41 @@ impl Lisp {
         Some(n)
     }
 
-    pub fn bytes(&self, n: usize) -> &[u8] {
-        &self.text[self.nodes[n].start..self.nodes[n].end]
+    fn sequence(&mut self, at: &mut usize, close: u8) -> Option<(usize, usize)> {
+        let mut first = NIL;
+        let mut last = NIL;
+        loop {
+            while *at < self.length
+                && (self.text[*at] == b' ' || self.text[*at] == b',' || self.text[*at] == b'\n')
+            {
+                *at += 1;
+            }
+            if *at >= self.length {
+                if close != 0 {
+                    return None;
+                }
+                return Some((first, last));
+            }
+            let c = self.text[*at];
+            if c == close {
+                *at += 1;
+                return Some((first, last));
+            }
+            if c == b')' || c == b']' || c == b'}' {
+                return None;
+            }
+            let n = self.node(at)?;
+            if first == NIL {
+                first = n;
+            } else {
+                self.nodes[last].next = n;
+            }
+            last = n;
+        }
     }
 
-    pub fn shape(&self, n: usize) -> Shape {
+    pub(crate) fn shape(&self, n: usize) -> Shape {
         self.nodes[n].shape
-    }
-
-    pub fn first(&self, n: usize) -> usize {
-        self.nodes[n].first
-    }
-
-    pub fn next(&self, n: usize) -> usize {
-        self.nodes[n].next
-    }
-
-    pub fn is(&self, n: usize, head: &[u8]) -> bool {
-        if n == NIL || self.nodes[n].shape != Shape::List {
-            return false;
-        }
-        let f = self.nodes[n].first;
-        f != NIL && self.nodes[f].shape == Shape::Atom && self.bytes(f) == head
-    }
-
-    pub fn nth(&self, n: usize, i: usize) -> usize {
-        let mut c = self.first(n);
-        let mut k = 0;
-        while c != NIL && k < i {
-            c = self.next(c);
-            k += 1;
-        }
-        c
     }
 }
 

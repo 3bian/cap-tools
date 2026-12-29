@@ -1,27 +1,802 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::state::{GLOBAL, NO_PARAM, NONE, Operand, PARAMS, Reach, Role};
-use super::support::Line;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::kind::Kind;
 use crate::lex::token::NO_NAME;
-use crate::parse::declarations::Specifiers;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
+use crate::parse::specifiers::Specifiers;
+
+use super::state::{GLOBAL, NO_PARAM, NONE, Operand, PARAMS, Reach, Role};
+use super::support::Line;
 
 impl Parser {
-    pub(crate) fn operand(&mut self, at: u64, class: usize, reach: Reach) {
-        self.cpp.operand = Operand {
-            at,
-            end: self.mark(),
-            class,
-            reach,
-        };
+    pub fn delete_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        let m = self.mark();
+        self.advance(system)?;
+        let is_array = self.is(b"[");
+        if is_array {
+            self.advance(system)?;
+            self.expect(system, b"]")?;
+        }
+        self.runtime_declarations(system)?;
+        let p0 = self.mark();
+        self.cast_expression(system)?;
+        let o = self.cpp.operand;
+        let mut pointer = Line::new();
+        let end = self.mark();
+        self.cpp_copy(system, p0, end, &mut pointer)?;
+        self.out.truncate(m);
+        if is_array {
+            self.hoisted
+                .add(system, b"(declare cxx/_ZdaPv [p (ptr void)] void)\n")?;
+            let mut line = Line::new();
+            line.put(b"(call cxx/_ZdaPv ");
+            line.put(pointer.get());
+            line.put(b")");
+            return self.cpp_write_line(system, &line);
+        }
+        let known = o.at == p0 && o.end == end && o.class != NONE && o.reach == Reach::Pointer;
+        let mut local = Line::new();
+        self.cpp_temporary(b"__cap_delete.", &mut local);
+        let mut line = Line::new();
+        line.put(b"(begin (local ");
+        line.put(local.get());
+        line.put(b" (ptr ");
+        if known {
+            line.put(self.cpp.class_at(o.class).lisp());
+        } else {
+            line.put(b"void");
+        }
+        line.put(b") ");
+        line.put(pointer.get());
+        line.put(b")");
+        if known && self.cpp.class_at(o.class).destructor {
+            let d = self.cpp.special(o.class, Role::Destructor);
+            let mut slots = super::classes::Slots {
+                declared: [NONE; 64],
+                final_: [NONE; 64],
+                owner: [NONE; 64],
+                count: 0,
+            };
+            self.slots(system, o.class, &mut slots);
+            let mut virtual_ = d != NONE && self.cpp.member_at(d).virtual_;
+            let mut s = 0;
+            while s < slots.count {
+                let k = slots.declared[s];
+                if k == NONE || self.cpp.member_at(k).role == Role::Destructor {
+                    virtual_ = true;
+                }
+                s += 1;
+            }
+            if virtual_ {
+                line.put(b" (call (field (deref ");
+                self.vtable_of(&local, o.class, &mut line);
+                line.put(b") __deleting) ");
+                line.put(local.get());
+                line.put(b"))");
+                if line.overflow {
+                    return Err(self.cpp_long());
+                }
+                return self.write(system, line.get());
+            } else {
+                line.put(b" (call ");
+                self.destructor_name(o.class, &mut line);
+                line.put(b" ");
+            }
+            line.put(local.get());
+            line.put(b")");
+        }
+        line.put(b" (call cxx/_ZdlPv ");
+        line.put(local.get());
+        line.put(b"))");
+        if line.overflow {
+            return Err(self.cpp_long());
+        }
+        self.write(system, line.get())
     }
 
-    pub(crate) fn cpp_operand(&mut self, at: u64, class: usize, reach: Reach) {
-        self.operand(at, class, reach);
+    pub fn named_cast(&mut self, system: &mut System) -> Result<(), Error> {
+        let m = self.mark();
+        self.advance(system)?;
+        self.expect(system, b"<")?;
+        self.write(system, b"(cast ")?;
+        let t0 = self.mark();
+        self.type_name(system)?;
+        let t1 = self.mark();
+        let mut ty = Line::new();
+        self.cpp_copy(system, t0, t1, &mut ty)?;
+        self.close_angle(system)?;
+        self.expect(system, b"(")?;
+        self.write(system, b" ")?;
+        let e0 = self.mark();
+        self.expression(system)?;
+        let e1 = self.mark();
+        let eo = self.cpp.operand;
+        let mut converted_class = false;
+        let mut upcast_base = NONE;
+        if eo.at == e0
+            && eo.end == e1
+            && eo.class != NONE
+            && (eo.reach == Reach::Value || eo.reach == Reach::Reference)
+        {
+            let mut tl = super::lisp::Lisp::new();
+            let (tc, tr) = match tl.read(ty.get()) {
+                Some(tn) => self.cpp_reach(&tl, tn),
+                None => (NONE, Reach::Value),
+            };
+            if ty.get().starts_with(b"(ptr ") {
+                let _ = self.cpp_implicit_pointer_conversion(system, eo.class, e0, e1)?;
+            } else if tc == NONE && tr != Reach::Pointer {
+                if self.cpp_implicit_conversion(system, eo.class, e0, e1)? {
+                    converted_class = true;
+                }
+            } else if !self.cpp.dependent
+                && tc != NONE
+                && tc == eo.class
+                && tr == Reach::Reference
+                && ty.get().starts_with(b"(rref ")
+            {
+                converted_class = true;
+            } else if tc != NONE && tc != eo.class && (tr == Reach::Reference || tr == Reach::Value)
+            {
+                let mut path = [0usize; 8];
+                let mut path_len = 0usize;
+                if self.find_base_path(eo.class, tc, &mut path, &mut path_len) && path_len > 0 {
+                    let mut cur_cls = eo.class;
+                    let mut pi = 0usize;
+                    let mut end_pos = e1;
+                    while pi < path_len {
+                        let cl = self.cpp.class_at(cur_cls);
+                        let bidx = path[pi];
+                        let mut fname = Line::new();
+                        fname.put(b" ");
+                        super::support::put_base_field_name(&cl, bidx, &mut fname);
+                        fname.put(b")");
+                        self.out.insert(system, end_pos, fname.get())?;
+                        self.out.insert(system, e0, b"(field ")?;
+                        end_pos += 7 + fname.length as u64;
+                        cur_cls = if cl.base_count > 0 {
+                            cl.bases[bidx]
+                        } else {
+                            cl.base
+                        };
+                        pi += 1;
+                    }
+                    converted_class = true;
+                    upcast_base = tc;
+                } else if tr == Reach::Value {
+                    converted_class = self.cpp_class_conversion(system, eo.class, tc, e0, e1)?;
+                }
+            }
+        }
+        if !converted_class {
+            let mut tl = super::lisp::Lisp::new();
+            let (tc, tr) = match tl.read(ty.get()) {
+                Some(tn) => self.cpp_reach(&tl, tn),
+                None => (NONE, Reach::Value),
+            };
+            if tc != NONE && tr == Reach::Value && self.cpp.class_at(tc).construct {
+                converted_class = self.cpp_construct_from(system, tc, e0, true)?;
+            }
+        }
+        self.expect(system, b")")?;
+        if converted_class {
+            self.out.remove(system, m, e0)?;
+        } else {
+            self.write(system, b")")?;
+        }
+        if upcast_base != NONE {
+            self.operand(m, upcast_base, Reach::Reference);
+            return Ok(());
+        }
+        let mut l = super::lisp::Lisp::new();
+        if let Some(node) = l.read(ty.get()) {
+            let (c, r) = self.cpp_reach(&l, node);
+            if c != NONE {
+                self.operand(m, c, r);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        let m = self.mark();
+        self.advance(system)?;
+        let mut placement = Line::new();
+        if self.is(b"(") {
+            self.advance(system)?;
+            let mut is_placement = !self.starts_type_ahead(system)?;
+            if !is_placement {
+                let rec = self.cpp_record(system)?;
+                let mut depth = 1u32;
+                while self.t.kind != Kind::End && depth > 0 {
+                    if self.is(b"(") {
+                        depth += 1;
+                    } else if self.is(b")") {
+                        depth -= 1;
+                    }
+                    self.advance(system)?;
+                }
+                is_placement = self.starts_type();
+                let r = self.cpp_range(rec);
+                self.cpp_replay(system, r.start, r.end, NONE)?;
+            }
+            if is_placement {
+                let p0 = self.mark();
+                self.assignment_expression(system)?;
+                let p1 = self.mark();
+                self.cpp_copy(system, p0, p1, &mut placement)?;
+                self.out.truncate(p0);
+                self.expect(system, b")")?;
+            } else {
+                let mut s = Specifiers::new(self.mark());
+                self.specifier_qualifier_list(system, &mut s)?;
+                self.expect(system, b")")?;
+                self.out.truncate(m);
+                return Err(self.cpp_not_covered(b"parenthesised `new (T)`"));
+            }
+        }
+        let mut s = Specifiers::new(self.mark());
+        self.specifier_qualifier_list(system, &mut s)?;
+        if self.is(b"*") {
+            return Err(self.cpp_not_covered(b"`new` of pointers"));
+        }
+        let mut ty = Line::new();
+        self.cpp_copy(system, s.type_start, s.end, &mut ty)?;
+        if self.is(b"[") {
+            self.advance(system)?;
+            let c0 = self.mark();
+            self.expression(system)?;
+            let c1 = self.mark();
+            let mut count = Line::new();
+            self.cpp_copy(system, c0, c1, &mut count)?;
+            self.expect(system, b"]")?;
+            self.out.truncate(m);
+            if placement.length == 0 {
+                self.runtime_declarations(system)?;
+            }
+            if self.is(b"(") {
+                self.advance(system)?;
+                self.expect(system, b")")?;
+            } else if self.is(b"{") {
+                self.advance(system)?;
+                self.expect(system, b"}")?;
+            }
+            let class = self.class_through(ty.get());
+            let mut local = Line::new();
+            self.cpp_temporary(b"__cap_new.", &mut local);
+            let mut line = Line::new();
+            line.put(b"(begin (local ");
+            line.put(local.get());
+            line.put(b" (ptr ");
+            line.put(ty.get());
+            line.put(b") (cast (ptr ");
+            line.put(ty.get());
+            line.put(b") ");
+            if placement.length > 0 {
+                line.put(placement.get());
+                line.put(b"))");
+            } else {
+                line.put(b"(call ");
+                line.put(if self.long64 {
+                    b"cxx/_Znam"
+                } else {
+                    b"cxx/_Znaj"
+                });
+                line.put(b" (mul (sizeof ");
+                line.put(ty.get());
+                line.put(b") (cast ");
+                line.put(if self.long64 {
+                    b"unsigned-long"
+                } else {
+                    b"unsigned"
+                });
+                line.put(b" ");
+                line.put(count.get());
+                line.put(b")))))");
+            }
+            line.put(b" ");
+            line.put(local.get());
+            line.put(b")");
+            if line.overflow || count.overflow || ty.overflow {
+                return Err(self.cpp_long());
+            }
+            self.write(system, line.get())?;
+            self.operand(m, class, Reach::Pointer);
+            return Ok(());
+        }
+        self.out.truncate(m);
+        if placement.length == 0 {
+            self.runtime_declarations(system)?;
+        }
+        let class = self.class_through(ty.get());
+        let mut local = Line::new();
+        self.cpp_temporary(b"__cap_new.", &mut local);
+        let mut line = Line::new();
+        line.put(b"(begin (local ");
+        line.put(local.get());
+        line.put(b" (ptr ");
+        line.put(ty.get());
+        line.put(b") (cast (ptr ");
+        line.put(ty.get());
+        line.put(b") ");
+        if placement.length > 0 {
+            line.put(placement.get());
+            line.put(b"))");
+        } else {
+            line.put(b"(call ");
+            line.put(if self.long64 {
+                b"cxx/_Znwm"
+            } else {
+                b"cxx/_Znwj"
+            });
+            line.put(b" (sizeof ");
+            line.put(ty.get());
+            line.put(b"))))");
+        }
+        self.write(system, line.get())?;
+        let parenthesised = self.is(b"(");
+        if parenthesised {
+            self.advance(system)?;
+        }
+        let ctor_k = if class != NONE {
+            self.cpp_constructor(class)
+        } else {
+            NONE
+        };
+        let mut implicit_copy_new = false;
+        let mut pre_parsed_arg = false;
+        let mut copy_arg = Line::new();
+        if class != NONE && parenthesised && !self.is(b")") {
+            let mut has_copy_ctor = false;
+            let mut single_or_no_ctor = ctor_k == NONE;
+            if ctor_k != NONE {
+                let ovs = self.cpp.overloads(ctor_k);
+                single_or_no_ctor = ovs.count <= 1;
+                let mut oi = 0usize;
+                while oi < ovs.count {
+                    let o = ovs.found[oi];
+                    if self.cpp_is_copy_constructor(o) || self.cpp_is_move_constructor(o) {
+                        has_copy_ctor = true;
+                        break;
+                    }
+                    oi += 1;
+                }
+            }
+            if !has_copy_ctor
+                && single_or_no_ctor
+                && (self.cpp.class_at(class).construct || ctor_k != NONE)
+            {
+                let a0 = self.mark();
+                self.assignment_expression(system)?;
+                let a1 = self.mark();
+                let is_single_same_class = if self.is(b")") {
+                    if self.cpp.operand.class == class && self.cpp.operand.at == a0 {
+                        true
+                    } else {
+                        let mut arg_ty = Line::new();
+                        if self
+                            .cpp_expression_type(system, a0, false, &mut arg_ty)
+                            .is_ok()
+                            && !arg_ty.overflow
+                        {
+                            let mut raw_t = arg_ty.get();
+                            loop {
+                                if raw_t.starts_with(b"(lease read ") && raw_t.ends_with(b")") {
+                                    raw_t = &raw_t[12..raw_t.len() - 1];
+                                } else if raw_t.starts_with(b"(lease write ")
+                                    && raw_t.ends_with(b")")
+                                {
+                                    raw_t = &raw_t[13..raw_t.len() - 1];
+                                } else if raw_t.starts_with(b"(rref ") && raw_t.ends_with(b")") {
+                                    raw_t = &raw_t[6..raw_t.len() - 1];
+                                } else if raw_t.starts_with(b"(const ") && raw_t.ends_with(b")") {
+                                    raw_t = &raw_t[7..raw_t.len() - 1];
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.cpp.class(raw_t) == class
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                self.cpp_copy(system, a0, a1, &mut copy_arg)?;
+                self.out.truncate(a0);
+                if is_single_same_class {
+                    self.expect(system, b")")?;
+                    implicit_copy_new = true;
+                } else {
+                    pre_parsed_arg = true;
+                }
+            }
+        }
+        if implicit_copy_new {
+            let mut needs_memberwise = false;
+            if self.cpp.class_at(class).base == NONE {
+                let mut mi = 0usize;
+                while mi < self.cpp.member_count {
+                    let fm = self.cpp.member_at(mi);
+                    if fm.class == class
+                        && fm.role == Role::Field
+                        && fm.field_class != NONE
+                        && self.user_copy(fm.field_class, false) != NONE
+                    {
+                        needs_memberwise = true;
+                        break;
+                    }
+                    mi += 1;
+                }
+            }
+            if needs_memberwise {
+                let mut src_local = Line::new();
+                self.cpp_temporary(b"__cap_src.", &mut src_local);
+                line.clear();
+                line.put(b" (local ");
+                line.put(src_local.get());
+                line.put(b" (ptr ");
+                line.put(ty.get());
+                line.put(b") (addr-of ");
+                line.put(copy_arg.get());
+                line.put(b"))");
+                self.write(system, line.get())?;
+                let mut mi = 0usize;
+                while mi < self.cpp.member_count {
+                    let fm = self.cpp.member_at(mi);
+                    if fm.class == class && fm.role == Role::Field {
+                        let fk = if fm.field_class != NONE {
+                            self.user_copy(fm.field_class, false)
+                        } else {
+                            NONE
+                        };
+                        line.clear();
+                        if fk != NONE {
+                            self.cpp.mark_member_used(fk);
+                            let fkm = self.cpp.member_at(fk);
+                            line.put(b" (call ");
+                            line.put(fkm.mangled());
+                            line.put(b" (addr-of (field (deref ");
+                            line.put(local.get());
+                            line.put(b") ");
+                            line.put(fm.name());
+                            line.put(b")) (borrow (field (deref ");
+                            line.put(src_local.get());
+                            line.put(b") ");
+                            line.put(fm.name());
+                            line.put(b")))");
+                        } else {
+                            line.put(b" (set! (field (deref ");
+                            line.put(local.get());
+                            line.put(b") ");
+                            line.put(fm.name());
+                            line.put(b") (field (deref ");
+                            line.put(src_local.get());
+                            line.put(b") ");
+                            line.put(fm.name());
+                            line.put(b"))");
+                        }
+                        self.write(system, line.get())?;
+                    }
+                    mi += 1;
+                }
+            } else {
+                line.clear();
+                line.put(b" (set! (deref ");
+                line.put(local.get());
+                line.put(b") ");
+                line.put(copy_arg.get());
+                line.put(b")");
+                self.write(system, line.get())?;
+            }
+        } else if class != NONE && (self.cpp.class_at(class).construct || ctor_k != NONE) {
+            let k = ctor_k;
+            let (refs, reads, classes) = if k == NONE {
+                (0, 0, [NO_PARAM; PARAMS])
+            } else {
+                let c = self.cpp.member_at(k);
+                (c.references, c.reads, c.classes)
+            };
+            line.clear();
+            line.put(b" (call ");
+            let at = self.mark() + line.length as u64;
+            self.constructor_name(system, class, &mut line)?;
+            let callee = (at, self.mark() + line.length as u64);
+            line.put(b" ");
+            line.put(local.get());
+            self.write(system, line.get())?;
+            self.cpp.argument_count = 0;
+            self.cpp.argument_types.clear();
+            if pre_parsed_arg {
+                self.write(system, b" ")?;
+                if refs & 1 != 0 {
+                    self.write(
+                        system,
+                        if reads & 1 != 0 {
+                            b"(borrow "
+                        } else {
+                            b"(borrow-mut "
+                        },
+                    )?;
+                    self.write(system, copy_arg.get())?;
+                    self.write(system, b")")?;
+                } else {
+                    self.write(system, copy_arg.get())?;
+                }
+                let mut arg_i = 1usize;
+                while self.is(b",") {
+                    self.advance(system)?;
+                    self.write(system, b" ")?;
+                    let is_ref = arg_i < 32 && refs & (1u32 << arg_i) != 0;
+                    if is_ref {
+                        let is_read = reads & (1u32 << arg_i) != 0;
+                        self.write(
+                            system,
+                            if is_read {
+                                b"(borrow "
+                            } else {
+                                b"(borrow-mut "
+                            },
+                        )?;
+                        self.assignment_expression(system)?;
+                        self.write(system, b")")?;
+                    } else {
+                        self.assignment_expression(system)?;
+                    }
+                    arg_i += 1;
+                }
+                self.expect(system, b")")?;
+            } else if parenthesised {
+                self.cpp.noting_arguments = k != NONE && self.cpp.overloads(k).count > 1;
+                self.call_arguments(system, refs, reads, &classes)?;
+            }
+            self.cpp_name_chosen(system, k, callee)?;
+            self.write(system, b")")?;
+        } else if parenthesised {
+            if !self.is(b")") {
+                line.clear();
+                line.put(b" (set! (deref ");
+                line.put(local.get());
+                line.put(b") ");
+                self.write(system, line.get())?;
+                self.assignment_expression(system)?;
+                self.write(system, b")")?;
+            } else {
+                line.clear();
+                line.put(b" (set! (deref ");
+                line.put(local.get());
+                line.put(b") (zero-init ");
+                line.put(ty.get());
+                line.put(b"))");
+                self.write(system, line.get())?;
+            }
+            self.expect(system, b")")?;
+        }
+        line.clear();
+        line.put(b" ");
+        line.put(local.get());
+        line.put(b")");
+        self.write(system, line.get())?;
+        self.operand(m, class, Reach::Pointer);
+        Ok(())
+    }
+
+    pub fn standard_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        let m = self.mark();
+        self.advance(system)?;
+        self.expect(system, b":")?;
+        self.expect(system, b":")?;
+        if self.cpp_is(b"template") {
+            self.advance(system)?;
+        }
+        let (w, n) = self.cpp_word();
+        match &w[..n] {
+            b"move" => {
+                self.advance(system)?;
+                self.expect(system, b"(")?;
+                self.write(system, b"(move ")?;
+                let inner = self.mark();
+                self.assignment_expression(system)?;
+                let o = self.cpp.operand;
+                self.expect(system, b")")?;
+                self.write(system, b")")?;
+                if o.at == inner
+                    && o.reach == Reach::Value
+                    && o.class != NONE
+                    && self.cpp.class_at(o.class).destructor
+                {
+                    self.out.remove(system, m, m + 6)?;
+                    self.out.insert(system, m, b"(borrow-mut ")?;
+                }
+                if o.at == inner {
+                    self.operand(m, o.class, o.reach);
+                }
+                Ok(())
+            }
+            b"make_unique" => {
+                self.advance(system)?;
+                self.expect(system, b"<")?;
+                let t0 = self.mark();
+                self.type_name(system)?;
+                self.close_angle(system)?;
+                let mut ty = Line::new();
+                let t1 = self.mark();
+                self.cpp_copy(system, t0, t1, &mut ty)?;
+                self.out.truncate(t0);
+                self.expect(system, b"(")?;
+                let class = self.class_through(ty.get());
+                let mut local = Line::new();
+                self.cpp_temporary(b"__cap_new.", &mut local);
+                let mut line = Line::new();
+                line.put(b"(begin (local ");
+                line.put(local.get());
+                line.put(b" (own ");
+                line.put(ty.get());
+                line.put(b") (cap-alloc ");
+                line.put(ty.get());
+                line.put(b"))");
+                self.write(system, line.get())?;
+                if class != NONE {
+                    let k = self.cpp_constructor(class);
+                    let (refs, reads, classes) = if k == NONE {
+                        (0, 0, [NO_PARAM; PARAMS])
+                    } else {
+                        let c = self.cpp.member_at(k);
+                        (c.references, c.reads, c.classes)
+                    };
+                    if self.cpp.class_at(class).construct || !self.is(b")") {
+                        line.clear();
+                        line.put(b" (call ");
+                        self.constructor_name(system, class, &mut line)?;
+                        line.put(b" (addr-of (deref ");
+                        line.put(local.get());
+                        line.put(b"))");
+                        self.write(system, line.get())?;
+                        self.call_arguments(system, refs, reads, &classes)?;
+                        self.write(system, b")")?;
+                    } else {
+                        self.expect(system, b")")?;
+                    }
+                } else if !self.is(b")") {
+                    line.clear();
+                    line.put(b" (set! (deref ");
+                    line.put(local.get());
+                    line.put(b") ");
+                    self.write(system, line.get())?;
+                    self.assignment_expression(system)?;
+                    self.write(system, b")")?;
+                    self.expect(system, b")")?;
+                } else {
+                    self.expect(system, b")")?;
+                }
+                line.clear();
+                line.put(b" (move ");
+                line.put(local.get());
+                line.put(b"))");
+                self.write(system, line.get())?;
+                self.operand(m, class, Reach::Own);
+                Ok(())
+            }
+            b"forward" => {
+                self.advance(system)?;
+                self.expect(system, b"<")?;
+                self.write(system, b"(forward ")?;
+                self.type_name(system)?;
+                self.close_angle(system)?;
+                self.expect(system, b"(")?;
+                self.write(system, b" ")?;
+                self.assignment_expression(system)?;
+                self.expect(system, b")")?;
+                self.write(system, b")")?;
+                Ok(())
+            }
+            b"make_shared" => {
+                self.advance(system)?;
+                self.expect(system, b"<")?;
+                self.write(system, b"(call std.make_shared ")?;
+                self.type_name(system)?;
+                self.close_angle(system)?;
+                self.expect(system, b"(")?;
+                if !self.is(b")") {
+                    self.write(system, b" ")?;
+                    self.argument_expression_list(system)?;
+                }
+                self.expect(system, b")")?;
+                self.write(system, b")")?;
+                Ok(())
+            }
+            b"shared_ptr" | b"weak_ptr" => {
+                let kind_head: &[u8] = if &w[..n] == b"shared_ptr" {
+                    b"(shared "
+                } else {
+                    b"(weak "
+                };
+                self.advance(system)?;
+                self.expect(system, b"<")?;
+                self.write(system, kind_head)?;
+                self.type_name(system)?;
+                self.close_angle(system)?;
+                self.write(system, b")")?;
+                if self.is(b"(") || self.is(b"{") {
+                    let close: &[u8] = if self.is(b"(") { b")" } else { b"}" };
+                    self.advance(system)?;
+                    self.wrap(system, m, b"(make ")?;
+                    if !self.is(close) {
+                        self.write(system, b" ")?;
+                        self.argument_expression_list(system)?;
+                    }
+                    self.expect(system, close)?;
+                    self.write(system, b")")?;
+                }
+                Ok(())
+            }
+            _ => Err(Error::at(
+                b"X005",
+                &self.t,
+                &[
+                    b"`std::",
+                    &w[..n],
+                    b"` is not in the covered C++ subset (specification section 11.4)",
+                ],
+            )),
+        }
+    }
+
+    pub(crate) fn call_arguments(
+        &mut self,
+        system: &mut System,
+        refs: u32,
+        reads: u32,
+        classes: &[u32; PARAMS],
+    ) -> Result<(), Error> {
+        let mut seen = [NONE; PARAMS];
+        self.cpp_arguments(system, refs, reads, classes, &mut seen)?;
+        Ok(())
+    }
+
+    pub(crate) fn cpp_cast_ahead(&mut self, system: &mut System) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        self.advance(system)?;
+        let cast = self.is(b"(") || self.is(b"{");
+        let r = self.cpp_range(start);
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        Ok(cast)
+    }
+
+    fn cpp_cast_body(
+        &mut self,
+        system: &mut System,
+        ty: &[u8],
+        dependent: bool,
+    ) -> Result<(), Error> {
+        let close: &[u8] = if self.is(b"{") { b"}" } else { b")" };
+        if !self.is(b"(") && !self.is(b"{") {
+            return Err(self.expected(b"`(` or `{` after a type"));
+        }
+        self.advance(system)?;
+        let empty = self.is(close);
+        self.write(
+            system,
+            if empty && dependent {
+                b"(make "
+            } else {
+                b"(cast "
+            },
+        )?;
+        self.write(system, ty)?;
+        if empty && !dependent {
+            self.write(system, b" (the int 0)")?;
+        } else if !empty {
+            self.write(system, b" ")?;
+            self.assignment_expression(system)?;
+        }
+        self.expect(system, close)?;
+        self.write(system, b")")
     }
 
     pub(crate) fn cpp_cast_operand(
@@ -43,11 +818,488 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn cpp_reanchor_operand(&mut self, m: u64) {
-        let o = self.cpp.operand;
-        if o.class != NONE && o.at != u64::MAX && o.at >= m && o.end <= self.mark() {
-            self.operand(m, o.class, o.reach);
+    pub(crate) fn cpp_class_enumerator_use(
+        &mut self,
+        system: &mut System,
+        c: usize,
+    ) -> Result<bool, Error> {
+        let m = self.mark();
+        self.expect(system, b":")?;
+        self.expect(system, b":")?;
+        if self.cpp_is(b"template") {
+            self.advance(system)?;
         }
+        let (w, n) = self.cpp_word();
+        if self.is_name() && self.cpp_class_enumerator(c, &w[..n]) {
+            self.cpp_class_constant_write(system, c, &w[..n])?;
+            self.advance(system)?;
+            return Ok(true);
+        }
+        let vt = if self.is_name() {
+            self.cpp.class_variable_template(c, &w[..n])
+        } else {
+            NONE
+        };
+        if vt != NONE {
+            self.out.truncate(m);
+            self.variable_id(system, vt)?;
+            return Ok(true);
+        }
+        let st = if self.is_name() {
+            self.cpp.static_member_template(c, &w[..n])
+        } else {
+            NONE
+        };
+        let mut use_st = st != NONE;
+        if use_st && self.cpp_static_member(c, &w[..n]) != NONE {
+            let look = self.cpp_record(system)?;
+            self.advance(system)?;
+            let mut prefer_non_tmpl = false;
+            if self.is(b"(") {
+                self.advance(system)?;
+                let mut argc = 0usize;
+                if !self.is(b")") {
+                    argc = 1;
+                    let mut pd = 0u32;
+                    while !self.is(b")") || pd > 0 {
+                        if self.t.kind == Kind::End {
+                            break;
+                        }
+                        if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                            pd += 1;
+                        } else if (self.is(b")") || self.is(b"]") || self.is(b"}")) && pd > 0 {
+                            pd -= 1;
+                        } else if pd == 0 && self.is(b",") {
+                            argc += 1;
+                        }
+                        self.advance(system)?;
+                    }
+                }
+                let k0 = self.cpp_static_member(c, &w[..n]);
+                let ovs = self.cpp.overloads(k0);
+                let mut oi = 0usize;
+                while oi < ovs.count {
+                    let om = self.cpp.member_at(ovs.found[oi]);
+                    if om.static_ && om.template == NONE && om.signature.1 > om.signature.0 {
+                        let mut sig = Line::new();
+                        if self.cpp_get(system, om.signature, &mut sig).is_ok() {
+                            let mut sl = super::lisp::Lisp::new();
+                            if let Some(sf) = sl.read(sig.get()) {
+                                let ps = super::classes::fn_parameters(&sl, sf);
+                                if ps != super::lisp::NIL {
+                                    let mut pc = 0usize;
+                                    let mut p = sl.first(ps);
+                                    while p != super::lisp::NIL {
+                                        let (_, next) = super::lisp::parameter(&sl, p);
+                                        pc += 1;
+                                        p = next;
+                                    }
+                                    if pc == argc {
+                                        prefer_non_tmpl = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    oi += 1;
+                }
+            }
+            let r = self.cpp_range(look);
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            if prefer_non_tmpl {
+                use_st = false;
+            }
+        }
+        if use_st {
+            self.out.truncate(m);
+            self.template_call(system, st)?;
+            return Ok(true);
+        }
+        let mt = if self.is_name() {
+            self.cpp.member_class_template(c, &w[..n])
+        } else {
+            NONE
+        };
+        if mt != NONE {
+            self.out.truncate(m);
+            self.cpp_member_class_template_temp(system, m, mt)?;
+            return Ok(true);
+        }
+        let nc = if self.is_name() {
+            self.cpp.nested_class_visible(c, &w[..n])
+        } else {
+            NONE
+        };
+        if nc != NONE {
+            self.out.truncate(m);
+            if self.cpp_scope_ahead(system, nc)? {
+                self.advance(system)?;
+                return self.cpp_class_enumerator_use(system, nc);
+            }
+            self.cpp_temporary_object(system, m, nc)?;
+            return Ok(true);
+        }
+        let mtd_cls = if self.is_name() {
+            let td = self.cpp.member_typedef_visible(c, &w[..n]);
+            if td != NONE {
+                let mut ty = [0u8; super::state::TYPE];
+                let tl = self.cpp.typedef_type(td, &mut ty);
+                self.cpp_class_of_type(&ty[..tl])
+            } else {
+                NONE
+            }
+        } else {
+            NONE
+        };
+        if mtd_cls != NONE {
+            self.out.truncate(m);
+            if self.cpp_scope_ahead(system, mtd_cls)? {
+                self.advance(system)?;
+                return self.cpp_class_enumerator_use(system, mtd_cls);
+            }
+            self.cpp_temporary_object(system, m, mtd_cls)?;
+            return Ok(true);
+        }
+        if self.is_name() {
+            let mut ftag = NONE;
+            let mut ti = 0usize;
+            while ti < self.cpp.tag_count {
+                if self.cpp.tags[ti].1 == b"enum."
+                    && self.cpp.tag_classes[ti] == c
+                    && self.cpp.tags[ti].0[..self.cpp.tags[ti].2] == w[..n]
+                {
+                    ftag = ti;
+                    break;
+                }
+                ti += 1;
+            }
+            if ftag != NONE {
+                self.out.truncate(m);
+                self.advance(system)?;
+                if self.is(b":") {
+                    self.advance(system)?;
+                    self.expect(system, b":")?;
+                    let (ew, en) = self.cpp_word();
+                    let ev = self.cpp_class_enumerator_value(0x4000_0000 | ftag, &ew[..en]);
+                    let mut full = Line::new();
+                    self.cpp_tag_lisp(ftag, &mut full);
+                    let mut line = Line::new();
+                    line.put(b"(the ");
+                    line.put(full.get());
+                    line.put(b" ");
+                    if let Some(v) = ev {
+                        if v < 0 {
+                            line.put(b"-");
+                            line.number(v.unsigned_abs() as u64);
+                        } else {
+                            line.number(v as u64);
+                        }
+                    } else {
+                        line.put(b"0");
+                    }
+                    line.put(b")");
+                    self.cpp_write_line(system, &line)?;
+                    self.advance(system)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let k = if self.is_name() {
+            self.cpp_static_member(c, &w[..n])
+        } else {
+            NONE
+        };
+        if k == NONE {
+            let (mk, sub_steps) = if self.is_name() {
+                self.cpp.member(c, &w[..n])
+            } else {
+                (NONE, 0)
+            };
+            if mk != NONE {
+                let mem = self.cpp.member_at(mk);
+                if mem.role == Role::Method
+                    && self.cpp.method != NONE
+                    && self.cpp.class != NONE
+                    && (self.cpp.class == c || self.base_steps(self.cpp.class, c) > 0)
+                {
+                    let steps = self.base_steps(self.cpp.class, c) + sub_steps;
+                    self.advance(system)?;
+                    if self.is(b"(") {
+                        let mut this = Line::new();
+                        this.put(b"this");
+                        self.member_call(system, m, &this, self.cpp.class, steps, mk, false)?;
+                        return Ok(true);
+                    }
+                    let mut line = Line::new();
+                    line.put(mem.mangled());
+                    self.cpp_write_line(system, &line)?;
+                    return Ok(true);
+                }
+                let mut line = Line::new();
+                if mem.role == Role::Method {
+                    line.put(mem.mangled());
+                } else {
+                    line.put(self.cpp.class_at(c).lisp());
+                    line.put(b".");
+                    line.put(&w[..n]);
+                }
+                self.cpp_write_line(system, &line)?;
+                self.advance(system)?;
+                if mem.role == Role::Field {
+                    self.operand(m, mem.field_class, mem.field_reach);
+                }
+                return Ok(true);
+            }
+            return Err(self.cpp_not_covered(b"`S::NAME` other than a known member of class `S`"));
+        }
+        self.advance(system)?;
+        if !self.is(b"(") {
+            let member = self.cpp.member_at(k);
+            self.cpp.mark_member_used(k);
+            self.out.truncate(m);
+            self.write(system, member.mangled())?;
+            return Ok(true);
+        }
+        self.static_member_call(system, m, k)?;
+        Ok(true)
+    }
+
+    fn cpp_dependent_template_member(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        arrow: bool,
+        template: bool,
+    ) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        self.advance(system)?;
+        let mut taken = self.is(b"<");
+        if taken && !template {
+            self.advance(system)?;
+            taken = self.starts_type_ahead(system)?;
+        }
+        let r = self.cpp_range(start);
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        if !taken {
+            return Ok(false);
+        }
+        self.wrap(
+            system,
+            m,
+            if arrow {
+                b"(member (deref "
+            } else {
+                b"(member "
+            },
+        )?;
+        self.write(system, if arrow { b") " } else { b" " })?;
+        self.write_token(system)?;
+        self.advance(system)?;
+        let mut types = Line::new();
+        self.template_arguments(system, super::state::PARAMETERS, &mut types)?;
+        if types.overflow {
+            return Err(self.cpp_long());
+        }
+        self.write(system, b" [")?;
+        self.write(system, types.get())?;
+        self.write(system, b"])")?;
+        Ok(true)
+    }
+
+    pub(crate) fn cpp_enum_cast(&mut self, system: &mut System, i: usize) -> Result<(), Error> {
+        let mut ty = Line::new();
+        self.cpp_tag_lisp(i, &mut ty);
+        self.advance(system)?;
+        self.cpp_cast_body(system, ty.get(), false)
+    }
+
+    fn cpp_enumerator_ahead(&mut self, system: &mut System, c: usize) -> Result<bool, Error> {
+        self.advance(system)?;
+        if self.is(b"<") && (c != NONE || self.skip_angles(system).is_err()) {
+            return Ok(false);
+        }
+        if !self.is(b":") {
+            return Ok(false);
+        }
+        self.advance(system)?;
+        if !self.is(b":") {
+            return Ok(false);
+        }
+        self.advance(system)?;
+        if self.cpp_is(b"template") {
+            self.advance(system)?;
+        }
+        if !self.is_name() {
+            return Ok(false);
+        }
+        let (w, n) = self.cpp_word();
+        let (mk, _) = if c != NONE {
+            self.cpp.member(c, &w[..n])
+        } else {
+            (NONE, 0)
+        };
+        let static_fn = c != NONE && self.cpp_static_member(c, &w[..n]) != NONE;
+        let static_tmpl = c != NONE && self.cpp.static_member_template(c, &w[..n]) != NONE;
+        let static_var_tmpl = c != NONE && self.cpp.class_variable_template(c, &w[..n]) != NONE;
+        let member_cls_tmpl = c != NONE && self.cpp.member_class_template(c, &w[..n]) != NONE;
+        let nested_cls = c != NONE && self.cpp.nested_class_visible(c, &w[..n]) != NONE;
+        let member_td_cls = c != NONE && !nested_cls && {
+            let td = self.cpp.member_typedef_visible(c, &w[..n]);
+            if td != NONE {
+                let mut ty = [0u8; super::state::TYPE];
+                let tl = self.cpp.typedef_type(td, &mut ty);
+                self.cpp_class_of_type(&ty[..tl]) != NONE
+            } else {
+                false
+            }
+        };
+        let base_method = mk != NONE
+            && self.cpp.method != NONE
+            && self.cpp.class != NONE
+            && self.cpp.member_at(mk).role == Role::Method
+            && (self.cpp.class == c || self.base_steps(self.cpp.class, c) > 0);
+        let nested_enum = c != NONE && !nested_cls && {
+            let mut ftag = false;
+            let mut ti = 0usize;
+            while ti < self.cpp.tag_count {
+                if self.cpp.tags[ti].1 == b"enum."
+                    && self.cpp.tag_classes[ti] == c
+                    && self.cpp.tags[ti].0[..self.cpp.tags[ti].2] == w[..n]
+                {
+                    ftag = true;
+                    break;
+                }
+                ti += 1;
+            }
+            ftag
+        };
+        let known = c == NONE
+            || static_fn
+            || static_tmpl
+            || static_var_tmpl
+            || member_cls_tmpl
+            || nested_cls
+            || member_td_cls
+            || nested_enum
+            || base_method
+            || self.cpp_class_enumerator(c, &w[..n])
+            || mk != NONE;
+        self.advance(system)?;
+        let is_lparen = self.is(b"(");
+        let is_lt = self.is(b"<");
+        let is_lbrace = self.is(b"{");
+        let double_colon = if self.is(b":") {
+            self.advance(system)?;
+            self.is(b":")
+        } else {
+            false
+        };
+        Ok(known
+            && (!is_lparen
+                || static_fn
+                || static_tmpl
+                || member_cls_tmpl
+                || nested_cls
+                || base_method
+                || c == NONE)
+            && (!is_lt || static_tmpl || static_var_tmpl || member_cls_tmpl || c == NONE)
+            && (!is_lbrace || member_cls_tmpl || nested_cls || member_td_cls || c == NONE)
+            && (!double_colon || nested_cls || member_td_cls || nested_enum || c == NONE))
+    }
+
+    fn cpp_functional_cast(&mut self, system: &mut System) -> Result<(), Error> {
+        let binding = self.cpp.binding_at(self.cpp.bound(self.text()));
+        self.advance(system)?;
+        let dependent = self.cpp.dependent;
+        self.cpp_cast_body(system, binding.lisp(), dependent)
+    }
+
+    fn cpp_guide_fixed_before_pack(
+        &mut self,
+        system: &mut System,
+        mt: usize,
+    ) -> Result<usize, Error> {
+        let kept = self.cpp_keep_spelling();
+        let mut gi = 0;
+        while gi < self.cpp.guide_count {
+            let g = self.cpp.guide_at(gi);
+            if g.template == mt && !g.params.is_empty() {
+                let mut at = g.params.start;
+                let mut depth = 0u32;
+                let mut commas = 0usize;
+                let mut has_dots = false;
+                while at < g.params.end {
+                    let (tok, next) = self.cpp_load(system, at)?;
+                    at = next;
+                    if tok.kind == Kind::Punctuator {
+                        let text = &self.pp.text[..tok.length];
+                        if text == b"(" || text == b"[" || text == b"{" || text == b"<" {
+                            depth += 1;
+                        } else if text == b")" || text == b"]" || text == b"}" || text == b">" {
+                            depth = depth.saturating_sub(1);
+                        } else if depth == 1 && text == b"," {
+                            commas += 1;
+                        } else if depth == 1 && text == b"..." {
+                            has_dots = true;
+                            break;
+                        }
+                    }
+                }
+                if has_dots {
+                    self.cpp_restore_spelling(&kept);
+                    return Ok(commas);
+                }
+            }
+            gi += 1;
+        }
+        self.cpp_restore_spelling(&kept);
+        Ok(0)
+    }
+
+    pub(crate) fn cpp_kept_lease_result(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        result: (u64, u64),
+    ) -> Result<(), Error> {
+        if result.1 <= result.0 {
+            return Ok(());
+        }
+        let mut text = Line::new();
+        self.cpp_get(system, result, &mut text)?;
+        self.cpp_lease_result(system, m, text.get())
+    }
+
+    pub(crate) fn cpp_lease_result(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        result: &[u8],
+    ) -> Result<(), Error> {
+        let mut l = super::lisp::Lisp::new();
+        let r = match l.read(result) {
+            Some(r) => r,
+            None => return Err(self.cpp_long()),
+        };
+        let is_rref = l.is(r, b"rref");
+        if !l.is(r, b"lease") && !is_rref {
+            let (class, reach) = self.cpp_reach(&l, r);
+            if class != NONE && (reach == Reach::Pointer || reach == Reach::Value) {
+                self.cpp_operand(m, class, reach);
+            }
+            return Ok(());
+        }
+        self.wrap(system, m, b"(deref ")?;
+        self.write(system, b")")?;
+        let referred = if is_rref { l.nth(r, 1) } else { l.nth(r, 2) };
+        if referred != super::lisp::NIL {
+            let (class, reach) = self.cpp_reach(&l, referred);
+            if class != NONE {
+                self.cpp_operand(m, class, reach);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn cpp_member_call(
@@ -60,6 +1312,852 @@ impl Parser {
         k: usize,
     ) -> Result<(), Error> {
         self.member_call(system, m, this, c, steps, k, true)
+    }
+
+    pub(crate) fn cpp_member_callee(
+        &mut self,
+        system: &mut System,
+        k: usize,
+        line: &mut Line,
+    ) -> Result<[u32; super::state::PARAMS], Error> {
+        let member = self.cpp.member_at(k);
+        let mut classes = member.classes;
+        let found = if (member.role == Role::Method || member.role == Role::Constructor)
+            && member.template == NONE
+        {
+            self.cpp.overloads(k)
+        } else {
+            super::state::Candidates::new()
+        };
+        if found.count < 2 {
+            line.put(member.mangled());
+            return Ok(classes);
+        }
+        if found.overflow {
+            return Err(Error::at(
+                b"R010",
+                &self.t,
+                &[b"too many overloads of one member function"],
+            ));
+        }
+        let shared = self.cpp.member_at(found.found[1]).mangled() == member.mangled();
+        if !shared {
+            line.put(b"(overload \"");
+            if member.role == Role::Constructor {
+                line.put(self.cpp.class_at(member.class).name());
+            } else {
+                line.put(member.name());
+            }
+            line.put(b"\"");
+        }
+        if self.cpp_overloads_differ(system, k)? {
+            let owner_cls = self.cpp.class_at(member.class);
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[
+                    b"overloads of member `",
+                    if member.role == Role::Constructor {
+                        owner_cls.name()
+                    } else {
+                        member.name()
+                    },
+                    b"` that differ in which parameters are references, or in returning one, are not in the covered C++ subset",
+                ],
+            ));
+        }
+        let copy = self.cpp_is_copy_constructor(k) || self.cpp_is_move_constructor(k);
+        let mut i = 0;
+        while i < found.count {
+            let o = self.cpp.member_at(found.found[i]);
+            if o.deleted
+                || (o.role == Role::Constructor
+                    && !copy
+                    && (self.cpp_is_copy_constructor(found.found[i])
+                        || self.cpp_is_move_constructor(found.found[i])))
+            {
+                i += 1;
+                continue;
+            }
+            let mut p = 0;
+            while p < super::state::PARAMS {
+                if o.classes[p] != classes[p] {
+                    classes[p] = super::state::NO_PARAM;
+                }
+                p += 1;
+            }
+            self.cpp.mark_member_used(found.found[i]);
+            if !shared {
+                line.put(b" ");
+                line.put(o.mangled());
+            }
+            i += 1;
+        }
+        if shared {
+            line.put(member.mangled());
+        } else {
+            line.put(b")");
+        }
+        Ok(classes)
+    }
+
+    fn cpp_member_class_template_temp(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        mt: usize,
+    ) -> Result<(), Error> {
+        let at = self.t;
+        self.advance(system)?;
+        let tp = self.cpp.template_at(mt);
+        if self.is(b"<") {
+            let mut types = Line::new();
+            self.cpp.arguments_of = mt;
+            let limit = if tp.pack != NONE {
+                super::state::PARAMETERS
+            } else {
+                tp.count
+            };
+            let count = self.template_arguments(system, limit, &mut types)?;
+            let row = if tp.pack != NONE {
+                let arity = count.saturating_sub(tp.pack);
+                self.cpp_class_pack_row(system, mt, arity, &at)?
+            } else {
+                mt
+            };
+            let cls = self.instance_for(system, row, types.get(), &at)?;
+            if self.is(b":") {
+                self.cpp_class_enumerator_use(system, cls)?;
+                return Ok(());
+            }
+            return self.cpp_temporary_object_args(system, m, cls);
+        }
+        if !self.is(b"(") && !self.is(b"{") {
+            return Err(self.cpp_not_covered(b"a class name used as a value"));
+        }
+        if tp.pack != NONE {
+            let brace = self.is(b"{");
+            let open_tok: &[u8] = if brace { b"{" } else { b"(" };
+            let close_tok: &[u8] = if brace { b"}" } else { b")" };
+            let start = self.cpp_record(system)?;
+            let mut depth = 0u32;
+            let mut argc = 0usize;
+            let mut non_empty = false;
+            loop {
+                if self.t.kind == Kind::End {
+                    self.cpp_stop();
+                    return Err(self.expected(b"the end of constructor arguments"));
+                }
+                if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                    if depth == 0 && self.is(open_tok) {
+                        depth = 1;
+                        self.advance(system)?;
+                        continue;
+                    }
+                    depth += 1;
+                    non_empty = true;
+                } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
+                    depth = depth.saturating_sub(1);
+                    let done = depth == 0 && self.is(close_tok);
+                    self.advance(system)?;
+                    if done {
+                        break;
+                    }
+                    continue;
+                } else if depth == 1 && self.is(b",") {
+                    argc += 1;
+                } else if depth >= 1 {
+                    non_empty = true;
+                }
+                self.advance(system)?;
+            }
+            if non_empty {
+                argc += 1;
+            }
+            let r = self.cpp_range(start);
+            let fixed = self.cpp_guide_fixed_before_pack(system, mt)?;
+            let pack_arity = argc.saturating_sub(fixed);
+            let mut types = Line::new();
+            if pack_arity > 0 && !brace {
+                let snap = self.cpp_snapshot();
+                let out_mark = self.mark();
+                let hoisted_mark = self.hoisted.length();
+                let prev_sfinae = self.cpp.sfinae;
+                self.cpp.sfinae = true;
+                let replay_depth = self.cpp_replay(system, r.start, r.end, NONE)?;
+                let parsed = self.cpp_read_arguments(system);
+                self.cpp.sfinae = prev_sfinae;
+                if parsed.is_err() {
+                    let _ = self.cpp_abandon(system, replay_depth);
+                }
+                let args = parsed?;
+                let mut l = super::lisp::Lisp::new();
+                if let Some(mut node) = l.read(args.types.get()) {
+                    let mut ai = 0usize;
+                    let mut written = 0usize;
+                    while node != super::lisp::NIL {
+                        if ai >= fixed {
+                            if written > 0 {
+                                types.put(b" ");
+                            }
+                            types.put(l.bytes(node));
+                            written += 1;
+                        }
+                        node = l.next(node);
+                        ai += 1;
+                    }
+                }
+                self.cpp_restore(system, &snap)?;
+                self.out.truncate(out_mark);
+                self.hoisted.truncate(hoisted_mark);
+            }
+            let row = self.cpp_class_pack_row(system, mt, pack_arity, &at)?;
+            let cls = self.instance_for(system, row, types.get(), &at)?;
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            return self.cpp_temporary_object_args(system, m, cls);
+        }
+        if let Some(cls) = self.cpp_ctad_deduce(system, mt, false, &at)? {
+            return self.cpp_temporary_object_args(system, m, cls);
+        }
+        Err(self.cpp_not_covered(b"a class template used without arguments"))
+    }
+
+    pub(crate) fn cpp_member_returns_lease(
+        &mut self,
+        system: &mut System,
+        signature: (u64, u64),
+    ) -> Result<bool, Error> {
+        let mut sig = Line::new();
+        self.cpp_get(system, signature, &mut sig)?;
+        let mut l = super::lisp::Lisp::new();
+        let form = match l.read(sig.get()) {
+            Some(f) => f,
+            None => return Err(self.cpp_long()),
+        };
+        let params = super::classes::fn_parameters(&l, form);
+        if params == super::lisp::NIL {
+            return Ok(false);
+        }
+        let result = l.next(params);
+        Ok(result != super::lisp::NIL && l.bytes(result).starts_with(b"(lease "))
+    }
+
+    pub(crate) fn cpp_operand(&mut self, at: u64, class: usize, reach: Reach) {
+        self.operand(at, class, reach);
+    }
+
+    fn cpp_pick_member_call(
+        &mut self,
+        system: &mut System,
+        class: usize,
+        name: &[u8],
+    ) -> Result<(usize, usize), Error> {
+        let (kn, sn) = self.cpp.member_prefer(class, name, false);
+        let (kt, st) = self.cpp.member_prefer(class, name, true);
+        if kn != NONE && kt != NONE && self.cpp.member_at(kn).role != Role::Field {
+            let save = self.cpp_record(system)?;
+            self.advance(system)?;
+            let mut arity = 0usize;
+            if !self.is(b")") {
+                arity = 1;
+                let mut pdepth = 0u32;
+                let mut adepth = 0u32;
+                let mut prev_name = false;
+                while self.t.kind != Kind::End {
+                    let is_n = self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName;
+                    if self.is(b"(") || self.is(b"[") || self.is(b"{") {
+                        pdepth += 1;
+                    } else if self.is(b")") {
+                        if pdepth == 0 {
+                            break;
+                        }
+                        pdepth -= 1;
+                    } else if self.is(b"]") || self.is(b"}") {
+                        pdepth = pdepth.saturating_sub(1);
+                    } else if pdepth == 0 && self.is(b"<") && (adepth > 0 || prev_name) {
+                        adepth += 1;
+                    } else if pdepth == 0 && self.is(b">") && adepth > 0 {
+                        adepth -= 1;
+                    } else if pdepth == 0 && self.is(b">>") && adepth >= 2 {
+                        adepth -= 2;
+                    } else if pdepth == 0 && adepth == 0 && self.is(b",") {
+                        arity += 1;
+                    }
+                    prev_name = is_n;
+                    self.advance(system)?;
+                }
+            }
+            let r = self.cpp_range(save);
+            self.cpp_replay(system, r.start, r.end, NONE)?;
+            let found = self.cpp.overloads(kn);
+            let mut fits = false;
+            let mut fi = 0usize;
+            while fi < found.count {
+                let o = self.cpp.member_at(found.found[fi]);
+                if o.template == NONE && !o.deleted {
+                    let max_p = self.cpp_sig_param_count(system, o.signature)?;
+                    if arity <= max_p {
+                        fits = true;
+                        break;
+                    }
+                }
+                fi += 1;
+            }
+            if !fits {
+                return Ok((kt, st));
+            }
+        }
+        if kn != NONE {
+            Ok((kn, sn))
+        } else {
+            Ok((kt, st))
+        }
+    }
+
+    pub(crate) fn cpp_postfix(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
+        if self.is(b"(") {
+            if self.cpp_consteval_call(system, m)? {
+                return Ok(true);
+            }
+            return self.cpp_call_operator(system, m);
+        }
+        if self.is(b"[") {
+            return self.cpp_subscript_operator(system, m);
+        }
+        if self.is(b"++") || self.is(b"--") {
+            let o = self.cpp.operand;
+            if o.at == m
+                && o.end == self.mark()
+                && o.class != NONE
+                && (o.reach == Reach::Value || o.reach == Reach::Reference)
+            {
+                let op_name: &[u8] = if self.is(b"++") {
+                    b"operator++"
+                } else {
+                    b"operator--"
+                };
+                let (k, steps) = self.cpp.member(o.class, op_name);
+                if k != NONE {
+                    self.advance(system)?;
+                    let mut head = Line::new();
+                    head.put(b"(call ");
+                    let _ = self.cpp_member_callee(system, k, &mut head)?;
+                    head.put(b" ");
+                    let mut i = 0;
+                    while i < steps {
+                        head.put(b"(addr-of (field (deref ");
+                        i += 1;
+                    }
+                    head.put(b"(addr-of ");
+                    self.wrap(system, m, head.get())?;
+                    self.write(system, b")")?;
+                    let mut i = 0;
+                    while i < steps {
+                        self.write(system, b") __base))")?;
+                        i += 1;
+                    }
+                    self.write(system, b" (the int 0))")?;
+                    let sig = self.cpp.member_at(k).signature;
+                    self.cpp_reference_result(system, m, sig)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if !self.is(b".") && !self.is(b"->") {
+            return Ok(false);
+        }
+        let arrow = self.is(b"->");
+        let o = self.cpp.operand;
+        let known = o.at == m && o.end == self.mark() && o.class != NONE;
+        self.advance(system)?;
+        if self.is(b"*") {
+            self.advance(system)?;
+            if arrow {
+                self.wrap(system, m, b"(deref ")?;
+                self.write(system, b")")?;
+            }
+            let pm0 = self.mark();
+            self.write(system, b" ")?;
+            self.primary_expression(system)?;
+            let _ = pm0;
+            if self.is(b"(") {
+                self.advance(system)?;
+                self.wrap(system, m, b"(member-call ")?;
+                if !self.is(b")") {
+                    self.write(system, b" ")?;
+                    self.argument_expression_list(system)?;
+                }
+                self.expect(system, b")")?;
+                self.write(system, b")")?;
+            } else {
+                self.wrap(system, m, b"(member-access ")?;
+                self.write(system, b")")?;
+            }
+            self.cpp.operand.at = u64::MAX;
+            return Ok(true);
+        }
+        if self.is(b"~") {
+            self.advance(system)?;
+            if !self.is_name() {
+                return Err(self.expected(b"a destructor name after `~`"));
+            }
+            let (dw, dn) = self.cpp_word();
+            let dc = if known {
+                o.class
+            } else {
+                self.cpp_class_or_typedef(&dw[..dn])
+            };
+            self.advance(system)?;
+            self.expect(system, b"(")?;
+            self.expect(system, b")")?;
+            if dc == NONE && !self.cpp.dependent && !self.cpp.generic {
+                self.wrap(system, m, b"(cast void ")?;
+                self.write(system, b")")?;
+                self.cpp.operand.at = u64::MAX;
+                return Ok(true);
+            }
+            let mut head = Line::new();
+            head.put(b"(call ");
+            if dc != NONE {
+                self.destructor_name(dc, &mut head);
+            } else {
+                head.put(&dw[..dn]);
+                head.put(b".~");
+                head.put(&dw[..dn]);
+            }
+            if arrow {
+                head.put(b" ");
+            } else {
+                head.put(b" (addr-of ");
+            }
+            self.wrap(system, m, head.get())?;
+            self.write(system, if arrow { b")" } else { b"))" })?;
+            self.cpp.operand.at = u64::MAX;
+            return Ok(true);
+        }
+        let template = self.cpp_is(b"template");
+        if template {
+            self.advance(system)?;
+        }
+        if !self.is_name() {
+            return Err(self.expected(b"a member name"));
+        }
+        let (w, n) = self.cpp_word();
+        let name = &w[..n];
+        if self.cpp.trial && !known {
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[b"member `", name, b"` of something that is not a class"],
+            ));
+        }
+        let mut o = o;
+        let mut fits = known
+            && if arrow {
+                o.reach == Reach::Pointer || o.reach == Reach::Own
+            } else {
+                o.reach == Reach::Value || o.reach == Reach::Reference
+            };
+        if !fits && known && arrow && (o.reach == Reach::Value || o.reach == Reach::Reference) {
+            let mut hops = 0usize;
+            while hops < 8
+                && o.class != NONE
+                && (o.reach == Reach::Value || o.reach == Reach::Reference)
+            {
+                let op_at = self.t;
+                self.cpp_complete_pending_class(system, o.class, &op_at)?;
+                let (op_k, op_steps) = self.cpp.member(o.class, b"operator->");
+                if op_k == NONE || self.cpp.member_at(op_k).role != Role::Method {
+                    break;
+                }
+                self.cpp.mark_member_used(op_k);
+                let op_member = self.cpp.member_at(op_k);
+                let end = self.mark();
+                self.cpp_materialize_this(system, o.class, m, end)?;
+                let end = self.mark();
+                let mut object = Line::new();
+                self.cpp_copy(system, m, end, &mut object)?;
+                let mut call = Line::new();
+                call.put(b"(call ");
+                call.put(op_member.mangled());
+                if op_steps == 0 {
+                    call.put(b" ");
+                    call.put(object.get());
+                    call.put(b")");
+                } else {
+                    call.put(b" (addr-of ");
+                    let mut bi = 0;
+                    while bi < op_steps {
+                        call.put(b"(field ");
+                        bi += 1;
+                    }
+                    call.put(b"(deref ");
+                    call.put(object.get());
+                    call.put(b")");
+                    bi = 0;
+                    while bi < op_steps {
+                        call.put(b" __base)");
+                        bi += 1;
+                    }
+                    call.put(b"))");
+                }
+                if call.overflow {
+                    return Err(self.cpp_long());
+                }
+                self.out.truncate(m);
+                self.cpp_write_line(system, &call)?;
+                self.cpp.operand.class = NONE;
+                self.cpp_reference_result(system, m, op_member.signature)?;
+                o = self.cpp.operand;
+                if o.at == m
+                    && o.end == self.mark()
+                    && o.class != NONE
+                    && (o.reach == Reach::Pointer || o.reach == Reach::Own)
+                {
+                    fits = true;
+                    break;
+                }
+                hops += 1;
+            }
+        }
+        if !fits {
+            if known && !arrow && o.reach == Reach::Own {
+                return self.unique_member(system, m, name);
+            }
+            if self.cpp.dependent
+                && !known
+                && self.cpp_dependent_template_member(system, m, arrow, template)?
+            {
+                return Ok(true);
+            }
+            if !arrow && !known && self.cpp_coro_handle_call(system, m, name)? {
+                return Ok(true);
+            }
+            if arrow {
+                self.wrap(system, m, b"(field (deref ")?;
+                self.write(system, b") ")?;
+            } else {
+                self.wrap(system, m, b"(field ")?;
+                self.write(system, b" ")?;
+            }
+            self.write_token(system)?;
+            self.advance(system)?;
+            self.write(system, b")")?;
+            return Ok(true);
+        }
+        let at = self.t;
+        self.cpp_complete_pending_class(system, o.class, &at)?;
+        let mut lookup_class = o.class;
+        let mut qualified_base = false;
+        let mut qname_buf = [0u8; super::state::NAME];
+        let mut qname_len = 0usize;
+        {
+            let qsave = self.cpp_record(system)?;
+            self.advance(system)?;
+            let mut is_qual = false;
+            if self.is(b":") {
+                self.advance(system)?;
+                is_qual = self.is(b":");
+            } else if self.is(b"<") {
+                let mut depth = 1u32;
+                self.advance(system)?;
+                while depth > 0 && self.t.kind != Kind::End {
+                    if self.is(b"<") {
+                        depth += 1;
+                    } else if self.is(b">") {
+                        depth -= 1;
+                    } else if self.is(b">>") {
+                        depth = depth.saturating_sub(2);
+                    }
+                    self.advance(system)?;
+                }
+                if self.is(b":") {
+                    self.advance(system)?;
+                    is_qual = self.is(b":");
+                }
+            }
+            let qr = self.cpp_range(qsave);
+            self.cpp_replay(system, qr.start, qr.end, NONE)?;
+            if is_qual {
+                let mut qual_cls = NONE;
+                let cls_ns = self.cpp.class_at(o.class).namespace;
+                let mut tmpl = self.cpp.class_template(name);
+                if tmpl == NONE && cls_ns != GLOBAL {
+                    tmpl = self.cpp.class_template_in(cls_ns, name);
+                }
+                self.advance(system)?;
+                if self.is(b"<") && tmpl != NONE {
+                    qual_cls = self.template_id(system, tmpl, &at)?;
+                } else if self.is(b"<") {
+                    self.skip_angles(system)?;
+                } else {
+                    qual_cls = self.cpp_class_or_typedef(name);
+                }
+                self.expect(system, b":")?;
+                self.expect(system, b":")?;
+                if self.cpp_is(b"template") {
+                    self.advance(system)?;
+                }
+                if !self.is_name() {
+                    return Err(self.expected(b"a member name after `::`"));
+                }
+                let (mw, mn) = self.cpp_word();
+                let copy_n = mn.min(qname_buf.len());
+                qname_buf[..copy_n].copy_from_slice(&mw[..copy_n]);
+                qname_len = copy_n;
+                if qual_cls != NONE {
+                    self.cpp_complete_pending_class(system, qual_cls, &at)?;
+                    lookup_class = qual_cls;
+                    qualified_base = true;
+                }
+            }
+        }
+        let name: &[u8] = if qname_len > 0 {
+            &qname_buf[..qname_len]
+        } else {
+            name
+        };
+        let (mut k, mut steps) = self.cpp.member(lookup_class, name);
+        if k != NONE && lookup_class != o.class {
+            let base_dist = self.base_steps(o.class, lookup_class);
+            if base_dist > 0 {
+                steps += base_dist;
+            }
+        }
+        if k == NONE {
+            let st = self.cpp.static_member_template(lookup_class, name);
+            if st != NONE {
+                self.out.truncate(m);
+                self.template_call(system, st)?;
+                return Ok(true);
+            }
+            if self.cpp_class_enumerator(lookup_class, name) {
+                self.out.truncate(m);
+                self.cpp_class_constant_write(system, lookup_class, name)?;
+                self.advance(system)?;
+                return Ok(true);
+            }
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[
+                    b"no member `",
+                    name,
+                    b"` in class `",
+                    self.cpp.class_at(lookup_class).name(),
+                    b"`",
+                ],
+            ));
+        }
+        self.advance(system)?;
+        if self.is(b"<") {
+            let (kt, st) = self.cpp.member_prefer(lookup_class, name, true);
+            if kt != NONE {
+                k = kt;
+                steps = st;
+                if lookup_class != o.class {
+                    let base_dist = self.base_steps(o.class, lookup_class);
+                    if base_dist > 0 {
+                        steps += base_dist;
+                    }
+                }
+            }
+        } else if self.is(b"(") {
+            let (kn, sn) = self.cpp_pick_member_call(system, lookup_class, name)?;
+            if kn != NONE {
+                k = kn;
+                steps = sn;
+                if lookup_class != o.class {
+                    let base_dist = self.base_steps(o.class, lookup_class);
+                    if base_dist > 0 {
+                        steps += base_dist;
+                    }
+                }
+            }
+        }
+        let deduced = self.cpp.member_at(k).template != NONE && self.is(b"(");
+        let explicit = self.cpp.member_at(k).template != NONE && !deduced;
+        let k = if deduced {
+            k
+        } else {
+            let mut recv_expr = Line::new();
+            let end_m = self.mark();
+            self.cpp_copy(system, m, end_m, &mut recv_expr)?;
+            self.cpp_member_instance_for(system, k, o.class, recv_expr.get())?
+        };
+        let member = self.cpp.member_at(k);
+        if member.role == Role::Field {
+            let mut bpath = [0usize; 8];
+            let mut blen = 0usize;
+            let has_path = member.class != o.class
+                && self.find_base_path(o.class, member.class, &mut bpath, &mut blen);
+            let depth = if has_path { blen } else { steps };
+            if arrow {
+                self.wrap(system, m, b"(deref ")?;
+                self.write(system, b")")?;
+            }
+            let mut i = 0;
+            while i <= depth {
+                self.wrap(system, m, b"(field ")?;
+                i += 1;
+            }
+            if has_path {
+                let mut cur_cls = o.class;
+                i = 0;
+                while i < blen {
+                    let cl = self.cpp.class_at(cur_cls);
+                    let mut bn = Line::new();
+                    bn.put(b" ");
+                    super::support::put_base_field_name(&cl, bpath[i], &mut bn);
+                    bn.put(b")");
+                    self.write(system, bn.get())?;
+                    cur_cls = if cl.base_count > 0 {
+                        cl.bases[bpath[i]]
+                    } else {
+                        cl.base
+                    };
+                    i += 1;
+                }
+            } else {
+                i = 0;
+                while i < steps {
+                    self.write(system, b" __base)")?;
+                    i += 1;
+                }
+            }
+            self.write(system, b" ")?;
+            self.write(system, name)?;
+            self.write(system, b")")?;
+            if member.field_reach == Reach::Reference {
+                self.wrap(system, m, b"(deref ")?;
+                self.write(system, b")")?;
+            }
+            self.operand(m, member.field_class, member.field_reach);
+            return Ok(true);
+        }
+        if !self.is(b"(") {
+            if member.static_ {
+                self.cpp.mark_member_used(k);
+                self.out.truncate(m);
+                self.write(system, member.mangled())?;
+                return Ok(true);
+            }
+            return Err(self.cpp_not_covered(b"pointers to member functions"));
+        }
+        let end = self.mark();
+        if !arrow {
+            self.cpp_materialize_this(system, o.class, m, end)?;
+        }
+        let mut object = Line::new();
+        let end = self.mark();
+        if arrow && o.reach == Reach::Own {
+            object.put(b"(addr-of (deref ");
+        }
+        self.cpp_copy(system, m, end, &mut object)?;
+        if arrow && o.reach == Reach::Own {
+            object.put(b"))");
+        }
+        if deduced {
+            let mut base_obj = Line::new();
+            if self.cpp.member_at(k).explicit_this {
+                base_obj.put(object.get());
+            } else {
+                let mut i = 0;
+                while i < steps {
+                    base_obj.put(b"(addr-of (field (deref ");
+                    i += 1;
+                }
+                base_obj.put(object.get());
+                i = 0;
+                while i < steps {
+                    base_obj.put(b") __base))");
+                    i += 1;
+                }
+            }
+            self.generic_call(system, m, &base_obj, k, o.class)?;
+            return Ok(true);
+        }
+        let dispatch = !qualified_base && (arrow || o.reach == Reach::Reference);
+        let (kt_fb, st_fb) = if !explicit && !self.cpp.generic && !self.cpp.dependent {
+            self.cpp.member_prefer(lookup_class, name, true)
+        } else {
+            (NONE, 0)
+        };
+        let st_fb = if kt_fb != NONE && lookup_class != o.class {
+            let base_dist = self.base_steps(o.class, lookup_class);
+            if base_dist > 0 {
+                st_fb + base_dist
+            } else {
+                st_fb
+            }
+        } else {
+            st_fb
+        };
+        if kt_fb != NONE && self.cpp.member_at(kt_fb).template != NONE {
+            let hoisted_mark = self.hoisted.length();
+            let args_range = self.cpp_record_paren_args(system)?;
+            let replay_depth = self.cpp_replay(
+                system,
+                args_range.start,
+                args_range.end,
+                self.cpp.instance,
+            )?;
+            let (fulls, temps) = (self.cpp.full_count, self.cpp.temp_count);
+            let (direct, arguments) = (self.cpp.direct, self.cpp.arguments);
+            let scope_depth = self.scope.depth;
+            match self.member_call(system, m, &object, o.class, steps, k, dispatch) {
+                Ok(()) => {}
+                Err(e) if e.code == b"X005" || e.code == b"X006" => {
+                    self.out.truncate(m);
+                    self.hoisted.truncate(hoisted_mark);
+                    self.cpp.full_count = fulls;
+                    self.cpp.temp_count = temps;
+                    self.cpp.direct = direct;
+                    self.cpp.arguments = arguments;
+                    while self.scope.depth > scope_depth {
+                        let _ = self.scope.leave(system);
+                    }
+                    self.cpp_abandon(system, replay_depth)?;
+                    self.cpp_replay(
+                        system,
+                        args_range.start,
+                        args_range.end,
+                        self.cpp.instance,
+                    )?;
+                    let mut base_obj = Line::new();
+                    if self.cpp.member_at(kt_fb).explicit_this {
+                        base_obj.put(object.get());
+                    } else {
+                        let mut i = 0;
+                        while i < st_fb {
+                            base_obj.put(b"(addr-of (field (deref ");
+                            i += 1;
+                        }
+                        base_obj.put(object.get());
+                        i = 0;
+                        while i < st_fb {
+                            base_obj.put(b") __base))");
+                            i += 1;
+                        }
+                    }
+                    self.generic_call(system, m, &base_obj, kt_fb, o.class)?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+        } else {
+            self.member_call(system, m, &object, o.class, steps, k, dispatch)?;
+        }
+        if explicit {
+            self.wrap(system, m, super::templates::EXPLICIT_ARGS)?;
+            if self.cpp.operand.at == m {
+                self.cpp.operand.end = self.mark();
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn cpp_primary(&mut self, system: &mut System) -> Result<bool, Error> {
@@ -1143,6 +3241,233 @@ impl Parser {
         Ok(false)
     }
 
+    pub(crate) fn cpp_reanchor_operand(&mut self, m: u64) {
+        let o = self.cpp.operand;
+        if o.class != NONE && o.at != u64::MAX && o.at >= m && o.end <= self.mark() {
+            self.operand(m, o.class, o.reach);
+        }
+    }
+
+    fn cpp_record_paren_args(
+        &mut self,
+        system: &mut System,
+    ) -> Result<super::state::Range, Error> {
+        let save = self.cpp_record(system)?;
+        let mut depth = 0u32;
+        while self.t.kind != Kind::End {
+            if self.is(b"(") {
+                depth += 1;
+            } else if self.is(b")") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    self.advance(system)?;
+                    break;
+                }
+            }
+            self.advance(system)?;
+        }
+        Ok(self.cpp_range(save))
+    }
+
+    pub(crate) fn cpp_reference_result(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        signature: (u64, u64),
+    ) -> Result<(), Error> {
+        let mut sig = Line::new();
+        self.cpp_get(system, signature, &mut sig)?;
+        let mut l = super::lisp::Lisp::new();
+        let form = match l.read(sig.get()) {
+            Some(f) => f,
+            None => return Err(self.cpp_long()),
+        };
+        let params = super::classes::fn_parameters(&l, form);
+        let result = if params == super::lisp::NIL {
+            super::lisp::NIL
+        } else {
+            l.next(params)
+        };
+        if result == super::lisp::NIL {
+            return Ok(());
+        }
+        self.cpp_lease_result(system, m, l.bytes(result))
+    }
+
+    pub(crate) fn cpp_scope_ahead(&mut self, system: &mut System, c: usize) -> Result<bool, Error> {
+        let start = self.cpp_record(system)?;
+        let found = self.cpp_enumerator_ahead(system, c);
+        let r = self.cpp_range(start);
+        self.cpp_replay(system, r.start, r.end, NONE)?;
+        found
+    }
+
+    fn cpp_sig_param_count(
+        &mut self,
+        system: &mut System,
+        sig: (u64, u64),
+    ) -> Result<usize, Error> {
+        if sig.1 <= sig.0 {
+            return Ok(usize::MAX);
+        }
+        let mut line = Line::new();
+        self.cpp_get(system, sig, &mut line)?;
+        let mut l = super::lisp::Lisp::new();
+        let form = match l.read(line.get()) {
+            Some(f) => f,
+            None => return Ok(usize::MAX),
+        };
+        let params = super::classes::fn_parameters(&l, form);
+        if params == super::lisp::NIL {
+            return Ok(usize::MAX);
+        }
+        let mut count = 0usize;
+        let mut p = l.first(params);
+        if p != super::lisp::NIL && l.bytes(p) == b"this" {
+            p = super::lisp::parameter(&l, p).1;
+        }
+        while p != super::lisp::NIL {
+            count += 1;
+            p = super::lisp::parameter(&l, p).1;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn cpp_static_member(&self, c: usize, name: &[u8]) -> usize {
+        let h = super::state::name_hash(name);
+        let mut cur = c;
+        let mut steps = 0usize;
+        while cur != NONE && steps < 16 {
+            let c16 = super::state::idx_u16(cur);
+            let mut i = 0;
+            while i < self.cpp.member_count {
+                if i < super::state::HASH_CAP
+                    && (self.cpp.member_class[i] != c16 || self.cpp.member_hashes[i] != h)
+                {
+                    i += 1;
+                    continue;
+                }
+                let k = self.cpp.member_at(i);
+                if k.class == cur && k.static_ && k.name() == name {
+                    return i;
+                }
+                i += 1;
+            }
+            cur = self.cpp.class_at(cur).base;
+            steps += 1;
+        }
+        NONE
+    }
+
+    fn cpp_subscript_operator(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
+        let o = self.cpp.operand;
+        if o.at != m || o.end != self.mark() || o.class == NONE {
+            return Ok(false);
+        }
+        if o.reach == Reach::Array || o.reach == Reach::Pointer {
+            self.advance(system)?;
+            self.wrap(system, m, b"(index ")?;
+            self.write(system, b" ")?;
+            self.expression(system)?;
+            self.expect(system, b"]")?;
+            self.write(system, b")")?;
+            self.operand(m, o.class, Reach::Value);
+            return Ok(true);
+        }
+        if o.reach != Reach::Value && o.reach != Reach::Reference {
+            return Ok(false);
+        }
+        let (k, steps) = self.cpp.member(o.class, b"operator[]");
+        if k == NONE || self.cpp.member_at(k).role != Role::Method {
+            let end = self.mark();
+            if self.cpp_implicit_pointer_conversion(system, o.class, m, end)? {
+                self.advance(system)?;
+                self.wrap(system, m, b"(index ")?;
+                self.write(system, b" ")?;
+                self.expression(system)?;
+                self.expect(system, b"]")?;
+                self.write(system, b")")?;
+                self.cpp.operand.at = u64::MAX;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let mut k = k;
+        if self.cpp.member_at(k).template != NONE {
+            let m0 = self.cpp.member_at(k);
+            let at = self.t;
+            let mut types = Line::new();
+            let saved_class = self.cpp.class;
+            self.cpp.class = m0.class;
+            let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
+            self.cpp.class = saved_class;
+            if let Ok(row) = def_res {
+                if self.cpp.instance_count == row + 1 {
+                    self.cpp.instance_count = row;
+                }
+                k = self.cpp_member_instance_of(system, k, &types, &at)?;
+            }
+        }
+        let member = self.cpp.member_at(k);
+        self.cpp.mark_member_used(k);
+        let mut object = Line::new();
+        let mut i = 0;
+        while i < steps {
+            object.put(b"(addr-of (field (deref ");
+            i += 1;
+        }
+        object.put(b"(addr-of ");
+        let end = self.mark();
+        self.cpp_copy(system, m, end, &mut object)?;
+        object.put(b")");
+        i = 0;
+        while i < steps {
+            object.put(b") __base))");
+            i += 1;
+        }
+        let mut head = Line::new();
+        head.put(b"(call ");
+        self.cpp_member_callee(system, k, &mut head)?;
+        head.put(b" ");
+        head.put(object.get());
+        if head.overflow {
+            return Err(self.cpp_long());
+        }
+        self.out.truncate(m);
+        self.write(system, head.get())?;
+        self.advance(system)?;
+        let mut arg_idx = 0u32;
+        if !self.is(b"]") {
+            loop {
+                self.write(system, b" ")?;
+                let a = self.mark();
+                self.assignment_expression(system)?;
+                if arg_idx < 32 && member.references & (1 << arg_idx) != 0 {
+                    self.wrap(
+                        system,
+                        a,
+                        if member.reads & (1 << arg_idx) != 0 {
+                            b"(borrow "
+                        } else {
+                            b"(borrow-mut "
+                        },
+                    )?;
+                    self.write(system, b")")?;
+                }
+                arg_idx += 1;
+                if !self.is(b",") {
+                    break;
+                }
+                self.advance(system)?;
+            }
+        }
+        self.expect(system, b"]")?;
+        self.write(system, b")")?;
+        self.cpp.operand.at = u64::MAX;
+        self.cpp_reference_result(system, m, member.signature)?;
+        Ok(true)
+    }
+
     fn cpp_template_accepts_argc(
         &mut self,
         system: &mut System,
@@ -1243,704 +3568,6 @@ impl Parser {
         Ok(false)
     }
 
-    pub(crate) fn cpp_scope_ahead(&mut self, system: &mut System, c: usize) -> Result<bool, Error> {
-        let start = self.cpp_record(system)?;
-        let found = self.cpp_enumerator_ahead(system, c);
-        let r = self.cpp_range(start);
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        found
-    }
-
-    fn cpp_enumerator_ahead(&mut self, system: &mut System, c: usize) -> Result<bool, Error> {
-        self.advance(system)?;
-        if self.is(b"<") && (c != NONE || self.skip_angles(system).is_err()) {
-            return Ok(false);
-        }
-        if !self.is(b":") {
-            return Ok(false);
-        }
-        self.advance(system)?;
-        if !self.is(b":") {
-            return Ok(false);
-        }
-        self.advance(system)?;
-        if self.cpp_is(b"template") {
-            self.advance(system)?;
-        }
-        if !self.is_name() {
-            return Ok(false);
-        }
-        let (w, n) = self.cpp_word();
-        let (mk, _) = if c != NONE {
-            self.cpp.member(c, &w[..n])
-        } else {
-            (NONE, 0)
-        };
-        let static_fn = c != NONE && self.cpp_static_member(c, &w[..n]) != NONE;
-        let static_tmpl = c != NONE && self.cpp.static_member_template(c, &w[..n]) != NONE;
-        let static_var_tmpl = c != NONE && self.cpp.class_variable_template(c, &w[..n]) != NONE;
-        let member_cls_tmpl = c != NONE && self.cpp.member_class_template(c, &w[..n]) != NONE;
-        let nested_cls = c != NONE && self.cpp.nested_class_visible(c, &w[..n]) != NONE;
-        let member_td_cls = c != NONE && !nested_cls && {
-            let td = self.cpp.member_typedef_visible(c, &w[..n]);
-            if td != NONE {
-                let mut ty = [0u8; super::state::TYPE];
-                let tl = self.cpp.typedef_type(td, &mut ty);
-                self.cpp_class_of_type(&ty[..tl]) != NONE
-            } else {
-                false
-            }
-        };
-        let base_method = mk != NONE
-            && self.cpp.method != NONE
-            && self.cpp.class != NONE
-            && self.cpp.member_at(mk).role == Role::Method
-            && (self.cpp.class == c || self.base_steps(self.cpp.class, c) > 0);
-        let nested_enum = c != NONE && !nested_cls && {
-            let mut ftag = false;
-            let mut ti = 0usize;
-            while ti < self.cpp.tag_count {
-                if self.cpp.tags[ti].1 == b"enum."
-                    && self.cpp.tag_classes[ti] == c
-                    && self.cpp.tags[ti].0[..self.cpp.tags[ti].2] == w[..n]
-                {
-                    ftag = true;
-                    break;
-                }
-                ti += 1;
-            }
-            ftag
-        };
-        let known = c == NONE
-            || static_fn
-            || static_tmpl
-            || static_var_tmpl
-            || member_cls_tmpl
-            || nested_cls
-            || member_td_cls
-            || nested_enum
-            || base_method
-            || self.cpp_class_enumerator(c, &w[..n])
-            || mk != NONE;
-        self.advance(system)?;
-        let is_lparen = self.is(b"(");
-        let is_lt = self.is(b"<");
-        let is_lbrace = self.is(b"{");
-        let double_colon = if self.is(b":") {
-            self.advance(system)?;
-            self.is(b":")
-        } else {
-            false
-        };
-        Ok(known
-            && (!is_lparen
-                || static_fn
-                || static_tmpl
-                || member_cls_tmpl
-                || nested_cls
-                || base_method
-                || c == NONE)
-            && (!is_lt || static_tmpl || static_var_tmpl || member_cls_tmpl || c == NONE)
-            && (!is_lbrace || member_cls_tmpl || nested_cls || member_td_cls || c == NONE)
-            && (!double_colon || nested_cls || member_td_cls || nested_enum || c == NONE))
-    }
-
-    pub(crate) fn cpp_class_enumerator_use(
-        &mut self,
-        system: &mut System,
-        c: usize,
-    ) -> Result<bool, Error> {
-        let m = self.mark();
-        self.expect(system, b":")?;
-        self.expect(system, b":")?;
-        if self.cpp_is(b"template") {
-            self.advance(system)?;
-        }
-        let (w, n) = self.cpp_word();
-        if self.is_name() && self.cpp_class_enumerator(c, &w[..n]) {
-            self.cpp_class_constant_write(system, c, &w[..n])?;
-            self.advance(system)?;
-            return Ok(true);
-        }
-        let vt = if self.is_name() {
-            self.cpp.class_variable_template(c, &w[..n])
-        } else {
-            NONE
-        };
-        if vt != NONE {
-            self.out.truncate(m);
-            self.variable_id(system, vt)?;
-            return Ok(true);
-        }
-        let st = if self.is_name() {
-            self.cpp.static_member_template(c, &w[..n])
-        } else {
-            NONE
-        };
-        let mut use_st = st != NONE;
-        if use_st && self.cpp_static_member(c, &w[..n]) != NONE {
-            let look = self.cpp_record(system)?;
-            self.advance(system)?;
-            let mut prefer_non_tmpl = false;
-            if self.is(b"(") {
-                self.advance(system)?;
-                let mut argc = 0usize;
-                if !self.is(b")") {
-                    argc = 1;
-                    let mut pd = 0u32;
-                    while !self.is(b")") || pd > 0 {
-                        if self.t.kind == Kind::End {
-                            break;
-                        }
-                        if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                            pd += 1;
-                        } else if (self.is(b")") || self.is(b"]") || self.is(b"}")) && pd > 0 {
-                            pd -= 1;
-                        } else if pd == 0 && self.is(b",") {
-                            argc += 1;
-                        }
-                        self.advance(system)?;
-                    }
-                }
-                let k0 = self.cpp_static_member(c, &w[..n]);
-                let ovs = self.cpp.overloads(k0);
-                let mut oi = 0usize;
-                while oi < ovs.count {
-                    let om = self.cpp.member_at(ovs.found[oi]);
-                    if om.static_ && om.template == NONE && om.signature.1 > om.signature.0 {
-                        let mut sig = Line::new();
-                        if self.cpp_get(system, om.signature, &mut sig).is_ok() {
-                            let mut sl = super::lisp::Lisp::new();
-                            if let Some(sf) = sl.read(sig.get()) {
-                                let ps = super::classes::fn_parameters(&sl, sf);
-                                if ps != super::lisp::NIL {
-                                    let mut pc = 0usize;
-                                    let mut p = sl.first(ps);
-                                    while p != super::lisp::NIL {
-                                        let (_, next) = super::lisp::parameter(&sl, p);
-                                        pc += 1;
-                                        p = next;
-                                    }
-                                    if pc == argc {
-                                        prefer_non_tmpl = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    oi += 1;
-                }
-            }
-            let r = self.cpp_range(look);
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            if prefer_non_tmpl {
-                use_st = false;
-            }
-        }
-        if use_st {
-            self.out.truncate(m);
-            self.template_call(system, st)?;
-            return Ok(true);
-        }
-        let mt = if self.is_name() {
-            self.cpp.member_class_template(c, &w[..n])
-        } else {
-            NONE
-        };
-        if mt != NONE {
-            self.out.truncate(m);
-            self.cpp_member_class_template_temp(system, m, mt)?;
-            return Ok(true);
-        }
-        let nc = if self.is_name() {
-            self.cpp.nested_class_visible(c, &w[..n])
-        } else {
-            NONE
-        };
-        if nc != NONE {
-            self.out.truncate(m);
-            if self.cpp_scope_ahead(system, nc)? {
-                self.advance(system)?;
-                return self.cpp_class_enumerator_use(system, nc);
-            }
-            self.cpp_temporary_object(system, m, nc)?;
-            return Ok(true);
-        }
-        let mtd_cls = if self.is_name() {
-            let td = self.cpp.member_typedef_visible(c, &w[..n]);
-            if td != NONE {
-                let mut ty = [0u8; super::state::TYPE];
-                let tl = self.cpp.typedef_type(td, &mut ty);
-                self.cpp_class_of_type(&ty[..tl])
-            } else {
-                NONE
-            }
-        } else {
-            NONE
-        };
-        if mtd_cls != NONE {
-            self.out.truncate(m);
-            if self.cpp_scope_ahead(system, mtd_cls)? {
-                self.advance(system)?;
-                return self.cpp_class_enumerator_use(system, mtd_cls);
-            }
-            self.cpp_temporary_object(system, m, mtd_cls)?;
-            return Ok(true);
-        }
-        if self.is_name() {
-            let mut ftag = NONE;
-            let mut ti = 0usize;
-            while ti < self.cpp.tag_count {
-                if self.cpp.tags[ti].1 == b"enum."
-                    && self.cpp.tag_classes[ti] == c
-                    && self.cpp.tags[ti].0[..self.cpp.tags[ti].2] == w[..n]
-                {
-                    ftag = ti;
-                    break;
-                }
-                ti += 1;
-            }
-            if ftag != NONE {
-                self.out.truncate(m);
-                self.advance(system)?;
-                if self.is(b":") {
-                    self.advance(system)?;
-                    self.expect(system, b":")?;
-                    let (ew, en) = self.cpp_word();
-                    let ev = self.cpp_class_enumerator_value(0x4000_0000 | ftag, &ew[..en]);
-                    let mut full = Line::new();
-                    self.cpp_tag_lisp(ftag, &mut full);
-                    let mut line = Line::new();
-                    line.put(b"(the ");
-                    line.put(full.get());
-                    line.put(b" ");
-                    if let Some(v) = ev {
-                        if v < 0 {
-                            line.put(b"-");
-                            line.number(v.unsigned_abs() as u64);
-                        } else {
-                            line.number(v as u64);
-                        }
-                    } else {
-                        line.put(b"0");
-                    }
-                    line.put(b")");
-                    self.cpp_write_line(system, &line)?;
-                    self.advance(system)?;
-                    return Ok(true);
-                }
-            }
-        }
-        let k = if self.is_name() {
-            self.cpp_static_member(c, &w[..n])
-        } else {
-            NONE
-        };
-        if k == NONE {
-            let (mk, sub_steps) = if self.is_name() {
-                self.cpp.member(c, &w[..n])
-            } else {
-                (NONE, 0)
-            };
-            if mk != NONE {
-                let mem = self.cpp.member_at(mk);
-                if mem.role == Role::Method
-                    && self.cpp.method != NONE
-                    && self.cpp.class != NONE
-                    && (self.cpp.class == c || self.base_steps(self.cpp.class, c) > 0)
-                {
-                    let steps = self.base_steps(self.cpp.class, c) + sub_steps;
-                    self.advance(system)?;
-                    if self.is(b"(") {
-                        let mut this = Line::new();
-                        this.put(b"this");
-                        self.member_call(system, m, &this, self.cpp.class, steps, mk, false)?;
-                        return Ok(true);
-                    }
-                    let mut line = Line::new();
-                    line.put(mem.mangled());
-                    self.cpp_write_line(system, &line)?;
-                    return Ok(true);
-                }
-                let mut line = Line::new();
-                if mem.role == Role::Method {
-                    line.put(mem.mangled());
-                } else {
-                    line.put(self.cpp.class_at(c).lisp());
-                    line.put(b".");
-                    line.put(&w[..n]);
-                }
-                self.cpp_write_line(system, &line)?;
-                self.advance(system)?;
-                if mem.role == Role::Field {
-                    self.operand(m, mem.field_class, mem.field_reach);
-                }
-                return Ok(true);
-            }
-            return Err(self.cpp_not_covered(b"`S::NAME` other than a known member of class `S`"));
-        }
-        self.advance(system)?;
-        if !self.is(b"(") {
-            let member = self.cpp.member_at(k);
-            self.cpp.mark_member_used(k);
-            self.out.truncate(m);
-            self.write(system, member.mangled())?;
-            return Ok(true);
-        }
-        self.static_member_call(system, m, k)?;
-        Ok(true)
-    }
-
-    fn cpp_member_class_template_temp(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        mt: usize,
-    ) -> Result<(), Error> {
-        let at = self.t;
-        self.advance(system)?;
-        let tp = self.cpp.template_at(mt);
-        if self.is(b"<") {
-            let mut types = Line::new();
-            self.cpp.arguments_of = mt;
-            let limit = if tp.pack != NONE {
-                super::state::PARAMETERS
-            } else {
-                tp.count
-            };
-            let count = self.template_arguments(system, limit, &mut types)?;
-            let row = if tp.pack != NONE {
-                let arity = count.saturating_sub(tp.pack);
-                self.cpp_class_pack_row(system, mt, arity, &at)?
-            } else {
-                mt
-            };
-            let cls = self.instance_for(system, row, types.get(), &at)?;
-            if self.is(b":") {
-                self.cpp_class_enumerator_use(system, cls)?;
-                return Ok(());
-            }
-            return self.cpp_temporary_object_args(system, m, cls);
-        }
-        if !self.is(b"(") && !self.is(b"{") {
-            return Err(self.cpp_not_covered(b"a class name used as a value"));
-        }
-        if tp.pack != NONE {
-            let brace = self.is(b"{");
-            let open_tok: &[u8] = if brace { b"{" } else { b"(" };
-            let close_tok: &[u8] = if brace { b"}" } else { b")" };
-            let start = self.cpp_record(system)?;
-            let mut depth = 0u32;
-            let mut argc = 0usize;
-            let mut non_empty = false;
-            loop {
-                if self.t.kind == Kind::End {
-                    self.cpp_stop();
-                    return Err(self.expected(b"the end of constructor arguments"));
-                }
-                if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                    if depth == 0 && self.is(open_tok) {
-                        depth = 1;
-                        self.advance(system)?;
-                        continue;
-                    }
-                    depth += 1;
-                    non_empty = true;
-                } else if self.is(b")") || self.is(b"]") || self.is(b"}") {
-                    depth = depth.saturating_sub(1);
-                    let done = depth == 0 && self.is(close_tok);
-                    self.advance(system)?;
-                    if done {
-                        break;
-                    }
-                    continue;
-                } else if depth == 1 && self.is(b",") {
-                    argc += 1;
-                } else if depth >= 1 {
-                    non_empty = true;
-                }
-                self.advance(system)?;
-            }
-            if non_empty {
-                argc += 1;
-            }
-            let r = self.cpp_range(start);
-            let fixed = self.cpp_guide_fixed_before_pack(system, mt)?;
-            let pack_arity = argc.saturating_sub(fixed);
-            let mut types = Line::new();
-            if pack_arity > 0 && !brace {
-                let snap = self.cpp_snapshot();
-                let out_mark = self.mark();
-                let hoisted_mark = self.hoisted.length();
-                let prev_sfinae = self.cpp.sfinae;
-                self.cpp.sfinae = true;
-                let replay_depth = self.cpp_replay(system, r.start, r.end, NONE)?;
-                let parsed = self.cpp_read_arguments(system);
-                self.cpp.sfinae = prev_sfinae;
-                if parsed.is_err() {
-                    let _ = self.cpp_abandon(system, replay_depth);
-                }
-                let args = parsed?;
-                let mut l = super::lisp::Lisp::new();
-                if let Some(mut node) = l.read(args.types.get()) {
-                    let mut ai = 0usize;
-                    let mut written = 0usize;
-                    while node != super::lisp::NIL {
-                        if ai >= fixed {
-                            if written > 0 {
-                                types.put(b" ");
-                            }
-                            types.put(l.bytes(node));
-                            written += 1;
-                        }
-                        node = l.next(node);
-                        ai += 1;
-                    }
-                }
-                self.cpp_restore(system, &snap)?;
-                self.out.truncate(out_mark);
-                self.hoisted.truncate(hoisted_mark);
-            }
-            let row = self.cpp_class_pack_row(system, mt, pack_arity, &at)?;
-            let cls = self.instance_for(system, row, types.get(), &at)?;
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            return self.cpp_temporary_object_args(system, m, cls);
-        }
-        if let Some(cls) = self.cpp_ctad_deduce(system, mt, false, &at)? {
-            return self.cpp_temporary_object_args(system, m, cls);
-        }
-        Err(self.cpp_not_covered(b"a class template used without arguments"))
-    }
-
-    fn cpp_guide_fixed_before_pack(
-        &mut self,
-        system: &mut System,
-        mt: usize,
-    ) -> Result<usize, Error> {
-        let kept = self.cpp_keep_spelling();
-        let mut gi = 0;
-        while gi < self.cpp.guide_count {
-            let g = self.cpp.guide_at(gi);
-            if g.template == mt && !g.params.is_empty() {
-                let mut at = g.params.start;
-                let mut depth = 0u32;
-                let mut commas = 0usize;
-                let mut has_dots = false;
-                while at < g.params.end {
-                    let (tok, next) = self.cpp_load(system, at)?;
-                    at = next;
-                    if tok.kind == Kind::Punctuator {
-                        let text = &self.pp.text[..tok.length];
-                        if text == b"(" || text == b"[" || text == b"{" || text == b"<" {
-                            depth += 1;
-                        } else if text == b")" || text == b"]" || text == b"}" || text == b">" {
-                            depth = depth.saturating_sub(1);
-                        } else if depth == 1 && text == b"," {
-                            commas += 1;
-                        } else if depth == 1 && text == b"..." {
-                            has_dots = true;
-                            break;
-                        }
-                    }
-                }
-                if has_dots {
-                    self.cpp_restore_spelling(&kept);
-                    return Ok(commas);
-                }
-            }
-            gi += 1;
-        }
-        self.cpp_restore_spelling(&kept);
-        Ok(0)
-    }
-
-    pub(crate) fn cpp_static_member(&self, c: usize, name: &[u8]) -> usize {
-        let h = super::state::name_hash(name);
-        let mut cur = c;
-        let mut steps = 0usize;
-        while cur != NONE && steps < 16 {
-            let c16 = super::state::idx_u16(cur);
-            let mut i = 0;
-            while i < self.cpp.member_count {
-                if i < super::state::HASH_CAP
-                    && (self.cpp.member_class[i] != c16 || self.cpp.member_hashes[i] != h)
-                {
-                    i += 1;
-                    continue;
-                }
-                let k = self.cpp.member_at(i);
-                if k.class == cur && k.static_ && k.name() == name {
-                    return i;
-                }
-                i += 1;
-            }
-            cur = self.cpp.class_at(cur).base;
-            steps += 1;
-        }
-        NONE
-    }
-
-    pub(crate) fn static_member_call(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        k: usize,
-    ) -> Result<(), Error> {
-        let mut k = k;
-        if self.cpp.member_at(k).template != NONE {
-            let m0 = self.cpp.member_at(k);
-            let at = self.t;
-            let mut types = Line::new();
-            let saved_class = self.cpp.class;
-            self.cpp.class = m0.class;
-            let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
-            self.cpp.class = saved_class;
-            if let Ok(row) = def_res {
-                if self.cpp.instance_count == row + 1 {
-                    self.cpp.instance_count = row;
-                }
-                k = self.cpp_member_instance_of(system, k, &types, &at)?;
-            }
-        }
-        let member = self.cpp.member_at(k);
-        self.cpp.mark_member_used(k);
-        self.advance(system)?;
-        self.out.truncate(m);
-        if self.cpp_overloads_differ(system, k)? {
-            let empty = Line::new();
-            return self.cpp_chosen_member_call(system, m, k, &empty);
-        }
-        let mut line = Line::new();
-        line.put(b"(call ");
-        let callee_start = line.length as u64;
-        let classes = self.cpp_member_callee(system, k, &mut line)?;
-        let callee_end = line.length as u64;
-        if line.overflow {
-            return Err(self.cpp_long());
-        }
-        self.write(system, line.get())?;
-        let mut seen = [NONE; PARAMS];
-        self.cpp.noting_arguments = true;
-        let (arg_refs, arg_reads, arg_classes) = if member.explicit_this {
-            let mut shifted = [NO_PARAM; PARAMS];
-            let mut ci = 0;
-            while ci + 1 < PARAMS {
-                shifted[ci] = classes[ci + 1];
-                ci += 1;
-            }
-            (member.references >> 1, member.reads >> 1, shifted)
-        } else {
-            (member.references, member.reads, classes)
-        };
-        let n = self.cpp_arguments(system, arg_refs, arg_reads, &arg_classes, &mut seen)?;
-        let bounds = self.cpp.argument_bounds;
-        let count = self.cpp.argument_count;
-        let mark_before = self.mark();
-        let this_const = self.cpp.method != NONE && self.cpp.member_at(self.cpp.method).constant;
-        let chosen = self.cpp_name_chosen_with_const(
-            system,
-            k,
-            (m + callee_start, m + callee_end),
-            this_const,
-        )?;
-        let shift = self.mark() as i64 - mark_before as i64;
-        let chosen_member = self.cpp.member_at(chosen);
-        if chosen_member.deleted {
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[
-                    b"call to deleted or constrained-out member function `",
-                    chosen_member.name(),
-                    b"`",
-                ],
-            ));
-        }
-        let mut ai = if n < count { n } else { count };
-        if ai > PARAMS {
-            ai = PARAMS;
-        }
-        while ai > 0 {
-            ai -= 1;
-            if seen[ai] != NONE
-                && (chosen_member.classes[ai] == NO_PARAM
-                    || (chosen_member.classes[ai] & 0x00ff_ffff) as usize != seen[ai])
-                && bounds[ai].1 > bounds[ai].0
-            {
-                let a0 = (bounds[ai].0 as i64 + shift) as u64;
-                let a1 = (bounds[ai].1 as i64 + shift) as u64;
-                let mut converted = false;
-                if chosen_member.classes[ai] != NO_PARAM {
-                    let target = (chosen_member.classes[ai] & 0x00ff_ffff) as usize;
-                    converted = self.cpp_implicit_convert_to(system, seen[ai], target, a0, a1)?;
-                }
-                if !converted {
-                    let _ = self.cpp_implicit_conversion(system, seen[ai], a0, a1)?;
-                }
-            }
-        }
-        let signature = chosen_member.signature;
-        let defaults = self.cpp_defaults_after(system, signature, n)?;
-        self.write(system, b")")?;
-        self.cpp_mark_defaults(system, m, defaults)?;
-        self.cpp_reference_result(system, m, signature)
-    }
-
-    pub(crate) fn cpp_cast_ahead(&mut self, system: &mut System) -> Result<bool, Error> {
-        let start = self.cpp_record(system)?;
-        self.advance(system)?;
-        let cast = self.is(b"(") || self.is(b"{");
-        let r = self.cpp_range(start);
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        Ok(cast)
-    }
-
-    pub(crate) fn cpp_enum_cast(&mut self, system: &mut System, i: usize) -> Result<(), Error> {
-        let mut ty = Line::new();
-        self.cpp_tag_lisp(i, &mut ty);
-        self.advance(system)?;
-        self.cpp_cast_body(system, ty.get(), false)
-    }
-
-    fn cpp_functional_cast(&mut self, system: &mut System) -> Result<(), Error> {
-        let binding = self.cpp.binding_at(self.cpp.bound(self.text()));
-        self.advance(system)?;
-        let dependent = self.cpp.dependent;
-        self.cpp_cast_body(system, binding.lisp(), dependent)
-    }
-
-    fn cpp_cast_body(
-        &mut self,
-        system: &mut System,
-        ty: &[u8],
-        dependent: bool,
-    ) -> Result<(), Error> {
-        let close: &[u8] = if self.is(b"{") { b"}" } else { b")" };
-        if !self.is(b"(") && !self.is(b"{") {
-            return Err(self.expected(b"`(` or `{` after a type"));
-        }
-        self.advance(system)?;
-        let empty = self.is(close);
-        self.write(
-            system,
-            if empty && dependent {
-                b"(make "
-            } else {
-                b"(cast "
-            },
-        )?;
-        self.write(system, ty)?;
-        if empty && !dependent {
-            self.write(system, b" (the int 0)")?;
-        } else if !empty {
-            self.write(system, b" ")?;
-            self.assignment_expression(system)?;
-        }
-        self.expect(system, close)?;
-        self.write(system, b")")
-    }
-
     pub(crate) fn cpp_unary(&mut self, m: u64, inner: u64, star: bool) {
         let o = self.cpp.operand;
         if o.at != inner || o.class == NONE || o.end + 1 != self.mark() {
@@ -1954,16 +3581,66 @@ impl Parser {
         self.operand(m, o.class, reach);
     }
 
-    pub(crate) fn call_arguments(
-        &mut self,
-        system: &mut System,
-        refs: u32,
-        reads: u32,
-        classes: &[u32; PARAMS],
-    ) -> Result<(), Error> {
-        let mut seen = [NONE; PARAMS];
-        self.cpp_arguments(system, refs, reads, classes, &mut seen)?;
+    pub(crate) fn dynamic_cast_expr(&mut self, system: &mut System) -> Result<(), Error> {
+        let m = self.mark();
+        self.advance(system)?;
+        self.expect(system, b"<")?;
+        self.write(system, b"(cast.dynamic ")?;
+        let tm = self.mark();
+        self.type_name(system)?;
+        let mut ty = Line::new();
+        self.cpp_copy(system, tm, self.mark(), &mut ty)?;
+        self.close_angle(system)?;
+        self.expect(system, b"(")?;
+        self.write(system, b" ")?;
+        self.expression(system)?;
+        self.expect(system, b")")?;
+        self.write(system, b")")?;
+        let mut l = super::lisp::Lisp::new();
+        if let Some(node) = l.read(ty.get()) {
+            let (c, r) = self.cpp_reach(&l, node);
+            if c != NONE {
+                self.operand(m, c, r);
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn find_base_path(
+        &self,
+        derived: usize,
+        target: usize,
+        path: &mut [usize; 8],
+        len: &mut usize,
+    ) -> bool {
+        if *len >= 8 {
+            return false;
+        }
+        let cl = self.cpp.class_at(derived);
+        if cl.base_count > 0 {
+            let mut i = 0usize;
+            while i < cl.base_count {
+                let b = cl.bases[i];
+                let slot = *len;
+                path[slot] = i;
+                *len = slot + 1;
+                if b == target || self.find_base_path(b, target, path, len) {
+                    return true;
+                }
+                *len = slot;
+                i += 1;
+            }
+        } else if cl.base != NONE {
+            let b = cl.base;
+            let slot = *len;
+            path[slot] = 0;
+            *len = slot + 1;
+            if b == target || self.find_base_path(b, target, path, len) {
+                return true;
+            }
+            *len = slot;
+        }
+        false
     }
 
     fn member_call(
@@ -2232,1564 +3909,13 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn cpp_member_callee(
-        &mut self,
-        system: &mut System,
-        k: usize,
-        line: &mut Line,
-    ) -> Result<[u32; super::state::PARAMS], Error> {
-        let member = self.cpp.member_at(k);
-        let mut classes = member.classes;
-        let found = if (member.role == Role::Method || member.role == Role::Constructor)
-            && member.template == NONE
-        {
-            self.cpp.overloads(k)
-        } else {
-            super::state::Candidates::new()
+    pub(crate) fn operand(&mut self, at: u64, class: usize, reach: Reach) {
+        self.cpp.operand = Operand {
+            at,
+            end: self.mark(),
+            class,
+            reach,
         };
-        if found.count < 2 {
-            line.put(member.mangled());
-            return Ok(classes);
-        }
-        if found.overflow {
-            return Err(Error::at(
-                b"R010",
-                &self.t,
-                &[b"too many overloads of one member function"],
-            ));
-        }
-        let shared = self.cpp.member_at(found.found[1]).mangled() == member.mangled();
-        if !shared {
-            line.put(b"(overload \"");
-            if member.role == Role::Constructor {
-                line.put(self.cpp.class_at(member.class).name());
-            } else {
-                line.put(member.name());
-            }
-            line.put(b"\"");
-        }
-        if self.cpp_overloads_differ(system, k)? {
-            let owner_cls = self.cpp.class_at(member.class);
-            return Err(Error::at(
-                b"X005",
-                &self.t,
-                &[
-                    b"overloads of member `",
-                    if member.role == Role::Constructor {
-                        owner_cls.name()
-                    } else {
-                        member.name()
-                    },
-                    b"` that differ in which parameters are references, or in returning one, are not in the covered C++ subset",
-                ],
-            ));
-        }
-        let copy = self.cpp_is_copy_constructor(k) || self.cpp_is_move_constructor(k);
-        let mut i = 0;
-        while i < found.count {
-            let o = self.cpp.member_at(found.found[i]);
-            if o.deleted
-                || (o.role == Role::Constructor
-                    && !copy
-                    && (self.cpp_is_copy_constructor(found.found[i])
-                        || self.cpp_is_move_constructor(found.found[i])))
-            {
-                i += 1;
-                continue;
-            }
-            let mut p = 0;
-            while p < super::state::PARAMS {
-                if o.classes[p] != classes[p] {
-                    classes[p] = super::state::NO_PARAM;
-                }
-                p += 1;
-            }
-            self.cpp.mark_member_used(found.found[i]);
-            if !shared {
-                line.put(b" ");
-                line.put(o.mangled());
-            }
-            i += 1;
-        }
-        if shared {
-            line.put(member.mangled());
-        } else {
-            line.put(b")");
-        }
-        Ok(classes)
-    }
-
-    pub(crate) fn cpp_member_returns_lease(
-        &mut self,
-        system: &mut System,
-        signature: (u64, u64),
-    ) -> Result<bool, Error> {
-        let mut sig = Line::new();
-        self.cpp_get(system, signature, &mut sig)?;
-        let mut l = super::lisp::Lisp::new();
-        let form = match l.read(sig.get()) {
-            Some(f) => f,
-            None => return Err(self.cpp_long()),
-        };
-        let params = super::classes::fn_parameters(&l, form);
-        if params == super::lisp::NIL {
-            return Ok(false);
-        }
-        let result = l.next(params);
-        Ok(result != super::lisp::NIL && l.bytes(result).starts_with(b"(lease "))
-    }
-
-    fn cpp_subscript_operator(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
-        let o = self.cpp.operand;
-        if o.at != m || o.end != self.mark() || o.class == NONE {
-            return Ok(false);
-        }
-        if o.reach == Reach::Array || o.reach == Reach::Pointer {
-            self.advance(system)?;
-            self.wrap(system, m, b"(index ")?;
-            self.write(system, b" ")?;
-            self.expression(system)?;
-            self.expect(system, b"]")?;
-            self.write(system, b")")?;
-            self.operand(m, o.class, Reach::Value);
-            return Ok(true);
-        }
-        if o.reach != Reach::Value && o.reach != Reach::Reference {
-            return Ok(false);
-        }
-        let (k, steps) = self.cpp.member(o.class, b"operator[]");
-        if k == NONE || self.cpp.member_at(k).role != Role::Method {
-            let end = self.mark();
-            if self.cpp_implicit_pointer_conversion(system, o.class, m, end)? {
-                self.advance(system)?;
-                self.wrap(system, m, b"(index ")?;
-                self.write(system, b" ")?;
-                self.expression(system)?;
-                self.expect(system, b"]")?;
-                self.write(system, b")")?;
-                self.cpp.operand.at = u64::MAX;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        let mut k = k;
-        if self.cpp.member_at(k).template != NONE {
-            let m0 = self.cpp.member_at(k);
-            let at = self.t;
-            let mut types = Line::new();
-            let saved_class = self.cpp.class;
-            self.cpp.class = m0.class;
-            let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
-            self.cpp.class = saved_class;
-            if let Ok(row) = def_res {
-                if self.cpp.instance_count == row + 1 {
-                    self.cpp.instance_count = row;
-                }
-                k = self.cpp_member_instance_of(system, k, &types, &at)?;
-            }
-        }
-        let member = self.cpp.member_at(k);
-        self.cpp.mark_member_used(k);
-        let mut object = Line::new();
-        let mut i = 0;
-        while i < steps {
-            object.put(b"(addr-of (field (deref ");
-            i += 1;
-        }
-        object.put(b"(addr-of ");
-        let end = self.mark();
-        self.cpp_copy(system, m, end, &mut object)?;
-        object.put(b")");
-        i = 0;
-        while i < steps {
-            object.put(b") __base))");
-            i += 1;
-        }
-        let mut head = Line::new();
-        head.put(b"(call ");
-        self.cpp_member_callee(system, k, &mut head)?;
-        head.put(b" ");
-        head.put(object.get());
-        if head.overflow {
-            return Err(self.cpp_long());
-        }
-        self.out.truncate(m);
-        self.write(system, head.get())?;
-        self.advance(system)?;
-        let mut arg_idx = 0u32;
-        if !self.is(b"]") {
-            loop {
-                self.write(system, b" ")?;
-                let a = self.mark();
-                self.assignment_expression(system)?;
-                if arg_idx < 32 && member.references & (1 << arg_idx) != 0 {
-                    self.wrap(
-                        system,
-                        a,
-                        if member.reads & (1 << arg_idx) != 0 {
-                            b"(borrow "
-                        } else {
-                            b"(borrow-mut "
-                        },
-                    )?;
-                    self.write(system, b")")?;
-                }
-                arg_idx += 1;
-                if !self.is(b",") {
-                    break;
-                }
-                self.advance(system)?;
-            }
-        }
-        self.expect(system, b"]")?;
-        self.write(system, b")")?;
-        self.cpp.operand.at = u64::MAX;
-        self.cpp_reference_result(system, m, member.signature)?;
-        Ok(true)
-    }
-
-    pub(crate) fn cpp_reference_result(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        signature: (u64, u64),
-    ) -> Result<(), Error> {
-        let mut sig = Line::new();
-        self.cpp_get(system, signature, &mut sig)?;
-        let mut l = super::lisp::Lisp::new();
-        let form = match l.read(sig.get()) {
-            Some(f) => f,
-            None => return Err(self.cpp_long()),
-        };
-        let params = super::classes::fn_parameters(&l, form);
-        let result = if params == super::lisp::NIL {
-            super::lisp::NIL
-        } else {
-            l.next(params)
-        };
-        if result == super::lisp::NIL {
-            return Ok(());
-        }
-        self.cpp_lease_result(system, m, l.bytes(result))
-    }
-
-    pub(crate) fn cpp_lease_result(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        result: &[u8],
-    ) -> Result<(), Error> {
-        let mut l = super::lisp::Lisp::new();
-        let r = match l.read(result) {
-            Some(r) => r,
-            None => return Err(self.cpp_long()),
-        };
-        let is_rref = l.is(r, b"rref");
-        if !l.is(r, b"lease") && !is_rref {
-            let (class, reach) = self.cpp_reach(&l, r);
-            if class != NONE && (reach == Reach::Pointer || reach == Reach::Value) {
-                self.cpp_operand(m, class, reach);
-            }
-            return Ok(());
-        }
-        self.wrap(system, m, b"(deref ")?;
-        self.write(system, b")")?;
-        let referred = if is_rref { l.nth(r, 1) } else { l.nth(r, 2) };
-        if referred != super::lisp::NIL {
-            let (class, reach) = self.cpp_reach(&l, referred);
-            if class != NONE {
-                self.cpp_operand(m, class, reach);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn cpp_kept_lease_result(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        result: (u64, u64),
-    ) -> Result<(), Error> {
-        if result.1 <= result.0 {
-            return Ok(());
-        }
-        let mut text = Line::new();
-        self.cpp_get(system, result, &mut text)?;
-        self.cpp_lease_result(system, m, text.get())
-    }
-
-    pub(crate) fn vtable_of(&self, object: &Line, c: usize, line: &mut Line) {
-        let mut root = c;
-        let mut steps = 0usize;
-        let mut path_cls = [0usize; 8];
-        while !self.cpp.class_at(root).vptr && self.cpp.class_at(root).base != NONE && steps < 8 {
-            path_cls[steps] = root;
-            root = self.cpp.class_at(root).base;
-            steps += 1;
-        }
-        if root != c {
-            line.put(b"(cast (ptr vtable.");
-            line.put(self.cpp.class_at(c).lisp());
-            line.put(b") ");
-        }
-        let mut k = 0;
-        while k <= steps {
-            line.put(b"(field ");
-            k += 1;
-        }
-        line.put(b"(deref ");
-        line.put(object.get());
-        line.put(b")");
-        k = 0;
-        while k < steps {
-            let cl = self.cpp.class_at(path_cls[k]);
-            line.put(b" ");
-            super::support::put_base_field_name(&cl, 0, line);
-            line.put(b")");
-            k += 1;
-        }
-        line.put(b" __vptr)");
-        if root != c {
-            line.put(b")");
-        }
-    }
-
-    pub(crate) fn cpp_postfix(&mut self, system: &mut System, m: u64) -> Result<bool, Error> {
-        if self.is(b"(") {
-            if self.cpp_consteval_call(system, m)? {
-                return Ok(true);
-            }
-            return self.cpp_call_operator(system, m);
-        }
-        if self.is(b"[") {
-            return self.cpp_subscript_operator(system, m);
-        }
-        if self.is(b"++") || self.is(b"--") {
-            let o = self.cpp.operand;
-            if o.at == m
-                && o.end == self.mark()
-                && o.class != NONE
-                && (o.reach == Reach::Value || o.reach == Reach::Reference)
-            {
-                let op_name: &[u8] = if self.is(b"++") {
-                    b"operator++"
-                } else {
-                    b"operator--"
-                };
-                let (k, steps) = self.cpp.member(o.class, op_name);
-                if k != NONE {
-                    self.advance(system)?;
-                    let mut head = Line::new();
-                    head.put(b"(call ");
-                    let _ = self.cpp_member_callee(system, k, &mut head)?;
-                    head.put(b" ");
-                    let mut i = 0;
-                    while i < steps {
-                        head.put(b"(addr-of (field (deref ");
-                        i += 1;
-                    }
-                    head.put(b"(addr-of ");
-                    self.wrap(system, m, head.get())?;
-                    self.write(system, b")")?;
-                    let mut i = 0;
-                    while i < steps {
-                        self.write(system, b") __base))")?;
-                        i += 1;
-                    }
-                    self.write(system, b" (the int 0))")?;
-                    let sig = self.cpp.member_at(k).signature;
-                    self.cpp_reference_result(system, m, sig)?;
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        if !self.is(b".") && !self.is(b"->") {
-            return Ok(false);
-        }
-        let arrow = self.is(b"->");
-        let o = self.cpp.operand;
-        let known = o.at == m && o.end == self.mark() && o.class != NONE;
-        self.advance(system)?;
-        if self.is(b"*") {
-            self.advance(system)?;
-            if arrow {
-                self.wrap(system, m, b"(deref ")?;
-                self.write(system, b")")?;
-            }
-            let pm0 = self.mark();
-            self.write(system, b" ")?;
-            self.primary_expression(system)?;
-            let _ = pm0;
-            if self.is(b"(") {
-                self.advance(system)?;
-                self.wrap(system, m, b"(member-call ")?;
-                if !self.is(b")") {
-                    self.write(system, b" ")?;
-                    self.argument_expression_list(system)?;
-                }
-                self.expect(system, b")")?;
-                self.write(system, b")")?;
-            } else {
-                self.wrap(system, m, b"(member-access ")?;
-                self.write(system, b")")?;
-            }
-            self.cpp.operand.at = u64::MAX;
-            return Ok(true);
-        }
-        if self.is(b"~") {
-            self.advance(system)?;
-            if !self.is_name() {
-                return Err(self.expected(b"a destructor name after `~`"));
-            }
-            let (dw, dn) = self.cpp_word();
-            let dc = if known {
-                o.class
-            } else {
-                self.cpp_class_or_typedef(&dw[..dn])
-            };
-            self.advance(system)?;
-            self.expect(system, b"(")?;
-            self.expect(system, b")")?;
-            if dc == NONE && !self.cpp.dependent && !self.cpp.generic {
-                self.wrap(system, m, b"(cast void ")?;
-                self.write(system, b")")?;
-                self.cpp.operand.at = u64::MAX;
-                return Ok(true);
-            }
-            let mut head = Line::new();
-            head.put(b"(call ");
-            if dc != NONE {
-                self.destructor_name(dc, &mut head);
-            } else {
-                head.put(&dw[..dn]);
-                head.put(b".~");
-                head.put(&dw[..dn]);
-            }
-            if arrow {
-                head.put(b" ");
-            } else {
-                head.put(b" (addr-of ");
-            }
-            self.wrap(system, m, head.get())?;
-            self.write(system, if arrow { b")" } else { b"))" })?;
-            self.cpp.operand.at = u64::MAX;
-            return Ok(true);
-        }
-        let template = self.cpp_is(b"template");
-        if template {
-            self.advance(system)?;
-        }
-        if !self.is_name() {
-            return Err(self.expected(b"a member name"));
-        }
-        let (w, n) = self.cpp_word();
-        let name = &w[..n];
-        if self.cpp.trial && !known {
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[b"member `", name, b"` of something that is not a class"],
-            ));
-        }
-        let mut o = o;
-        let mut fits = known
-            && if arrow {
-                o.reach == Reach::Pointer || o.reach == Reach::Own
-            } else {
-                o.reach == Reach::Value || o.reach == Reach::Reference
-            };
-        if !fits && known && arrow && (o.reach == Reach::Value || o.reach == Reach::Reference) {
-            let mut hops = 0usize;
-            while hops < 8
-                && o.class != NONE
-                && (o.reach == Reach::Value || o.reach == Reach::Reference)
-            {
-                let op_at = self.t;
-                self.cpp_complete_pending_class(system, o.class, &op_at)?;
-                let (op_k, op_steps) = self.cpp.member(o.class, b"operator->");
-                if op_k == NONE || self.cpp.member_at(op_k).role != Role::Method {
-                    break;
-                }
-                self.cpp.mark_member_used(op_k);
-                let op_member = self.cpp.member_at(op_k);
-                let end = self.mark();
-                self.cpp_materialize_this(system, o.class, m, end)?;
-                let end = self.mark();
-                let mut object = Line::new();
-                self.cpp_copy(system, m, end, &mut object)?;
-                let mut call = Line::new();
-                call.put(b"(call ");
-                call.put(op_member.mangled());
-                if op_steps == 0 {
-                    call.put(b" ");
-                    call.put(object.get());
-                    call.put(b")");
-                } else {
-                    call.put(b" (addr-of ");
-                    let mut bi = 0;
-                    while bi < op_steps {
-                        call.put(b"(field ");
-                        bi += 1;
-                    }
-                    call.put(b"(deref ");
-                    call.put(object.get());
-                    call.put(b")");
-                    bi = 0;
-                    while bi < op_steps {
-                        call.put(b" __base)");
-                        bi += 1;
-                    }
-                    call.put(b"))");
-                }
-                if call.overflow {
-                    return Err(self.cpp_long());
-                }
-                self.out.truncate(m);
-                self.cpp_write_line(system, &call)?;
-                self.cpp.operand.class = NONE;
-                self.cpp_reference_result(system, m, op_member.signature)?;
-                o = self.cpp.operand;
-                if o.at == m
-                    && o.end == self.mark()
-                    && o.class != NONE
-                    && (o.reach == Reach::Pointer || o.reach == Reach::Own)
-                {
-                    fits = true;
-                    break;
-                }
-                hops += 1;
-            }
-        }
-        if !fits {
-            if known && !arrow && o.reach == Reach::Own {
-                return self.unique_member(system, m, name);
-            }
-            if self.cpp.dependent
-                && !known
-                && self.cpp_dependent_template_member(system, m, arrow, template)?
-            {
-                return Ok(true);
-            }
-            if !arrow && !known && self.cpp_coro_handle_call(system, m, name)? {
-                return Ok(true);
-            }
-            if arrow {
-                self.wrap(system, m, b"(field (deref ")?;
-                self.write(system, b") ")?;
-            } else {
-                self.wrap(system, m, b"(field ")?;
-                self.write(system, b" ")?;
-            }
-            self.write_token(system)?;
-            self.advance(system)?;
-            self.write(system, b")")?;
-            return Ok(true);
-        }
-        let at = self.t;
-        self.cpp_complete_pending_class(system, o.class, &at)?;
-        let mut lookup_class = o.class;
-        let mut qualified_base = false;
-        let mut qname_buf = [0u8; super::state::NAME];
-        let mut qname_len = 0usize;
-        {
-            let qsave = self.cpp_record(system)?;
-            self.advance(system)?;
-            let mut is_qual = false;
-            if self.is(b":") {
-                self.advance(system)?;
-                is_qual = self.is(b":");
-            } else if self.is(b"<") {
-                let mut depth = 1u32;
-                self.advance(system)?;
-                while depth > 0 && self.t.kind != Kind::End {
-                    if self.is(b"<") {
-                        depth += 1;
-                    } else if self.is(b">") {
-                        depth -= 1;
-                    } else if self.is(b">>") {
-                        depth = depth.saturating_sub(2);
-                    }
-                    self.advance(system)?;
-                }
-                if self.is(b":") {
-                    self.advance(system)?;
-                    is_qual = self.is(b":");
-                }
-            }
-            let qr = self.cpp_range(qsave);
-            self.cpp_replay(system, qr.start, qr.end, NONE)?;
-            if is_qual {
-                let mut qual_cls = NONE;
-                let cls_ns = self.cpp.class_at(o.class).namespace;
-                let mut tmpl = self.cpp.class_template(name);
-                if tmpl == NONE && cls_ns != GLOBAL {
-                    tmpl = self.cpp.class_template_in(cls_ns, name);
-                }
-                self.advance(system)?;
-                if self.is(b"<") && tmpl != NONE {
-                    qual_cls = self.template_id(system, tmpl, &at)?;
-                } else if self.is(b"<") {
-                    self.skip_angles(system)?;
-                } else {
-                    qual_cls = self.cpp_class_or_typedef(name);
-                }
-                self.expect(system, b":")?;
-                self.expect(system, b":")?;
-                if self.cpp_is(b"template") {
-                    self.advance(system)?;
-                }
-                if !self.is_name() {
-                    return Err(self.expected(b"a member name after `::`"));
-                }
-                let (mw, mn) = self.cpp_word();
-                let copy_n = mn.min(qname_buf.len());
-                qname_buf[..copy_n].copy_from_slice(&mw[..copy_n]);
-                qname_len = copy_n;
-                if qual_cls != NONE {
-                    self.cpp_complete_pending_class(system, qual_cls, &at)?;
-                    lookup_class = qual_cls;
-                    qualified_base = true;
-                }
-            }
-        }
-        let name: &[u8] = if qname_len > 0 {
-            &qname_buf[..qname_len]
-        } else {
-            name
-        };
-        let (mut k, mut steps) = self.cpp.member(lookup_class, name);
-        if k != NONE && lookup_class != o.class {
-            let base_dist = self.base_steps(o.class, lookup_class);
-            if base_dist > 0 {
-                steps += base_dist;
-            }
-        }
-        if k == NONE {
-            let st = self.cpp.static_member_template(lookup_class, name);
-            if st != NONE {
-                self.out.truncate(m);
-                self.template_call(system, st)?;
-                return Ok(true);
-            }
-            if self.cpp_class_enumerator(lookup_class, name) {
-                self.out.truncate(m);
-                self.cpp_class_constant_write(system, lookup_class, name)?;
-                self.advance(system)?;
-                return Ok(true);
-            }
-            return Err(Error::at(
-                b"X006",
-                &self.t,
-                &[
-                    b"no member `",
-                    name,
-                    b"` in class `",
-                    self.cpp.class_at(lookup_class).name(),
-                    b"`",
-                ],
-            ));
-        }
-        self.advance(system)?;
-        if self.is(b"<") {
-            let (kt, st) = self.cpp.member_prefer(lookup_class, name, true);
-            if kt != NONE {
-                k = kt;
-                steps = st;
-                if lookup_class != o.class {
-                    let base_dist = self.base_steps(o.class, lookup_class);
-                    if base_dist > 0 {
-                        steps += base_dist;
-                    }
-                }
-            }
-        } else if self.is(b"(") {
-            let (kn, sn) = self.cpp_pick_member_call(system, lookup_class, name)?;
-            if kn != NONE {
-                k = kn;
-                steps = sn;
-                if lookup_class != o.class {
-                    let base_dist = self.base_steps(o.class, lookup_class);
-                    if base_dist > 0 {
-                        steps += base_dist;
-                    }
-                }
-            }
-        }
-        let deduced = self.cpp.member_at(k).template != NONE && self.is(b"(");
-        let explicit = self.cpp.member_at(k).template != NONE && !deduced;
-        let k = if deduced {
-            k
-        } else {
-            let mut recv_expr = Line::new();
-            let end_m = self.mark();
-            self.cpp_copy(system, m, end_m, &mut recv_expr)?;
-            self.cpp_member_instance_for(system, k, o.class, recv_expr.get())?
-        };
-        let member = self.cpp.member_at(k);
-        if member.role == Role::Field {
-            let mut bpath = [0usize; 8];
-            let mut blen = 0usize;
-            let has_path = member.class != o.class
-                && self.find_base_path(o.class, member.class, &mut bpath, &mut blen);
-            let depth = if has_path { blen } else { steps };
-            if arrow {
-                self.wrap(system, m, b"(deref ")?;
-                self.write(system, b")")?;
-            }
-            let mut i = 0;
-            while i <= depth {
-                self.wrap(system, m, b"(field ")?;
-                i += 1;
-            }
-            if has_path {
-                let mut cur_cls = o.class;
-                i = 0;
-                while i < blen {
-                    let cl = self.cpp.class_at(cur_cls);
-                    let mut bn = Line::new();
-                    bn.put(b" ");
-                    super::support::put_base_field_name(&cl, bpath[i], &mut bn);
-                    bn.put(b")");
-                    self.write(system, bn.get())?;
-                    cur_cls = if cl.base_count > 0 {
-                        cl.bases[bpath[i]]
-                    } else {
-                        cl.base
-                    };
-                    i += 1;
-                }
-            } else {
-                i = 0;
-                while i < steps {
-                    self.write(system, b" __base)")?;
-                    i += 1;
-                }
-            }
-            self.write(system, b" ")?;
-            self.write(system, name)?;
-            self.write(system, b")")?;
-            if member.field_reach == Reach::Reference {
-                self.wrap(system, m, b"(deref ")?;
-                self.write(system, b")")?;
-            }
-            self.operand(m, member.field_class, member.field_reach);
-            return Ok(true);
-        }
-        if !self.is(b"(") {
-            if member.static_ {
-                self.cpp.mark_member_used(k);
-                self.out.truncate(m);
-                self.write(system, member.mangled())?;
-                return Ok(true);
-            }
-            return Err(self.cpp_not_covered(b"pointers to member functions"));
-        }
-        let end = self.mark();
-        if !arrow {
-            self.cpp_materialize_this(system, o.class, m, end)?;
-        }
-        let mut object = Line::new();
-        let end = self.mark();
-        if arrow && o.reach == Reach::Own {
-            object.put(b"(addr-of (deref ");
-        }
-        self.cpp_copy(system, m, end, &mut object)?;
-        if arrow && o.reach == Reach::Own {
-            object.put(b"))");
-        }
-        if deduced {
-            let mut base_obj = Line::new();
-            if self.cpp.member_at(k).explicit_this {
-                base_obj.put(object.get());
-            } else {
-                let mut i = 0;
-                while i < steps {
-                    base_obj.put(b"(addr-of (field (deref ");
-                    i += 1;
-                }
-                base_obj.put(object.get());
-                i = 0;
-                while i < steps {
-                    base_obj.put(b") __base))");
-                    i += 1;
-                }
-            }
-            self.generic_call(system, m, &base_obj, k, o.class)?;
-            return Ok(true);
-        }
-        let dispatch = !qualified_base && (arrow || o.reach == Reach::Reference);
-        let (kt_fb, st_fb) = if !explicit && !self.cpp.generic && !self.cpp.dependent {
-            self.cpp.member_prefer(lookup_class, name, true)
-        } else {
-            (NONE, 0)
-        };
-        let st_fb = if kt_fb != NONE && lookup_class != o.class {
-            let base_dist = self.base_steps(o.class, lookup_class);
-            if base_dist > 0 {
-                st_fb + base_dist
-            } else {
-                st_fb
-            }
-        } else {
-            st_fb
-        };
-        if kt_fb != NONE && self.cpp.member_at(kt_fb).template != NONE {
-            let hoisted_mark = self.hoisted.length();
-            let args_range = self.cpp_record_paren_args(system)?;
-            let replay_depth = self.cpp_replay(
-                system,
-                args_range.start,
-                args_range.end,
-                self.cpp.instance,
-            )?;
-            let (fulls, temps) = (self.cpp.full_count, self.cpp.temp_count);
-            let (direct, arguments) = (self.cpp.direct, self.cpp.arguments);
-            let scope_depth = self.scope.depth;
-            match self.member_call(system, m, &object, o.class, steps, k, dispatch) {
-                Ok(()) => {}
-                Err(e) if e.code == b"X005" || e.code == b"X006" => {
-                    self.out.truncate(m);
-                    self.hoisted.truncate(hoisted_mark);
-                    self.cpp.full_count = fulls;
-                    self.cpp.temp_count = temps;
-                    self.cpp.direct = direct;
-                    self.cpp.arguments = arguments;
-                    while self.scope.depth > scope_depth {
-                        let _ = self.scope.leave(system);
-                    }
-                    self.cpp_abandon(system, replay_depth)?;
-                    self.cpp_replay(
-                        system,
-                        args_range.start,
-                        args_range.end,
-                        self.cpp.instance,
-                    )?;
-                    let mut base_obj = Line::new();
-                    if self.cpp.member_at(kt_fb).explicit_this {
-                        base_obj.put(object.get());
-                    } else {
-                        let mut i = 0;
-                        while i < st_fb {
-                            base_obj.put(b"(addr-of (field (deref ");
-                            i += 1;
-                        }
-                        base_obj.put(object.get());
-                        i = 0;
-                        while i < st_fb {
-                            base_obj.put(b") __base))");
-                            i += 1;
-                        }
-                    }
-                    self.generic_call(system, m, &base_obj, kt_fb, o.class)?;
-                    return Ok(true);
-                }
-                Err(e) => {
-                    return Err(e);
-                }
-            }
-        } else {
-            self.member_call(system, m, &object, o.class, steps, k, dispatch)?;
-        }
-        if explicit {
-            self.wrap(system, m, super::templates::EXPLICIT_ARGS)?;
-            if self.cpp.operand.at == m {
-                self.cpp.operand.end = self.mark();
-            }
-        }
-        Ok(true)
-    }
-
-    fn cpp_dependent_template_member(
-        &mut self,
-        system: &mut System,
-        m: u64,
-        arrow: bool,
-        template: bool,
-    ) -> Result<bool, Error> {
-        let start = self.cpp_record(system)?;
-        self.advance(system)?;
-        let mut taken = self.is(b"<");
-        if taken && !template {
-            self.advance(system)?;
-            taken = self.starts_type_ahead(system)?;
-        }
-        let r = self.cpp_range(start);
-        self.cpp_replay(system, r.start, r.end, NONE)?;
-        if !taken {
-            return Ok(false);
-        }
-        self.wrap(
-            system,
-            m,
-            if arrow {
-                b"(member (deref "
-            } else {
-                b"(member "
-            },
-        )?;
-        self.write(system, if arrow { b") " } else { b" " })?;
-        self.write_token(system)?;
-        self.advance(system)?;
-        let mut types = Line::new();
-        self.template_arguments(system, super::state::PARAMETERS, &mut types)?;
-        if types.overflow {
-            return Err(self.cpp_long());
-        }
-        self.write(system, b" [")?;
-        self.write(system, types.get())?;
-        self.write(system, b"])")?;
-        Ok(true)
-    }
-
-    fn unique_member(&mut self, system: &mut System, m: u64, name: &[u8]) -> Result<bool, Error> {
-        if name != b"get" {
-            return Err(Error::at(
-                b"X005",
-                &self.t,
-                &[
-                    b"`std::unique_ptr::",
-                    name,
-                    b"` is not in the covered C++ subset (specification section 11.4)",
-                ],
-            ));
-        }
-        self.advance(system)?;
-        self.expect(system, b"(")?;
-        self.expect(system, b")")?;
-        self.wrap(system, m, b"(addr-of (deref ")?;
-        self.write(system, b"))")?;
-        Ok(true)
-    }
-
-    pub fn standard_expression(&mut self, system: &mut System) -> Result<(), Error> {
-        let m = self.mark();
-        self.advance(system)?;
-        self.expect(system, b":")?;
-        self.expect(system, b":")?;
-        if self.cpp_is(b"template") {
-            self.advance(system)?;
-        }
-        let (w, n) = self.cpp_word();
-        match &w[..n] {
-            b"move" => {
-                self.advance(system)?;
-                self.expect(system, b"(")?;
-                self.write(system, b"(move ")?;
-                let inner = self.mark();
-                self.assignment_expression(system)?;
-                let o = self.cpp.operand;
-                self.expect(system, b")")?;
-                self.write(system, b")")?;
-                if o.at == inner
-                    && o.reach == Reach::Value
-                    && o.class != NONE
-                    && self.cpp.class_at(o.class).destructor
-                {
-                    self.out.remove(system, m, m + 6)?;
-                    self.out.insert(system, m, b"(borrow-mut ")?;
-                }
-                if o.at == inner {
-                    self.operand(m, o.class, o.reach);
-                }
-                Ok(())
-            }
-            b"make_unique" => {
-                self.advance(system)?;
-                self.expect(system, b"<")?;
-                let t0 = self.mark();
-                self.type_name(system)?;
-                self.close_angle(system)?;
-                let mut ty = Line::new();
-                let t1 = self.mark();
-                self.cpp_copy(system, t0, t1, &mut ty)?;
-                self.out.truncate(t0);
-                self.expect(system, b"(")?;
-                let class = self.class_through(ty.get());
-                let mut local = Line::new();
-                self.cpp_temporary(b"__cap_new.", &mut local);
-                let mut line = Line::new();
-                line.put(b"(begin (local ");
-                line.put(local.get());
-                line.put(b" (own ");
-                line.put(ty.get());
-                line.put(b") (cap-alloc ");
-                line.put(ty.get());
-                line.put(b"))");
-                self.write(system, line.get())?;
-                if class != NONE {
-                    let k = self.cpp_constructor(class);
-                    let (refs, reads, classes) = if k == NONE {
-                        (0, 0, [NO_PARAM; PARAMS])
-                    } else {
-                        let c = self.cpp.member_at(k);
-                        (c.references, c.reads, c.classes)
-                    };
-                    if self.cpp.class_at(class).construct || !self.is(b")") {
-                        line.clear();
-                        line.put(b" (call ");
-                        self.constructor_name(system, class, &mut line)?;
-                        line.put(b" (addr-of (deref ");
-                        line.put(local.get());
-                        line.put(b"))");
-                        self.write(system, line.get())?;
-                        self.call_arguments(system, refs, reads, &classes)?;
-                        self.write(system, b")")?;
-                    } else {
-                        self.expect(system, b")")?;
-                    }
-                } else if !self.is(b")") {
-                    line.clear();
-                    line.put(b" (set! (deref ");
-                    line.put(local.get());
-                    line.put(b") ");
-                    self.write(system, line.get())?;
-                    self.assignment_expression(system)?;
-                    self.write(system, b")")?;
-                    self.expect(system, b")")?;
-                } else {
-                    self.expect(system, b")")?;
-                }
-                line.clear();
-                line.put(b" (move ");
-                line.put(local.get());
-                line.put(b"))");
-                self.write(system, line.get())?;
-                self.operand(m, class, Reach::Own);
-                Ok(())
-            }
-            b"forward" => {
-                self.advance(system)?;
-                self.expect(system, b"<")?;
-                self.write(system, b"(forward ")?;
-                self.type_name(system)?;
-                self.close_angle(system)?;
-                self.expect(system, b"(")?;
-                self.write(system, b" ")?;
-                self.assignment_expression(system)?;
-                self.expect(system, b")")?;
-                self.write(system, b")")?;
-                Ok(())
-            }
-            b"make_shared" => {
-                self.advance(system)?;
-                self.expect(system, b"<")?;
-                self.write(system, b"(call std.make_shared ")?;
-                self.type_name(system)?;
-                self.close_angle(system)?;
-                self.expect(system, b"(")?;
-                if !self.is(b")") {
-                    self.write(system, b" ")?;
-                    self.argument_expression_list(system)?;
-                }
-                self.expect(system, b")")?;
-                self.write(system, b")")?;
-                Ok(())
-            }
-            b"shared_ptr" | b"weak_ptr" => {
-                let kind_head: &[u8] = if &w[..n] == b"shared_ptr" {
-                    b"(shared "
-                } else {
-                    b"(weak "
-                };
-                self.advance(system)?;
-                self.expect(system, b"<")?;
-                self.write(system, kind_head)?;
-                self.type_name(system)?;
-                self.close_angle(system)?;
-                self.write(system, b")")?;
-                if self.is(b"(") || self.is(b"{") {
-                    let close: &[u8] = if self.is(b"(") { b")" } else { b"}" };
-                    self.advance(system)?;
-                    self.wrap(system, m, b"(make ")?;
-                    if !self.is(close) {
-                        self.write(system, b" ")?;
-                        self.argument_expression_list(system)?;
-                    }
-                    self.expect(system, close)?;
-                    self.write(system, b")")?;
-                }
-                Ok(())
-            }
-            _ => Err(Error::at(
-                b"X005",
-                &self.t,
-                &[
-                    b"`std::",
-                    &w[..n],
-                    b"` is not in the covered C++ subset (specification section 11.4)",
-                ],
-            )),
-        }
-    }
-
-    pub fn new_expression(&mut self, system: &mut System) -> Result<(), Error> {
-        let m = self.mark();
-        self.advance(system)?;
-        let mut placement = Line::new();
-        if self.is(b"(") {
-            self.advance(system)?;
-            let mut is_placement = !self.starts_type_ahead(system)?;
-            if !is_placement {
-                let rec = self.cpp_record(system)?;
-                let mut depth = 1u32;
-                while self.t.kind != Kind::End && depth > 0 {
-                    if self.is(b"(") {
-                        depth += 1;
-                    } else if self.is(b")") {
-                        depth -= 1;
-                    }
-                    self.advance(system)?;
-                }
-                is_placement = self.starts_type();
-                let r = self.cpp_range(rec);
-                self.cpp_replay(system, r.start, r.end, NONE)?;
-            }
-            if is_placement {
-                let p0 = self.mark();
-                self.assignment_expression(system)?;
-                let p1 = self.mark();
-                self.cpp_copy(system, p0, p1, &mut placement)?;
-                self.out.truncate(p0);
-                self.expect(system, b")")?;
-            } else {
-                let mut s = Specifiers::new(self.mark());
-                self.specifier_qualifier_list(system, &mut s)?;
-                self.expect(system, b")")?;
-                self.out.truncate(m);
-                return Err(self.cpp_not_covered(b"parenthesised `new (T)`"));
-            }
-        }
-        let mut s = Specifiers::new(self.mark());
-        self.specifier_qualifier_list(system, &mut s)?;
-        if self.is(b"*") {
-            return Err(self.cpp_not_covered(b"`new` of pointers"));
-        }
-        let mut ty = Line::new();
-        self.cpp_copy(system, s.type_start, s.end, &mut ty)?;
-        if self.is(b"[") {
-            self.advance(system)?;
-            let c0 = self.mark();
-            self.expression(system)?;
-            let c1 = self.mark();
-            let mut count = Line::new();
-            self.cpp_copy(system, c0, c1, &mut count)?;
-            self.expect(system, b"]")?;
-            self.out.truncate(m);
-            if placement.length == 0 {
-                self.runtime_declarations(system)?;
-            }
-            if self.is(b"(") {
-                self.advance(system)?;
-                self.expect(system, b")")?;
-            } else if self.is(b"{") {
-                self.advance(system)?;
-                self.expect(system, b"}")?;
-            }
-            let class = self.class_through(ty.get());
-            let mut local = Line::new();
-            self.cpp_temporary(b"__cap_new.", &mut local);
-            let mut line = Line::new();
-            line.put(b"(begin (local ");
-            line.put(local.get());
-            line.put(b" (ptr ");
-            line.put(ty.get());
-            line.put(b") (cast (ptr ");
-            line.put(ty.get());
-            line.put(b") ");
-            if placement.length > 0 {
-                line.put(placement.get());
-                line.put(b"))");
-            } else {
-                line.put(b"(call ");
-                line.put(if self.long64 {
-                    b"cxx/_Znam"
-                } else {
-                    b"cxx/_Znaj"
-                });
-                line.put(b" (mul (sizeof ");
-                line.put(ty.get());
-                line.put(b") (cast ");
-                line.put(if self.long64 {
-                    b"unsigned-long"
-                } else {
-                    b"unsigned"
-                });
-                line.put(b" ");
-                line.put(count.get());
-                line.put(b")))))");
-            }
-            line.put(b" ");
-            line.put(local.get());
-            line.put(b")");
-            if line.overflow || count.overflow || ty.overflow {
-                return Err(self.cpp_long());
-            }
-            self.write(system, line.get())?;
-            self.operand(m, class, Reach::Pointer);
-            return Ok(());
-        }
-        self.out.truncate(m);
-        if placement.length == 0 {
-            self.runtime_declarations(system)?;
-        }
-        let class = self.class_through(ty.get());
-        let mut local = Line::new();
-        self.cpp_temporary(b"__cap_new.", &mut local);
-        let mut line = Line::new();
-        line.put(b"(begin (local ");
-        line.put(local.get());
-        line.put(b" (ptr ");
-        line.put(ty.get());
-        line.put(b") (cast (ptr ");
-        line.put(ty.get());
-        line.put(b") ");
-        if placement.length > 0 {
-            line.put(placement.get());
-            line.put(b"))");
-        } else {
-            line.put(b"(call ");
-            line.put(if self.long64 {
-                b"cxx/_Znwm"
-            } else {
-                b"cxx/_Znwj"
-            });
-            line.put(b" (sizeof ");
-            line.put(ty.get());
-            line.put(b"))))");
-        }
-        self.write(system, line.get())?;
-        let parenthesised = self.is(b"(");
-        if parenthesised {
-            self.advance(system)?;
-        }
-        let ctor_k = if class != NONE {
-            self.cpp_constructor(class)
-        } else {
-            NONE
-        };
-        let mut implicit_copy_new = false;
-        let mut pre_parsed_arg = false;
-        let mut copy_arg = Line::new();
-        if class != NONE && parenthesised && !self.is(b")") {
-            let mut has_copy_ctor = false;
-            let mut single_or_no_ctor = ctor_k == NONE;
-            if ctor_k != NONE {
-                let ovs = self.cpp.overloads(ctor_k);
-                single_or_no_ctor = ovs.count <= 1;
-                let mut oi = 0usize;
-                while oi < ovs.count {
-                    let o = ovs.found[oi];
-                    if self.cpp_is_copy_constructor(o) || self.cpp_is_move_constructor(o) {
-                        has_copy_ctor = true;
-                        break;
-                    }
-                    oi += 1;
-                }
-            }
-            if !has_copy_ctor
-                && single_or_no_ctor
-                && (self.cpp.class_at(class).construct || ctor_k != NONE)
-            {
-                let a0 = self.mark();
-                self.assignment_expression(system)?;
-                let a1 = self.mark();
-                let is_single_same_class = if self.is(b")") {
-                    if self.cpp.operand.class == class && self.cpp.operand.at == a0 {
-                        true
-                    } else {
-                        let mut arg_ty = Line::new();
-                        if self
-                            .cpp_expression_type(system, a0, false, &mut arg_ty)
-                            .is_ok()
-                            && !arg_ty.overflow
-                        {
-                            let mut raw_t = arg_ty.get();
-                            loop {
-                                if raw_t.starts_with(b"(lease read ") && raw_t.ends_with(b")") {
-                                    raw_t = &raw_t[12..raw_t.len() - 1];
-                                } else if raw_t.starts_with(b"(lease write ")
-                                    && raw_t.ends_with(b")")
-                                {
-                                    raw_t = &raw_t[13..raw_t.len() - 1];
-                                } else if raw_t.starts_with(b"(rref ") && raw_t.ends_with(b")") {
-                                    raw_t = &raw_t[6..raw_t.len() - 1];
-                                } else if raw_t.starts_with(b"(const ") && raw_t.ends_with(b")") {
-                                    raw_t = &raw_t[7..raw_t.len() - 1];
-                                } else {
-                                    break;
-                                }
-                            }
-                            self.cpp.class(raw_t) == class
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                self.cpp_copy(system, a0, a1, &mut copy_arg)?;
-                self.out.truncate(a0);
-                if is_single_same_class {
-                    self.expect(system, b")")?;
-                    implicit_copy_new = true;
-                } else {
-                    pre_parsed_arg = true;
-                }
-            }
-        }
-        if implicit_copy_new {
-            let mut needs_memberwise = false;
-            if self.cpp.class_at(class).base == NONE {
-                let mut mi = 0usize;
-                while mi < self.cpp.member_count {
-                    let fm = self.cpp.member_at(mi);
-                    if fm.class == class
-                        && fm.role == Role::Field
-                        && fm.field_class != NONE
-                        && self.user_copy(fm.field_class, false) != NONE
-                    {
-                        needs_memberwise = true;
-                        break;
-                    }
-                    mi += 1;
-                }
-            }
-            if needs_memberwise {
-                let mut src_local = Line::new();
-                self.cpp_temporary(b"__cap_src.", &mut src_local);
-                line.clear();
-                line.put(b" (local ");
-                line.put(src_local.get());
-                line.put(b" (ptr ");
-                line.put(ty.get());
-                line.put(b") (addr-of ");
-                line.put(copy_arg.get());
-                line.put(b"))");
-                self.write(system, line.get())?;
-                let mut mi = 0usize;
-                while mi < self.cpp.member_count {
-                    let fm = self.cpp.member_at(mi);
-                    if fm.class == class && fm.role == Role::Field {
-                        let fk = if fm.field_class != NONE {
-                            self.user_copy(fm.field_class, false)
-                        } else {
-                            NONE
-                        };
-                        line.clear();
-                        if fk != NONE {
-                            self.cpp.mark_member_used(fk);
-                            let fkm = self.cpp.member_at(fk);
-                            line.put(b" (call ");
-                            line.put(fkm.mangled());
-                            line.put(b" (addr-of (field (deref ");
-                            line.put(local.get());
-                            line.put(b") ");
-                            line.put(fm.name());
-                            line.put(b")) (borrow (field (deref ");
-                            line.put(src_local.get());
-                            line.put(b") ");
-                            line.put(fm.name());
-                            line.put(b")))");
-                        } else {
-                            line.put(b" (set! (field (deref ");
-                            line.put(local.get());
-                            line.put(b") ");
-                            line.put(fm.name());
-                            line.put(b") (field (deref ");
-                            line.put(src_local.get());
-                            line.put(b") ");
-                            line.put(fm.name());
-                            line.put(b"))");
-                        }
-                        self.write(system, line.get())?;
-                    }
-                    mi += 1;
-                }
-            } else {
-                line.clear();
-                line.put(b" (set! (deref ");
-                line.put(local.get());
-                line.put(b") ");
-                line.put(copy_arg.get());
-                line.put(b")");
-                self.write(system, line.get())?;
-            }
-        } else if class != NONE && (self.cpp.class_at(class).construct || ctor_k != NONE) {
-            let k = ctor_k;
-            let (refs, reads, classes) = if k == NONE {
-                (0, 0, [NO_PARAM; PARAMS])
-            } else {
-                let c = self.cpp.member_at(k);
-                (c.references, c.reads, c.classes)
-            };
-            line.clear();
-            line.put(b" (call ");
-            let at = self.mark() + line.length as u64;
-            self.constructor_name(system, class, &mut line)?;
-            let callee = (at, self.mark() + line.length as u64);
-            line.put(b" ");
-            line.put(local.get());
-            self.write(system, line.get())?;
-            self.cpp.argument_count = 0;
-            self.cpp.argument_types.clear();
-            if pre_parsed_arg {
-                self.write(system, b" ")?;
-                if refs & 1 != 0 {
-                    self.write(
-                        system,
-                        if reads & 1 != 0 {
-                            b"(borrow "
-                        } else {
-                            b"(borrow-mut "
-                        },
-                    )?;
-                    self.write(system, copy_arg.get())?;
-                    self.write(system, b")")?;
-                } else {
-                    self.write(system, copy_arg.get())?;
-                }
-                let mut arg_i = 1usize;
-                while self.is(b",") {
-                    self.advance(system)?;
-                    self.write(system, b" ")?;
-                    let is_ref = arg_i < 32 && refs & (1u32 << arg_i) != 0;
-                    if is_ref {
-                        let is_read = reads & (1u32 << arg_i) != 0;
-                        self.write(
-                            system,
-                            if is_read {
-                                b"(borrow "
-                            } else {
-                                b"(borrow-mut "
-                            },
-                        )?;
-                        self.assignment_expression(system)?;
-                        self.write(system, b")")?;
-                    } else {
-                        self.assignment_expression(system)?;
-                    }
-                    arg_i += 1;
-                }
-                self.expect(system, b")")?;
-            } else if parenthesised {
-                self.cpp.noting_arguments = k != NONE && self.cpp.overloads(k).count > 1;
-                self.call_arguments(system, refs, reads, &classes)?;
-            }
-            self.cpp_name_chosen(system, k, callee)?;
-            self.write(system, b")")?;
-        } else if parenthesised {
-            if !self.is(b")") {
-                line.clear();
-                line.put(b" (set! (deref ");
-                line.put(local.get());
-                line.put(b") ");
-                self.write(system, line.get())?;
-                self.assignment_expression(system)?;
-                self.write(system, b")")?;
-            } else {
-                line.clear();
-                line.put(b" (set! (deref ");
-                line.put(local.get());
-                line.put(b") (zero-init ");
-                line.put(ty.get());
-                line.put(b"))");
-                self.write(system, line.get())?;
-            }
-            self.expect(system, b")")?;
-        }
-        line.clear();
-        line.put(b" ");
-        line.put(local.get());
-        line.put(b")");
-        self.write(system, line.get())?;
-        self.operand(m, class, Reach::Pointer);
-        Ok(())
-    }
-
-    pub fn delete_expression(&mut self, system: &mut System) -> Result<(), Error> {
-        let m = self.mark();
-        self.advance(system)?;
-        let is_array = self.is(b"[");
-        if is_array {
-            self.advance(system)?;
-            self.expect(system, b"]")?;
-        }
-        self.runtime_declarations(system)?;
-        let p0 = self.mark();
-        self.cast_expression(system)?;
-        let o = self.cpp.operand;
-        let mut pointer = Line::new();
-        let end = self.mark();
-        self.cpp_copy(system, p0, end, &mut pointer)?;
-        self.out.truncate(m);
-        if is_array {
-            self.hoisted
-                .add(system, b"(declare cxx/_ZdaPv [p (ptr void)] void)\n")?;
-            let mut line = Line::new();
-            line.put(b"(call cxx/_ZdaPv ");
-            line.put(pointer.get());
-            line.put(b")");
-            return self.cpp_write_line(system, &line);
-        }
-        let known = o.at == p0 && o.end == end && o.class != NONE && o.reach == Reach::Pointer;
-        let mut local = Line::new();
-        self.cpp_temporary(b"__cap_delete.", &mut local);
-        let mut line = Line::new();
-        line.put(b"(begin (local ");
-        line.put(local.get());
-        line.put(b" (ptr ");
-        if known {
-            line.put(self.cpp.class_at(o.class).lisp());
-        } else {
-            line.put(b"void");
-        }
-        line.put(b") ");
-        line.put(pointer.get());
-        line.put(b")");
-        if known && self.cpp.class_at(o.class).destructor {
-            let d = self.cpp.special(o.class, Role::Destructor);
-            let mut slots = super::classes::Slots {
-                declared: [NONE; 64],
-                final_: [NONE; 64],
-                owner: [NONE; 64],
-                count: 0,
-            };
-            self.slots(system, o.class, &mut slots);
-            let mut virtual_ = d != NONE && self.cpp.member_at(d).virtual_;
-            let mut s = 0;
-            while s < slots.count {
-                let k = slots.declared[s];
-                if k == NONE || self.cpp.member_at(k).role == Role::Destructor {
-                    virtual_ = true;
-                }
-                s += 1;
-            }
-            if virtual_ {
-                line.put(b" (call (field (deref ");
-                self.vtable_of(&local, o.class, &mut line);
-                line.put(b") __deleting) ");
-                line.put(local.get());
-                line.put(b"))");
-                if line.overflow {
-                    return Err(self.cpp_long());
-                }
-                return self.write(system, line.get());
-            } else {
-                line.put(b" (call ");
-                self.destructor_name(o.class, &mut line);
-                line.put(b" ");
-            }
-            line.put(local.get());
-            line.put(b")");
-        }
-        line.put(b" (call cxx/_ZdlPv ");
-        line.put(local.get());
-        line.put(b"))");
-        if line.overflow {
-            return Err(self.cpp_long());
-        }
-        self.write(system, line.get())
     }
 
     pub(crate) fn runtime_declarations(&mut self, system: &mut System) -> Result<(), Error> {
@@ -3849,29 +3975,110 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn dynamic_cast_expr(&mut self, system: &mut System) -> Result<(), Error> {
-        let m = self.mark();
-        self.advance(system)?;
-        self.expect(system, b"<")?;
-        self.write(system, b"(cast.dynamic ")?;
-        let tm = self.mark();
-        self.type_name(system)?;
-        let mut ty = Line::new();
-        self.cpp_copy(system, tm, self.mark(), &mut ty)?;
-        self.close_angle(system)?;
-        self.expect(system, b"(")?;
-        self.write(system, b" ")?;
-        self.expression(system)?;
-        self.expect(system, b")")?;
-        self.write(system, b")")?;
-        let mut l = super::lisp::Lisp::new();
-        if let Some(node) = l.read(ty.get()) {
-            let (c, r) = self.cpp_reach(&l, node);
-            if c != NONE {
-                self.operand(m, c, r);
+    pub(crate) fn static_member_call(
+        &mut self,
+        system: &mut System,
+        m: u64,
+        k: usize,
+    ) -> Result<(), Error> {
+        let mut k = k;
+        if self.cpp.member_at(k).template != NONE {
+            let m0 = self.cpp.member_at(k);
+            let at = self.t;
+            let mut types = Line::new();
+            let saved_class = self.cpp.class;
+            self.cpp.class = m0.class;
+            let def_res = self.cpp_defaults(system, m0.template, 0, &mut types, &at);
+            self.cpp.class = saved_class;
+            if let Ok(row) = def_res {
+                if self.cpp.instance_count == row + 1 {
+                    self.cpp.instance_count = row;
+                }
+                k = self.cpp_member_instance_of(system, k, &types, &at)?;
             }
         }
-        Ok(())
+        let member = self.cpp.member_at(k);
+        self.cpp.mark_member_used(k);
+        self.advance(system)?;
+        self.out.truncate(m);
+        if self.cpp_overloads_differ(system, k)? {
+            let empty = Line::new();
+            return self.cpp_chosen_member_call(system, m, k, &empty);
+        }
+        let mut line = Line::new();
+        line.put(b"(call ");
+        let callee_start = line.length as u64;
+        let classes = self.cpp_member_callee(system, k, &mut line)?;
+        let callee_end = line.length as u64;
+        if line.overflow {
+            return Err(self.cpp_long());
+        }
+        self.write(system, line.get())?;
+        let mut seen = [NONE; PARAMS];
+        self.cpp.noting_arguments = true;
+        let (arg_refs, arg_reads, arg_classes) = if member.explicit_this {
+            let mut shifted = [NO_PARAM; PARAMS];
+            let mut ci = 0;
+            while ci + 1 < PARAMS {
+                shifted[ci] = classes[ci + 1];
+                ci += 1;
+            }
+            (member.references >> 1, member.reads >> 1, shifted)
+        } else {
+            (member.references, member.reads, classes)
+        };
+        let n = self.cpp_arguments(system, arg_refs, arg_reads, &arg_classes, &mut seen)?;
+        let bounds = self.cpp.argument_bounds;
+        let count = self.cpp.argument_count;
+        let mark_before = self.mark();
+        let this_const = self.cpp.method != NONE && self.cpp.member_at(self.cpp.method).constant;
+        let chosen = self.cpp_name_chosen_with_const(
+            system,
+            k,
+            (m + callee_start, m + callee_end),
+            this_const,
+        )?;
+        let shift = self.mark() as i64 - mark_before as i64;
+        let chosen_member = self.cpp.member_at(chosen);
+        if chosen_member.deleted {
+            return Err(Error::at(
+                b"X006",
+                &self.t,
+                &[
+                    b"call to deleted or constrained-out member function `",
+                    chosen_member.name(),
+                    b"`",
+                ],
+            ));
+        }
+        let mut ai = if n < count { n } else { count };
+        if ai > PARAMS {
+            ai = PARAMS;
+        }
+        while ai > 0 {
+            ai -= 1;
+            if seen[ai] != NONE
+                && (chosen_member.classes[ai] == NO_PARAM
+                    || (chosen_member.classes[ai] & 0x00ff_ffff) as usize != seen[ai])
+                && bounds[ai].1 > bounds[ai].0
+            {
+                let a0 = (bounds[ai].0 as i64 + shift) as u64;
+                let a1 = (bounds[ai].1 as i64 + shift) as u64;
+                let mut converted = false;
+                if chosen_member.classes[ai] != NO_PARAM {
+                    let target = (chosen_member.classes[ai] & 0x00ff_ffff) as usize;
+                    converted = self.cpp_implicit_convert_to(system, seen[ai], target, a0, a1)?;
+                }
+                if !converted {
+                    let _ = self.cpp_implicit_conversion(system, seen[ai], a0, a1)?;
+                }
+            }
+        }
+        let signature = chosen_member.signature;
+        let defaults = self.cpp_defaults_after(system, signature, n)?;
+        self.write(system, b")")?;
+        self.cpp_mark_defaults(system, m, defaults)?;
+        self.cpp_reference_result(system, m, signature)
     }
 
     pub(crate) fn typeid_expr(&mut self, system: &mut System) -> Result<(), Error> {
@@ -3887,265 +4094,60 @@ impl Parser {
         self.write(system, b")")
     }
 
-    fn cpp_record_paren_args(
-        &mut self,
-        system: &mut System,
-    ) -> Result<super::state::Range, Error> {
-        let save = self.cpp_record(system)?;
-        let mut depth = 0u32;
-        while self.t.kind != Kind::End {
-            if self.is(b"(") {
-                depth += 1;
-            } else if self.is(b")") {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    self.advance(system)?;
-                    break;
-                }
-            }
-            self.advance(system)?;
+    fn unique_member(&mut self, system: &mut System, m: u64, name: &[u8]) -> Result<bool, Error> {
+        if name != b"get" {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[
+                    b"`std::unique_ptr::",
+                    name,
+                    b"` is not in the covered C++ subset (specification section 11.4)",
+                ],
+            ));
         }
-        Ok(self.cpp_range(save))
-    }
-
-    fn cpp_pick_member_call(
-        &mut self,
-        system: &mut System,
-        class: usize,
-        name: &[u8],
-    ) -> Result<(usize, usize), Error> {
-        let (kn, sn) = self.cpp.member_prefer(class, name, false);
-        let (kt, st) = self.cpp.member_prefer(class, name, true);
-        if kn != NONE && kt != NONE && self.cpp.member_at(kn).role != Role::Field {
-            let save = self.cpp_record(system)?;
-            self.advance(system)?;
-            let mut arity = 0usize;
-            if !self.is(b")") {
-                arity = 1;
-                let mut pdepth = 0u32;
-                let mut adepth = 0u32;
-                let mut prev_name = false;
-                while self.t.kind != Kind::End {
-                    let is_n = self.t.kind == Kind::Identifier || self.t.kind == Kind::TypedefName;
-                    if self.is(b"(") || self.is(b"[") || self.is(b"{") {
-                        pdepth += 1;
-                    } else if self.is(b")") {
-                        if pdepth == 0 {
-                            break;
-                        }
-                        pdepth -= 1;
-                    } else if self.is(b"]") || self.is(b"}") {
-                        pdepth = pdepth.saturating_sub(1);
-                    } else if pdepth == 0 && self.is(b"<") && (adepth > 0 || prev_name) {
-                        adepth += 1;
-                    } else if pdepth == 0 && self.is(b">") && adepth > 0 {
-                        adepth -= 1;
-                    } else if pdepth == 0 && self.is(b">>") && adepth >= 2 {
-                        adepth -= 2;
-                    } else if pdepth == 0 && adepth == 0 && self.is(b",") {
-                        arity += 1;
-                    }
-                    prev_name = is_n;
-                    self.advance(system)?;
-                }
-            }
-            let r = self.cpp_range(save);
-            self.cpp_replay(system, r.start, r.end, NONE)?;
-            let found = self.cpp.overloads(kn);
-            let mut fits = false;
-            let mut fi = 0usize;
-            while fi < found.count {
-                let o = self.cpp.member_at(found.found[fi]);
-                if o.template == NONE && !o.deleted {
-                    let max_p = self.cpp_sig_param_count(system, o.signature)?;
-                    if arity <= max_p {
-                        fits = true;
-                        break;
-                    }
-                }
-                fi += 1;
-            }
-            if !fits {
-                return Ok((kt, st));
-            }
-        }
-        if kn != NONE {
-            Ok((kn, sn))
-        } else {
-            Ok((kt, st))
-        }
-    }
-
-    fn cpp_sig_param_count(
-        &mut self,
-        system: &mut System,
-        sig: (u64, u64),
-    ) -> Result<usize, Error> {
-        if sig.1 <= sig.0 {
-            return Ok(usize::MAX);
-        }
-        let mut line = Line::new();
-        self.cpp_get(system, sig, &mut line)?;
-        let mut l = super::lisp::Lisp::new();
-        let form = match l.read(line.get()) {
-            Some(f) => f,
-            None => return Ok(usize::MAX),
-        };
-        let params = super::classes::fn_parameters(&l, form);
-        if params == super::lisp::NIL {
-            return Ok(usize::MAX);
-        }
-        let mut count = 0usize;
-        let mut p = l.first(params);
-        if p != super::lisp::NIL && l.bytes(p) == b"this" {
-            p = super::lisp::parameter(&l, p).1;
-        }
-        while p != super::lisp::NIL {
-            count += 1;
-            p = super::lisp::parameter(&l, p).1;
-        }
-        Ok(count)
-    }
-
-    pub fn named_cast(&mut self, system: &mut System) -> Result<(), Error> {
-        let m = self.mark();
         self.advance(system)?;
-        self.expect(system, b"<")?;
-        self.write(system, b"(cast ")?;
-        let t0 = self.mark();
-        self.type_name(system)?;
-        let t1 = self.mark();
-        let mut ty = Line::new();
-        self.cpp_copy(system, t0, t1, &mut ty)?;
-        self.close_angle(system)?;
         self.expect(system, b"(")?;
-        self.write(system, b" ")?;
-        let e0 = self.mark();
-        self.expression(system)?;
-        let e1 = self.mark();
-        let eo = self.cpp.operand;
-        let mut converted_class = false;
-        let mut upcast_base = NONE;
-        if eo.at == e0
-            && eo.end == e1
-            && eo.class != NONE
-            && (eo.reach == Reach::Value || eo.reach == Reach::Reference)
-        {
-            let mut tl = super::lisp::Lisp::new();
-            let (tc, tr) = match tl.read(ty.get()) {
-                Some(tn) => self.cpp_reach(&tl, tn),
-                None => (NONE, Reach::Value),
-            };
-            if ty.get().starts_with(b"(ptr ") {
-                let _ = self.cpp_implicit_pointer_conversion(system, eo.class, e0, e1)?;
-            } else if tc == NONE && tr != Reach::Pointer {
-                if self.cpp_implicit_conversion(system, eo.class, e0, e1)? {
-                    converted_class = true;
-                }
-            } else if !self.cpp.dependent
-                && tc != NONE
-                && tc == eo.class
-                && tr == Reach::Reference
-                && ty.get().starts_with(b"(rref ")
-            {
-                converted_class = true;
-            } else if tc != NONE && tc != eo.class && (tr == Reach::Reference || tr == Reach::Value)
-            {
-                let mut path = [0usize; 8];
-                let mut path_len = 0usize;
-                if self.find_base_path(eo.class, tc, &mut path, &mut path_len) && path_len > 0 {
-                    let mut cur_cls = eo.class;
-                    let mut pi = 0usize;
-                    let mut end_pos = e1;
-                    while pi < path_len {
-                        let cl = self.cpp.class_at(cur_cls);
-                        let bidx = path[pi];
-                        let mut fname = Line::new();
-                        fname.put(b" ");
-                        super::support::put_base_field_name(&cl, bidx, &mut fname);
-                        fname.put(b")");
-                        self.out.insert(system, end_pos, fname.get())?;
-                        self.out.insert(system, e0, b"(field ")?;
-                        end_pos += 7 + fname.length as u64;
-                        cur_cls = if cl.base_count > 0 {
-                            cl.bases[bidx]
-                        } else {
-                            cl.base
-                        };
-                        pi += 1;
-                    }
-                    converted_class = true;
-                    upcast_base = tc;
-                } else if tr == Reach::Value {
-                    converted_class = self.cpp_class_conversion(system, eo.class, tc, e0, e1)?;
-                }
-            }
-        }
-        if !converted_class {
-            let mut tl = super::lisp::Lisp::new();
-            let (tc, tr) = match tl.read(ty.get()) {
-                Some(tn) => self.cpp_reach(&tl, tn),
-                None => (NONE, Reach::Value),
-            };
-            if tc != NONE && tr == Reach::Value && self.cpp.class_at(tc).construct {
-                converted_class = self.cpp_construct_from(system, tc, e0, true)?;
-            }
-        }
         self.expect(system, b")")?;
-        if converted_class {
-            self.out.remove(system, m, e0)?;
-        } else {
-            self.write(system, b")")?;
-        }
-        if upcast_base != NONE {
-            self.operand(m, upcast_base, Reach::Reference);
-            return Ok(());
-        }
-        let mut l = super::lisp::Lisp::new();
-        if let Some(node) = l.read(ty.get()) {
-            let (c, r) = self.cpp_reach(&l, node);
-            if c != NONE {
-                self.operand(m, c, r);
-            }
-        }
-        Ok(())
+        self.wrap(system, m, b"(addr-of (deref ")?;
+        self.write(system, b"))")?;
+        Ok(true)
     }
 
-    pub(crate) fn find_base_path(
-        &self,
-        derived: usize,
-        target: usize,
-        path: &mut [usize; 8],
-        len: &mut usize,
-    ) -> bool {
-        if *len >= 8 {
-            return false;
+    pub(crate) fn vtable_of(&self, object: &Line, c: usize, line: &mut Line) {
+        let mut root = c;
+        let mut steps = 0usize;
+        let mut path_cls = [0usize; 8];
+        while !self.cpp.class_at(root).vptr && self.cpp.class_at(root).base != NONE && steps < 8 {
+            path_cls[steps] = root;
+            root = self.cpp.class_at(root).base;
+            steps += 1;
         }
-        let cl = self.cpp.class_at(derived);
-        if cl.base_count > 0 {
-            let mut i = 0usize;
-            while i < cl.base_count {
-                let b = cl.bases[i];
-                let slot = *len;
-                path[slot] = i;
-                *len = slot + 1;
-                if b == target || self.find_base_path(b, target, path, len) {
-                    return true;
-                }
-                *len = slot;
-                i += 1;
-            }
-        } else if cl.base != NONE {
-            let b = cl.base;
-            let slot = *len;
-            path[slot] = 0;
-            *len = slot + 1;
-            if b == target || self.find_base_path(b, target, path, len) {
-                return true;
-            }
-            *len = slot;
+        if root != c {
+            line.put(b"(cast (ptr vtable.");
+            line.put(self.cpp.class_at(c).lisp());
+            line.put(b") ");
         }
-        false
+        let mut k = 0;
+        while k <= steps {
+            line.put(b"(field ");
+            k += 1;
+        }
+        line.put(b"(deref ");
+        line.put(object.get());
+        line.put(b")");
+        k = 0;
+        while k < steps {
+            let cl = self.cpp.class_at(path_cls[k]);
+            line.put(b" ");
+            super::support::put_base_field_name(&cl, 0, line);
+            line.put(b")");
+            k += 1;
+        }
+        line.put(b" __vptr)");
+        if root != c {
+            line.put(b")");
+        }
     }
 }
 

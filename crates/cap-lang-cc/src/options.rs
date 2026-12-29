@@ -1,17 +1,22 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::parse::dialect::{DEFAULT, DIALECTS, Dialect};
+pub mod pass;
+
 use cap_common::options::arguments::Arguments;
 use cap_common::options::common::{UNIT_FLAG, parse_unit};
 use cap_common::options::flag::Flag;
 use cap_common::options::takes::Takes;
 use cap_common::target::target::{TARGET_FLAGS, Target};
+use cap_common::text::text_buf::TextBuf;
+use cap_common::text::word_buf::WordBuf;
 
-pub const PATH: usize = 1024;
+pub use crate::options::pass::Pass;
+use crate::parse::dialect::{DEFAULT, DIALECTS, Dialect};
+
 pub const DEFINES: usize = 16384;
 
-pub static FLAGS: [Flag; 36] = [
+pub static FLAGS: [Flag; 38] = [
     Flag::new(
         b"PASS",
         Takes::Position,
@@ -24,61 +29,29 @@ pub static FLAGS: [Flag; 36] = [
         b"",
         b"the C file to read; standard input when omitted",
     ),
-    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
-    Flag::new(
-        b"-I",
-        Takes::Value,
-        b"DIR",
-        b"search DIR for included files, in order",
-    ),
-    Flag::new(
-        b"-D",
-        Takes::Value,
-        b"NAME[=VALUE]",
-        b"define macro NAME (as 1 if no VALUE)",
-    ),
-    Flag::new(b"-U", Takes::Value, b"NAME", b"forget macro NAME"),
-    Flag::new(
-        b"-std",
-        Takes::Value,
-        b"DIALECT",
-        b"c99, gnu99, c11, gnu11, c17 or gnu17 (default gnu11); c++23 or gnu++23 for C++ (default c++23)",
-    ),
-    Flag::new(
-        b"--language",
-        Takes::Value,
-        b"c|c++",
-        b"c or c++ (default: c++ when run as cap-lang-c++ or given a C++ -std, else c)",
-    ),
-    Flag::new(
-        b"-E",
-        Takes::Nothing,
-        b"",
-        b"write the preprocessed tokens instead of LISP",
-    ),
-    Flag::new(
-        b"-dM",
-        Takes::Nothing,
-        b"",
-        b"with -E, write the macros defined at the end instead",
-    ),
-    Flag::new(
-        b"-include",
-        Takes::Value,
-        b"FILE",
-        b"read FILE first, as if #include \"FILE\" began the input",
-    ),
-    Flag::new(
-        b"-undef",
-        Takes::Nothing,
-        b"",
-        b"do not define standard or target predefined macros",
-    ),
     Flag::new(
         b"--assembler",
         Takes::Nothing,
         b"",
         b"preprocess as assembler-with-cpp regardless of suffix",
+    ),
+    Flag::new(
+        b"--clang-version",
+        Takes::Value,
+        b"X.Y.Z",
+        b"define __clang__ and its fellows as Clang X.Y.Z would",
+    ),
+    Flag::new(
+        b"--compartment",
+        Takes::Value,
+        b"NAME",
+        b"the compartment the unit is compiled for (clang's -cheri-compartment), written in its ns",
+    ),
+    Flag::new(
+        b"--deps-out",
+        Takes::Value,
+        b"FILE",
+        b"write only unique included file paths to FILE (lightweight -MMD support)",
     ),
     Flag::new(
         b"--facts",
@@ -87,17 +60,22 @@ pub static FLAGS: [Flag; 36] = [
         b"write the origins of macros and includes to FILE",
     ),
     Flag::new(
-        b"--deps-out",
-        Takes::Value,
-        b"FILE",
-        b"write only unique included file paths to FILE (lightweight -MMD support)",
-    ),
-    UNIT_FLAG,
-    Flag::new(
         b"--gcc-version",
         Takes::Value,
         b"X.Y.Z",
         b"define __GNUC__ and its fellows as GCC X.Y.Z would",
+    ),
+    Flag::new(
+        b"--language",
+        Takes::Value,
+        b"c|c++",
+        b"c or c++ (default: c++ when run as cap-lang-c++ or given a C++ -std, else c)",
+    ),
+    Flag::new(
+        b"--no-prune-headers",
+        Takes::Nothing,
+        b"",
+        b"keep unreachable declarations and types from included headers",
     ),
     Flag::new(
         b"-C",
@@ -106,27 +84,29 @@ pub static FLAGS: [Flag; 36] = [
         b"with -E, keep comments outside directives in the output",
     ),
     Flag::new(
-        b"--clang-version",
+        b"-D",
         Takes::Value,
-        b"X.Y.Z",
-        b"define __clang__ and its fellows as Clang X.Y.Z would",
-    ),
-    TARGET_FLAGS[0],
-    TARGET_FLAGS[1],
-    TARGET_FLAGS[2],
-    TARGET_FLAGS[3],
-    TARGET_FLAGS[4],
-    Flag::new(
-        b"--compartment",
-        Takes::Value,
-        b"NAME",
-        b"the compartment the unit is compiled for (clang's -cheri-compartment), written in its ns",
+        b"NAME[=VALUE]",
+        b"define macro NAME (as 1 if no VALUE)",
     ),
     Flag::new(
-        b"-fwrapv",
+        b"-E",
         Takes::Nothing,
         b"",
-        b"signed arithmetic wraps (add.wrap) instead of trapping",
+        b"write the preprocessed tokens instead of LISP",
+    ),
+    Flag::new(
+        b"-I",
+        Takes::Value,
+        b"DIR",
+        b"search DIR for included files, in order",
+    ),
+    Flag::new(b"-U", Takes::Value, b"NAME", b"forget macro NAME"),
+    Flag::new(
+        b"-dM",
+        Takes::Nothing,
+        b"",
+        b"with -E, write the macros defined at the end instead",
     ),
     Flag::new(
         b"-fno-strict-aliasing",
@@ -135,39 +115,59 @@ pub static FLAGS: [Flag; 36] = [
         b"no type-based aliasing (Cap never assumes it)",
     ),
     Flag::new(
-        b"-funsigned-char",
-        Takes::Nothing,
-        b"",
-        b"char is unsigned (u8, the RISC-V default)",
-    ),
-    Flag::new(b"-fsigned-char", Takes::Nothing, b"", b"char is signed (i8)"),
-    Flag::new(
         b"-fshort-wchar",
         Takes::Nothing,
         b"",
         b"wchar_t is unsigned short (2 bytes) in the predefined macros",
     ),
+    Flag::new(b"-fsigned-char", Takes::Nothing, b"", b"char is signed (i8)"),
     Flag::new(
-        b"--no-prune-headers",
+        b"-funsigned-char",
         Takes::Nothing,
         b"",
-        b"keep unreachable declarations and types from included headers",
+        b"char is unsigned (u8, the RISC-V default)",
     ),
+    Flag::new(
+        b"-fwrapv",
+        Takes::Nothing,
+        b"",
+        b"signed arithmetic wraps (add.wrap) instead of trapping",
+    ),
+    Flag::new(
+        b"-include",
+        Takes::Value,
+        b"FILE",
+        b"read FILE first, as if #include \"FILE\" began the input",
+    ),
+    Flag::new(b"-o", Takes::Value, b"FILE", b"write the output to FILE"),
+    Flag::new(
+        b"-std",
+        Takes::Value,
+        b"DIALECT",
+        b"c99, gnu99, c11, gnu11, c17 or gnu17 (default gnu11); c++23 or gnu++23 for C++ (default c++23)",
+    ),
+    Flag::new(
+        b"-undef",
+        Takes::Nothing,
+        b"",
+        b"do not define standard or target predefined macros",
+    ),
+    UNIT_FLAG,
+    TARGET_FLAGS[0],
+    TARGET_FLAGS[1],
+    TARGET_FLAGS[2],
+    TARGET_FLAGS[3],
+    TARGET_FLAGS[4],
     cap_infer::options::FLAGS[0],
     cap_infer::options::FLAGS[1],
     cap_infer::options::FLAGS[2],
     cap_infer::options::FLAGS[3],
+    cap_infer::options::FLAGS[4],
+    cap_infer::options::FLAGS[5],
     cap_infer::options::FLAGS[6],
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pass {
-    Parse,
-    Type,
-    Infer,
-    Import,
-    Export,
-}
+pub const PATH: usize = 1024;
 
 pub struct Options {
     pub pass: Pass,
@@ -182,12 +182,9 @@ pub struct Options {
     pub unit: u64,
     pub dialect: &'static Dialect,
     pub preprocess_only: bool,
-    pub gcc: [u8; 32],
-    pub gcc_length: usize,
-    pub clang: [u8; 32],
-    pub clang_length: usize,
-    pub compartment: [u8; 64],
-    pub compartment_length: usize,
+    pub gcc: WordBuf,
+    pub clang: WordBuf,
+    pub compartment: WordBuf,
     pub includes: [u8; DEFINES],
     pub includes_length: usize,
     pub first: [u8; DEFINES],
@@ -209,15 +206,6 @@ pub struct Options {
     pub std_given: bool,
 }
 
-fn keep(to: &mut [u8; PATH], length: &mut usize, v: &[u8]) -> bool {
-    if v.is_empty() || v.len() > PATH {
-        return false;
-    }
-    to[..v.len()].copy_from_slice(v);
-    *length = v.len();
-    true
-}
-
 impl Options {
     pub fn new() -> Options {
         Options {
@@ -233,12 +221,9 @@ impl Options {
             unit: 0,
             dialect: &DIALECTS[DEFAULT],
             preprocess_only: false,
-            gcc: [0; 32],
-            gcc_length: 0,
-            clang: [0; 32],
-            clang_length: 0,
-            compartment: [0; 64],
-            compartment_length: 0,
+            gcc: WordBuf::new(),
+            clang: WordBuf::new(),
+            compartment: WordBuf::new(),
             includes: [0; DEFINES],
             includes_length: 0,
             first: [0; DEFINES],
@@ -259,39 +244,6 @@ impl Options {
             language: None,
             std_given: false,
         }
-    }
-
-    pub fn settle(&mut self, run_as_cpp: bool) -> bool {
-        let cpp = match self.language {
-            Some(l) => l,
-            None => run_as_cpp || (self.std_given && self.dialect.cpp),
-        };
-        if cpp == self.dialect.cpp {
-            return true;
-        }
-        if self.std_given {
-            return false;
-        }
-        self.dialect = if cpp {
-            &crate::cpp::dialect::DIALECTS[crate::cpp::dialect::DEFAULT]
-        } else {
-            &DIALECTS[DEFAULT]
-        };
-        true
-    }
-
-    fn line(&mut self, parts: &[&[u8]]) -> bool {
-        let mut i = 0;
-        while i < parts.len() {
-            let p = parts[i];
-            if self.defines_length + p.len() > DEFINES {
-                return false;
-            }
-            self.defines[self.defines_length..self.defines_length + p.len()].copy_from_slice(p);
-            self.defines_length += p.len();
-            i += 1;
-        }
-        true
     }
 
     pub fn parse(&mut self, arguments: &Arguments) -> bool {
@@ -342,19 +294,19 @@ impl Options {
             self.dump_macros = true;
             true
         } else if arguments.is(b"-include") {
-            if v.is_empty() || self.first_length + v.len() + 1 > DEFINES {
+            if v.is_empty() {
                 return false;
             }
-            self.first[self.first_length..self.first_length + v.len()].copy_from_slice(v);
-            self.first_length += v.len() + 1;
-            self.first[self.first_length - 1] = 0;
+            let mut buf = TextBuf::from_parts(&mut self.first, self.first_length);
+            if !buf.append(v) || !buf.push(0) {
+                return false;
+            }
+            self.first_length = buf.len();
             true
         } else if arguments.is(b"--compartment") {
-            if v.is_empty() || v.len() > 64 {
+            if v.is_empty() || !self.compartment.set(v) {
                 return false;
             }
-            self.compartment[..v.len()].copy_from_slice(v);
-            self.compartment_length = v.len();
             self.line(&[
                 b"#define __CHERI_COMPARTMENT__ ",
                 v,
@@ -366,23 +318,21 @@ impl Options {
             if v.is_empty() || v.len() > 32 {
                 return false;
             }
-            self.clang[..v.len()].copy_from_slice(v);
-            self.clang_length = v.len();
-            true
+            self.clang.set(v)
         } else if arguments.is(b"--gcc-version") {
             if v.is_empty() || v.len() > 32 {
                 return false;
             }
-            self.gcc[..v.len()].copy_from_slice(v);
-            self.gcc_length = v.len();
-            true
+            self.gcc.set(v)
         } else if arguments.is(b"-I") {
-            if v.is_empty() || self.includes_length + v.len() + 1 > DEFINES {
+            if v.is_empty() {
                 return false;
             }
-            self.includes[self.includes_length..self.includes_length + v.len()].copy_from_slice(v);
-            self.includes_length += v.len() + 1;
-            self.includes[self.includes_length - 1] = 0;
+            let mut buf = TextBuf::from_parts(&mut self.includes, self.includes_length);
+            if !buf.append(v) || !buf.push(0) {
+                return false;
+            }
+            self.includes_length = buf.len();
             true
         } else if arguments.is(b"-D") {
             let mut eq = 0;
@@ -442,4 +392,48 @@ impl Options {
             false
         }
     }
+
+    pub fn settle(&mut self, run_as_cpp: bool) -> bool {
+        let cpp = match self.language {
+            Some(l) => l,
+            None => run_as_cpp || (self.std_given && self.dialect.cpp),
+        };
+        if cpp == self.dialect.cpp {
+            return true;
+        }
+        if self.std_given {
+            return false;
+        }
+        self.dialect = if cpp {
+            &crate::cpp::dialect::DIALECTS[crate::cpp::dialect::DEFAULT]
+        } else {
+            &DIALECTS[DEFAULT]
+        };
+        true
+    }
+
+    fn line(&mut self, parts: &[&[u8]]) -> bool {
+        let mut buf = TextBuf::from_parts(&mut self.defines, self.defines_length);
+        let mut i = 0;
+        while i < parts.len() {
+            if !buf.append(parts[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        self.defines_length = buf.len();
+        true
+    }
+}
+
+fn keep(to: &mut [u8; PATH], length: &mut usize, v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut buf = TextBuf::new(to);
+    if !buf.set(v) {
+        return false;
+    }
+    *length = buf.len();
+    true
 }

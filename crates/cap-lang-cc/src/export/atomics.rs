@@ -5,126 +5,18 @@ use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 
-use crate::export::export::Export;
 use crate::typing::atomics::{Op, spelling};
 use crate::typing::fault::Fault;
 use crate::typing::source::{
-    binding_key, binding_name, child, first, form_key_is, get, is_head, is_map, lookup, next,
-    symbol,
+    binding_key, binding_name, child, enter_form, first, form_key_is, get, is_head, is_map, lisp,
+    lookup, next, symbol,
 };
+
+use super::Export;
 
 const SEQ: &[u8] = b"__ATOMIC_SEQ_CST";
 
-fn c_memory_order(kw: &[u8]) -> &'static [u8] {
-    match kw {
-        b":relaxed" | b"relaxed" => b"__ATOMIC_RELAXED",
-        b":acquire" | b"acquire" => b"__ATOMIC_ACQUIRE",
-        b":release" | b"release" => b"__ATOMIC_RELEASE",
-        b":acq-rel" | b"acq-rel" | b":acq_rel" => b"__ATOMIC_ACQ_REL",
-        _ => SEQ,
-    }
-}
-
-fn map_memory_order(
-    system: &mut System,
-    nodes: &mut Nodes,
-    map: u32,
-) -> Result<&'static [u8], Fault> {
-    if map == NO_NODE || !is_map(system, nodes, map)? {
-        return Ok(SEQ);
-    }
-    let mut v = lookup(system, nodes, map, b":order")?;
-    if v == NO_NODE {
-        v = lookup(system, nodes, map, b":rust/ordering")?;
-    }
-    if let Some(s) = symbol(system, nodes, v)? {
-        return Ok(c_memory_order(s.get()));
-    }
-    Ok(SEQ)
-}
-
-fn rmw_builtin(kw: &[u8]) -> &'static [u8] {
-    match kw {
-        b":add" | b"add.wrap" => b"__atomic_fetch_add",
-        b":sub" | b"sub.wrap" => b"__atomic_fetch_sub",
-        b":and" | b"and" => b"__atomic_fetch_and",
-        b":nand" => b"__atomic_fetch_nand",
-        b":or" | b"or" => b"__atomic_fetch_or",
-        b":xor" | b"xor" => b"__atomic_fetch_xor",
-        b":max" | b":umax" => b"__atomic_fetch_max",
-        b":min" | b":umin" => b"__atomic_fetch_min",
-        _ => b"__atomic_fetch_add",
-    }
-}
-
 impl Export {
-    fn atomic_view(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        a: u32,
-    ) -> Result<u32, Fault> {
-        if a == NO_NODE || !is_head(system, nodes, a, b"cast")? {
-            return Ok(NO_NODE);
-        }
-        let ty = child(system, nodes, a, 1)?;
-        if !is_head(system, nodes, ty, b"ptr")? {
-            return Ok(NO_NODE);
-        }
-        let inner = child(system, nodes, ty, 1)?;
-        if !is_head(system, nodes, inner, b"atom")? {
-            return Ok(NO_NODE);
-        }
-        child(system, nodes, a, 2)
-    }
-
-    fn atomic_operator(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        f: u32,
-    ) -> Result<&'static [u8], Fault> {
-        let ops: [&'static [u8]; 5] = [b"add.wrap", b"sub.wrap", b"and", b"or", b"xor"];
-        if let Some(s) = symbol(system, nodes, f)? {
-            let mut i = 0;
-            while i < ops.len() {
-                if s.is(ops[i]) {
-                    return Ok(ops[i]);
-                }
-                i += 1;
-            }
-        }
-        Err(self.uncovered(&[b"an atom's `swap!` with an operator the `__atomic_*` builtins lack"]))
-    }
-
-    fn atomic_call(
-        &mut self,
-        system: &mut System,
-        nodes: &mut Nodes,
-        op: Op,
-        p: u32,
-        operands: &[u32],
-        orders: usize,
-        order: &[u8],
-    ) -> Result<(), Fault> {
-        self.w(system, spelling(op))?;
-        self.w(system, b"(")?;
-        self.expression(system, nodes, p)?;
-        let mut i = 0;
-        while i < operands.len() {
-            self.w(system, b", ")?;
-            self.expression(system, nodes, operands[i])?;
-            i += 1;
-        }
-        i = 0;
-        while i < orders {
-            self.w(system, b", ")?;
-            self.w(system, order)?;
-            i += 1;
-        }
-        self.w(system, b")")
-    }
-
     pub fn atomic_expression(
         &mut self,
         system: &mut System,
@@ -266,32 +158,32 @@ impl Export {
         Ok(true)
     }
 
-    pub(crate) fn plain_atomic(
+    fn atomic_call(
         &mut self,
         system: &mut System,
         nodes: &mut Nodes,
-        meta: u32,
-    ) -> Result<bool, Fault> {
-        let e = next(system, nodes, meta)?;
-        let wrapper = get(system, nodes, meta)?.parent;
-        if !form_key_is(system, nodes, wrapper, b":atom/call", b":generic")? {
-            return Ok(false);
-        }
-        let place = child(system, nodes, e, 1)?;
-        if is_head(system, nodes, e, b"deref")? {
-            self.expression(system, nodes, place)?;
-            return Ok(true);
-        }
-        if !is_head(system, nodes, e, b"reset!")? {
-            return Ok(false);
-        }
+        op: Op,
+        p: u32,
+        operands: &[u32],
+        orders: usize,
+        order: &[u8],
+    ) -> Result<(), Fault> {
+        self.w(system, spelling(op))?;
         self.w(system, b"(")?;
-        self.expression(system, nodes, place)?;
-        self.w(system, b" = ")?;
-        let v = next(system, nodes, place)?;
-        self.expression(system, nodes, v)?;
-        self.w(system, b")")?;
-        Ok(true)
+        self.expression(system, nodes, p)?;
+        let mut i = 0;
+        while i < operands.len() {
+            self.w(system, b", ")?;
+            self.expression(system, nodes, operands[i])?;
+            i += 1;
+        }
+        i = 0;
+        while i < orders {
+            self.w(system, b", ")?;
+            self.w(system, order)?;
+            i += 1;
+        }
+        self.w(system, b")")
     }
 
     fn atomic_exchange(
@@ -345,5 +237,125 @@ impl Export {
         self.w(system, SEQ)?;
         self.w(system, b")")?;
         Ok(true)
+    }
+
+    fn atomic_operator(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        f: u32,
+    ) -> Result<&'static [u8], Fault> {
+        let ops: [&'static [u8]; 5] = [b"add.wrap", b"sub.wrap", b"and", b"or", b"xor"];
+        if let Some(s) = symbol(system, nodes, f)? {
+            let mut i = 0;
+            while i < ops.len() {
+                if s.is(ops[i]) {
+                    return Ok(ops[i]);
+                }
+                i += 1;
+            }
+        }
+        Err(self.uncovered(&[b"an atom's `swap!` with an operator the `__atomic_*` builtins lack"]))
+    }
+
+    fn atomic_view(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        a: u32,
+    ) -> Result<u32, Fault> {
+        let mut s = match enter_form(system, nodes, a, b"cast")? {
+            Some(s) => s,
+            None => return Ok(NO_NODE),
+        };
+        let ty = match s.next_list(system, nodes).map_err(lisp)? {
+            Some(t) => t,
+            None => return Ok(NO_NODE),
+        };
+        let mut ts = match enter_form(system, nodes, ty, b"ptr")? {
+            Some(ts) => ts,
+            None => return Ok(NO_NODE),
+        };
+        let inner = match ts.next_list(system, nodes).map_err(lisp)? {
+            Some(i) => i,
+            None => return Ok(NO_NODE),
+        };
+        if !is_head(system, nodes, inner, b"atom")? {
+            return Ok(NO_NODE);
+        }
+        Ok(match s.next_node(system, nodes).map_err(lisp)? {
+            Some(v) => v,
+            None => NO_NODE,
+        })
+    }
+
+    pub(crate) fn plain_atomic(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        meta: u32,
+    ) -> Result<bool, Fault> {
+        let e = next(system, nodes, meta)?;
+        let wrapper = get(system, nodes, meta)?.parent;
+        if !form_key_is(system, nodes, wrapper, b":atom/call", b":generic")? {
+            return Ok(false);
+        }
+        let place = child(system, nodes, e, 1)?;
+        if is_head(system, nodes, e, b"deref")? {
+            self.expression(system, nodes, place)?;
+            return Ok(true);
+        }
+        if !is_head(system, nodes, e, b"reset!")? {
+            return Ok(false);
+        }
+        self.w(system, b"(")?;
+        self.expression(system, nodes, place)?;
+        self.w(system, b" = ")?;
+        let v = next(system, nodes, place)?;
+        self.expression(system, nodes, v)?;
+        self.w(system, b")")?;
+        Ok(true)
+    }
+}
+
+fn c_memory_order(kw: &[u8]) -> &'static [u8] {
+    match kw {
+        b":relaxed" | b"relaxed" => b"__ATOMIC_RELAXED",
+        b":acquire" | b"acquire" => b"__ATOMIC_ACQUIRE",
+        b":release" | b"release" => b"__ATOMIC_RELEASE",
+        b":acq-rel" | b"acq-rel" | b":acq_rel" => b"__ATOMIC_ACQ_REL",
+        _ => SEQ,
+    }
+}
+
+fn map_memory_order(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+) -> Result<&'static [u8], Fault> {
+    if map == NO_NODE || !is_map(system, nodes, map)? {
+        return Ok(SEQ);
+    }
+    let mut v = lookup(system, nodes, map, b":order")?;
+    if v == NO_NODE {
+        v = lookup(system, nodes, map, b":rust/ordering")?;
+    }
+    if let Some(s) = symbol(system, nodes, v)? {
+        return Ok(c_memory_order(s.get()));
+    }
+    Ok(SEQ)
+}
+
+fn rmw_builtin(kw: &[u8]) -> &'static [u8] {
+    match kw {
+        b":add" | b"add.wrap" => b"__atomic_fetch_add",
+        b":sub" | b"sub.wrap" => b"__atomic_fetch_sub",
+        b":and" | b"and" => b"__atomic_fetch_and",
+        b":nand" => b"__atomic_fetch_nand",
+        b":or" | b"or" => b"__atomic_fetch_or",
+        b":xor" | b"xor" => b"__atomic_fetch_xor",
+        b":max" | b":umax" => b"__atomic_fetch_max",
+        b":min" | b":umin" => b"__atomic_fetch_min",
+        _ => b"__atomic_fetch_add",
     }
 }

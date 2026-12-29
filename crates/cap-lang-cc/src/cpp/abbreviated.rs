@@ -1,18 +1,48 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::lambdas::AUTO;
-use super::state::{AUTOS, PARAMETERS, Template};
-use super::support::Line;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::keyword::Keyword;
 use crate::lex::kind::Kind;
 use crate::parse::parser::Parser;
-use cap_common::system::system::System;
+
+use super::lambdas::AUTO;
+use super::state::{AUTOS, PARAMETERS, Template};
+use super::support::Line;
 
 const FORWARD: u8 = 0;
 
 impl Parser {
+    pub(crate) fn cpp_abbreviated(&mut self, system: &mut System) -> Result<(), Error> {
+        let token = self.t;
+        if self.template_count_full() {
+            return Err(Error::at(
+                b"R010",
+                &token,
+                &[b"too many templates (TEMPLATES)"],
+            ));
+        }
+        let mut tp = Template::new(token, self.cpp.namespace);
+        if self.function_template(system, &mut tp)? {
+            return Err(self.cpp_not_covered(
+                b"a member of a class template with `auto` parameters defined outside it",
+            ));
+        }
+        let t = match self.cpp.push_template(&tp) {
+            Some(i) => i,
+            None => {
+                return Err(Error::at(
+                    b"R010",
+                    &token,
+                    &[b"too many templates (TEMPLATES)"],
+                ));
+            }
+        };
+        self.template_generic(system, &tp, t)
+    }
+
     pub(crate) fn cpp_abbreviated_ahead(&mut self, system: &mut System) -> Result<bool, Error> {
         let start = self.cpp_record(system)?;
         let mut found = false;
@@ -57,32 +87,28 @@ impl Parser {
         Ok(found)
     }
 
-    pub(crate) fn cpp_abbreviated(&mut self, system: &mut System) -> Result<(), Error> {
-        let token = self.t;
-        if self.template_count_full() {
-            return Err(Error::at(
-                b"R010",
-                &token,
-                &[b"too many templates (TEMPLATES)"],
-            ));
-        }
-        let mut tp = Template::new(token, self.cpp.namespace);
-        if self.function_template(system, &mut tp)? {
-            return Err(self.cpp_not_covered(
-                b"a member of a class template with `auto` parameters defined outside it",
-            ));
-        }
-        let t = match self.cpp.push_template(&tp) {
-            Some(i) => i,
-            None => {
-                return Err(Error::at(
-                    b"R010",
-                    &token,
-                    &[b"too many templates (TEMPLATES)"],
-                ));
+    pub(crate) fn cpp_auto_token(&mut self, t: &mut crate::lex::token::Token, at: u64) {
+        let mut i = 0;
+        while i < self.cpp.auto_count {
+            let (where_, n) = self.cpp.autos[i];
+            if where_ == at {
+                if n == FORWARD {
+                    self.pp.text[0] = b'&';
+                    t.length = 1;
+                    self.cpp.forward_parameter = self.cpp.dependent;
+                } else {
+                    let mut name = Line::new();
+                    name.put(AUTO);
+                    name.number(n as u64);
+                    let k = name.get().len();
+                    self.pp.text[..k].copy_from_slice(name.get());
+                    t.length = k;
+                    t.kind = Kind::Identifier;
+                }
+                return;
             }
-        };
-        self.template_generic(system, &tp, t)
+            i += 1;
+        }
     }
 
     pub(crate) fn cpp_note_autos(
@@ -94,6 +120,19 @@ impl Parser {
         let r = self.note_autos(system, tp);
         self.cpp_restore_spelling(&kept);
         r
+    }
+
+    fn note_auto(&mut self, t: &crate::lex::token::Token, at: u64, n: u8) -> Result<(), Error> {
+        if self.cpp.auto_count == AUTOS {
+            return Err(Error::at(
+                b"R010",
+                t,
+                &[b"too many `auto` parameters of function templates (AUTOS)"],
+            ));
+        }
+        self.cpp.autos[self.cpp.auto_count] = (at, n);
+        self.cpp.auto_count += 1;
+        Ok(())
     }
 
     fn note_autos(&mut self, system: &mut System, tp: &mut Template) -> Result<(), Error> {
@@ -178,43 +217,6 @@ impl Parser {
                 && !not_declarator(text);
         }
         Ok(())
-    }
-
-    fn note_auto(&mut self, t: &crate::lex::token::Token, at: u64, n: u8) -> Result<(), Error> {
-        if self.cpp.auto_count == AUTOS {
-            return Err(Error::at(
-                b"R010",
-                t,
-                &[b"too many `auto` parameters of function templates (AUTOS)"],
-            ));
-        }
-        self.cpp.autos[self.cpp.auto_count] = (at, n);
-        self.cpp.auto_count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn cpp_auto_token(&mut self, t: &mut crate::lex::token::Token, at: u64) {
-        let mut i = 0;
-        while i < self.cpp.auto_count {
-            let (where_, n) = self.cpp.autos[i];
-            if where_ == at {
-                if n == FORWARD {
-                    self.pp.text[0] = b'&';
-                    t.length = 1;
-                    self.cpp.forward_parameter = self.cpp.dependent;
-                } else {
-                    let mut name = Line::new();
-                    name.put(AUTO);
-                    name.number(n as u64);
-                    let k = name.get().len();
-                    self.pp.text[..k].copy_from_slice(name.get());
-                    t.length = k;
-                    t.kind = Kind::Identifier;
-                }
-                return;
-            }
-            i += 1;
-        }
     }
 }
 

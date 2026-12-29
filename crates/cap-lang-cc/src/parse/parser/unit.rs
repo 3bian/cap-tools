@@ -1,32 +1,16 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::declarations::Specifiers;
-use super::parser::Parser;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::keyword::Keyword;
 use crate::lex::kind::Kind;
-use cap_common::system::system::System;
+use crate::parse::specifiers::Specifiers;
+
+use super::Parser;
 
 impl Parser {
-    pub fn translation_unit(&mut self, system: &mut System) -> Result<(), Error> {
-        self.advance(system)?;
-        while self.t.kind != Kind::End {
-            if self.dialect.cpp {
-                self.hold += 1;
-            }
-            self.external_declaration(system)?;
-            if self.dialect.cpp {
-                self.hold -= 1;
-            }
-            self.flush(system)?;
-            if self.dialect.cpp {
-                self.cpp_after(system)?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn external_declaration(&mut self, system: &mut System) -> Result<(), Error> {
         if self.is(b";") {
             return self.advance(system);
@@ -84,26 +68,6 @@ impl Parser {
         r
     }
 
-    fn declaration_end(
-        &mut self,
-        system: &mut System,
-        s: &Specifiers,
-        c: u64,
-        function: bool,
-    ) -> Result<(), Error> {
-        if self.is(b"{") {
-            return self.function_definition(system, s, c, function);
-        }
-        while self.is(b",") {
-            self.advance(system)?;
-            self.write(system, b"\n")?;
-            self.init_declarator(system, s)?;
-        }
-        self.expect(system, b";")?;
-        self.out.remove(system, s.start, s.end)?;
-        self.write(system, b"\n")
-    }
-
     pub fn function_definition(
         &mut self,
         system: &mut System,
@@ -122,7 +86,7 @@ impl Parser {
             self.wrap(system, c, b"(defun-not-a-function ")?;
         }
         self.write(system, b" ")?;
-        self.function_name_length = 0;
+        self.function_name.clear();
         if function {
             let mut head = [0u8; 160];
             let n = ((self.mark() - c) as usize).min(160);
@@ -138,29 +102,63 @@ impl Parser {
             }
             if let Some(at) = pos {
                 let mut k = at + 6;
-                let mut l = 0;
                 while k < n
                     && head[k] != b' '
                     && head[k] != b'{'
                     && head[k] != b'\n'
                     && head[k] != b'['
-                    && l < 128
+                    && self.function_name.len() < 128
                 {
-                    self.function_name[l] = head[k];
-                    l += 1;
+                    let _ = self.function_name.push(head[k]);
                     k += 1;
                 }
-                self.function_name_length = l;
             }
         }
         if self.dialect.cpp && function {
             self.cpp_body(system, c)?;
         }
-        self.entering_fn_body = function;
-        let body_res = self.compound_statement(system);
-        self.entering_fn_body = false;
+        let body_res = self.compound_statement_in(system, self.ctx.with_entering_fn_body(function));
+        self.function_name.clear();
         body_res?;
-        self.function_name_length = 0;
         self.write(system, b")\n")
+    }
+
+    pub fn translation_unit(&mut self, system: &mut System) -> Result<(), Error> {
+        self.advance(system)?;
+        while self.t.kind != Kind::End {
+            if self.dialect.cpp {
+                self.hold += 1;
+            }
+            let res = self.external_declaration(system);
+            if self.dialect.cpp {
+                self.hold -= 1;
+            }
+            res?;
+            self.flush(system)?;
+            if self.dialect.cpp {
+                self.cpp_after(system)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn declaration_end(
+        &mut self,
+        system: &mut System,
+        s: &Specifiers,
+        c: u64,
+        function: bool,
+    ) -> Result<(), Error> {
+        if self.is(b"{") {
+            return self.function_definition(system, s, c, function);
+        }
+        while self.is(b",") {
+            self.advance(system)?;
+            self.write(system, b"\n")?;
+            self.init_declarator(system, s)?;
+        }
+        self.expect(system, b";")?;
+        self.out.remove(system, s.start, s.end)?;
+        self.write(system, b"\n")
     }
 }

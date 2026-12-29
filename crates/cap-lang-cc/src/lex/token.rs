@@ -4,6 +4,7 @@
 use super::keyword::Keyword;
 use super::kind::Kind;
 
+pub const NO_NAME: u32 = u32::MAX;
 pub const TEXT: usize = 65536;
 pub const WORD: usize = 1024;
 
@@ -23,8 +24,6 @@ pub struct Token {
     pub expansion: u64,
     pub name: u32,
 }
-
-pub const NO_NAME: u32 = u32::MAX;
 
 impl Token {
     pub fn new(kind: Kind) -> Token {

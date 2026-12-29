@@ -1,21 +1,20 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+use cap_common::system::system::System;
+
+use crate::error::Error;
+use crate::lex::token::Token;
+use crate::parse::name::Name;
+use crate::parse::parser::Parser;
+use crate::parse::specifiers::Specifiers;
+
 use super::state::{
     Found, Instance, NONE, PARAMETERS, Qualified, Role, Template, USING_STEPS, keep,
 };
 use super::support::Line;
-use crate::error::Error;
-use crate::lex::token::Token;
-use crate::parse::declarations::{Name, Specifiers};
-use crate::parse::parser::Parser;
-use cap_common::system::system::System;
 
 impl Parser {
-    pub(crate) fn cpp_top_level(&self) -> bool {
-        self.cpp.class == NONE && self.cpp.block_count == 0
-    }
-
     pub fn qualified_declarator(
         &mut self,
         system: &mut System,
@@ -194,171 +193,6 @@ impl Parser {
         Ok(())
     }
 
-    fn cpp_names_more(&self, ns: usize, word: &[u8]) -> bool {
-        self.cpp.class_template_in(ns, word) != NONE
-            || self.cpp.namespace_in(ns, word) != NONE
-            || matches_class(self.cpp.type_in(ns, word, self.scope.depth, USING_STEPS))
-    }
-
-    pub(crate) fn cpp_outside_namespace_end(&mut self) {
-        if let Some(ns) = self.cpp.outside_namespace {
-            self.cpp.namespace = ns;
-            self.cpp.outside_namespace = None;
-        }
-    }
-
-    fn take_colons(&mut self, system: &mut System) -> Result<(), Error> {
-        self.expect(system, b":")?;
-        self.expect(system, b":")
-    }
-
-    fn qualifier_instance(
-        &mut self,
-        system: &mut System,
-        t: usize,
-        at: &Token,
-    ) -> Result<(usize, usize), Error> {
-        if self.cpp.generic_owner != NONE {
-            let mut types = Line::new();
-            self.cpp.arguments_of = t;
-            self.template_arguments(system, PARAMETERS, &mut types)?;
-            return Ok((self.cpp.generic_owner, NONE));
-        }
-        if !self.cpp.generic && !self.cpp.dependent {
-            return Ok((self.template_id(system, t, at)?, NONE));
-        }
-        let mut types = Line::new();
-        self.cpp.arguments_of = t;
-        self.template_arguments(system, PARAMETERS, &mut types)?;
-        Ok((NONE, self.qualifier_row(system, t, types.get(), at)?))
-    }
-
-    pub(crate) fn qualifier_row(
-        &mut self,
-        system: &mut System,
-        t: usize,
-        types: &[u8],
-        at: &Token,
-    ) -> Result<usize, Error> {
-        if self.declaring_parameters(system, types)? {
-            return Ok(t);
-        }
-        let s = self.partial_named(system, t, types, at)?;
-        if s == NONE {
-            return Err(Error::at(
-                b"X006",
-                at,
-                &[
-                    b"no partial specialisation of `",
-                    self.cpp.template_at(t).name(),
-                    b"` has this pattern",
-                ],
-            ));
-        }
-        Ok(s)
-    }
-
-    pub(crate) fn declaring_parameters(
-        &mut self,
-        system: &mut System,
-        types: &[u8],
-    ) -> Result<bool, Error> {
-        if self.cpp.declaring_count == 0 {
-            return Ok(false);
-        }
-        let mut l = super::lisp::Lisp::new();
-        let mut node = match l.read(types) {
-            Some(f) => f,
-            None => return Ok(false),
-        };
-        let mut i = 0;
-        while i < self.cpp.declaring_count {
-            if node == super::lisp::NIL {
-                return Ok(false);
-            }
-            let mut spelled = [0u8; 64];
-            let k = self
-                .pp
-                .spelling(system, self.cpp.declaring[i], &mut spelled)?;
-            let want = &spelled[..if k < 64 { k } else { 64 }];
-            let got = if l.is(node, b"the") && l.nth(node, 2) != super::lisp::NIL {
-                l.bytes(l.nth(node, 2))
-            } else {
-                l.bytes(node)
-            };
-            if got != want {
-                return Ok(false);
-            }
-            node = l.next(node);
-            i += 1;
-        }
-        Ok(node == super::lisp::NIL)
-    }
-
-    fn qualified_member(
-        &mut self,
-        q: &mut Qualified,
-        member: &[u8],
-        at: &Token,
-    ) -> Result<(), Error> {
-        if !keep(&mut q.name, &mut q.length, member) {
-            return Err(self.cpp_long());
-        }
-        let destructor = !member.is_empty() && member[0] == b'~';
-        if q.class == NONE {
-            let t = self.cpp.template_at(q.template);
-            q.role = if destructor {
-                Role::Destructor
-            } else if member == t.name() {
-                Role::Constructor
-            } else {
-                Role::Method
-            };
-            q.found = true;
-            return Ok(());
-        }
-        let c = q.class;
-        let k = self.cpp.class_at(c);
-        let (role, m) = if destructor {
-            if &member[1..] != k.name() {
-                return Err(Error::at(
-                    b"X006",
-                    at,
-                    &[b"`~` followed by a name other than class `", k.name(), b"`"],
-                ));
-            }
-            (Role::Destructor, self.cpp.special(c, Role::Destructor))
-        } else if member == k.name() {
-            (Role::Constructor, self.cpp.special(c, Role::Constructor))
-        } else {
-            let (m, steps) = self.cpp.member(c, member);
-            (Role::Method, if steps == 0 { m } else { NONE })
-        };
-        if m != NONE && self.cpp.member_at(m).role == Role::Field {
-            q.member = m;
-            q.role = Role::Field;
-            q.found = true;
-            return Ok(());
-        }
-        if m == NONE || self.cpp.member_at(m).role != role {
-            return Err(Error::at(
-                b"X006",
-                at,
-                &[
-                    b"no member `",
-                    member,
-                    b"` declared in class `",
-                    k.name(),
-                    b"`",
-                ],
-            ));
-        }
-        q.member = m;
-        q.role = role;
-        q.found = true;
-        Ok(())
-    }
-
     pub(crate) fn cpp_class_qualifier(
         &mut self,
         system: &mut System,
@@ -400,6 +234,102 @@ impl Parser {
         self.out.truncate(s.start);
         self.outside_define(system, &q)?;
         Ok(true)
+    }
+
+    fn cpp_names_more(&self, ns: usize, word: &[u8]) -> bool {
+        self.cpp.class_template_in(ns, word) != NONE
+            || self.cpp.namespace_in(ns, word) != NONE
+            || matches_class(self.cpp.type_in(ns, word, self.scope.depth, USING_STEPS))
+    }
+
+    pub(crate) fn cpp_outside_namespace_end(&mut self) {
+        if let Some(ns) = self.cpp.outside_namespace {
+            self.cpp.namespace = ns;
+            self.cpp.outside_namespace = None;
+        }
+    }
+
+    fn cpp_outside_overload(
+        &mut self,
+        system: &mut System,
+        q: &Qualified,
+        tail: &super::state::Member,
+    ) -> Result<usize, Error> {
+        let m = q.member;
+        let role = self.cpp.member_at(m).role;
+        if role != Role::Method && role != Role::Constructor {
+            return Ok(m);
+        }
+        let found = self.cpp.overloads(m);
+        if found.count < 2 {
+            return Ok(m);
+        }
+        let mut d = Line::new();
+        self.cpp_get(system, q.signature, &mut d)?;
+        let mut i = 0;
+        while i < found.count {
+            let k = found.found[i];
+            let o = self.cpp.member_at(k);
+            let mut e = Line::new();
+            self.cpp_get(system, o.signature, &mut e)?;
+            if o.constant == tail.constant
+                && o.volatile_ == tail.volatile_
+                && same_parameter_types(d.get(), e.get())
+            {
+                return Ok(k);
+            }
+            i += 1;
+        }
+        Err(Error::at(
+            b"X006",
+            &q.token,
+            &[
+                b"no overload of member `",
+                q.name(),
+                b"` declared with these parameters",
+            ],
+        ))
+    }
+
+    pub(crate) fn cpp_top_level(&self) -> bool {
+        self.cpp.class == NONE && self.cpp.block_count == 0
+    }
+
+    pub(crate) fn declaring_parameters(
+        &mut self,
+        system: &mut System,
+        types: &[u8],
+    ) -> Result<bool, Error> {
+        if self.cpp.declaring_count == 0 {
+            return Ok(false);
+        }
+        let mut l = super::lisp::Lisp::new();
+        let mut node = match l.read(types) {
+            Some(f) => f,
+            None => return Ok(false),
+        };
+        let mut i = 0;
+        while i < self.cpp.declaring_count {
+            if node == super::lisp::NIL {
+                return Ok(false);
+            }
+            let mut spelled = [0u8; 64];
+            let k = self
+                .pp
+                .spelling(system, self.cpp.declaring[i], &mut spelled)?;
+            let want = &spelled[..if k < 64 { k } else { 64 }];
+            let got = if l.is(node, b"the") && l.nth(node, 2) != super::lisp::NIL {
+                l.bytes(l.nth(node, 2))
+            } else {
+                l.bytes(node)
+            };
+            if got != want {
+                return Ok(false);
+            }
+            node = l.next(node);
+            i += 1;
+        }
+        Ok(node == super::lisp::NIL)
     }
 
     fn outside_define(&mut self, system: &mut System, q: &Qualified) -> Result<(), Error> {
@@ -475,46 +405,62 @@ impl Parser {
         }
     }
 
-    fn cpp_outside_overload(
+    pub(crate) fn outside_instance(
         &mut self,
         system: &mut System,
-        q: &Qualified,
-        tail: &super::state::Member,
-    ) -> Result<usize, Error> {
-        let m = q.member;
-        let role = self.cpp.member_at(m).role;
-        if role != Role::Method && role != Role::Constructor {
-            return Ok(m);
+        o: usize,
+        row: usize,
+        m: usize,
+    ) -> Result<(), Error> {
+        if self.cpp.instance_count == super::state::INSTANCES {
+            return Err(Error::at(
+                b"R010",
+                &self.cpp.member_at(m).token,
+                &[b"too many template instances (INSTANCES)"],
+            ));
         }
-        let found = self.cpp.overloads(m);
-        if found.count < 2 {
-            return Ok(m);
-        }
-        let mut d = Line::new();
-        self.cpp_get(system, q.signature, &mut d)?;
-        let mut i = 0;
-        while i < found.count {
-            let k = found.found[i];
-            let o = self.cpp.member_at(k);
-            let mut e = Line::new();
-            self.cpp_get(system, o.signature, &mut e)?;
-            if o.constant == tail.constant
-                && o.volatile_ == tail.volatile_
-                && same_parameter_types(d.get(), e.get())
-            {
-                return Ok(k);
+        let tp = self.cpp.template_at(o);
+        let mem_tok = self.cpp.member_at(m).token;
+        let mut it = Instance::new(o, mem_tok);
+        it.bindings = self.cpp.instance_at(row).bindings;
+        let i = match self.cpp.push_instance(&it) {
+            Some(idx) => idx,
+            None => {
+                return Err(Error::at(
+                    b"R010",
+                    &mem_tok,
+                    &[b"too many template instances (INSTANCES)"],
+                ));
             }
-            i += 1;
+        };
+        let saved_scope = self.scope.suspend(system)?;
+        let here = self.cpp.namespace;
+        self.cpp.namespace = tp.namespace;
+        if let Err(e) = self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i) {
+            self.cpp.namespace = here;
+            let _ = self.scope.resume(system, saved_scope);
+            return Err(e);
         }
-        Err(Error::at(
-            b"X006",
-            &q.token,
-            &[
-                b"no overload of member `",
-                q.name(),
-                b"` declared with these parameters",
-            ],
-        ))
+        self.hold += 1;
+        let result = self.external_declaration(system);
+        self.hold -= 1;
+        self.cpp.namespace = here;
+        self.scope.resume(system, saved_scope)?;
+        result?;
+        self.flush(system)
+    }
+
+    pub(crate) fn outside_name(&self, m: usize, into: &mut Line) {
+        let member = self.cpp.member_at(m);
+        let c = self.cpp.class_at(member.class);
+        match member.role {
+            Role::Constructor => into.put(c.name()),
+            Role::Destructor => {
+                into.put(b"~");
+                into.put(c.name());
+            }
+            _ => into.put(member.name()),
+        }
     }
 
     fn outside_signature(
@@ -605,62 +551,119 @@ impl Parser {
         Ok(())
     }
 
-    pub(crate) fn outside_instance(
+    fn qualified_member(
         &mut self,
-        system: &mut System,
-        o: usize,
-        row: usize,
-        m: usize,
+        q: &mut Qualified,
+        member: &[u8],
+        at: &Token,
     ) -> Result<(), Error> {
-        if self.cpp.instance_count == super::state::INSTANCES {
-            return Err(Error::at(
-                b"R010",
-                &self.cpp.member_at(m).token,
-                &[b"too many template instances (INSTANCES)"],
-            ));
+        if !keep(&mut q.name, &mut q.length, member) {
+            return Err(self.cpp_long());
         }
-        let tp = self.cpp.template_at(o);
-        let mem_tok = self.cpp.member_at(m).token;
-        let mut it = Instance::new(o, mem_tok);
-        it.bindings = self.cpp.instance_at(row).bindings;
-        let i = match self.cpp.push_instance(&it) {
-            Some(idx) => idx,
-            None => {
+        let destructor = !member.is_empty() && member[0] == b'~';
+        if q.class == NONE {
+            let t = self.cpp.template_at(q.template);
+            q.role = if destructor {
+                Role::Destructor
+            } else if member == t.name() {
+                Role::Constructor
+            } else {
+                Role::Method
+            };
+            q.found = true;
+            return Ok(());
+        }
+        let c = q.class;
+        let k = self.cpp.class_at(c);
+        let (role, m) = if destructor {
+            if &member[1..] != k.name() {
                 return Err(Error::at(
-                    b"R010",
-                    &mem_tok,
-                    &[b"too many template instances (INSTANCES)"],
+                    b"X006",
+                    at,
+                    &[b"`~` followed by a name other than class `", k.name(), b"`"],
                 ));
             }
+            (Role::Destructor, self.cpp.special(c, Role::Destructor))
+        } else if member == k.name() {
+            (Role::Constructor, self.cpp.special(c, Role::Constructor))
+        } else {
+            let (m, steps) = self.cpp.member(c, member);
+            (Role::Method, if steps == 0 { m } else { NONE })
         };
-        let saved_scope = self.scope.suspend(system)?;
-        let here = self.cpp.namespace;
-        self.cpp.namespace = tp.namespace;
-        if let Err(e) = self.cpp_replay(system, tp.tokens.start, tp.tokens.end, i) {
-            self.cpp.namespace = here;
-            let _ = self.scope.resume(system, saved_scope);
-            return Err(e);
+        if m != NONE && self.cpp.member_at(m).role == Role::Field {
+            q.member = m;
+            q.role = Role::Field;
+            q.found = true;
+            return Ok(());
         }
-        self.hold += 1;
-        let result = self.external_declaration(system);
-        self.hold -= 1;
-        self.cpp.namespace = here;
-        self.scope.resume(system, saved_scope)?;
-        result?;
-        self.flush(system)
+        if m == NONE || self.cpp.member_at(m).role != role {
+            return Err(Error::at(
+                b"X006",
+                at,
+                &[
+                    b"no member `",
+                    member,
+                    b"` declared in class `",
+                    k.name(),
+                    b"`",
+                ],
+            ));
+        }
+        q.member = m;
+        q.role = role;
+        q.found = true;
+        Ok(())
     }
 
-    pub(crate) fn outside_name(&self, m: usize, into: &mut Line) {
-        let member = self.cpp.member_at(m);
-        let c = self.cpp.class_at(member.class);
-        match member.role {
-            Role::Constructor => into.put(c.name()),
-            Role::Destructor => {
-                into.put(b"~");
-                into.put(c.name());
-            }
-            _ => into.put(member.name()),
+    fn qualifier_instance(
+        &mut self,
+        system: &mut System,
+        t: usize,
+        at: &Token,
+    ) -> Result<(usize, usize), Error> {
+        if self.cpp.generic_owner != NONE {
+            let mut types = Line::new();
+            self.cpp.arguments_of = t;
+            self.template_arguments(system, PARAMETERS, &mut types)?;
+            return Ok((self.cpp.generic_owner, NONE));
         }
+        if !self.cpp.generic && !self.cpp.dependent {
+            return Ok((self.template_id(system, t, at)?, NONE));
+        }
+        let mut types = Line::new();
+        self.cpp.arguments_of = t;
+        self.template_arguments(system, PARAMETERS, &mut types)?;
+        Ok((NONE, self.qualifier_row(system, t, types.get(), at)?))
+    }
+
+    pub(crate) fn qualifier_row(
+        &mut self,
+        system: &mut System,
+        t: usize,
+        types: &[u8],
+        at: &Token,
+    ) -> Result<usize, Error> {
+        if self.declaring_parameters(system, types)? {
+            return Ok(t);
+        }
+        let s = self.partial_named(system, t, types, at)?;
+        if s == NONE {
+            return Err(Error::at(
+                b"X006",
+                at,
+                &[
+                    b"no partial specialisation of `",
+                    self.cpp.template_at(t).name(),
+                    b"` has this pattern",
+                ],
+            ));
+        }
+        Ok(s)
+    }
+
+    fn take_colons(&mut self, system: &mut System) -> Result<(), Error> {
+        self.expect(system, b":")?;
+        self.expect(system, b":")
     }
 }
 

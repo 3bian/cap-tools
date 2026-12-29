@@ -1,31 +1,18 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use super::includes::PATH;
-use super::predefined::{ATTRIBUTES, BUILTINS, next_row};
-use super::preprocessor::Preprocessor;
+use cap_common::system::system::System;
+
 use crate::error::Error;
 use crate::lex::kind::Kind;
 use crate::lex::literal::Literal;
 use crate::lex::token::{Token, WORD};
-use cap_common::system::system::System;
 
-type Value = (u64, bool);
+use super::includes::PATH;
+use super::predefined::{ATTRIBUTES, BUILTINS, next_row};
+use super::preprocessor::Preprocessor;
 
-pub struct Condition {
-    current: Token,
-    text: [u8; WORD],
-    length: usize,
-}
-
-const OPERATORS: [&[u8]; 6] = [
-    b"defined",
-    b"__has_attribute",
-    b"__has_c_attribute",
-    b"__has_builtin",
-    b"__has_include",
-    b"__has_include_next",
-];
+pub const HAS: &[u8] = include_bytes!("../../../../tables/cpp/has.lisp");
 
 const CPP_OPERATORS: [(&[u8], &[u8]); 7] = [
     (b"__has_feature", b"feature"),
@@ -37,531 +24,24 @@ const CPP_OPERATORS: [(&[u8], &[u8]); 7] = [
     (b"__has_builtin", b"builtin"),
 ];
 
-pub const HAS: &[u8] = include_bytes!("../../../../tables/cpp/has.lisp");
+const OPERATORS: [&[u8]; 6] = [
+    b"defined",
+    b"__has_attribute",
+    b"__has_c_attribute",
+    b"__has_builtin",
+    b"__has_include",
+    b"__has_include_next",
+];
 
-fn c_has_kind(which: &[u8]) -> Option<&'static [u8]> {
-    match which {
-        b"__has_feature" => Some(b"feature"),
-        b"__has_extension" => Some(b"extension"),
-        _ => None,
-    }
-}
+type Value = (u64, bool);
 
-fn has_kind(which: &[u8]) -> Option<&'static [u8]> {
-    let mut i = 0;
-    while i < CPP_OPERATORS.len() {
-        if CPP_OPERATORS[i].0 == which {
-            return Some(CPP_OPERATORS[i].1);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn has_answer(pp: &Preprocessor, kind: &[u8], name: &[u8]) -> u64 {
-    if (kind == b"feature" || kind == b"extension")
-        && (name == b"capabilities" || name == b"cheri")
-        && let Some(c) = &pp.has_conditions
-    {
-        return c.capabilities as u64;
-    }
-    let mut at = 0;
-    while let Some(row) = next_row(HAS, at) {
-        at = row.next;
-        if row.head != kind || row.name != name {
-            continue;
-        }
-        let holds = match &pp.has_conditions {
-            Some(c) => c.hold(row.conditions),
-            None => true,
-        };
-        if !holds {
-            continue;
-        }
-        let mut value = 0u64;
-        let mut i = 0;
-        while i < row.rest.len() {
-            let c = row.rest[i];
-            if c.is_ascii_digit() {
-                value = value * 10 + (c - b'0') as u64;
-            }
-            i += 1;
-        }
-        return value;
-    }
-    (kind == b"identifier") as u64
-}
-
-fn compare(a: Value, b: Value, op: &[u8]) -> bool {
-    let unsigned = a.1 || b.1;
-    match op {
-        b"<" => {
-            if unsigned {
-                a.0 < b.0
-            } else {
-                (a.0 as i64) < (b.0 as i64)
-            }
-        }
-        b">" => {
-            if unsigned {
-                a.0 > b.0
-            } else {
-                (a.0 as i64) > (b.0 as i64)
-            }
-        }
-        b"<=" => {
-            if unsigned {
-                a.0 <= b.0
-            } else {
-                (a.0 as i64) <= (b.0 as i64)
-            }
-        }
-        _ => {
-            if unsigned {
-                a.0 >= b.0
-            } else {
-                (a.0 as i64) >= (b.0 as i64)
-            }
-        }
-    }
+pub struct Condition {
+    current: Token,
+    text: [u8; WORD],
+    length: usize,
 }
 
 impl Condition {
-    pub fn operator(name: &[u8], cpp: bool) -> bool {
-        if cpp && has_kind(name).is_some() {
-            return true;
-        }
-        if c_has_kind(name).is_some() {
-            return true;
-        }
-        let mut i = 0;
-        while i < OPERATORS.len() {
-            if OPERATORS[i] == name {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    pub fn run(pp: &mut Preprocessor, system: &mut System, at: &Token) -> Result<bool, Error> {
-        pp.in_if = true;
-        let mut c = Condition {
-            current: Token::new(Kind::Line),
-            text: [0; WORD],
-            length: 0,
-        };
-        let result = c.whole(pp, system, at);
-        pp.in_if = false;
-        result
-    }
-
-    fn whole(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        at: &Token,
-    ) -> Result<bool, Error> {
-        self.advance(pp, system)?;
-        if self.current.kind == Kind::Line {
-            return Err(Error::at(b"X007", at, &[b"#if with no expression"]));
-        }
-        let v = self.if_expression(pp, system, true)?;
-        if self.current.kind != Kind::Line {
-            return Err(Error::at(
-                b"X007",
-                &self.current,
-                &[
-                    b"missing binary operator before `",
-                    &self.text[..self.length],
-                    b"`",
-                ],
-            ));
-        }
-        Ok(v.0 != 0)
-    }
-
-    fn advance(&mut self, pp: &mut Preprocessor, system: &mut System) -> Result<(), Error> {
-        self.current = pp.next(system)?;
-        self.keep(pp);
-        Ok(())
-    }
-
-    fn advance_raw(&mut self, pp: &mut Preprocessor, system: &mut System) -> Result<(), Error> {
-        self.current = pp.read(system)?;
-        self.keep(pp);
-        Ok(())
-    }
-
-    fn keep(&mut self, pp: &Preprocessor) {
-        let n = if self.current.length < WORD {
-            self.current.length
-        } else {
-            WORD
-        };
-        self.text[..n].copy_from_slice(&pp.text[..n]);
-        self.length = n;
-    }
-
-    fn is(&self, spelling: &[u8]) -> bool {
-        (self.current.kind == Kind::Punctuator || self.current.kind == Kind::Identifier)
-            && &self.text[..self.length] == spelling
-    }
-
-    fn expect(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        spelling: &[u8],
-        raw: bool,
-    ) -> Result<(), Error> {
-        if !self.is(spelling) {
-            return Err(Error::at(
-                b"X007",
-                &self.current,
-                &[b"expected `", spelling, b"` in preprocessor expression"],
-            ));
-        }
-        if raw {
-            self.advance_raw(pp, system)
-        } else {
-            self.advance(pp, system)
-        }
-    }
-
-    pub fn if_expression(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let c = self.if_logical_or(pp, system, evaluate)?;
-        if !self.is(b"?") {
-            return Ok(c);
-        }
-        self.advance(pp, system)?;
-        let a = self.if_expression(pp, system, evaluate && c.0 != 0)?;
-        self.expect(pp, system, b":", false)?;
-        let b = self.if_expression(pp, system, evaluate && c.0 == 0)?;
-        let unsigned = a.1 || b.1;
-        Ok((if c.0 != 0 { a.0 } else { b.0 }, unsigned))
-    }
-
-    pub fn if_logical_or(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_logical_and(pp, system, evaluate)?;
-        while self.is(b"||") {
-            self.advance(pp, system)?;
-            let b = self.if_logical_and(pp, system, evaluate && a.0 == 0)?;
-            a = ((a.0 != 0 || b.0 != 0) as u64, false);
-        }
-        Ok(a)
-    }
-
-    pub fn if_logical_and(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_inclusive_or(pp, system, evaluate)?;
-        while self.is(b"&&") {
-            self.advance(pp, system)?;
-            let b = self.if_inclusive_or(pp, system, evaluate && a.0 != 0)?;
-            a = ((a.0 != 0 && b.0 != 0) as u64, false);
-        }
-        Ok(a)
-    }
-
-    pub fn if_inclusive_or(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_exclusive_or(pp, system, evaluate)?;
-        while self.is(b"|") {
-            self.advance(pp, system)?;
-            let b = self.if_exclusive_or(pp, system, evaluate)?;
-            a = (a.0 | b.0, a.1 || b.1);
-        }
-        Ok(a)
-    }
-
-    pub fn if_exclusive_or(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_and(pp, system, evaluate)?;
-        while self.is(b"^") {
-            self.advance(pp, system)?;
-            let b = self.if_and(pp, system, evaluate)?;
-            a = (a.0 ^ b.0, a.1 || b.1);
-        }
-        Ok(a)
-    }
-
-    pub fn if_and(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_equality(pp, system, evaluate)?;
-        while self.is(b"&") {
-            self.advance(pp, system)?;
-            let b = self.if_equality(pp, system, evaluate)?;
-            a = (a.0 & b.0, a.1 || b.1);
-        }
-        Ok(a)
-    }
-
-    pub fn if_equality(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_relational(pp, system, evaluate)?;
-        while self.is(b"==") || self.is(b"!=") {
-            let equal = self.is(b"==");
-            self.advance(pp, system)?;
-            let b = self.if_relational(pp, system, evaluate)?;
-            a = (((a.0 == b.0) == equal) as u64, false);
-        }
-        Ok(a)
-    }
-
-    pub fn if_relational(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_shift(pp, system, evaluate)?;
-        while self.is(b"<") || self.is(b">") || self.is(b"<=") || self.is(b">=") {
-            let mut op = [0u8; 2];
-            let n = self.length;
-            op[..n].copy_from_slice(&self.text[..n]);
-            self.advance(pp, system)?;
-            let b = self.if_shift(pp, system, evaluate)?;
-            a = (compare(a, b, &op[..n]) as u64, false);
-        }
-        Ok(a)
-    }
-
-    pub fn if_shift(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_additive(pp, system, evaluate)?;
-        while self.is(b"<<") || self.is(b">>") {
-            let left = self.is(b"<<");
-            self.advance(pp, system)?;
-            let b = self.if_additive(pp, system, evaluate)?;
-            let count = if b.0 >= 64 { 64 } else { b.0 as u32 };
-            let v = if count >= 64 {
-                if !left && !a.1 && (a.0 as i64) < 0 {
-                    u64::MAX
-                } else {
-                    0
-                }
-            } else if left {
-                a.0 << count
-            } else if a.1 {
-                a.0 >> count
-            } else {
-                ((a.0 as i64) >> count) as u64
-            };
-            a = (v, a.1);
-        }
-        Ok(a)
-    }
-
-    pub fn if_additive(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_multiplicative(pp, system, evaluate)?;
-        while self.is(b"+") || self.is(b"-") {
-            let plus = self.is(b"+");
-            self.advance(pp, system)?;
-            let b = self.if_multiplicative(pp, system, evaluate)?;
-            let v = if plus {
-                a.0.wrapping_add(b.0)
-            } else {
-                a.0.wrapping_sub(b.0)
-            };
-            a = (v, a.1 || b.1);
-        }
-        Ok(a)
-    }
-
-    pub fn if_multiplicative(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let mut a = self.if_unary(pp, system, evaluate)?;
-        while self.is(b"*") || self.is(b"/") || self.is(b"%") {
-            let op = self.text[0];
-            let at = self.current;
-            self.advance(pp, system)?;
-            let b = self.if_unary(pp, system, evaluate)?;
-            let unsigned = a.1 || b.1;
-            let v = if op == b'*' {
-                a.0.wrapping_mul(b.0)
-            } else if b.0 == 0 {
-                if evaluate {
-                    return Err(Error::at(b"X007", &at, &[b"division by zero in #if"]));
-                }
-                0
-            } else if unsigned {
-                if op == b'/' { a.0 / b.0 } else { a.0 % b.0 }
-            } else if op == b'/' {
-                (a.0 as i64).wrapping_div(b.0 as i64) as u64
-            } else {
-                (a.0 as i64).wrapping_rem(b.0 as i64) as u64
-            };
-            a = (v, unsigned);
-        }
-        Ok(a)
-    }
-
-    pub fn if_unary(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        if self.is(b"+") || self.is(b"-") || self.is(b"~") || self.is(b"!") {
-            let op = self.text[0];
-            self.advance(pp, system)?;
-            let a = self.if_unary(pp, system, evaluate)?;
-            return Ok(match op {
-                b'+' => a,
-                b'-' => (a.0.wrapping_neg(), a.1),
-                b'~' => (!a.0, a.1),
-                _ => ((a.0 == 0) as u64, false),
-            });
-        }
-        self.if_primary(pp, system, evaluate)
-    }
-
-    pub fn if_primary(
-        &mut self,
-        pp: &mut Preprocessor,
-        system: &mut System,
-        evaluate: bool,
-    ) -> Result<Value, Error> {
-        let t = self.current;
-        match t.kind {
-            Kind::Number => {
-                let text = &self.text[..self.length];
-                if Literal::is_floating(text) {
-                    return Err(Error::at(
-                        b"X007",
-                        &t,
-                        &[b"floating constant in preprocessor expression"],
-                    ));
-                }
-                let v = match Literal::integer(text) {
-                    Some(i) if !i.overflow => i,
-                    _ => {
-                        return Err(Error::at(
-                            b"X007",
-                            &t,
-                            &[b"invalid integer constant in #if: `", text, b"`"],
-                        ));
-                    }
-                };
-                let unsigned = v.unsigned || v.value > i64::MAX as u64;
-                self.advance(pp, system)?;
-                Ok((v.value, unsigned))
-            }
-            Kind::Character => {
-                let v = match Literal::character(&self.text[..self.length], pp.signed_char) {
-                    Some(v) => v,
-                    None => {
-                        return Err(Error::at(
-                            b"X007",
-                            &t,
-                            &[b"invalid character constant in #if"],
-                        ));
-                    }
-                };
-                self.advance(pp, system)?;
-                Ok((v as u64, false))
-            }
-            Kind::Identifier => {
-                if self.is(b"defined") {
-                    self.advance_raw(pp, system)?;
-                    let paren = self.is(b"(");
-                    if paren {
-                        self.advance_raw(pp, system)?;
-                    }
-                    if self.current.kind != Kind::Identifier {
-                        return Err(Error::at(
-                            b"X007",
-                            &self.current,
-                            &[b"operator \"defined\" requires an identifier"],
-                        ));
-                    }
-                    let mut name = [0u8; WORD];
-                    let n = self.length;
-                    name[..n].copy_from_slice(&self.text[..n]);
-                    let v = pp.defined(system, &name[..n])?;
-                    if paren {
-                        self.advance_raw(pp, system)?;
-                        if !self.is(b")") {
-                            return Err(Error::at(
-                                b"X007",
-                                &self.current,
-                                &[b"missing ')' after \"defined\""],
-                            ));
-                        }
-                    }
-                    self.advance(pp, system)?;
-                    return Ok((v as u64, false));
-                }
-                if Condition::operator(&self.text[..self.length], pp.dialect.cpp) {
-                    return self.has_operator(pp, system);
-                }
-                let is_true = pp.dialect.cpp && self.is(b"true");
-                self.advance(pp, system)?;
-                Ok((if is_true { 1 } else { 0 }, false))
-            }
-            _ => {
-                if self.is(b"(") {
-                    self.advance(pp, system)?;
-                    let v = self.if_expression(pp, system, evaluate)?;
-                    self.expect(pp, system, b")", false)?;
-                    return Ok(v);
-                }
-                Err(Error::at(
-                    b"X007",
-                    &t,
-                    &[
-                        b"token `",
-                        &self.text[..self.length],
-                        b"` is not valid in preprocessor expressions",
-                    ],
-                ))
-            }
-        }
-    }
-
     pub fn has_operator(
         &mut self,
         pp: &mut Preprocessor,
@@ -712,6 +192,380 @@ impl Condition {
         Ok((value, false))
     }
 
+    pub fn if_additive(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_multiplicative(pp, system, evaluate)?;
+        while self.is(b"+") || self.is(b"-") {
+            let plus = self.is(b"+");
+            self.advance(pp, system)?;
+            let b = self.if_multiplicative(pp, system, evaluate)?;
+            let v = if plus {
+                a.0.wrapping_add(b.0)
+            } else {
+                a.0.wrapping_sub(b.0)
+            };
+            a = (v, a.1 || b.1);
+        }
+        Ok(a)
+    }
+
+    pub fn if_and(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_equality(pp, system, evaluate)?;
+        while self.is(b"&") {
+            self.advance(pp, system)?;
+            let b = self.if_equality(pp, system, evaluate)?;
+            a = (a.0 & b.0, a.1 || b.1);
+        }
+        Ok(a)
+    }
+
+    pub fn if_equality(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_relational(pp, system, evaluate)?;
+        while self.is(b"==") || self.is(b"!=") {
+            let equal = self.is(b"==");
+            self.advance(pp, system)?;
+            let b = self.if_relational(pp, system, evaluate)?;
+            a = (((a.0 == b.0) == equal) as u64, false);
+        }
+        Ok(a)
+    }
+
+    pub fn if_exclusive_or(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_and(pp, system, evaluate)?;
+        while self.is(b"^") {
+            self.advance(pp, system)?;
+            let b = self.if_and(pp, system, evaluate)?;
+            a = (a.0 ^ b.0, a.1 || b.1);
+        }
+        Ok(a)
+    }
+
+    pub fn if_expression(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let c = self.if_logical_or(pp, system, evaluate)?;
+        if !self.is(b"?") {
+            return Ok(c);
+        }
+        self.advance(pp, system)?;
+        let a = self.if_expression(pp, system, evaluate && c.0 != 0)?;
+        self.expect(pp, system, b":", false)?;
+        let b = self.if_expression(pp, system, evaluate && c.0 == 0)?;
+        let unsigned = a.1 || b.1;
+        Ok((if c.0 != 0 { a.0 } else { b.0 }, unsigned))
+    }
+
+    pub fn if_inclusive_or(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_exclusive_or(pp, system, evaluate)?;
+        while self.is(b"|") {
+            self.advance(pp, system)?;
+            let b = self.if_exclusive_or(pp, system, evaluate)?;
+            a = (a.0 | b.0, a.1 || b.1);
+        }
+        Ok(a)
+    }
+
+    pub fn if_logical_and(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_inclusive_or(pp, system, evaluate)?;
+        while self.is(b"&&") {
+            self.advance(pp, system)?;
+            let b = self.if_inclusive_or(pp, system, evaluate && a.0 != 0)?;
+            a = ((a.0 != 0 && b.0 != 0) as u64, false);
+        }
+        Ok(a)
+    }
+
+    pub fn if_logical_or(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_logical_and(pp, system, evaluate)?;
+        while self.is(b"||") {
+            self.advance(pp, system)?;
+            let b = self.if_logical_and(pp, system, evaluate && a.0 == 0)?;
+            a = ((a.0 != 0 || b.0 != 0) as u64, false);
+        }
+        Ok(a)
+    }
+
+    pub fn if_multiplicative(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_unary(pp, system, evaluate)?;
+        while self.is(b"*") || self.is(b"/") || self.is(b"%") {
+            let op = self.text[0];
+            let at = self.current;
+            self.advance(pp, system)?;
+            let b = self.if_unary(pp, system, evaluate)?;
+            let unsigned = a.1 || b.1;
+            let v = if op == b'*' {
+                a.0.wrapping_mul(b.0)
+            } else if b.0 == 0 {
+                if evaluate {
+                    return Err(Error::at(b"X007", &at, &[b"division by zero in #if"]));
+                }
+                0
+            } else if unsigned {
+                if op == b'/' { a.0 / b.0 } else { a.0 % b.0 }
+            } else if op == b'/' {
+                (a.0 as i64).wrapping_div(b.0 as i64) as u64
+            } else {
+                (a.0 as i64).wrapping_rem(b.0 as i64) as u64
+            };
+            a = (v, unsigned);
+        }
+        Ok(a)
+    }
+
+    pub fn if_primary(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let t = self.current;
+        match t.kind {
+            Kind::Number => {
+                let text = &self.text[..self.length];
+                if Literal::is_floating(text) {
+                    return Err(Error::at(
+                        b"X007",
+                        &t,
+                        &[b"floating constant in preprocessor expression"],
+                    ));
+                }
+                let v = match Literal::integer(text) {
+                    Some(i) if !i.overflow => i,
+                    _ => {
+                        return Err(Error::at(
+                            b"X007",
+                            &t,
+                            &[b"invalid integer constant in #if: `", text, b"`"],
+                        ));
+                    }
+                };
+                let unsigned = v.unsigned || v.value > i64::MAX as u64;
+                self.advance(pp, system)?;
+                Ok((v.value, unsigned))
+            }
+            Kind::Character => {
+                let v = match Literal::character(&self.text[..self.length], pp.signed_char) {
+                    Some(v) => v,
+                    None => {
+                        return Err(Error::at(
+                            b"X007",
+                            &t,
+                            &[b"invalid character constant in #if"],
+                        ));
+                    }
+                };
+                self.advance(pp, system)?;
+                Ok((v as u64, false))
+            }
+            Kind::Identifier => {
+                if self.is(b"defined") {
+                    self.advance_raw(pp, system)?;
+                    let paren = self.is(b"(");
+                    if paren {
+                        self.advance_raw(pp, system)?;
+                    }
+                    if self.current.kind != Kind::Identifier {
+                        return Err(Error::at(
+                            b"X007",
+                            &self.current,
+                            &[b"operator \"defined\" requires an identifier"],
+                        ));
+                    }
+                    let mut name = [0u8; WORD];
+                    let n = self.length;
+                    name[..n].copy_from_slice(&self.text[..n]);
+                    let v = pp.defined(system, &name[..n])?;
+                    if paren {
+                        self.advance_raw(pp, system)?;
+                        if !self.is(b")") {
+                            return Err(Error::at(
+                                b"X007",
+                                &self.current,
+                                &[b"missing ')' after \"defined\""],
+                            ));
+                        }
+                    }
+                    self.advance(pp, system)?;
+                    return Ok((v as u64, false));
+                }
+                if Condition::operator(&self.text[..self.length], pp.dialect.cpp) {
+                    return self.has_operator(pp, system);
+                }
+                let is_true = pp.dialect.cpp && self.is(b"true");
+                self.advance(pp, system)?;
+                Ok((if is_true { 1 } else { 0 }, false))
+            }
+            _ => {
+                if self.is(b"(") {
+                    self.advance(pp, system)?;
+                    let v = self.if_expression(pp, system, evaluate)?;
+                    self.expect(pp, system, b")", false)?;
+                    return Ok(v);
+                }
+                Err(Error::at(
+                    b"X007",
+                    &t,
+                    &[
+                        b"token `",
+                        &self.text[..self.length],
+                        b"` is not valid in preprocessor expressions",
+                    ],
+                ))
+            }
+        }
+    }
+
+    pub fn if_relational(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_shift(pp, system, evaluate)?;
+        while self.is(b"<") || self.is(b">") || self.is(b"<=") || self.is(b">=") {
+            let mut op = [0u8; 2];
+            let n = self.length;
+            op[..n].copy_from_slice(&self.text[..n]);
+            self.advance(pp, system)?;
+            let b = self.if_shift(pp, system, evaluate)?;
+            a = (compare(a, b, &op[..n]) as u64, false);
+        }
+        Ok(a)
+    }
+
+    pub fn if_shift(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        let mut a = self.if_additive(pp, system, evaluate)?;
+        while self.is(b"<<") || self.is(b">>") {
+            let left = self.is(b"<<");
+            self.advance(pp, system)?;
+            let b = self.if_additive(pp, system, evaluate)?;
+            let count = if b.0 >= 64 { 64 } else { b.0 as u32 };
+            let v = if count >= 64 {
+                if !left && !a.1 && (a.0 as i64) < 0 {
+                    u64::MAX
+                } else {
+                    0
+                }
+            } else if left {
+                a.0 << count
+            } else if a.1 {
+                a.0 >> count
+            } else {
+                ((a.0 as i64) >> count) as u64
+            };
+            a = (v, a.1);
+        }
+        Ok(a)
+    }
+
+    pub fn if_unary(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        evaluate: bool,
+    ) -> Result<Value, Error> {
+        if self.is(b"+") || self.is(b"-") || self.is(b"~") || self.is(b"!") {
+            let op = self.text[0];
+            self.advance(pp, system)?;
+            let a = self.if_unary(pp, system, evaluate)?;
+            return Ok(match op {
+                b'+' => a,
+                b'-' => (a.0.wrapping_neg(), a.1),
+                b'~' => (!a.0, a.1),
+                _ => ((a.0 == 0) as u64, false),
+            });
+        }
+        self.if_primary(pp, system, evaluate)
+    }
+
+    pub fn operator(name: &[u8], cpp: bool) -> bool {
+        if cpp && has_kind(name).is_some() {
+            return true;
+        }
+        if c_has_kind(name).is_some() {
+            return true;
+        }
+        let mut i = 0;
+        while i < OPERATORS.len() {
+            if OPERATORS[i] == name {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn run(pp: &mut Preprocessor, system: &mut System, at: &Token) -> Result<bool, Error> {
+        pp.in_if = true;
+        let mut c = Condition {
+            current: Token::new(Kind::Line),
+            text: [0; WORD],
+            length: 0,
+        };
+        let result = c.whole(pp, system, at);
+        pp.in_if = false;
+        result
+    }
+
+    fn advance(&mut self, pp: &mut Preprocessor, system: &mut System) -> Result<(), Error> {
+        self.current = pp.next(system)?;
+        self.keep(pp);
+        Ok(())
+    }
+
+    fn advance_raw(&mut self, pp: &mut Preprocessor, system: &mut System) -> Result<(), Error> {
+        self.current = pp.read(system)?;
+        self.keep(pp);
+        Ok(())
+    }
+
     fn cpp_has(
         &mut self,
         pp: &mut Preprocessor,
@@ -755,4 +609,152 @@ impl Condition {
         }
         Ok(has_answer(pp, kind, &name[..n]))
     }
+
+    fn expect(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        spelling: &[u8],
+        raw: bool,
+    ) -> Result<(), Error> {
+        if !self.is(spelling) {
+            return Err(Error::at(
+                b"X007",
+                &self.current,
+                &[b"expected `", spelling, b"` in preprocessor expression"],
+            ));
+        }
+        if raw {
+            self.advance_raw(pp, system)
+        } else {
+            self.advance(pp, system)
+        }
+    }
+
+    fn is(&self, spelling: &[u8]) -> bool {
+        (self.current.kind == Kind::Punctuator || self.current.kind == Kind::Identifier)
+            && &self.text[..self.length] == spelling
+    }
+
+    fn keep(&mut self, pp: &Preprocessor) {
+        let n = if self.current.length < WORD {
+            self.current.length
+        } else {
+            WORD
+        };
+        self.text[..n].copy_from_slice(&pp.text[..n]);
+        self.length = n;
+    }
+
+    fn whole(
+        &mut self,
+        pp: &mut Preprocessor,
+        system: &mut System,
+        at: &Token,
+    ) -> Result<bool, Error> {
+        self.advance(pp, system)?;
+        if self.current.kind == Kind::Line {
+            return Err(Error::at(b"X007", at, &[b"#if with no expression"]));
+        }
+        let v = self.if_expression(pp, system, true)?;
+        if self.current.kind != Kind::Line {
+            return Err(Error::at(
+                b"X007",
+                &self.current,
+                &[
+                    b"missing binary operator before `",
+                    &self.text[..self.length],
+                    b"`",
+                ],
+            ));
+        }
+        Ok(v.0 != 0)
+    }
+}
+
+fn c_has_kind(which: &[u8]) -> Option<&'static [u8]> {
+    match which {
+        b"__has_feature" => Some(b"feature"),
+        b"__has_extension" => Some(b"extension"),
+        _ => None,
+    }
+}
+
+fn compare(a: Value, b: Value, op: &[u8]) -> bool {
+    let unsigned = a.1 || b.1;
+    match op {
+        b"<" => {
+            if unsigned {
+                a.0 < b.0
+            } else {
+                (a.0 as i64) < (b.0 as i64)
+            }
+        }
+        b">" => {
+            if unsigned {
+                a.0 > b.0
+            } else {
+                (a.0 as i64) > (b.0 as i64)
+            }
+        }
+        b"<=" => {
+            if unsigned {
+                a.0 <= b.0
+            } else {
+                (a.0 as i64) <= (b.0 as i64)
+            }
+        }
+        _ => {
+            if unsigned {
+                a.0 >= b.0
+            } else {
+                (a.0 as i64) >= (b.0 as i64)
+            }
+        }
+    }
+}
+
+fn has_answer(pp: &Preprocessor, kind: &[u8], name: &[u8]) -> u64 {
+    if (kind == b"feature" || kind == b"extension")
+        && (name == b"capabilities" || name == b"cheri")
+        && let Some(c) = &pp.has_conditions
+    {
+        return c.capabilities as u64;
+    }
+    let mut at = 0;
+    while let Some(row) = next_row(HAS, at) {
+        at = row.next;
+        if row.head != kind || row.name != name {
+            continue;
+        }
+        let holds = match &pp.has_conditions {
+            Some(c) => c.hold(row.conditions),
+            None => true,
+        };
+        if !holds {
+            continue;
+        }
+        let mut value = 0u64;
+        let mut i = 0;
+        while i < row.rest.len() {
+            let c = row.rest[i];
+            if c.is_ascii_digit() {
+                value = value * 10 + (c - b'0') as u64;
+            }
+            i += 1;
+        }
+        return value;
+    }
+    (kind == b"identifier") as u64
+}
+
+fn has_kind(which: &[u8]) -> Option<&'static [u8]> {
+    let mut i = 0;
+    while i < CPP_OPERATORS.len() {
+        if CPP_OPERATORS[i].0 == which {
+            return Some(CPP_OPERATORS[i].1);
+        }
+        i += 1;
+    }
+    None
 }

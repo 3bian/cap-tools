@@ -3,13 +3,7 @@
 
 use crate::parse::dialect::Dialect;
 
-pub fn foreign(word: &[u8]) -> bool {
-    not_covered(word).is_some()
-}
-
-pub fn not_covered(_word: &[u8]) -> Option<&'static [u8]> {
-    None
-}
+pub const DEFAULT: usize = 0;
 
 pub static DIALECTS: [Dialect; 2] = [
     Dialect {
@@ -30,4 +24,10 @@ pub static DIALECTS: [Dialect; 2] = [
     },
 ];
 
-pub const DEFAULT: usize = 0;
+pub fn foreign(word: &[u8]) -> bool {
+    not_covered(word).is_some()
+}
+
+pub fn not_covered(_word: &[u8]) -> Option<&'static [u8]> {
+    None
+}

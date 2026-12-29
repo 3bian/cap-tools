@@ -1,9 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::error::Error;
 use cap_common::system::system::System;
 use cap_common::window::input::Input;
+
+use crate::error::Error;
 
 pub const MEMORY: usize = 1024;
 
@@ -19,16 +20,9 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn new(input: Option<Input>, file: u32) -> Source {
-        Source {
-            input,
-            memory: [0; MEMORY],
-            memory_length: 0,
-            offset: 0,
-            line: 1,
-            column: 1,
-            line_shift: 0,
-            file,
+    pub fn finish(&mut self) {
+        if let Some(input) = &mut self.input {
+            input.finish();
         }
     }
 
@@ -43,6 +37,52 @@ impl Source {
         s.memory[..text.len()].copy_from_slice(text);
         s.memory_length = text.len();
         Ok(s)
+    }
+
+    pub fn new(input: Option<Input>, file: u32) -> Source {
+        Source {
+            input,
+            memory: [0; MEMORY],
+            memory_length: 0,
+            offset: 0,
+            line: 1,
+            column: 1,
+            line_shift: 0,
+            file,
+        }
+    }
+
+    pub fn next(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
+        let b = self.peek(system)?;
+        if let Some(c) = b {
+            self.offset += 1;
+            if c == b'\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+        Ok(b)
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn peek(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
+        self.splice(system)?;
+        self.raw(system, self.offset)
+    }
+
+    pub fn presumed(&self) -> u32 {
+        let l = self.line as i64 + self.line_shift;
+        if l < 1 { 1 } else { l as u32 }
+    }
+
+    pub fn second(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
+        self.splice(system)?;
+        self.raw(system, self.offset + 1)
     }
 
     fn raw(&mut self, system: &mut System, offset: u64) -> Result<Option<u8>, Error> {
@@ -74,45 +114,6 @@ impl Source {
             self.offset += skip;
             self.line += 1;
             self.column = 1;
-        }
-    }
-
-    pub fn peek(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
-        self.splice(system)?;
-        self.raw(system, self.offset)
-    }
-
-    pub fn second(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
-        self.splice(system)?;
-        self.raw(system, self.offset + 1)
-    }
-
-    pub fn next(&mut self, system: &mut System) -> Result<Option<u8>, Error> {
-        let b = self.peek(system)?;
-        if let Some(c) = b {
-            self.offset += 1;
-            if c == b'\n' {
-                self.line += 1;
-                self.column = 1;
-            } else {
-                self.column += 1;
-            }
-        }
-        Ok(b)
-    }
-
-    pub fn presumed(&self) -> u32 {
-        let l = self.line as i64 + self.line_shift;
-        if l < 1 { 1 } else { l as u32 }
-    }
-
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    pub fn finish(&mut self) {
-        if let Some(input) = &mut self.input {
-            input.finish();
         }
     }
 }
