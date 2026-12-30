@@ -69,6 +69,7 @@ impl Linker {
         slots: &mut Slots,
         o: &Object,
         number: u32,
+        target: &Target,
     ) -> Result<(), Stop> {
         let image = self.options.image;
         if image == Image::Relocatable {
@@ -100,6 +101,14 @@ impl Linker {
                 number,
                 b": capability relocations need a static executable's start-up code (or purecap RV64Y dynamic image)",
             ));
+        }
+        if target.global != NONE {
+            self.undefined(target.global)?;
+        }
+        if self.has_dynamic() && self.imported(target)? {
+            slots.dynamic += 1;
+            self.export(target.global)?;
+            return Ok(());
         }
         slots.capabilities += 1;
         Ok(())
@@ -182,6 +191,7 @@ impl Linker {
     pub fn preemptible(&self, g: &Global) -> bool {
         self.options.image == Image::Shared
             && !self.options.symbolic
+            && !(self.options.symbolic_functions && g.kind == Symbol::FUNCTION)
             && g.binding != 0
             && g.visibility & 3 == 0
             && (g.def == crate::symbols::IN_SECTION || g.def == crate::symbols::COMMON)
@@ -317,10 +327,10 @@ impl Linker {
         if row.family == Family::Marker || row.family == Family::Align || row.label {
             return Ok(());
         }
-        if row.family == Family::Capability {
-            return self.capability_relocation(slots, o, number);
-        }
         let target = self.target(o, reader, r.symbol)?;
+        if row.family == Family::Capability {
+            return self.capability_relocation(slots, o, number, &target);
+        }
         if target.global != NONE {
             self.undefined(target.global)?;
         }
@@ -568,6 +578,9 @@ impl Linker {
                 if (pic && !absolute && !slots.capability) || (dynamic && (imported || ifunc)) {
                     slots.dynamic += 1;
                 }
+                if slots.capability && !(dynamic && (imported || ifunc)) {
+                    slots.capabilities += 1;
+                }
             }
             INITIAL_EXEC => {
                 if shared {
@@ -747,8 +760,11 @@ impl Slots {
         } else if kind == ADDRESS && self.capability {
             self.words += self.words & 1;
             self.words += 2;
-            self.capabilities += 1;
             self.words - 2
+        } else if kind == DESCRIPTOR && self.capability {
+            self.words += self.words & 1;
+            self.words += Slot::words(kind);
+            self.words - Slot::words(kind)
         } else {
             self.words += Slot::words(kind);
             self.words - Slot::words(kind)

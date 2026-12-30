@@ -24,6 +24,7 @@ use cap_common::system::system::System;
 use cap_common::text::number::{align_up, decimal, hex, parse_decimal};
 use cap_common::text::words::{append, copy};
 use cap_common::window::input::Input;
+use cap_common_elf::binding::Binding;
 use cap_common_elf::flags::Flags;
 use cap_common_elf::section_names::family;
 use cap_common_elf::section_type::SectionType;
@@ -364,8 +365,68 @@ impl Linker {
                     self.set_part(index, &p)?;
                     continue;
                 }
+                let sec_index = i - 1;
                 let mut what = [0u8; NAME];
                 let w = self.object_name(&o, &mut what);
+                let mut syms = [0u8; 512];
+                let mut sl = 0usize;
+                let mut shown = 0usize;
+                if o.symtab != 0
+                    && let Ok(reader) = self.reader(&o)
+                    && let Ok(table) = self.elf_section(&o, &reader, o.symtab)
+                    && let Ok(strings) = self.elf_section(&o, &reader, o.strtab)
+                {
+                    let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 32];
+                    let mut first = 1u64;
+                    while first < o.symbol_count as u64 && shown < 5 {
+                        let rem = o.symbol_count as u64 - first;
+                        let want = if rem < 32 { rem as usize } else { 32 };
+                        let Ok(got) =
+                            self.elf_symbols(&o, &reader, &table, first, &mut batch[..want])
+                        else {
+                            break;
+                        };
+                        if got == 0 {
+                            break;
+                        }
+                        let mut bi = 0;
+                        while bi < got && shown < 5 {
+                            let sym = batch[bi];
+                            bi += 1;
+                            if sym.section == sec_index
+                                && sym.kind != Symbol::SECTION
+                                && sym.name != 0
+                            {
+                                let mut sname = [0u8; 128];
+                                if let Ok(sn) =
+                                    self.elf_name(&o, &reader, &strings, sym.name, &mut sname)
+                                    && sn > 0
+                                {
+                                    sl = append(
+                                        &mut syms,
+                                        sl,
+                                        if shown == 0 {
+                                            b" (symbols: "
+                                        } else {
+                                            b", "
+                                        },
+                                    );
+                                    sl = append(&mut syms, sl, &sname[..sn]);
+                                    sl = append(&mut syms, sl, b" [");
+                                    let mut sz = [0u8; 24];
+                                    let szn = decimal(sym.size, &mut sz);
+                                    sl = append(&mut syms, sl, &sz[..szn]);
+                                    sl = append(&mut syms, sl, b" B]");
+                                    shown += 1;
+                                }
+                            }
+                        }
+                        first += got as u64;
+                    }
+                }
+                if shown > 0 {
+                    sl = append(&mut syms, sl, b")");
+                }
                 return Err(self.error(
                     b"K004",
                     &[
@@ -373,6 +434,7 @@ impl Linker {
                         b": `",
                         &name[..n],
                         b"` is a section the firmware layout does not place",
+                        &syms[..sl],
                     ],
                 ));
             }

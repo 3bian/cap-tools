@@ -21,7 +21,7 @@ pub const DISCARD: u8 = 8;
 pub const ENTRY: usize = 40;
 pub const FACTS: u8 = 6;
 
-pub static FLAGS: [Flag; 42] = [
+pub static FLAGS: [Flag; 45] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
@@ -221,6 +221,12 @@ pub static FLAGS: [Flag; 42] = [
         b"place all allocated sections into a single RX PT_LOAD segment starting with ELF headers",
     ),
     Flag::new(
+        b"--soname",
+        Takes::Value,
+        b"NAME",
+        b"set DT_SONAME for shared library output",
+    ),
+    Flag::new(
         b"--sort-by-name",
         Takes::Value,
         b"PATTERN",
@@ -233,6 +239,12 @@ pub static FLAGS: [Flag; 42] = [
         b"the address of .text",
     ),
     Flag::new(
+        b"--version-script",
+        Takes::Value,
+        b"FILE",
+        b"read GNU symbol version script FILE",
+    ),
+    Flag::new(
         b"--whole-archive",
         Takes::Nothing,
         b"",
@@ -243,6 +255,12 @@ pub static FLAGS: [Flag; 42] = [
         Takes::Nothing,
         b"",
         b"bind every symbol inside the shared object",
+    ),
+    Flag::new(
+        b"-Bsymbolic-functions",
+        Takes::Nothing,
+        b"",
+        b"bind defined function symbols inside the shared object",
     ),
     Flag::new(
         b"-T",
@@ -281,6 +299,7 @@ const WHOLE: u64 = 1 << 31;
 pub struct Options {
     pub image: Image,
     pub symbolic: bool,
+    pub symbolic_functions: bool,
     pub gc: bool,
     pub symbols: bool,
     pub output: [u8; PATH],
@@ -311,6 +330,10 @@ pub struct Options {
     pub verdict_axioms_length: usize,
     pub script: [u8; PATH],
     pub script_length: usize,
+    pub soname: [u8; NAME],
+    pub soname_length: usize,
+    pub version_script: [u8; PATH],
+    pub version_script_length: usize,
     pub inputs: Store,
     pub list: Store,
     pub texts: Bytes,
@@ -423,7 +446,7 @@ impl Options {
                 b"--dynamic-linker is for executables only: not with -r, --raw, -shared, --compartment or --firmware",
             ));
         }
-        if self.symbolic && self.image != Image::Shared {
+        if (self.symbolic || self.symbolic_functions) && self.image != Image::Shared {
             return Err(Usage::new(b"C002", b"-Bsymbolic needs -shared"));
         }
         if self.inputs.length() == 0 {
@@ -483,6 +506,7 @@ impl Options {
         let mut options = Options {
             image: Image::Executable,
             symbolic: false,
+            symbolic_functions: false,
             gc: false,
             symbols: true,
             output: [0; PATH],
@@ -513,6 +537,10 @@ impl Options {
             verdict_axioms_length: 0,
             script: [0; PATH],
             script_length: 0,
+            soname: [0; NAME],
+            soname_length: 0,
+            version_script: [0; PATH],
+            version_script_length: 0,
             inputs,
             list,
             texts,
@@ -647,6 +675,18 @@ impl Options {
             }
         } else if arguments.is(b"--single-load") {
             self.single_load = true;
+        } else if arguments.is(b"--soname") {
+            if v.is_empty() || v.len() > NAME {
+                return Err(Usage::new(b"C002", v));
+            }
+            self.soname[..v.len()].copy_from_slice(v);
+            self.soname_length = v.len();
+        } else if arguments.is(b"--version-script") {
+            if v.is_empty() || v.len() > PATH {
+                return Err(Usage::new(b"C002", v));
+            }
+            self.version_script[..v.len()].copy_from_slice(v);
+            self.version_script_length = v.len();
         } else if arguments.is(b"--emit-build-manifest") {
             if v.is_empty() || v.len() > PATH {
                 return Err(Usage::new(b"C002", v));
@@ -703,6 +743,8 @@ impl Options {
             return self.image(Image::Shared);
         } else if arguments.is(b"-Bsymbolic") {
             self.symbolic = true;
+        } else if arguments.is(b"-Bsymbolic-functions") {
+            self.symbolic_functions = true;
         } else if arguments.is(b"--no-symbols") {
             self.symbols = false;
         } else if arguments.is(b"--build-id") {

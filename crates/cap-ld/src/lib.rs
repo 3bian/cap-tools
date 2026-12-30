@@ -33,3 +33,5 @@ pub mod slots;
 pub mod symbols;
 pub mod table;
 pub mod verdict;
+pub mod version_script;
+pub mod versioning;

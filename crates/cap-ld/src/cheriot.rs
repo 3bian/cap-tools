@@ -12,8 +12,8 @@ use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
 use cap_common_riscv::encoding::pack;
 use cap_common_riscv::encoding::values::fields;
-use cap_common_riscv::flavour::Flavour;
-use cap_common_riscv::tables::Tables;
+use cap_common_riscv::tables::CHERIOT;
+use cap_common_riscv::tables::OPERANDS;
 use cap_common_riscv::tables::set::Set;
 pub use encodings::Encodings;
 use crate::linker::{Linker, NAME, NONE, Stop};
@@ -191,12 +191,11 @@ impl Linker {
         let directory = self.directory;
         let n = self.directory_length;
         let mut set = Set::new();
-        if let Err(p) = Tables::load(
-            &mut self.system,
-            &directory[..n],
-            Flavour::Cheriot,
-            &mut set,
-        ) {
+        let res = match set.read_operands(&mut self.system, &directory[..n], OPERANDS) {
+            Ok(()) => set.read(&mut self.system, &directory[..n], CHERIOT, b"cheriot"),
+            Err(p) => Err(p),
+        };
+        if let Err(p) = res {
             return Err(self.error(
                 p.code,
                 &[

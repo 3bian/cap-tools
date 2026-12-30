@@ -317,6 +317,8 @@ impl Linker {
         let mut dynstr_idx = 0u32;
         let mut dynamic_idx = 0u32;
         let mut dynamic_str_idx = 0u32;
+        let mut versym_idx = 0u32;
+        let mut verdef_idx = 0u32;
         let mut i = 1u32;
         while i < h.section_count {
             let s = self.elf_section(o, reader, i)?;
@@ -326,6 +328,10 @@ impl Linker {
             } else if s.kind == SectionType::Dynamic {
                 dynamic_idx = i;
                 dynamic_str_idx = s.link;
+            } else if s.kind == SectionType::GnuVersym {
+                versym_idx = i;
+            } else if s.kind == SectionType::GnuVerdef {
+                verdef_idx = i;
             }
             i += 1;
         }
@@ -398,6 +404,16 @@ impl Linker {
         }
         let table = self.elf_section(o, reader, dynsym_idx)?;
         let strings = self.elf_section(o, reader, dynstr_idx)?;
+        let versym_sec = if versym_idx != 0 {
+            Some(self.elf_section(o, reader, versym_idx)?)
+        } else {
+            None
+        };
+        let verdef_sec = if verdef_idx != 0 {
+            Some(self.elf_section(o, reader, verdef_idx)?)
+        } else {
+            None
+        };
         let mut batch = [Symbol::new(0, Binding::Local, 0, 0, 0); 32];
         let mut first = 1u64;
         loop {
@@ -407,6 +423,7 @@ impl Linker {
             }
             let mut k = 0;
             while k < n {
+                let sym_idx = first + k as u64;
                 let s = batch[k];
                 k += 1;
                 if s.binding == Binding::Local || s.section == Symbol::UNDEFINED {
@@ -436,6 +453,50 @@ impl Linker {
                 }
                 if !self.symbols.set(&mut self.system, id, &g) {
                     return Err(self.window());
+                }
+                if let Some(ref vs) = versym_sec
+                    && let Some(ref vd) = verdef_sec
+                    && sym_idx * 2 + 2 <= vs.size
+                {
+                    let mut vbytes = [0u8; 2];
+                    self.elf_bytes(o, reader, vs.offset + sym_idx * 2, &mut vbytes)?;
+                    let vndx = cap_common_elf::version::Version::read_versym(&vbytes) & 0x7fff;
+                    if vndx >= 2 {
+                        let mut vpos = 0u64;
+                        while vpos + cap_common_elf::version::Version::VERDEF_SIZE as u64 <= vd.size
+                        {
+                            let mut vdb = [0u8; cap_common_elf::version::Version::VERDEF_SIZE];
+                            self.elf_bytes(o, reader, vd.offset + vpos, &mut vdb)?;
+                            let (_, _, ndx, cnt, _, aux, next) =
+                                cap_common_elf::version::Version::read_verdef(&vdb);
+                            if ndx == vndx && cnt > 0 && vpos + aux as u64 + 8 <= vd.size {
+                                let mut vda = [0u8; cap_common_elf::version::Version::VERDAUX_SIZE];
+                                self.elf_bytes(
+                                    o,
+                                    reader,
+                                    vd.offset + vpos + aux as u64,
+                                    &mut vda,
+                                )?;
+                                let (vname_off, _) =
+                                    cap_common_elf::version::Version::read_verdaux(&vda);
+                                let mut vname = [0u8; 256];
+                                let vn_len =
+                                    self.elf_name(o, reader, &strings, vname_off, &mut vname)?;
+                                if vn_len > 0 && soname_len > 0 {
+                                    self.versioning.record_shared_sym(
+                                        id,
+                                        &soname[..soname_len],
+                                        &vname[..vn_len],
+                                    );
+                                }
+                                break;
+                            }
+                            if next == 0 {
+                                break;
+                            }
+                            vpos += next as u64;
+                        }
+                    }
                 }
             }
             first += n as u64;

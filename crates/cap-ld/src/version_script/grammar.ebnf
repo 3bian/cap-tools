@@ -1,0 +1,15 @@
+(* GNU symbol version script grammar for cap-ld.
+   Every non-lexical production <rule> maps 1-to-1 to `parse_<rule>`. *)
+
+version_script  = { version_node } ;
+version_node    = [ WORD ] , "{" , { version_section } , "}" , [ WORD ] , ";" ;
+version_section = ( "global" | "local" ) , ":" , { version_item }
+                | version_item ;
+version_item    = extern_block | PATTERN , ";" ;
+extern_block    = "extern" , STRING , "{" , { PATTERN , ";" } , "}" , [ ";" ] ;
+
+PATTERN         = STRING | WORD ;
+STRING          = '"' , { CHAR } , '"' ;
+WORD            = WORD_CHAR , { WORD_CHAR } ;
+WORD_CHAR       = letter | digit | "_" | "." | "-" | "*" | "?" | "[" | "]" | "$" | "@" | ":" | "+" | "~" | "<" | ">" | "&" | "(" | ")" | "," | "/" ;
+CHAR            = any - '"' ;

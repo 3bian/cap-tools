@@ -41,6 +41,8 @@ pub const START: u32 = 0;
 pub const TLS_START: u32 = 8;
 pub const ZERO: u32 = 4;
 
+const EHDR_START: u32 = 10;
+
 impl Linker {
     pub fn addresses(&mut self) -> Result<(), Stop> {
         let image = self.options.image;
@@ -94,6 +96,18 @@ impl Linker {
         let mut seg = Segment::new(Segment::LOAD, 0);
         let mut seg_nobits = false;
         if self.layout.headers {
+            if self.layout.interp != NONE {
+                let ehdr = Header::size(bits) as u64;
+                let phdr_size = phnum as u64 * Segment::size(bits) as u64;
+                let mut ph = Segment::new(Segment::PHDR, Segment::READ);
+                ph.address = base + ehdr;
+                ph.physical = base.wrapping_sub(self.options.load_offset) + ehdr;
+                ph.offset = ehdr;
+                ph.file_size = phdr_size;
+                ph.memory_size = phdr_size;
+                ph.align = bits as u64 / 8;
+                self.push_segment(&ph)?;
+            }
             address = base + headers;
             open = true;
             let seg_flags = if self.options.single_load {
@@ -1323,6 +1337,11 @@ impl Linker {
                 Ok(start + 0x800)
             }
             ZERO => Ok(0),
+            EHDR_START => Ok(if self.options.image.dynamic() {
+                0
+            } else {
+                EXECUTABLE_BASE
+            }),
             TLS_START => Ok(self.layout.tls_start),
             _ => self.edge(at),
         }
@@ -1578,14 +1597,15 @@ impl Linker {
             s.size = 16 * slots.plt as u64;
             s.entry_size = 16;
             self.layout.plt = self.output_section(b".plt", &s)?;
+            let got_plt_entry = if slots.capability { 16 } else { word };
             let mut s = Section::new(
                 SectionType::Progbits.number(),
                 Flags::ALLOC | Flags::WRITE,
-                word,
+                got_plt_entry,
                 GOT_PLT,
             );
-            s.size = (2 + slots.plt as u64) * word;
-            s.entry_size = word;
+            s.size = (2 + slots.plt as u64) * got_plt_entry;
+            s.entry_size = got_plt_entry;
             self.layout.got_plt = self.output_section(b".got.plt", &s)?;
         }
         Ok(())
@@ -1895,6 +1915,7 @@ impl Linker {
                 }
             }
             b"__bss_start" => BSS_START,
+            b"__ehdr_start" | b"__executable_start" => EHDR_START,
             b"_edata" | b"edata" => DATA_END,
             b"_end" | b"end" | b"__end" => ALL_END,
             b"_etext" | b"etext" | b"__etext" => END,
@@ -2261,7 +2282,8 @@ impl Linker {
                 if export || g.flags & crate::symbols::DYNAMIC != 0 {
                     let mut name = [0u8; NAME];
                     let n = self.symbols.name(&mut self.system, id, &mut name);
-                    g.dynstr_at = match self.layout.dynstr_table.add(&mut self.system, &name[..n]) {
+                    let dyn_name = crate::versioning::base_name(&name[..n]);
+                    g.dynstr_at = match self.layout.dynstr_table.add(&mut self.system, dyn_name) {
                         Ok(at) => at,
                         Err(e) => return Err(self.failed(e, b".dynstr")),
                     };
@@ -2285,6 +2307,7 @@ impl Linker {
                 ni += 1;
             }
             self.layout.dynsym_count = count;
+            self.build_version_tables()?;
             self.layout.buckets = if count < 8 { 1 } else { count / 2 };
             let mut s = self.section(self.layout.dynsym)?;
             s.size = count as u64 * Symbol::size(bits) as u64;
@@ -2296,6 +2319,18 @@ impl Linker {
             s.size = 4 * (2 + self.layout.buckets as u64 + count as u64);
             self.set_section(self.layout.hash, &s)?;
             let mut entries = self.layout.needed_count as u32 + 8 + 2 + 1;
+            if self.versioning.soname_dynstr != 0 {
+                entries += 1;
+            }
+            if self.layout.versym != NONE {
+                entries += 1;
+            }
+            if self.layout.verdef != NONE {
+                entries += 2;
+            }
+            if self.layout.verneed != NONE {
+                entries += 2;
+            }
             if self.layout.plt != NONE {
                 entries += 4;
             }
@@ -2306,6 +2341,12 @@ impl Linker {
             }
             if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array")
                 && self.section(fa.index)?.size > 0
+            {
+                entries += 2;
+            }
+            if self.capabilities()
+                && let Ok(Some(cr)) = self.section_names.find(&mut self.system, b"__cap_relocs")
+                && self.section(cr.index)?.size > 0
             {
                 entries += 2;
             }

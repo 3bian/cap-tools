@@ -13,6 +13,7 @@ pub struct Global {
     pub kind: u8,
     pub visibility: u8,
     pub flags: u8,
+    pub versym: u16,
     pub object: u32,
     pub section: u32,
     pub value: u64,
@@ -45,6 +46,7 @@ impl Global {
             kind: 0,
             visibility: 0,
             flags: 0,
+            versym: 0,
             object: NONE,
             section: 0,
             value: 0,
@@ -68,6 +70,7 @@ impl Global {
             kind: b[3],
             visibility: b[4],
             flags: b[5],
+            versym: Field::get(b, 6, 2) as u16,
             object: Field::get(b, 8, 4) as u32,
             section: Field::get(b, 12, 4) as u32,
             value: Field::get(b, 16, 8),
@@ -94,8 +97,7 @@ impl Global {
         b[3] = self.kind;
         b[4] = self.visibility;
         b[5] = self.flags;
-        b[6] = 0;
-        b[7] = 0;
+        Field::set(b, 6, 2, self.versym as u64);
         Field::set(b, 8, 4, self.object as u64);
         Field::set(b, 12, 4, self.section as u64);
         Field::set(b, 16, 8, self.value);

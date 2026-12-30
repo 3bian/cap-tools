@@ -555,3 +555,45 @@ fn implicit_heap_clamps_to_allocator_maximum_on_large_ram() {
         "expected K003 512 KiB error, got:\n{err}"
     );
 }
+
+#[test]
+fn firmware_k004_unplaced_section_lists_offending_symbols_and_stateless_rtti_links() {
+    // 1. Stateless library with unplaced `.data` lists offending symbol names & sizes in K004.
+    let dir = scratch("firmware-k004-syms");
+    let mut objects = inputs(&dir, 0x40000);
+    let resolved = std::fs::read_to_string(dir.join("resolved.lisp"))
+        .unwrap()
+        .replace(
+            "(compartment hello {})",
+            "(library dbg {})\n(compartment hello {})",
+        )
+        .replace(
+            "(member loader {:kind :library})",
+            "(member loader {:kind :library})\n(member dbg {:kind :library})",
+        );
+    std::fs::write(dir.join("resolved.lisp"), resolved).unwrap();
+    part(&dir, "dbg", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0, 0x13, 0, 0, 0]);
+        o.global("dbg_fn", ".text", 0);
+        o.section(".data", ALLOC | WRITE, 8, &[0; 24]);
+        o.object_symbol("rogue_state_sym", ".data", 0, 24);
+    });
+    objects.push("dbg.library.o".to_string());
+    let (status, err) = firmware(&dir, &objects, "bad_stateless.elf");
+    assert_ne!(status, 0);
+    assert!(
+        err.contains("K004") && err.contains("rogue_state_sym") && err.contains("24 B"),
+        "expected K004 listing rogue_state_sym [24 B], got:\n{err}"
+    );
+
+    // 2. Stateless library with weak RTTI `_ZTI*`/`_ZTS*` in `.rodata` (zero `.data`) links cleanly.
+    part(&dir, "dbg", true, &|o: &mut Obj| {
+        o.text(".text", &[0x13, 0, 0, 0, 0x13, 0, 0, 0]);
+        o.global("dbg_fn", ".text", 0);
+        o.section(".rodata", ALLOC, 8, &[0; 24]);
+        o.weak("_ZTI7DebugFn", ".rodata", 0);
+        o.weak("_ZTS7DebugFn", ".rodata", 16);
+    });
+    let (status, err) = firmware(&dir, &objects, "good_stateless_rtti.elf");
+    assert_eq!(status, 0, "stateless RTTI library link failed:\n{err}");
+}

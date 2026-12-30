@@ -52,6 +52,7 @@ impl Linker {
         } else {
             0
         };
+        let dynamic = self.has_dynamic();
         let mut i = 0;
         while i < slots.table.length() {
             let slot = slots.get(self, i as u32)?;
@@ -60,6 +61,9 @@ impl Linker {
                 continue;
             }
             let (target, o) = self.slot_target(&slot)?;
+            if dynamic && (self.imported(&target)? || self.ifunc(&target)?) {
+                continue;
+            }
             let s = self.slot_symbol(&target, &o)?;
             let entry = self.entry(got + slot.at as u64 * word, &target, &o, s, 0)?;
             slots.entries.add(self, &entry)?;
@@ -69,7 +73,13 @@ impl Linker {
         while index < count {
             let p: Part = self.part(index)?;
             index += 1;
-            if p.special() || p.output == NONE || p.object == NONE || p.rela == 0 {
+            if p.special()
+                || !p.live()
+                || p.output == NONE
+                || p.object == NONE
+                || p.rela == 0
+                || p.flags & Flags::ALLOC == 0
+            {
                 continue;
             }
             let o = self.object(p.object)?;
@@ -115,6 +125,9 @@ impl Linker {
                         continue;
                     }
                     let target = self.target(&o, &reader, r.symbol)?;
+                    if dynamic && self.imported(&target)? {
+                        continue;
+                    }
                     let object = Some(o);
                     let s = self.slot_symbol(&target, &object)?;
                     let place = self.relaxed_place(index - 1, r.offset)?;

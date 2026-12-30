@@ -217,8 +217,9 @@ fn purecap_rvy_dynamic_shared_pie_tls_init_array_eh_frame() {
         .global("ctor_early", ".text", 4)
         .global("ctor_late", ".text", 8)
         .section(".rodata", ALLOC, 16, &[0x42u8; 16])
-        .object_symbol("ro_val", ".rodata", 0, 16)
-        .section(".data", ALLOC | WRITE, 16, &[0u8; 16])
+        .object_symbol("ro_val", ".rodata", 0, 16);
+    a.symbols.last_mut().unwrap().visibility = 2;
+    a.section(".data", ALLOC | WRITE, 16, &[0u8; 16])
         .rel(0, Number::CHERI_CAPABILITY_Y, "ro_val", 0)
         .section(".tdata", ALLOC | WRITE | TLS, 8, &[1, 2, 3, 4, 5, 6, 7, 8])
         .tls("tls_var", ".tdata", 0)
@@ -991,4 +992,320 @@ int llvm_add(int a, int b) {
         (rst == 0 || rst == 122) && rerr.is_empty(),
         "cap-riscv execution of mixed firmware failed (exit={rst}):\n{rerr}"
     );
+}
+
+#[test]
+fn gnu_version_script_symver_verdef_verneed_and_bsymbolic_functions() {
+    use cap_common_elf::dynamic::Dynamic;
+    use cap_common_elf::version::Version;
+
+    let dir = scratch("gnu-versioning");
+    build_tools();
+
+    // 1. Build shared library with .symver + --version-script + -Bsymbolic-functions
+    let lib_asm = "\
+.text
+.globl foo_v1
+.type foo_v1, @function
+.symver foo_v1, foo@GLIBC_2.27
+foo_v1:
+  addi a0, zero, 1
+  ret
+.size foo_v1, .-foo_v1
+
+.globl foo_v2
+.type foo_v2, @function
+.symver foo_v2, foo@@GLIBC_2.34
+foo_v2:
+  addi a0, zero, 2
+  ret
+.size foo_v2, .-foo_v2
+
+.globl api_bar
+.type api_bar, @function
+api_bar:
+  call helper_fn
+  ret
+.size api_bar, .-api_bar
+
+.globl helper_fn
+.type helper_fn, @function
+helper_fn:
+  addi a0, zero, 7
+  ret
+.size helper_fn, .-helper_fn
+
+.globl secret_internal
+.type secret_internal, @function
+secret_internal:
+  ret
+.size secret_internal, .-secret_internal
+
+.data
+.globl exported_data
+.type exported_data, @object
+exported_data:
+  .dword 42
+.size exported_data, 8
+";
+    assemble_file(
+        &dir,
+        "lib.s",
+        lib_asm,
+        "lib.o",
+        &["--gnu", "--target", "rv64imac"],
+    );
+
+    let map = "\
+/* Realistic GNU version script */
+GLIBC_2.27 {
+  global:
+    api_bar;
+    exported_data;
+    extern \"C\" {
+      helper_fn;
+    };
+  local:
+    *;
+};
+
+GLIBC_2.34 {
+  global:
+    foo;
+} GLIBC_2.27;
+";
+    std::fs::write(dir.join("lib.map"), map).unwrap();
+
+    link_ok(
+        &dir,
+        &[
+            "-shared",
+            "--version-script",
+            "lib.map",
+            "-Bsymbolic-functions",
+            "--soname",
+            "libverdemo.so.1",
+            "lib.o",
+            "-o",
+            "libverdemo.so",
+        ],
+    );
+    let so = Elf::read(&dir.join("libverdemo.so"));
+    assert_eq!(so.kind, Header::SHARED);
+    assert!(so.has(".gnu.version"), "missing .gnu.version (SHT_GNU_versym)");
+    assert!(so.has(".gnu.version_d"), "missing .gnu.version_d (SHT_GNU_verdef)");
+    assert_eq!(so.section(".gnu.version").kind, SectionType::GnuVersym.number());
+    assert_eq!(so.section(".gnu.version_d").kind, SectionType::GnuVerdef.number());
+    assert_eq!(so.section(".gnu.version_d").info, 3, "BASE + GLIBC_2.27 + GLIBC_2.34");
+
+    // Verify DT_VERSYM, DT_VERDEF, DT_VERDEFNUM, DT_SONAME and NO DT_SYMBOLIC (only -Bsymbolic-functions)
+    let dyn_bytes = so.contents(".dynamic");
+    let mut has_versym = false;
+    let mut has_verdef = false;
+    let mut verdefnum = 0u64;
+    let mut has_soname = false;
+    let mut has_symbolic = false;
+    let mut pos = 0;
+    while pos + 16 <= dyn_bytes.len() {
+        let tag = word(&dyn_bytes[pos..pos + 8], 8);
+        let val = word(&dyn_bytes[pos + 8..pos + 16], 8);
+        if tag == Dynamic::VERSYM {
+            has_versym = val == so.section(".gnu.version").address;
+        } else if tag == Dynamic::VERDEF {
+            has_verdef = val == so.section(".gnu.version_d").address;
+        } else if tag == Dynamic::VERDEFNUM {
+            verdefnum = val;
+        } else if tag == Dynamic::SONAME {
+            has_soname = val != 0;
+        } else if tag == Dynamic::SYMBOLIC {
+            has_symbolic = true;
+        }
+        pos += 16;
+    }
+    assert!(has_versym, "missing DT_VERSYM");
+    assert!(has_verdef, "missing DT_VERDEF");
+    assert_eq!(verdefnum, 3, "expected DT_VERDEFNUM == 3");
+    assert!(has_soname, "missing DT_SONAME");
+    assert!(
+        !has_symbolic,
+        "-Bsymbolic-functions must not emit DT_SYMBOLIC"
+    );
+    // Internal call `api_bar -> helper_fn` must be bound directly (no PLT/JMPREL)
+    assert!(
+        !so.has(".rela.plt"),
+        "-Bsymbolic-functions must bind defined function calls locally without PLT"
+    );
+    // `secret_internal` was matched by `local: *;` so it must NOT be in .dynstr/.dynsym
+    let dynstr = so.contents(".dynstr");
+    assert!(
+        !dynstr.windows(b"secret_internal".len()).any(|w| w == b"secret_internal"),
+        "local: *; symbol leaked into .dynstr"
+    );
+    assert!(
+        dynstr.windows(b"GLIBC_2.27".len()).any(|w| w == b"GLIBC_2.27"),
+        "missing GLIBC_2.27 in .dynstr"
+    );
+    assert!(
+        dynstr.windows(b"GLIBC_2.34".len()).any(|w| w == b"GLIBC_2.34"),
+        "missing GLIBC_2.34 in .dynstr"
+    );
+    // Verify versym has at least one hidden non-default entry (foo@GLIBC_2.27 => bit 15 set)
+    let vs_bytes = so.contents(".gnu.version");
+    let mut saw_hidden = false;
+    let mut saw_default_v2 = false;
+    let mut vi = 0;
+    while vi + 2 <= vs_bytes.len() {
+        let v = Version::read_versym(&vs_bytes[vi..vi + 2]);
+        if v & Version::NDX_HIDDEN != 0 && (v & 0x7fff) >= 2 {
+            saw_hidden = true;
+        }
+        if v == 3 {
+            saw_default_v2 = true;
+        }
+        vi += 2;
+    }
+    assert!(saw_hidden, "expected hidden non-default version in .gnu.version");
+    assert!(saw_default_v2, "expected default GLIBC_2.34 (ndx 3) in .gnu.version");
+
+    // 2. Link a dynamic PIE executable against libverdemo.so and verify SHT_GNU_verneed + DT_VERNEED
+    let app_asm = "\
+.text
+.globl _start
+.type _start, @function
+_start:
+  call api_bar@plt
+  ret
+.size _start, .-_start
+";
+    assemble_file(
+        &dir,
+        "app.s",
+        app_asm,
+        "app.o",
+        &["--gnu", "--target", "rv64imac"],
+    );
+    link_ok(
+        &dir,
+        &[
+            "--pie",
+            "--dynamic-linker",
+            "/lib/ld-linux-riscv64-lp64d.so.1",
+            "app.o",
+            "libverdemo.so",
+            "-o",
+            "app",
+        ],
+    );
+    let app = Elf::read(&dir.join("app"));
+    assert!(app.has(".interp"), "missing PT_INTERP/.interp");
+    assert!(app.has(".gnu.version"), "app missing .gnu.version");
+    assert!(app.has(".gnu.version_r"), "app missing .gnu.version_r (SHT_GNU_verneed)");
+    assert_eq!(app.section(".gnu.version_r").kind, SectionType::GnuVerneed.number());
+    let app_dyn = app.contents(".dynamic");
+    let mut has_verneed = false;
+    let mut verneednum = 0u64;
+    let mut app_versym = false;
+    pos = 0;
+    while pos + 16 <= app_dyn.len() {
+        let tag = word(&app_dyn[pos..pos + 8], 8);
+        let val = word(&app_dyn[pos + 8..pos + 16], 8);
+        if tag == Dynamic::VERNEED {
+            has_verneed = val == app.section(".gnu.version_r").address;
+        } else if tag == Dynamic::VERNEEDNUM {
+            verneednum = val;
+        } else if tag == Dynamic::VERSYM {
+            app_versym = val == app.section(".gnu.version").address;
+        }
+        pos += 16;
+    }
+    assert!(has_verneed && verneednum == 1 && app_versym, "missing DT_VERNEED/VERNEEDNUM/VERSYM");
+}
+
+#[test]
+fn purecap_rvy_et_dyn_flags_interp_tlsdesc_and_eh_frame_hdr() {
+    let dir = scratch("purecap-rvy-et-dyn-full");
+    build_tools();
+
+    // Purecap RV64Y v1.0 object with R_RISCV_CHERI_CAPABILITY_Y, TLSDESC, and .eh_frame
+    let mut a = Obj::new(64);
+    a.flags = Header::RVC | Header::CHERIABI | Header::CAP_MODE | EF_RISCV_RVY_V1_0;
+    a.cheri = Some("y");
+    // 16-byte TLSDESC sequence + ret
+    let mut code = nops(6);
+    // TLSDESC_HI20 at 0, LOAD_LO12 at 4, ADD_LO12 at 8, CALL at 12
+    code[0..4].copy_from_slice(&0x0000_0517u32.to_le_bytes()); // auipc a0, 0
+    code[4..8].copy_from_slice(&0x0005_3283u32.to_le_bytes()); // ld t0, 0(a0)
+    code[8..12].copy_from_slice(&0x0005_0513u32.to_le_bytes()); // addi a0, a0, 0
+    code[12..16].copy_from_slice(&0x0002_82e7u32.to_le_bytes()); // jalr t0, 0(t0)
+    a.text(".text", &code)
+        .global("_start", ".text", 0)
+        .rel(0, Number::TLSDESC_HI20, "tls_slot", 0)
+        .rel(4, Number::TLSDESC_LOAD_LO12, "_start", 0)
+        .rel(8, Number::TLSDESC_ADD_LO12, "_start", 0)
+        .rel(12, Number::TLSDESC_CALL, "_start", 0)
+        .section(".rodata", ALLOC, 16, &[0x99u8; 16])
+        .object_symbol("ro_cap_target", ".rodata", 0, 16);
+    a.symbols.last_mut().unwrap().visibility = 2;
+    a.section(".data", ALLOC | WRITE, 16, &[0u8; 16])
+        .rel(0, Number::CHERI_CAPABILITY_Y, "ro_cap_target", 0)
+        .section(".tdata", ALLOC | WRITE | TLS, 16, &[7u8; 16])
+        .tls("tls_slot", ".tdata", 0);
+    // Valid CIE + FDE in .eh_frame
+    let mut eh = Vec::new();
+    eh.extend_from_slice(&16u32.to_le_bytes());
+    eh.extend_from_slice(&0u32.to_le_bytes());
+    eh.extend_from_slice(&[1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+    eh.extend_from_slice(&16u32.to_le_bytes());
+    eh.extend_from_slice(&24u32.to_le_bytes());
+    eh.extend_from_slice(&0u32.to_le_bytes());
+    eh.extend_from_slice(&24u32.to_le_bytes());
+    eh.extend_from_slice(&0u32.to_le_bytes());
+    a.section(".eh_frame", ALLOC, 8, &eh);
+    a.sections.last_mut().unwrap().kind = SectionType::Progbits;
+    a.save(&dir, "purecap_dyn.o");
+
+    // 1. Shared library (-shared): verify flags, __cap_relocs, R_RISCV_TLSDESC, .eh_frame_hdr
+    link_ok(&dir, &["-shared", "purecap_dyn.o", "-o", "libpurecap.so"]);
+    let so = Elf::read(&dir.join("libpurecap.so"));
+    assert_eq!(so.kind, Header::SHARED);
+    let want_flags = Header::CHERIABI | Header::CAP_MODE | EF_RISCV_RVY_V1_0;
+    assert_eq!(so.flags & want_flags, want_flags, "missing purecap RVY v1.0 ELF flags");
+    assert!(so.has("__cap_relocs"), "missing __cap_relocs");
+    assert!(so.has(".eh_frame_hdr"), "missing .eh_frame_hdr");
+    assert!(so.has(".rela.dyn"), "missing .rela.dyn");
+    let rela_dyn = so.contents(".rela.dyn");
+    let mut has_tlsdesc = false;
+    let mut off = 0;
+    while off + 24 <= rela_dyn.len() {
+        let r_info = word(&rela_dyn[off + 8..off + 16], 8);
+        if (r_info & 0xffff_ffff) as u32 == Number::TLSDESC {
+            has_tlsdesc = true;
+        }
+        off += 24;
+    }
+    assert!(has_tlsdesc, "expected R_RISCV_TLSDESC in purecap -shared .rela.dyn");
+
+    // 2. Dynamic PIE with PT_INTERP=/lib/ld-linux-riscv64-l64pc128d.so.1
+    link_ok(
+        &dir,
+        &[
+            "--pie",
+            "--dynamic-linker",
+            "/lib/ld-linux-riscv64-l64pc128d.so.1",
+            "purecap_dyn.o",
+            "-o",
+            "purecap_pie",
+        ],
+    );
+    let pie = Elf::read(&dir.join("purecap_pie"));
+    assert_eq!(pie.kind, Header::SHARED);
+    assert_eq!(pie.flags & want_flags, want_flags);
+    assert!(pie.has(".interp"));
+    assert_eq!(
+        pie.contents(".interp"),
+        b"/lib/ld-linux-riscv64-l64pc128d.so.1\0"
+    );
+    assert!(pie.segments.iter().any(|s| s.kind == Segment::INTERP));
+    assert!(pie.has("__cap_relocs"));
+    assert!(pie.has(".eh_frame_hdr"));
 }

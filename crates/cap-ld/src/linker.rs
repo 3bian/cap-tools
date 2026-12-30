@@ -64,6 +64,7 @@ pub struct Linker {
     pub merged: crate::merge::Merged,
     pub encodings: Option<crate::cheriot::Encodings>,
     pub firmware: Option<crate::firmware::Firmware>,
+    pub versioning: crate::versioning::Versioning,
 }
 
 impl Linker {
@@ -211,6 +212,11 @@ impl Linker {
             ElfError::Archive | ElfError::Format | ElfError::Truncated => b"K007",
             _ => e.code().as_bytes(),
         };
+        if let ElfError::Window(we) = e {
+            let mut detail = [0u8; 320];
+            let dn = we.format_context(b"elf", what, self.pages, &mut detail);
+            return self.error(code, &[&detail[..dn]]);
+        }
         let why: &[u8] = match e {
             ElfError::Archive => b": malformed archive",
             ElfError::Format => b": malformed ELF",
@@ -237,6 +243,7 @@ impl Linker {
         self.options.finish_windows(&mut self.system);
         self.layout.finish(&mut self.system);
         self.merged.finish(&mut self.system);
+        self.versioning.finish();
     }
 
     pub fn has_dynamic(&self) -> bool {

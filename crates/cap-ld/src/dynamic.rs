@@ -17,6 +17,9 @@ use crate::slots::{ADDRESS, DESCRIPTOR, GENERAL, INITIAL_EXEC, PROCEDURE, Slot, 
 use crate::symbols::{IFUNC, UNDEFINED};
 use crate::table::Family;
 
+const DT_CHERI_CAPRELOCS: u64 = 0x7000_c000;
+const DT_CHERI_CAPRELOCSSZ: u64 = 0x7000_c001;
+const LY_T3_T3: u32 = 0x7b | (28 << 7) | (1 << 12) | (28 << 15);
 const RECORD: usize = 24;
 
 pub struct Dynamic {
@@ -88,6 +91,10 @@ impl Linker {
             n += 1;
             needed_i += 1;
         }
+        if self.versioning.soname_dynstr != 0 {
+            out[n] = (Tag::SONAME, self.versioning.soname_dynstr as u64);
+            n += 1;
+        }
         let hash = self.section(self.layout.hash)?;
         let dynstr = self.section(self.layout.dynstr)?;
         let dynsym = self.section(self.layout.dynsym)?;
@@ -108,6 +115,25 @@ impl Linker {
         n += 1;
         out[n] = (Tag::RELAENT, rela);
         n += 1;
+        if self.layout.versym != NONE {
+            let vs = self.section(self.layout.versym)?;
+            out[n] = (Tag::VERSYM, vs.address);
+            n += 1;
+        }
+        if self.layout.verdef != NONE {
+            let vd = self.section(self.layout.verdef)?;
+            out[n] = (Tag::VERDEF, vd.address);
+            n += 1;
+            out[n] = (Tag::VERDEFNUM, self.versioning.verdef_count as u64);
+            n += 1;
+        }
+        if self.layout.verneed != NONE {
+            let vn = self.section(self.layout.verneed)?;
+            out[n] = (Tag::VERNEED, vn.address);
+            n += 1;
+            out[n] = (Tag::VERNEEDNUM, self.versioning.verneed_file_count as u64);
+            n += 1;
+        }
         if self.layout.plt != NONE {
             let got_plt = self.section(self.layout.got_plt)?;
             let rela_plt = self.section(self.layout.rela_plt)?;
@@ -123,18 +149,29 @@ impl Linker {
         if let Ok(Some(ia)) = self.section_names.find(&mut self.system, b".init_array") {
             let sec = self.section(ia.index)?;
             if sec.size > 0 {
-                out[n] = (25, sec.address); // DT_INIT_ARRAY
+                out[n] = (Tag::INIT_ARRAY, sec.address);
                 n += 1;
-                out[n] = (27, sec.size); // DT_INIT_ARRAYSZ
+                out[n] = (Tag::INIT_ARRAYSZ, sec.size);
                 n += 1;
             }
         }
         if let Ok(Some(fa)) = self.section_names.find(&mut self.system, b".fini_array") {
             let sec = self.section(fa.index)?;
             if sec.size > 0 {
-                out[n] = (26, sec.address); // DT_FINI_ARRAY
+                out[n] = (Tag::FINI_ARRAY, sec.address);
                 n += 1;
-                out[n] = (28, sec.size); // DT_FINI_ARRAYSZ
+                out[n] = (Tag::FINI_ARRAYSZ, sec.size);
+                n += 1;
+            }
+        }
+        if self.capabilities()
+            && let Ok(Some(cr)) = self.section_names.find(&mut self.system, b"__cap_relocs")
+        {
+            let sec = self.section(cr.index)?;
+            if sec.size > 0 {
+                out[n] = (DT_CHERI_CAPRELOCS, sec.address);
+                n += 1;
+                out[n] = (DT_CHERI_CAPRELOCSSZ, sec.size);
                 n += 1;
             }
         }
@@ -200,7 +237,12 @@ impl Linker {
             match slot.kind {
                 ADDRESS => {
                     if imported {
-                        let r = Relocation::new(at, sym, self.word_type(), 0);
+                        let kind = if slots.capability {
+                            RelocationType::from_number(Number::CHERI_CAPABILITY_Y)
+                        } else {
+                            self.word_type()
+                        };
+                        let r = Relocation::new(at, sym, kind, 0);
                         dynamic.add(self, false, r)?;
                     } else if ifunc {
                         let r = Relocation::new(at, 0, RelocationType::Irelative, s as i64);
@@ -255,7 +297,8 @@ impl Linker {
                 }
                 PROCEDURE => {
                     let got_plt = self.section(self.layout.got_plt)?.address;
-                    let place = got_plt + (2 + slot.at as u64) * word;
+                    let entry_size = if slots.capability { 16 } else { word };
+                    let place = got_plt + (2 + slot.at as u64) * entry_size;
                     let r = if ifunc && !imported {
                         Relocation::new(place, 0, RelocationType::Irelative, s as i64)
                     } else {
@@ -430,11 +473,18 @@ impl Linker {
 
     pub fn plt_entry(&mut self, index: u32) -> Result<[u8; 16], Stop> {
         let plt = self.section(self.layout.plt)?.address + 16 * index as u64;
-        let word = self.bits as u64 / 8;
-        let slot = self.section(self.layout.got_plt)?.address + (2 + index as u64) * word;
+        let capability = self.capabilities();
+        let entry_size = if capability {
+            16
+        } else {
+            self.bits as u64 / 8
+        };
+        let slot = self.section(self.layout.got_plt)?.address + (2 + index as u64) * entry_size;
         let v = slot.wrapping_sub(plt);
         let auipc = pack::with_u(pack::AUIPC_T3, pack::hi20(v));
-        let load = if self.bits == 64 {
+        let load = if capability {
+            LY_T3_T3
+        } else if self.bits == 64 {
             pack::LD_T3_T3
         } else {
             pack::LW_T3_T3
@@ -503,6 +553,7 @@ impl Linker {
             let p: Part = self.part(index)?;
             index += 1;
             if p.special()
+                || !p.live()
                 || p.output == NONE
                 || p.object == NONE
                 || p.rela == 0
@@ -525,6 +576,20 @@ impl Linker {
                     let r = batch[k];
                     k += 1;
                     let number = r.kind.number();
+                    let cap = number == Number::CHERI_CAPABILITY_Y
+                        || number == Number::CAP_CAPABILITY_READ_ONLY
+                        || number == Number::CHERI_CAPABILITY
+                        || number == Number::CHERI_CAPABILITY_CODE;
+                    if cap {
+                        let target = self.target(&o, &reader, r.symbol)?;
+                        if self.imported(&target)? {
+                            let place = self.relaxed_place(index - 1, r.offset)?;
+                            let sym = self.dynsym_of(&target)?;
+                            let rel = Relocation::new(place, sym, r.kind, r.addend);
+                            dynamic.add(self, false, rel)?;
+                        }
+                        continue;
+                    }
                     let word = (number == Number::WORD64 && self.bits == 64)
                         || (number == Number::WORD32 && self.bits == 32);
                     match self.rows.get(number) {

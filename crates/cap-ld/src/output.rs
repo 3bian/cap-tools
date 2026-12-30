@@ -21,8 +21,8 @@ use crate::part::{COMMONS, RESOLVER};
 use crate::placement::elf_hash;
 use crate::relocator::Relocator;
 use crate::section::{
-    DYNAMIC, DYNSTR, DYNSYM, EH_FRAME_HDR, GOT, GOT_PLT, HASH, INPUTS, INTERP, PLT, RELA_DYN,
-    RELA_PLT,
+    DYNAMIC, DYNSTR, DYNSYM, EH_FRAME_HDR, GNU_VERDEF, GNU_VERNEED, GNU_VERSYM, GOT, GOT_PLT, HASH,
+    INPUTS, INTERP, PLT, RELA_DYN, RELA_PLT,
 };
 use crate::slots::{PROCEDURE, Slots};
 
@@ -147,7 +147,8 @@ impl Linker {
                 Ok(())
             }
             GOT_PLT => {
-                self.zeros(sink, 2 * word)?;
+                let entry_size = if slots.capability { 16 } else { word };
+                self.zeros(sink, 2 * entry_size)?;
                 let mut words = [0u64; 1];
                 let mut i = 0;
                 while i < slots.table.length() as u32 {
@@ -157,9 +158,9 @@ impl Linker {
                         continue;
                     }
                     words[0] = self.got_plt_word(&slot)?;
-                    let mut b = [0u8; 8];
+                    let mut b = [0u8; 16];
                     cap_common_elf::field::Field::set(&mut b, 0, word as usize, words[0]);
-                    self.emit(sink, &b[..word as usize])?;
+                    self.emit(sink, &b[..entry_size as usize])?;
                 }
                 Ok(())
             }
@@ -252,6 +253,9 @@ impl Linker {
                 self.emit(sink, &buf[..n + 1])
             }
             EH_FRAME_HDR => self.emit_eh_frame_hdr(sink, slots, relocator, &s),
+            GNU_VERSYM => self.emit_versym(sink),
+            GNU_VERDEF => self.emit_verdef(sink),
+            GNU_VERNEED => self.emit_verneed(sink),
             DYNAMIC => {
                 let mut entries = [(0u64, 0u64); 84];
                 let n = self.dynamic_entries(dynamic, &mut entries)?;
@@ -326,7 +330,15 @@ impl Linker {
                     e.link = self.index_of(self.layout.dynstr)?;
                     e.info = 1;
                 }
-                HASH | RELA_DYN => e.link = self.index_of(self.layout.dynsym)?,
+                HASH | RELA_DYN | GNU_VERSYM => e.link = self.index_of(self.layout.dynsym)?,
+                GNU_VERDEF => {
+                    e.link = self.index_of(self.layout.dynstr)?;
+                    e.info = self.versioning.verdef_count;
+                }
+                GNU_VERNEED => {
+                    e.link = self.index_of(self.layout.dynstr)?;
+                    e.info = self.versioning.verneed_file_count;
+                }
                 RELA_PLT => {
                     e.link = self.index_of(self.layout.dynsym)?;
                     e.info = self.index_of(self.layout.got_plt)?;
@@ -416,6 +428,10 @@ impl Linker {
                 Err(_) => Err(self.error(b"C006", &[b"the output could not be written"])),
             },
         }
+    }
+
+    pub(crate) fn emit_bytes(&mut self, sink: &mut Sink, data: &[u8]) -> Result<(), Stop> {
+        self.emit(sink, data)
     }
 
     fn emit_eh_frame_hdr(
@@ -628,7 +644,8 @@ impl Linker {
             }
             let mut name = [0u8; crate::linker::NAME];
             let n = self.symbols.name(&mut self.system, id - 1, &mut name);
-            let bucket = (elf_hash(&name[..n]) as u64) % buckets;
+            let dyn_name = crate::versioning::base_name(&name[..n]);
+            let bucket = (elf_hash(dyn_name) as u64) % buckets;
             let head = self.get32(relocator, 2 + bucket)?;
             self.put32(relocator, 2 + buckets + g.dynsym as u64, head)?;
             self.put32(relocator, 2 + bucket, g.dynsym)?;

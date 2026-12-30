@@ -217,4 +217,84 @@ fn a_read_only_capability_relocation_flags_its_entry() {
     }
 }
 
+#[test]
+fn rvy_dynamic_link_emits_cap_rela_plt_and_ehdr_start() {
+    let dir = scratch("rvy-dynamic-link");
+    let mut lib = Obj::new(64);
+    lib.cheri = Some("y");
+    lib.text(".text", &nops(2))
+        .global("ext_fn", ".text", 0)
+        .section(".data", ALLOC | WRITE, 16, &[0; 16])
+        .object_symbol("ext_val", ".data", 0, 16);
+    lib.save(&dir, "lib.o");
+    link_ok(
+        &dir,
+        &["-shared", "--soname", "libfoo.so.1", "lib.o", "-o", "libfoo.so.1"],
+    );
+
+    let mut main = Obj::new(64);
+    main.cheri = Some("y");
+    let mut code = vec![0u8; 24];
+    // auipc a0, 0; addi a0, a0, 0 (for __ehdr_start) + call ext_fn (auipc+jalr) + nop
+    code[0..4].copy_from_slice(&0x0000_0517u32.to_le_bytes());
+    code[4..8].copy_from_slice(&0x0005_0513u32.to_le_bytes());
+    code[8..12].copy_from_slice(&0x0000_0097u32.to_le_bytes());
+    code[12..16].copy_from_slice(&0x0000_80e7u32.to_le_bytes());
+    code[16..20].copy_from_slice(&0x0000_0013u32.to_le_bytes());
+    code[20..24].copy_from_slice(&0x0000_0013u32.to_le_bytes());
+    main.text(".text", &code)
+        .global("_start", ".text", 0)
+        .local(".Lehdr", ".text", 0)
+        .rel(0, 23, "__ehdr_start", 0)
+        .rel(4, 24, ".Lehdr", 0)
+        .rel(8, 19, "ext_fn", 0)
+        .undefined("__ehdr_start")
+        .undefined("ext_fn")
+        .undefined("ext_val")
+        .section(".data", ALLOC | WRITE, 16, &[0; 32])
+        .rel(0, 193, "ext_val", 0)
+        .rel(16, 193, "_start", 0);
+    main.save(&dir, "main.o");
+
+    link_ok(
+        &dir,
+        &[
+            "--dynamic-linker",
+            "/lib/ld-linux-riscv64-l64pc128d.so.1",
+            "main.o",
+            "libfoo.so.1",
+            "-o",
+            "prog",
+        ],
+    );
+    let elf = Elf::read(&dir.join("prog"));
+    let got_plt = elf.section(".got.plt");
+    assert_eq!(got_plt.size, 48, "2 reserved + 1 PLT slot * 16 bytes");
+    assert_eq!(got_plt.align, 16);
+    let plt = elf.contents(".plt");
+    assert_eq!(plt.len(), 16);
+    let load_insn = u32::from_le_bytes(plt[4..8].try_into().unwrap());
+    assert_eq!(load_insn & 0x707f, 0x107b, "PLT must use RV64Y ly instruction");
+    let rela_dyn = elf.contents(".rela.dyn");
+    assert_eq!(rela_dyn.len(), 24);
+    let r_info = u64::from_le_bytes(rela_dyn[8..16].try_into().unwrap());
+    assert_eq!(r_info & 0xffff_ffff, 193, "imported cap reloc must be R_RISCV_CHERI_CAPABILITY_Y");
+    let dyn_bytes = elf.contents(".dynamic");
+    let mut saw_caprelocs = false;
+    let mut saw_caprelocssz = false;
+    let cap_sec = elf.section("__cap_relocs");
+    for chunk in dyn_bytes.chunks(16) {
+        let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let val = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        if tag == 0x7000_c000 {
+            assert_eq!(val, cap_sec.address);
+            saw_caprelocs = true;
+        } else if tag == 0x7000_c001 {
+            assert_eq!(val, cap_sec.size);
+            saw_caprelocssz = true;
+        }
+    }
+    assert!(saw_caprelocs && saw_caprelocssz, "missing DT_CHERI___CAPRELOCS/SZ in .dynamic");
+}
+
 const ENTRY_WORDS: usize = 5;

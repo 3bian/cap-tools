@@ -191,6 +191,7 @@ fn place_and_write(
         && linker.merge_rodata().is_ok()
         && linker.locality_order_text().is_ok()
         && linker.define().is_ok()
+        && linker.apply_versioning().is_ok()
         && linker.scan(slots).is_ok()
         && linker.make_sections(slots).is_ok()
         && linker.tables().is_ok()
@@ -426,6 +427,7 @@ pub fn run(system: &mut System) -> i32 {
         merged,
         encodings: None,
         firmware: None,
+        versioning: crate::versioning::Versioning::new(),
     };
     let status = link_all(&mut linker, &output[..output_length]);
     linker.finish();
