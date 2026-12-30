@@ -120,6 +120,13 @@ pub fn command(system: &mut System, tool: &Tool, command: Command, color: Color)
             )
         }
         Route::Tool(bin) => {
+            if tool.exists(system, bin) {
+                return tool.spawn_exact(
+                    system,
+                    bin,
+                    &[b"--color", color_name(color), b"--help"],
+                );
+            }
             let mut t = Text::new(color.enabled(system, File::OUTPUT));
             t.put(command.summary());
             t.put(b"\n\n");

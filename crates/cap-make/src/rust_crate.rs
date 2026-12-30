@@ -785,10 +785,15 @@ pub fn run(system: &mut System, o: &Options, tool: &Tool, link: bool) -> i32 {
     } else {
         b"a.out"
     };
+    let purecap_rv64y = o.target.has(b"cheri")
+        && o.target.has(b"purecap")
+        && !o.target.has(b"soft-caps")
+        && o.target.base.bits() == 64;
     if link
         && !library
         && o.target.environment == Environment::Hosted
         && o.target.capabilities.exist()
+        && !purecap_rv64y
     {
         let mut target = [0u8; 2048];
         let n = o.target.name(&mut target);

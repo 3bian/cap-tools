@@ -9,10 +9,18 @@ use std::sync::Once;
 
 static TOOLS: Once = Once::new();
 
+fn release_tools_enabled() -> bool {
+    std::env::var_os("CAP_TEST_RELEASE_TOOLS").is_some_and(|v| v == "1" || v == "true")
+}
+
 pub fn tools() {
     TOOLS.call_once(|| {
         let mut c = Command::new(env!("CARGO"));
         c.args(["build", "-q"]);
+        if release_tools_enabled() {
+            c.arg("--release");
+            c.args(["-p", "cap"]);
+        }
         for p in [
             "cap-fmt",
             "cap-lint",
@@ -43,10 +51,16 @@ pub fn tools() {
 }
 
 pub fn bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_cap"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    let debug_dir = Path::new(env!("CARGO_BIN_EXE_cap")).parent().unwrap();
+    if release_tools_enabled() {
+        if let Some(target_dir) = debug_dir.parent() {
+            let release_dir = target_dir.join("release");
+            if release_dir.join("cap").exists() {
+                return release_dir;
+            }
+        }
+    }
+    debug_dir.to_path_buf()
 }
 
 #[path = "../../helpers/scratch.rs"]
@@ -67,7 +81,12 @@ pub fn run_in(program: &Path, dir: &Path, args: &[&str], extra: &[(&str, &str)])
 
 pub fn cap(dir: &Path, args: &[&str]) -> Output {
     tools();
-    run_in(Path::new(env!("CARGO_BIN_EXE_cap")), dir, args, &[])
+    let program = if release_tools_enabled() {
+        bin().join("cap")
+    } else {
+        PathBuf::from(env!("CARGO_BIN_EXE_cap"))
+    };
+    run_in(&program, dir, args, &[])
 }
 
 pub fn text(bytes: &[u8]) -> String {

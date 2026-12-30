@@ -205,7 +205,7 @@ fn every_help_fits_one_screen_and_reads_back() {
         screens.push(vec![c, "--help"]);
     }
     for args in &screens {
-        if args[0] == "query" || args[0] == "test" {
+        if args.contains(&"query") || args.contains(&"test") {
             continue;
         }
         let r = cap(&dir, args);
@@ -228,7 +228,9 @@ fn every_help_fits_one_screen_and_reads_back() {
     assert!(main.contains("Tools:"), "{main}");
     assert!(main.contains("Utilities:\n"), "{main}");
     let infer_help = text(&cap(&dir, &["help", "infer"]).stdout);
-    assert!(infer_help.contains("cap-infer --help"), "{infer_help}");
+    let direct_infer_help =
+        text(&crate::run_in(&crate::bin().join("cap-infer"), &dir, &["--help"], &[]).stdout);
+    assert_eq!(infer_help, direct_infer_help, "cap help infer must forward live to cap-infer --help");
     for (e, _) in EXTENSIONS.iter() {
         let e = std::str::from_utf8(e).unwrap();
         assert!(main.contains(&format!(" {e} ")), "{e} in {main}");

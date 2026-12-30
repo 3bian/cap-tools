@@ -44,7 +44,7 @@ fn parse_balanced_parens(s: &mut ByteStream<'_>) -> bool {
     depth == 0
 }
 
-fn parse_errno_comment<'a>(s: &mut ByteStream<'a>) -> Option<&'a [u8]> {
+fn parse_errno_comment(s: &mut ByteStream<'_>) -> Option<(usize, usize)> {
     let bytes = s.bytes();
     while s.offset() + 2 < bytes.len() {
         if s.eat(b"/*") {
@@ -69,7 +69,7 @@ fn parse_errno_comment<'a>(s: &mut ByteStream<'a>) -> Option<&'a [u8]> {
                 de -= 1;
             }
             if de > ds {
-                return Some(&bytes[ds..de]);
+                return Some((ds, de));
             }
             return None;
         }
@@ -93,7 +93,7 @@ pub(super) fn parse_errno_line(line: &[u8]) -> Option<(&[u8], u64, &[u8])> {
             break;
         }
     }
-    let name = s.slice_from(name_start);
+    let name = &line[name_start..s.offset()];
     if name.len() < 2 || name[0] != b'E' || !name[1].is_ascii_uppercase() {
         return None;
     }
@@ -109,9 +109,9 @@ pub(super) fn parse_errno_line(line: &[u8]) -> Option<(&[u8], u64, &[u8])> {
     if s.offset() == num_start {
         return None;
     }
-    let num = parse_decimal(s.slice_from(num_start), 65535)?;
+    let num = parse_decimal(&line[num_start..s.offset()], 65535)?;
     let desc = match parse_errno_comment(&mut s) {
-        Some(d) => d,
+        Some((ds, de)) => &line[ds..de],
         None => name,
     };
     Some((name, num, desc))

@@ -3,10 +3,194 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 mod harness;
 
 use harness::{bin, cap, elf, scratch, text};
+
+struct SharedRv64Core {
+    lib_common: PathBuf,
+    lib_elf: PathBuf,
+    lib_riscv: PathBuf,
+    lib_kernel: PathBuf,
+    bin_kernel: PathBuf,
+}
+
+static SHARED_RV64_CORE: OnceLock<SharedRv64Core> = OnceLock::new();
+
+fn shared_rv64_core(root: &Path) -> &'static SharedRv64Core {
+    SHARED_RV64_CORE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rv64-bootstrap-shared");
+        let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rv64-bootstrap-cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let cache_s = cache.to_string_lossy().into_owned();
+
+        let lib_common = dir.join("libcap_common.a");
+        let lib_elf = dir.join("libcap_common_elf.a");
+        let lib_riscv = dir.join("libcap_common_riscv.a");
+        let lib_kernel = dir.join("libcap_kernel.a");
+        let bin_kernel = dir.join("cap-kernel");
+
+        let s_common = lib_common.to_string_lossy().into_owned();
+        let s_elf = lib_elf.to_string_lossy().into_owned();
+        let s_riscv = lib_riscv.to_string_lossy().into_owned();
+        let s_kernel_a = lib_kernel.to_string_lossy().into_owned();
+        let s_kernel = bin_kernel.to_string_lossy().into_owned();
+
+        let ext_common = format!("cap_common={s_common}");
+        let ext_elf = format!("cap_common_elf={s_elf}");
+        let ext_riscv = format!("cap_common_riscv={s_riscv}");
+        let ext_kernel = format!("cap_kernel={s_kernel_a}");
+
+        let r = cap(
+            root,
+            &[
+                "build",
+                "--target",
+                "rv64imac",
+                "--cache-dir",
+                &cache_s,
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "cap_common",
+                "-o",
+                &s_common,
+                "crates/cap-common/src/lib.rs",
+            ],
+        );
+        assert_eq!(r.status.code(), Some(0), "cap-common: {}", text(&r.stderr));
+
+        let r = cap(
+            root,
+            &[
+                "build",
+                "--target",
+                "rv64imac",
+                "--cache-dir",
+                &cache_s,
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "cap_common_elf",
+                "--extern",
+                &ext_common,
+                "-o",
+                &s_elf,
+                "crates/cap-common-elf/src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "cap-common-elf: {}",
+            text(&r.stderr)
+        );
+
+        let r = cap(
+            root,
+            &[
+                "build",
+                "--target",
+                "rv64imac",
+                "--cache-dir",
+                &cache_s,
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "cap_common_riscv",
+                "--extern",
+                &ext_common,
+                "-o",
+                &s_riscv,
+                "crates/cap-common-riscv/src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "cap-common-riscv: {}",
+            text(&r.stderr)
+        );
+
+        let r = cap(
+            root,
+            &[
+                "build",
+                "--target",
+                "rv64imac",
+                "--cache-dir",
+                &cache_s,
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "cap_kernel",
+                "--extern",
+                &ext_common,
+                "--extern",
+                &ext_elf,
+                "--extern",
+                &ext_riscv,
+                "-o",
+                &s_kernel_a,
+                "crates/cap-kernel/src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "cap-kernel lib: {}",
+            text(&r.stderr)
+        );
+
+        let r = cap(
+            root,
+            &[
+                "build",
+                "--target",
+                "rv64imac",
+                "--cache-dir",
+                &cache_s,
+                "--crate-type",
+                "bin",
+                "--crate-name",
+                "cap_kernel_bin",
+                "--extern",
+                &ext_common,
+                "--extern",
+                &ext_elf,
+                "--extern",
+                &ext_riscv,
+                "--extern",
+                &ext_kernel,
+                "-o",
+                &s_kernel,
+                "crates/cap-kernel/src/main.rs",
+            ],
+        );
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "cap-kernel bin: {}",
+            text(&r.stderr)
+        );
+        assert_eq!(
+            elf(&std::fs::read(&bin_kernel).unwrap()),
+            (true, true, true, false),
+            "cap-kernel is a static RV64 ELF executable"
+        );
+
+        SharedRv64Core {
+            lib_common,
+            lib_elf,
+            lib_riscv,
+            lib_kernel,
+            bin_kernel,
+        }
+    })
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -33,19 +217,15 @@ fn stage2_self_compiles_cap_tools_to_rv64() {
     std::fs::create_dir_all(&cache).unwrap();
 
     let cache_s = cache.to_string_lossy().into_owned();
-    let lib_common = dir.join("libcap_common.a");
-    let lib_elf = dir.join("libcap_common_elf.a");
-    let lib_riscv = dir.join("libcap_common_riscv.a");
-    let lib_kernel = dir.join("libcap_kernel.a");
-    let bin_kernel = dir.join("cap-kernel");
+    let core = shared_rv64_core(&root);
+    let bin_kernel = core.bin_kernel.clone();
     let lib_query = dir.join("libcap_query.a");
     let bin_query = dir.join("cap-query");
 
-    let s_common = lib_common.to_string_lossy().into_owned();
-    let s_elf = lib_elf.to_string_lossy().into_owned();
-    let s_riscv = lib_riscv.to_string_lossy().into_owned();
-    let s_kernel_a = lib_kernel.to_string_lossy().into_owned();
-    let s_kernel = bin_kernel.to_string_lossy().into_owned();
+    let s_common = core.lib_common.to_string_lossy().into_owned();
+    let s_elf = core.lib_elf.to_string_lossy().into_owned();
+    let s_riscv = core.lib_riscv.to_string_lossy().into_owned();
+    let s_kernel_a = core.lib_kernel.to_string_lossy().into_owned();
     let s_query_a = lib_query.to_string_lossy().into_owned();
     let s_query = bin_query.to_string_lossy().into_owned();
 
@@ -54,144 +234,6 @@ fn stage2_self_compiles_cap_tools_to_rv64() {
     let ext_riscv = format!("cap_common_riscv={s_riscv}");
     let ext_kernel = format!("cap_kernel={s_kernel_a}");
     let ext_query = format!("cap_query={s_query_a}");
-
-    let r = cap(
-        &root,
-        &[
-            "build",
-            "--target",
-            "rv64imac",
-            "--cache-dir",
-            &cache_s,
-            "--crate-type",
-            "lib",
-            "--crate-name",
-            "cap_common",
-            "-o",
-            &s_common,
-            "crates/cap-common/src/lib.rs",
-        ],
-    );
-    assert_eq!(r.status.code(), Some(0), "cap-common: {}", text(&r.stderr));
-
-    let r = cap(
-        &root,
-        &[
-            "build",
-            "--target",
-            "rv64imac",
-            "--cache-dir",
-            &cache_s,
-            "--crate-type",
-            "lib",
-            "--crate-name",
-            "cap_common_elf",
-            "--extern",
-            &ext_common,
-            "-o",
-            &s_elf,
-            "crates/cap-common-elf/src/lib.rs",
-        ],
-    );
-    assert_eq!(
-        r.status.code(),
-        Some(0),
-        "cap-common-elf: {}",
-        text(&r.stderr)
-    );
-
-    let r = cap(
-        &root,
-        &[
-            "build",
-            "--target",
-            "rv64imac",
-            "--cache-dir",
-            &cache_s,
-            "--crate-type",
-            "lib",
-            "--crate-name",
-            "cap_common_riscv",
-            "--extern",
-            &ext_common,
-            "-o",
-            &s_riscv,
-            "crates/cap-common-riscv/src/lib.rs",
-        ],
-    );
-    assert_eq!(
-        r.status.code(),
-        Some(0),
-        "cap-common-riscv: {}",
-        text(&r.stderr)
-    );
-
-    let r = cap(
-        &root,
-        &[
-            "build",
-            "--target",
-            "rv64imac",
-            "--cache-dir",
-            &cache_s,
-            "--crate-type",
-            "lib",
-            "--crate-name",
-            "cap_kernel",
-            "--extern",
-            &ext_common,
-            "--extern",
-            &ext_elf,
-            "--extern",
-            &ext_riscv,
-            "-o",
-            &s_kernel_a,
-            "crates/cap-kernel/src/lib.rs",
-        ],
-    );
-    assert_eq!(
-        r.status.code(),
-        Some(0),
-        "cap-kernel lib: {}",
-        text(&r.stderr)
-    );
-
-    let r = cap(
-        &root,
-        &[
-            "build",
-            "--target",
-            "rv64imac",
-            "--cache-dir",
-            &cache_s,
-            "--crate-type",
-            "bin",
-            "--crate-name",
-            "cap_kernel_bin",
-            "--extern",
-            &ext_common,
-            "--extern",
-            &ext_elf,
-            "--extern",
-            &ext_riscv,
-            "--extern",
-            &ext_kernel,
-            "-o",
-            &s_kernel,
-            "crates/cap-kernel/src/main.rs",
-        ],
-    );
-    assert_eq!(
-        r.status.code(),
-        Some(0),
-        "cap-kernel bin: {}",
-        text(&r.stderr)
-    );
-    assert_eq!(
-        elf(&std::fs::read(&bin_kernel).unwrap()),
-        (true, true, true, false),
-        "cap-kernel is a static RV64 ELF executable"
-    );
 
     let r = cap(
         &root,
@@ -799,27 +841,16 @@ fn stage2_self_compiles_full_cap_toolchain_to_rv64() {
         format!("{name}={out_s}")
     };
 
-    let e_common = build_lib("cap_common", "crates/cap-common/src/lib.rs", &[]);
-    let e_elf = build_lib(
-        "cap_common_elf",
-        "crates/cap-common-elf/src/lib.rs",
-        std::slice::from_ref(&e_common),
-    );
-    let e_riscv = build_lib(
-        "cap_common_riscv",
-        "crates/cap-common-riscv/src/lib.rs",
-        std::slice::from_ref(&e_common),
-    );
+    let core = shared_rv64_core(&root);
+    let e_common = format!("cap_common={}", core.lib_common.to_string_lossy());
+    let e_elf = format!("cap_common_elf={}", core.lib_elf.to_string_lossy());
+    let e_riscv = format!("cap_common_riscv={}", core.lib_riscv.to_string_lossy());
     let e_query = build_lib(
         "cap_query",
         "crates/cap-query/src/lib.rs",
         std::slice::from_ref(&e_common),
     );
-    let e_kernel = build_lib(
-        "cap_kernel",
-        "crates/cap-kernel/src/lib.rs",
-        &[e_elf.clone(), e_riscv.clone(), e_common.clone()],
-    );
+    let e_kernel = format!("cap_kernel={}", core.lib_kernel.to_string_lossy());
     let e_ld = build_lib(
         "cap_ld",
         "crates/cap-ld/src/lib.rs",
@@ -1085,4 +1116,270 @@ fn stage2_self_compiles_full_cap_toolchain_to_rv64() {
     );
     let rc = Command::new("qemu-riscv64").arg(&c_rv64).output().unwrap();
     assert_eq!(rc.status.code(), Some(0), "Stage-3 C ELF execution failed");
+}
+
+#[test]
+fn stage2_self_compiles_cap_kernel_to_purecap_rv64y() {
+    let root = workspace_root();
+    let dir = scratch("bootstrap-rv64y");
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rv64y-bootstrap-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+
+    let cache_s = cache.to_string_lossy().into_owned();
+    let lib_common = dir.join("libcap_common.a");
+    let lib_elf = dir.join("libcap_common_elf.a");
+    let lib_riscv = dir.join("libcap_common_riscv.a");
+    let lib_kernel = dir.join("libcap_kernel.a");
+    let bin_kernel = dir.join("cap-kernel-rv64y");
+
+    let s_common = lib_common.to_string_lossy().into_owned();
+    let s_elf = lib_elf.to_string_lossy().into_owned();
+    let s_riscv = lib_riscv.to_string_lossy().into_owned();
+    let s_kernel_a = lib_kernel.to_string_lossy().into_owned();
+    let s_kernel = bin_kernel.to_string_lossy().into_owned();
+
+    let ext_common = format!("cap_common={s_common}");
+    let ext_elf = format!("cap_common_elf={s_elf}");
+    let ext_riscv = format!("cap_common_riscv={s_riscv}");
+    let ext_kernel = format!("cap_kernel={s_kernel_a}");
+
+    let target = "rv64imafdcy_zicsr_zifencei";
+    let draft = "y=0.9.10";
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common",
+            "-o",
+            &s_common,
+            "crates/cap-common/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "rv64y cap-common: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common_elf",
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_elf,
+            "crates/cap-common-elf/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "rv64y cap-common-elf: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_common_riscv",
+            "--extern",
+            &ext_common,
+            "-o",
+            &s_riscv,
+            "crates/cap-common-riscv/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "rv64y cap-common-riscv: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "cap_kernel",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "-o",
+            &s_kernel_a,
+            "crates/cap-kernel/src/lib.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "rv64y cap-kernel lib: {}",
+        text(&r.stderr)
+    );
+
+    let r = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "cap_kernel_bin",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "--extern",
+            &ext_kernel,
+            "-o",
+            &s_kernel,
+            "crates/cap-kernel/src/main.rs",
+        ],
+    );
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "rv64y cap-kernel bin: {}",
+        text(&r.stderr)
+    );
+
+    let bytes = std::fs::read(&bin_kernel).unwrap();
+    assert_eq!(
+        elf(&bytes),
+        (true, true, true, false),
+        "purecap RV64Y cap-kernel must be a static 64-bit RISC-V ELF executable"
+    );
+    let e_flags = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+    const EF_RISCV_CHERIABI: u32 = 0x0001_0000;
+    const EF_RISCV_CAP_MODE: u32 = 0x0002_0000;
+    assert_eq!(
+        e_flags & (EF_RISCV_CHERIABI | EF_RISCV_CAP_MODE),
+        EF_RISCV_CHERIABI | EF_RISCV_CAP_MODE,
+        "purecap RV64Y cap-kernel must set EF_RISCV_CHERIABI | EF_RISCV_CAP_MODE (got 0x{e_flags:08x})"
+    );
+
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(bytes[62..64].try_into().unwrap()) as usize;
+    let str_sh = shoff + shstrndx * shentsize;
+    let str_off = u64::from_le_bytes(bytes[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+    let str_sz = u64::from_le_bytes(bytes[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+    let shstr = &bytes[str_off..str_off + str_sz];
+    let mut cap_relocs_size = None;
+    for i in 0..shnum {
+        let sh = shoff + i * shentsize;
+        let name_off = u32::from_le_bytes(bytes[sh..sh + 4].try_into().unwrap()) as usize;
+        let end = shstr[name_off..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(0);
+        if &shstr[name_off..name_off + end] == b"__cap_relocs" {
+            let sz = u64::from_le_bytes(bytes[sh + 32..sh + 40].try_into().unwrap());
+            cap_relocs_size = Some(sz);
+        }
+    }
+    let reloc_sz = cap_relocs_size.expect("purecap RV64Y cap-kernel must contain __cap_relocs");
+    assert!(
+        reloc_sz > 0 && reloc_sz % 40 == 0,
+        "__cap_relocs size must be a positive multiple of 40 bytes (got {reloc_sz})"
+    );
+
+    // Deterministic reproducibility: recompiling cap-kernel into a fresh output path
+    // must produce a byte-identical purecap RV64Y static ELF executable.
+    let bin_kernel_repro = dir.join("cap-kernel-rv64y-repro");
+    let s_kernel_repro = bin_kernel_repro.to_string_lossy().into_owned();
+    let repro_build_dir = dir.join("repro-build");
+    let s_repro_build = repro_build_dir.to_string_lossy().into_owned();
+    let r2 = cap(
+        &root,
+        &[
+            "build",
+            "--target",
+            target,
+            "--allow-draft",
+            draft,
+            "--cache-dir",
+            &cache_s,
+            "--build-dir",
+            &s_repro_build,
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "cap_kernel_bin",
+            "--extern",
+            &ext_common,
+            "--extern",
+            &ext_elf,
+            "--extern",
+            &ext_riscv,
+            "--extern",
+            &ext_kernel,
+            "-o",
+            &s_kernel_repro,
+            "crates/cap-kernel/src/main.rs",
+        ],
+    );
+    assert_eq!(
+        r2.status.code(),
+        Some(0),
+        "rv64y cap-kernel bin repro: {}",
+        text(&r2.stderr)
+    );
+    let bytes_repro = std::fs::read(&bin_kernel_repro).unwrap();
+    assert_eq!(
+        bytes_repro, bytes,
+        "purecap RV64Y cap-kernel self-compilation must be byte-for-byte deterministic"
+    );
 }

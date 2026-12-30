@@ -335,6 +335,8 @@ impl Plan {
         } else if self.output_kind == OutputKind::Dynamic {
             let default_dl: &[u8] = if self.target_length >= 4 && &self.target[..4] == b"rv32" {
                 b"/lib/ld-linux-riscv32-ilp32d.so.1"
+            } else if target_needs_y_draft(&self.target[..self.target_length]) {
+                b"/lib/ld-linux-riscv64-l64pc128d.so.1"
             } else {
                 b"/lib/ld-linux-riscv64-lp64d.so.1"
             };
