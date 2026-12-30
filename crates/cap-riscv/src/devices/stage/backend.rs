@@ -72,7 +72,7 @@ impl Backend {
     }
 
     pub fn parse(kind: &[u8]) -> Option<Backend> {
-        if kind == b"block" {
+        if kind == b"block" || kind == b"blk" {
             Some(Backend::Block)
         } else if kind == b"ethernet" {
             Some(Backend::Ethernet)

@@ -363,6 +363,15 @@ impl Runtime {
                         }
                         Progress::Waiting => {}
                     }
+                    if index == 0 {
+                        let mut report = [0u8; 1024];
+                        let n = self.machine.take_fault_report(&mut report);
+                        if n > 0 {
+                            let _ = io
+                                .system
+                                .write(cap_common::system::file::File::ERROR, &report[..n]);
+                        }
+                    }
                     self.route(index, outbox, io)?;
                 }
                 index += 1;

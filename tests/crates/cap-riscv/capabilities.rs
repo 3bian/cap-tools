@@ -1102,3 +1102,322 @@ fn five_class_negative_capability_security_and_representable_padding_suite() {
         ym.release();
     });
 }
+
+#[test]
+fn rv64y_capability_atomics_lr_sc_and_yeq_preserve_tag_bit() {
+    on_a_large_stack(|| {
+        let y_set = load_set(Flavour::Y, b"rv64imafdc_y");
+        let mut ym = Machine::BLANK;
+        let mut outbox = Outbox::create().ok().expect("outbox");
+        build_machine(&mut ym, b"rv64imafdc_y", CapabilityKind::Y, 64 << 20);
+
+        let code = platform::RAM + 0x1000;
+        let slot_addr = platform::RAM + 0x4000;
+        let buf_a = platform::RAM + 0x5000;
+        let buf_b = platform::RAM + 0x6000;
+        let buf_c = platform::RAM + 0x7000;
+
+        let cap_slot = Y128::root()
+            .set_bounds(slot_addr, u128::from(slot_addr + 64))
+            .capability;
+        let cap_a = Y128::root()
+            .set_bounds(buf_a, u128::from(buf_a + 32))
+            .capability;
+        let cap_b = Y128::root()
+            .set_bounds(buf_b, u128::from(buf_b + 48))
+            .capability;
+        let cap_c = Y128::root()
+            .set_bounds(buf_c, u128::from(buf_c + 64))
+            .capability;
+        let mut untagged_b = cap_b;
+        untagged_b.tag = false;
+
+        // Seed slot with tagged cap_a
+        assert!(ym.bus.write_y(slot_addr, cap_a));
+
+        // 1) Tag-preserving CAS: lr.y + yeq + beq + sc.y (matches cap_a -> stores cap_b)
+        // 2) Tag-mismatch CAS: lr.y + yeq + beq (untagged_b has same addr as cap_b -> yeq == 0, skips sc.y)
+        // 3) amoswap.y: atomically swaps cap_b out and cap_c in
+        load_words(
+            &mut ym,
+            code,
+            &[
+                // CAS 1: expected c11 (cap_a), desired c12 (cap_b)
+                enc(&y_set, b"lr.y", &[15, 10, 1, 1]),
+                enc(&y_set, b"yeq", &[16, 15, 11]),
+                enc(&y_set, b"beq", &[16, 0, 8]),
+                enc(&y_set, b"sc.y", &[17, 12, 10, 0, 1]),
+                // CAS 2: expected c13 (untagged_b), desired c14 (cap_c) -> must NOT match
+                enc(&y_set, b"lr.y", &[18, 10, 1, 1]),
+                enc(&y_set, b"yeq", &[19, 18, 13]),
+                enc(&y_set, b"beq", &[19, 0, 8]),
+                enc(&y_set, b"sc.y", &[20, 14, 10, 0, 1]),
+                // amoswap.y: swap c14 (cap_c) into slot, old into c21
+                enc(&y_set, b"amoswap.y", &[21, 14, 10, 1, 1]),
+            ],
+        );
+        ym.hart_mut(0).pc = code;
+        ym.hart_mut(0).y_registers.pcc = y_cap_root().set_address(code).capability;
+        ym.hart_mut(0).y_registers.fetch_window = None;
+        set_y_reg(&mut ym, 10, cap_slot);
+        set_y_reg(&mut ym, 11, cap_a);
+        set_y_reg(&mut ym, 12, cap_b);
+        set_y_reg(&mut ym, 13, untagged_b);
+        set_y_reg(&mut ym, 14, cap_c);
+        ym.hart_mut(0).registers[17] = 99;
+        ym.hart_mut(0).registers[20] = 99;
+
+        // Step CAS 1 (4 insns)
+        step_n(&mut ym, &mut outbox, 4);
+        assert_eq!(ym.hart(0).registers[16], 1, "yeq must match identical tagged cap_a");
+        assert_eq!(ym.hart(0).registers[17], 0, "sc.y must succeed");
+        let after_cas1 = ym.bus.read_y(slot_addr).unwrap();
+        assert!(after_cas1.tag, "sc.y must preserve 129th tag bit");
+        assert!(after_cas1 == cap_b, "slot must hold cap_b with intact bounds");
+
+        // Step CAS 2 (3 insns: lr.y, yeq == 0, beq skips sc.y)
+        step_n(&mut ym, &mut outbox, 3);
+        assert_eq!(
+            ym.hart(0).registers[19], 0,
+            "yeq must distinguish tagged cap_b from untagged cap_b with identical address"
+        );
+        assert_eq!(
+            ym.hart(0).registers[20], 99,
+            "sc.y must be skipped when tag mismatches"
+        );
+        assert!(
+            ym.bus.read_y(slot_addr).unwrap() == cap_b,
+            "slot must still hold tagged cap_b"
+        );
+
+        // Step amoswap.y (1 insn)
+        step_n(&mut ym, &mut outbox, 1);
+        let swapped_old = get_y_reg(&ym, 21);
+        assert!(swapped_old.tag, "amoswap.y result must keep tag bit");
+        assert!(swapped_old == cap_b, "amoswap.y must return old cap_b");
+        let swapped_new = ym.bus.read_y(slot_addr).unwrap();
+        assert!(swapped_new.tag, "amoswap.y stored cap must keep tag bit");
+        assert!(swapped_new == cap_c, "amoswap.y must store new cap_c");
+
+        outbox.release();
+        ym.release();
+    });
+}
+
+#[test]
+fn cheri_linux_71_purecap_uabi_boundaries() {
+    on_a_large_stack(|| {
+        let y_set = load_set(Flavour::Y, b"rv64imafdc_y");
+        let mut ym = Machine::BLANK;
+        let mut outbox = Outbox::create().ok().expect("outbox");
+        let mut options = MachineOptions::BLANK;
+        options.capabilities = CapabilityKind::Y;
+        options.clock = 100_000_000;
+        options.core = CoreTiming::Plain;
+        options.harts = 1;
+        options.isa = Isa::parse_target(b"rv64imafdc_y", b"msu")
+            .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+        options.memory = 64 << 20;
+        options.quantum = 1000;
+        options.timebase = 10_000_000;
+        options.timing = Timing::Exact;
+        options.uart_register_spacing = 1;
+        ym.build(&options)
+            .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+
+        // 1. 32-byte Elf64_auxv_t with AT_CHERI_EXEC_RW_CAP (60) and AT_CHERI_EXEC_RX_CAP (61)
+        const AT_CHERI_EXEC_RW_CAP: u64 = 60;
+        const AT_CHERI_EXEC_RX_CAP: u64 = 61;
+        let code = platform::RAM + 0x1000;
+        let auxv_addr = platform::RAM + 0x4000;
+        let epoll_addr = platform::RAM + 0x4100;
+        let sigctx_addr = platform::RAM + 0x4200; // 34 * 16 = 544 bytes
+        let fprog_addr = platform::RAM + 0x4500; // 32 bytes
+        let bpf_addr = platform::RAM + 0x4600;
+        let payload_addr = platform::RAM + 0x4700;
+
+        let mut rw_perms = Y128::root().permissions();
+        rw_perms.execute = false;
+        let rw_root = Y128::root()
+            .set_bounds(platform::RAM, u128::from(platform::RAM + 0x10_0000))
+            .capability
+            .with_permissions(rw_perms);
+
+        let mut rx_perms = Y128::root().permissions();
+        rx_perms.write = false;
+        let rx_root = Y128::root()
+            .set_bounds(platform::RAM, u128::from(platform::RAM + 0x10_0000))
+            .capability
+            .with_permissions(rx_perms);
+
+        // Populate 32-byte auxv entries: { a_type: u64, pad: u64, a_val: Y128 }
+        assert!(ym.bus.write(auxv_addr, 8, AT_CHERI_EXEC_RW_CAP));
+        assert!(ym.bus.write(auxv_addr + 8, 8, 0));
+        assert!(ym.bus.write_y(auxv_addr + 16, rw_root));
+        assert!(ym.bus.write(auxv_addr + 32, 8, AT_CHERI_EXEC_RX_CAP));
+        assert!(ym.bus.write(auxv_addr + 40, 8, 0));
+        assert!(ym.bus.write_y(auxv_addr + 48, rx_root));
+        assert!(ym.bus.write(auxv_addr + 64, 8, 0)); // AT_NULL
+
+        let auxv_cap = Y128::root()
+            .set_bounds(auxv_addr, u128::from(auxv_addr + 96))
+            .capability;
+        let epoll_cap = Y128::root()
+            .set_bounds(epoll_addr, u128::from(epoll_addr + 32))
+            .capability;
+        let sigctx_cap = Y128::root()
+            .set_bounds(sigctx_addr, u128::from(sigctx_addr + 34 * 16))
+            .capability;
+        let fprog_cap = Y128::root()
+            .set_bounds(fprog_addr, u128::from(fprog_addr + 32))
+            .capability;
+        let bpf_cap = Y128::root()
+            .set_bounds(bpf_addr, u128::from(bpf_addr + 32))
+            .capability;
+        let payload_cap = Y128::root()
+            .set_bounds(payload_addr, u128::from(payload_addr + 64))
+            .capability;
+
+        // Guest code verifying auxv, epoll_event, sigcontext (34x16B), and sock_fprog (32B)
+        load_words(
+            &mut ym,
+            code,
+            &[
+                // Read 32-byte auxv entries 0 and 1
+                enc(&y_set, b"ld", &[11, 10, 0]),   // x11 = AT_CHERI_EXEC_RW_CAP
+                enc(&y_set, b"ly", &[12, 10, 16]),  // c12 = rw_root
+                enc(&y_set, b"ld", &[13, 10, 32]),  // x13 = AT_CHERI_EXEC_RX_CAP
+                enc(&y_set, b"ly", &[14, 10, 48]),  // c14 = rx_root
+                // Write and read 16-byte epoll_event.data.ptr at offset 16 (events u32 at 0)
+                enc(&y_set, b"addi", &[15, 0, 1]),  // EPOLLIN = 1
+                enc(&y_set, b"sw", &[15, 16, 0]),   // epoll_event.events = 1
+                enc(&y_set, b"sy", &[17, 16, 16]),  // epoll_event.data.ptr = payload_cap
+                enc(&y_set, b"lw", &[18, 16, 0]),   // read back events
+                enc(&y_set, b"ly", &[19, 16, 16]),  // read back data.ptr
+                // Save and restore boundary slots of 34x16-byte (544 B) sigcontext
+                enc(&y_set, b"sy", &[12, 20, 0]),   // slot 0 (pc)
+                enc(&y_set, b"sy", &[14, 20, 16]),  // slot 1 (ra)
+                enc(&y_set, b"sy", &[17, 20, 160]), // slot 10 (a0)
+                enc(&y_set, b"sy", &[21, 20, 528]), // slot 33 (last 16-byte slot: 33*16 = 528..544)
+                enc(&y_set, b"ly", &[22, 20, 528]), // restore slot 33
+                // Write and read 32-byte sock_fprog { u16 len; pad[14]; Y128 filter; }
+                enc(&y_set, b"addi", &[23, 0, 4]),  // len = 4
+                enc(&y_set, b"sh", &[23, 24, 0]),   // sock_fprog.len = 4
+                enc(&y_set, b"sy", &[25, 24, 16]),  // sock_fprog.filter = bpf_cap
+                enc(&y_set, b"lhu", &[26, 24, 0]),  // read back len
+                enc(&y_set, b"ly", &[27, 24, 16]),  // read back filter cap
+            ],
+        );
+        ym.hart_mut(0).pc = code;
+        ym.hart_mut(0).y_registers.pcc = y_cap_root().set_address(code).capability;
+        ym.hart_mut(0).y_registers.fetch_window = None;
+        set_y_reg(&mut ym, 10, auxv_cap);
+        set_y_reg(&mut ym, 16, epoll_cap);
+        set_y_reg(&mut ym, 17, payload_cap);
+        set_y_reg(&mut ym, 20, sigctx_cap);
+        set_y_reg(&mut ym, 21, bpf_cap);
+        set_y_reg(&mut ym, 24, fprog_cap);
+        set_y_reg(&mut ym, 25, bpf_cap);
+
+        step_n(&mut ym, &mut outbox, 19);
+
+        // Verify auxv
+        assert_eq!(ym.hart(0).registers[11], AT_CHERI_EXEC_RW_CAP);
+        let got_rw = get_y_reg(&ym, 12);
+        assert!(got_rw.tag && got_rw.permissions().read && got_rw.permissions().write);
+        assert!(!got_rw.permissions().execute);
+        assert_eq!(ym.hart(0).registers[13], AT_CHERI_EXEC_RX_CAP);
+        let got_rx = get_y_reg(&ym, 14);
+        assert!(got_rx.tag && got_rx.permissions().read && got_rx.permissions().execute);
+        assert!(!got_rx.permissions().write);
+
+        // Verify epoll_event.data.ptr
+        assert_eq!(ym.hart(0).registers[18], 1);
+        let got_epoll = get_y_reg(&ym, 19);
+        assert!(got_epoll.tag);
+        assert!(got_epoll == payload_cap, "epoll_event.data.ptr mismatch");
+
+        // Verify 34x16-byte sigcontext boundary slot
+        let got_sigctx_last = get_y_reg(&ym, 22);
+        assert!(got_sigctx_last.tag);
+        assert!(got_sigctx_last == bpf_cap, "sigcontext slot 33 mismatch");
+
+        // Verify 32-byte sock_fprog
+        assert_eq!(ym.hart(0).registers[26], 4);
+        let got_fprog = get_y_reg(&ym, 27);
+        assert!(got_fprog.tag);
+        assert!(got_fprog == bpf_cap, "sock_fprog.filter mismatch");
+
+        // 2. Capability-preserving syscall() registers across U-mode -> S-mode ecall / sret
+        let u_code = platform::RAM + 0x2000;
+        let s_handler = platform::RAM + 0x3000;
+        // Delegate U-mode ecall (cause 8) to S-mode, enable PMP for U-mode
+        ym.hart_mut(0)
+            .csrs
+            .physical_memory_protection
+            .write_address(0, (1u64 << 54) - 1);
+        ym.hart_mut(0)
+            .csrs
+            .physical_memory_protection
+            .write_configuration(0, 0x1f);
+        ym.hart_mut(0).csrs.medeleg = 1u64 << 8;
+        ym.hart_mut(0).csrs.stvec = s_handler;
+        ym.hart_mut(0).y_registers.stvec = y_cap_root().set_address(s_handler).capability;
+        // U-mode: ecall; then nop
+        load_words(
+            &mut ym,
+            u_code,
+            &[
+                enc(&y_set, b"ecall", &[]),
+                enc(&y_set, b"addi", &[0, 0, 0]),
+            ],
+        );
+        // S-mode handler: advance sepcc by 4, return bounded ca1 + 8 in ca0 via yaddi, then sret
+        load_words(
+            &mut ym,
+            s_handler,
+            &[
+                enc(&y_set, b"yaddi", &[10, 11, 8]), // ca0 = yaddi(ca1, 8) preserving tag & bounds
+                enc(&y_set, b"sret", &[]),
+            ],
+        );
+        // Drop to U-mode at u_code with syscall args: a7 = 64, ca1 = payload_cap, a2 = 16
+        ym.hart_mut(0).privilege = cap_riscv::isa::Privilege::User;
+        ym.hart_mut(0).pc = u_code;
+        ym.hart_mut(0).y_registers.pcc = y_cap_root().set_address(u_code).capability;
+        ym.hart_mut(0).y_registers.fetch_window = None;
+        ym.hart_mut(0).registers[17] = 64; // SYS_write
+        set_y_reg(&mut ym, 11, payload_cap);
+        ym.hart_mut(0).registers[12] = 16;
+
+        // Execute ecall (traps to S-mode)
+        step_n(&mut ym, &mut outbox, 1);
+        assert!(
+            ym.hart(0).privilege == cap_riscv::isa::Privilege::Supervisor,
+            "ecall must trap into supervisor mode"
+        );
+        assert_eq!(ym.hart(0).registers[17], 64, "syscall number in a7 preserved");
+        assert!(
+            get_y_reg(&ym, 11) == payload_cap,
+            "capability arg ca1 must preserve tag and bounds across ecall"
+        );
+        // Advance sepc past ecall (4 bytes) as Linux kernel does, then execute handler + sret
+        let epc = ym.hart(0).csrs.sepc + 4;
+        ym.hart_mut(0).csrs.sepc = epc;
+        ym.hart_mut(0).y_registers.sepc = ym.hart(0).y_registers.sepc.set_address(epc).capability;
+        step_n(&mut ym, &mut outbox, 2);
+
+        assert!(
+            ym.hart(0).privilege == cap_riscv::isa::Privilege::User,
+            "sret must return to user mode"
+        );
+        let ret_cap = get_y_reg(&ym, 10);
+        assert!(ret_cap.tag, "syscall return capability in ca0 must retain tag");
+        assert_eq!(ret_cap.address, payload_addr + 8);
+        assert_eq!(ret_cap.base(), payload_cap.base());
+        assert_eq!(ret_cap.length(), payload_cap.length());
+
+        outbox.release();
+        ym.release();
+    });
+}

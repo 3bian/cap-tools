@@ -19,6 +19,8 @@ const BLOCK_DEVICE: u32 = 2;
 const CONFIGURATION_LENGTH: usize = 0x40;
 const FEATURE_FLUSH: u64 = 1 << 9;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
+const FEATURE_SEG_MAX: u64 = 1 << 2;
+const FEATURE_SIZE_MAX: u64 = 1 << 1;
 const FEATURE_VERSION_1: u64 = 1 << 32;
 const FLUSH: u32 = 4;
 const GET_ID: u32 = 8;
@@ -27,6 +29,8 @@ const IDENTITY: &[u8] = b"rve";
 const IDENTITY_LENGTH: usize = 20;
 const IN: u32 = 0;
 const IO_ERROR: u8 = 1;
+const MAX_SEGMENTS: u32 = 8;
+const MAX_SEGMENT_SIZE: u32 = 4096;
 const OK: u8 = 0;
 const OUT: u32 = 1;
 const PIECE: usize = 4096;
@@ -130,7 +134,8 @@ impl VirtioBlock {
     }
 
     pub fn new(clock: u64, capacity: u64, read_only: bool, latency: u64, rate: u64) -> VirtioBlock {
-        let mut features = FEATURE_VERSION_1 | FEATURE_FLUSH;
+        let mut features =
+            FEATURE_VERSION_1 | FEATURE_FLUSH | FEATURE_SIZE_MAX | FEATURE_SEG_MAX;
         if read_only {
             features |= FEATURE_READ_ONLY;
         }
@@ -139,6 +144,12 @@ impl VirtioBlock {
         while index < 8 {
             configuration[index] = (capacity >> (8 * index)) as u8;
             index += 1;
+        }
+        let mut i = 0;
+        while i < 4 {
+            configuration[8 + i] = (MAX_SEGMENT_SIZE >> (8 * i)) as u8;
+            configuration[12 + i] = (MAX_SEGMENTS >> (8 * i)) as u8;
+            i += 1;
         }
         VirtioBlock {
             answers: ByteQueue::EMPTY,

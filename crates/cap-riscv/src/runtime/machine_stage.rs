@@ -16,6 +16,7 @@ use crate::cli::OptionDefinition;
 use crate::cli::Status;
 use crate::cli::similarity;
 use crate::debug::elf::ElfFile;
+use crate::debug::symbolizer::Symbolizer;
 use crate::devices::DeviceModel;
 use crate::devices::MappedDevice;
 use crate::devices::gpio_block::GpioBlock;
@@ -101,6 +102,10 @@ pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
     OptionDefinition::value(b"harts", b"N", b"Number of harts, 1 to 64").with_default(b"1"),
     OptionDefinition::value(b"initrd", b"FILE", b"Initial ramdisk image"),
     OptionDefinition::value(b"memory", b"SIZE", b"RAM size").with_default(b"128MiB"),
+    OptionDefinition::flag(
+        b"no-decode-cache",
+        b"Disable the decoded instruction cache",
+    ),
     OptionDefinition::value(b"privileges", b"LEVELS", b"Privilege modes: m, mu or msu")
         .with_default(b"m"),
     OptionDefinition::value(
@@ -115,6 +120,11 @@ pub const MACHINE_OPTIONS: &[OptionDefinition] = &[
     ),
     OptionDefinition::flag(b"sbi", b"Boot S-mode kernel with built-in SBI"),
     OptionDefinition::value(b"steps", b"N", b"Stop after this many instructions"),
+    OptionDefinition::value(
+        b"symbolize",
+        b"FILE",
+        b"Symbolize traps using an ELF",
+    ),
     OptionDefinition::value(b"target", b"TARGET", b"The machine"),
     OptionDefinition::value(b"timebase", b"HZ", b"How fast mtime counts"),
     OptionDefinition::value(b"timeout", b"DURATION", b"Stop after this long on the host"),
@@ -182,6 +192,9 @@ pub struct MachineStage {
     stamped_count: usize,
     early: EarlyInputs,
     steps_remaining: u64,
+    symbolize_path: [u8; 512],
+    symbolize_path_len: usize,
+    symbolizer: Symbolizer,
     budget: usize,
 }
 
@@ -214,6 +227,9 @@ impl MachineStage {
         stamped_count: 0,
         early: EarlyInputs::BLANK,
         steps_remaining: 0,
+        symbolize_path: [0; 512],
+        symbolize_path_len: 0,
+        symbolizer: Symbolizer::EMPTY,
         budget: 0,
     };
 
@@ -282,6 +298,11 @@ impl MachineStage {
             Some(path) => copy_bounded(path, &mut self.initrd_path),
             None => 0,
         };
+        self.symbolize_path_len = match command_line.value(b"symbolize") {
+            Some(path) => copy_bounded(path, &mut self.symbolize_path),
+            None => 0,
+        };
+        self.symbolizer.release();
         self.entry_given = false;
         self.input_ended = false;
         self.links = [None; LINKS];
@@ -346,6 +367,15 @@ impl MachineStage {
             let loaded = self.load(&elf);
             elf.release();
             loaded?;
+        }
+        self.symbolizer.release();
+        if self.symbolize_path_len > 0 {
+            let mut sym_path = [0u8; 512];
+            let len = self.symbolize_path_len;
+            sym_path[..len].copy_from_slice(&self.symbolize_path[..len]);
+            self.symbolizer = Symbolizer::load(system, &sym_path[..len])?;
+        } else if !is_image {
+            self.symbolizer = Symbolizer::load_optional(system, path);
         }
         if self.initrd_path_len > 0 {
             let mut initrd = [0u8; 512];
@@ -469,6 +499,7 @@ impl MachineStage {
             clock: required_value(command_line, b"clock")?,
             core,
             cycles: command_line.integer(b"cycles")?,
+            decode_cache: !command_line.flag(b"no-decode-cache"),
             guards,
             guard_count: guard_total,
             harts: harts as usize,
@@ -479,6 +510,7 @@ impl MachineStage {
             record: command_line.value(b"record").is_some(),
             sbi,
             steps: command_line.integer(b"steps")?,
+            symbolize: command_line.value(b"symbolize").is_some(),
             tcontrol,
             timebase: required_value(command_line, b"timebase")?,
             timing: Timing::parse(text_value(command_line, b"timing")?)?,
@@ -507,6 +539,7 @@ impl MachineStage {
     }
 
     pub fn release(&mut self) {
+        self.symbolizer.release();
         self.early.release();
         self.machine.release();
     }
@@ -537,6 +570,19 @@ impl MachineStage {
         outbox.text(hello, b"privileges", privileges);
         pipeline::begin(outbox, b"*");
         Ok(())
+    }
+
+    pub fn take_fault_report(&mut self, out: &mut [u8]) -> usize {
+        let (trap, pc, word, hart_index) = match self.machine.pending_fault.take() {
+            Some(fault) => fault,
+            None => return 0,
+        };
+        if !self.machine.options.symbolize && !self.symbolizer.is_loaded() {
+            return 0;
+        }
+        let hart = self.machine.hart(hart_index);
+        self.symbolizer
+            .format_trap(hart, trap.cause, pc, trap.value, word, out)
     }
 
     fn act(&mut self, slot: u16, outbox: &mut Outbox) {

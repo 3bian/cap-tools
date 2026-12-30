@@ -6,3 +6,4 @@ pub mod dap;
 pub mod dwarf;
 pub mod elf;
 pub mod gdb;
+pub mod symbolizer;

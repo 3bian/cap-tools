@@ -18,6 +18,7 @@ use crate::trace::Path;
 
 pub const ABOUT: &[u8] = b"A disk, joined to an image file";
 pub const OPTIONS: &[OptionDefinition] = &[
+    OptionDefinition::value(b"file", b"FILE", b"Alias for image"),
     OptionDefinition::value(b"image", b"FILE", b"The disk image"),
     OptionDefinition::value(b"latency", b"DURATION", b"Of each request, in guest time")
         .with_default(b"0.1ms"),
@@ -125,7 +126,11 @@ pub fn refused(path: &[u8], code: i32) -> Error {
 }
 
 fn image(command_line: &CommandLine) -> Result<Path, Error> {
-    match command_line.value(b"image") {
+    let found = match command_line.value(b"image") {
+        Some(path) => Some(path),
+        None => command_line.value(b"file"),
+    };
+    match found {
         Some(path) => Path::new(path),
         None => Err(Error::refused(b"`--image` is needed")),
     }

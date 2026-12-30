@@ -1195,3 +1195,112 @@ fn sbi_cli_options_auto_enable_msu_and_validate() {
     .expect("parses");
     assert!(MachineStage::options(MachineChoice::Rv64, &bad).is_err());
 }
+
+#[test]
+fn decode_cache_matches_uncached_across_self_modifying_fence_i() {
+    on_a_large_stack(|| {
+        let run_once = |decode_cache: bool| -> (u64, u64) {
+            let mut machine = Box::new(Machine::BLANK);
+            build_rv64(&mut machine, b"rv64imac_zicsr_zifencei", 1, 16 << 20, false);
+            machine.options.decode_cache = decode_cache;
+
+            let base = platform::RAM;
+            let words: [u32; 20] = [
+                0x0000_0513, // 0x00: addi x10, x0, 0
+                0x0000_0593, // 0x04: addi x11, x0, 0
+                0x0000_0617, // 0x08: auipc x12, 0 -> base+0x08
+                0x0186_0613, // 0x0c: addi x12, x12, 24 -> base+0x20
+                0x00a5_06b7, // 0x10: lui x13, 0x00a50
+                0x5136_8693, // 0x14: addi x13, x13, 0x513 -> 0x00a50513 (addi x10, x10, 10)
+                0x0000_0013, // 0x18: nop
+                0x0000_0013, // 0x1c: nop
+                0x0015_0513, // 0x20: target: addi x10, x10, 1 (patched to +10)
+                0x0015_8593, // 0x24: addi x11, x11, 1
+                0x0020_0713, // 0x28: addi x14, x0, 2
+                0x00e5_8863, // 0x2c: beq x11, x14, +16 -> 0x3c (done)
+                0x00d6_2023, // 0x30: sw x13, 0(x12) (overwrite 0x20)
+                0x0000_100f, // 0x34: fence.i
+                0xfe9f_f06f, // 0x38: jal x0, -24 -> 0x20
+                0x0010_07b7, // 0x3c: lui x15, 0x100 -> 0x100000 (SiFive test)
+                0x0000_5837, // 0x40: lui x16, 0x5 -> 0x5000
+                0x5558_0813, // 0x44: addi x16, x16, 0x555 -> 0x5555 (PASS)
+                0x0107_a023, // 0x48: sw x16, 0(x15)
+                0x0000_006f, // 0x4c: j .
+            ];
+            let mut code = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                code.extend_from_slice(&w.to_le_bytes());
+            }
+            machine.load_memory(base, &code).ok().expect("load");
+            machine.set_entry(base);
+
+            let mut outbox = Outbox::create().ok().expect("outbox");
+            machine.run(200, &mut outbox);
+            assert!(machine.end == Some(EndReason::Firmware(0)));
+            let res = (machine.hart(0).registers[10], machine.instructions);
+            outbox.release();
+            machine.release();
+            res
+        };
+
+        let uncached = run_once(false);
+        let cached = run_once(true);
+        assert_eq!(uncached.0, 11, "expected 1 + 10 = 11");
+        assert_eq!(cached, uncached, "cached execution must match --no-decode-cache");
+    });
+}
+
+#[test]
+fn virtio_block_advertises_bounded_size_max_and_seg_max() {
+    let mut blk = VirtioBlock::new(100_000_000, 1024, false, 0, u64::MAX);
+    blk.write(0x014, 4, 0);
+    let feat_lo = blk.read(0x010, 4);
+    assert_ne!(feat_lo & (1 << 1), 0, "VIRTIO_BLK_F_SIZE_MAX must be set");
+    assert_ne!(feat_lo & (1 << 2), 0, "VIRTIO_BLK_F_SEG_MAX must be set");
+    let size_max = blk.read(0x108, 4);
+    let seg_max = blk.read(0x10c, 4);
+    assert!(size_max > 0 && seg_max > 0);
+    assert!(
+        size_max * seg_max <= cap_riscv::protocol::sizes::CHUNK_SIZE as u64,
+        "max transfer {} exceeds CHUNK_SIZE {}",
+        size_max * seg_max,
+        cap_riscv::protocol::sizes::CHUNK_SIZE
+    );
+    assert!(
+        cap_riscv::devices::stage::backend::Backend::parse(b"blk")
+            == cap_riscv::devices::stage::backend::Backend::parse(b"block"),
+        "blk must alias block backend"
+    );
+}
+
+#[test]
+fn symbolizer_formats_capability_trap_with_bounds_delta() {
+    on_a_large_stack(|| {
+        let mut machine = Box::new(Machine::BLANK);
+        build_rv64(&mut machine, b"rv64imacy_zicsr_zifencei", 1, 16 << 20, false);
+
+        let base_cap = Y128::root().set_bounds(0x8000_1000, 0x8000_1010).capability;
+        machine.hart_mut(0).registers[10] = 0x8000_1018;
+        machine.hart_mut(0).metadata[10] = base_cap.metadata;
+        machine.hart_mut(0).tags |= 1 << 10;
+
+        let sym = cap_riscv::debug::symbolizer::Symbolizer::EMPTY;
+        let mut out = [0u8; 512];
+        let word = (10u32 << 15) | (3u32 << 12) | (5u32 << 7) | 0x03;
+        let n = sym.format_trap(
+            machine.hart(0),
+            TrapCause::Exception(ExceptionCause::CheriLoadAccess),
+            0x8000_0040,
+            0x8000_1018,
+            word,
+            &mut out,
+        );
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.contains("cheri-load-access"), "{text}");
+        assert!(text.contains("c10=["), "{text}");
+        assert!(text.contains("base=0x80001000"), "{text}");
+        assert!(text.contains("top=0x80001010"), "{text}");
+        assert!(text.contains("delta=+0x8"), "{text}");
+        machine.release();
+    });
+}

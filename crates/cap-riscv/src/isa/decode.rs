@@ -6,7 +6,6 @@ pub mod instruction_entry;
 
 use cap_common::system::system::System;
 use cap_common::target::target::Target;
-use cap_common_riscv::flavour::Flavour;
 use cap_common_riscv::tables::Tables;
 use cap_common_riscv::tables::set::Set;
 
@@ -103,7 +102,7 @@ fn tables(system: &mut System, directory: &[u8], name: &[u8], set: &mut Set) -> 
     if let Err(problem) = target.check(system, directory) {
         return Err(refused(name, problem.code, problem.text()));
     }
-    if let Err(problem) = Tables::load(system, directory, Flavour::from_target(&target), set) {
+    if let Err(problem) = Tables::load_for_target(system, directory, &target, set) {
         return Err(refused(name, problem.code, problem.text()));
     }
     let mut table = 0;

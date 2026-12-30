@@ -11,6 +11,8 @@ const TAG_GRANULE_SHIFT: u32 = 3;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Memory {
     pub base: u64,
+    pub exec_dirty: bool,
+    exec_pages: [u64; 64],
     pub size: u64,
     region: u32,
     tags: u32,
@@ -22,6 +24,8 @@ pub struct Memory {
 impl Memory {
     pub const BLANK: Memory = Memory {
         base: 0,
+        exec_dirty: false,
+        exec_pages: [0; 64],
         size: 0,
         region: 0,
         tags: 0,
@@ -29,6 +33,11 @@ impl Memory {
         granule_shift: TAG_GRANULE_SHIFT,
         made: false,
     };
+
+    pub fn clear_exec_pages(&mut self) {
+        self.exec_dirty = false;
+        self.exec_pages = [0; 64];
+    }
 
     #[inline(always)]
     pub fn contains(&self, address: u64, length: u64) -> bool {
@@ -45,6 +54,8 @@ impl Memory {
         };
         let mut memory = Memory {
             base,
+            exec_dirty: false,
+            exec_pages: [0; 64],
             size,
             region,
             tags: 0,
@@ -71,6 +82,15 @@ impl Memory {
             }
         }
         Ok(memory)
+    }
+
+    #[inline(always)]
+    pub fn mark_exec_page(&mut self, address: u64) {
+        if !self.contains(address, 1) {
+            return;
+        }
+        let slot = (((address - self.base) >> 12) as usize) & 4095;
+        self.exec_pages[slot >> 6] |= 1u64 << (slot & 63);
     }
 
     #[inline(always)]
@@ -122,8 +142,11 @@ impl Memory {
         }
         let offset = (address - self.base) as usize;
         region::store(self.region, offset, length as usize, value);
-        if self.tagged && length > 0 {
-            self.clear_tags(offset, length as usize);
+        if length > 0 {
+            self.touch_exec(offset, length as usize);
+            if self.tagged {
+                self.clear_tags(offset, length as usize);
+            }
         }
     }
 
@@ -133,8 +156,11 @@ impl Memory {
         }
         let offset = (address - self.base) as usize;
         let written = region::write(self.region, offset, bytes);
-        if self.tagged && written > 0 {
-            self.clear_tags(offset, written);
+        if written > 0 {
+            self.touch_exec(offset, written);
+            if self.tagged {
+                self.clear_tags(offset, written);
+            }
         }
     }
 
@@ -162,8 +188,11 @@ impl Memory {
             length = (self.size as usize) - offset;
         }
         region::fill(self.region, offset, length, 0);
-        if self.tagged && length > 0 {
-            self.clear_tags(offset, length);
+        if length > 0 {
+            self.touch_exec(offset, length);
+            if self.tagged {
+                self.clear_tags(offset, length);
+            }
         }
     }
 
@@ -175,6 +204,24 @@ impl Memory {
             let old = region::byte(self.tags, granule / 8);
             region::set_byte(self.tags, granule / 8, old & !(1u8 << (granule % 8)));
             granule += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn touch_exec(&mut self, offset: usize, count: usize) {
+        if self.exec_dirty {
+            return;
+        }
+        let first = offset >> 12;
+        let last = (offset + count - 1) >> 12;
+        let mut page = first;
+        while page <= last {
+            let slot = page & 4095;
+            if self.exec_pages[slot >> 6] & (1u64 << (slot & 63)) != 0 {
+                self.exec_dirty = true;
+                return;
+            }
+            page += 1;
         }
     }
 }

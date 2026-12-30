@@ -7,6 +7,7 @@ pub mod bus;
 pub mod capability_kind;
 pub mod core_timing;
 pub mod csr;
+pub mod decode_cache;
 pub mod end_reason;
 pub mod fdt;
 pub mod float;
@@ -38,12 +39,14 @@ use crate::isa::Extension;
 use crate::isa::Privilege;
 use crate::isa::Xlen;
 use crate::isa::decode::InstructionDecoder;
+use crate::isa::instructions::Operation;
 use crate::machine::addresses as address;
 use crate::machine::bus::Bus;
 pub use crate::machine::capability_kind::CapabilityKind;
 use crate::machine::core_timing::CoreTiming;
 use crate::machine::csr::ENVIRONMENT_STCE;
 use crate::machine::csr::FetchWindow;
+use crate::machine::decode_cache::DecodeCache;
 pub use crate::machine::end_reason::EndReason;
 use crate::machine::fdt::FdtBlob;
 use crate::machine::fdt::FdtConfig;
@@ -78,6 +81,7 @@ pub struct Machine {
     current: usize,
     pub cycle: u64,
     pub debug_entry: Option<(usize, DebugCause)>,
+    decode_cache: DecodeCache,
     pub dtb_addr: Option<u64>,
     pub end: Option<EndReason>,
     decoder: InstructionDecoder,
@@ -86,7 +90,10 @@ pub struct Machine {
     pub initrd_range: Option<(u64, u64)>,
     pub instructions: u64,
     pub kernel_end: u64,
+    pub last_fault: Option<(Trap, u64, u32, usize)>,
+    last_word: u32,
     pub options: MachineOptions,
+    pub pending_fault: Option<(Trap, u64, u32, usize)>,
     record: RetireRecord,
     resume_hart: usize,
     resume_waiting: Option<u64>,
@@ -106,6 +113,7 @@ impl Machine {
         current: 0,
         cycle: 0,
         debug_entry: None,
+        decode_cache: DecodeCache::BLANK,
         dtb_addr: None,
         end: None,
         decoder: InstructionDecoder::BLANK,
@@ -114,7 +122,10 @@ impl Machine {
         initrd_range: None,
         instructions: 0,
         kernel_end: 0,
+        last_fault: None,
+        last_word: 0,
         options: MachineOptions::BLANK,
+        pending_fault: None,
         record: RetireRecord::BLANK,
         resume_hart: 0,
         resume_waiting: None,
@@ -147,6 +158,7 @@ impl Machine {
     }
 
     pub fn add_guard(&mut self, guard: GuardRegion) -> Result<(), Error> {
+        self.invalidate_decode_cache();
         self.bus.add_guard(guard)
     }
 
@@ -209,13 +221,18 @@ impl Machine {
         self.current = 0;
         self.cycle = 0;
         self.debug_entry = None;
+        self.decode_cache.clear();
+        self.bus.memory.clear_exec_pages();
         self.dtb_addr = None;
         self.end = None;
         self.initrd_range = None;
         self.instructions = 0;
         let ram_base = options.board.ram_base();
         self.kernel_end = ram_base;
+        self.last_fault = None;
+        self.last_word = 0;
         self.options = *options;
+        self.pending_fault = None;
         self.record = RetireRecord::BLANK;
         self.resume_hart = 0;
         self.resume_waiting = None;
@@ -810,6 +827,41 @@ impl Machine {
         true
     }
 
+    fn decode_cache_key(&self, pc: u64) -> Option<(u64, u8, u64, u64)> {
+        let hart = &self.harts[0];
+        let mut tag_bits = hart.privilege.bits() as u8;
+        if hart.y {
+            let window = hart.y_registers.fetch_window?;
+            let pcc = hart.y_registers.pcc;
+            let mut top = window.top;
+            if top > 1u128 << 64 {
+                top = 1u128 << 64;
+            }
+            if !pcc.tag
+                || window.metadata != pcc.metadata
+                || pcc.address < window.base
+                || (pcc.address as u128) >= window.top
+                || pc < window.base
+                || (pc as u128) + 4 > top
+            {
+                return None;
+            }
+            if hart.capability_mode() {
+                tag_bits |= 4;
+            }
+            Some((hart.csrs.satp, tag_bits, pcc.metadata, 0))
+        } else if hart.capabilities {
+            let pcc = hart.capability_registers.pcc;
+            if !pcc.tag || !pcc.in_bounds(pc as u32, 4) {
+                return None;
+            }
+            let bounds = pcc.bounds();
+            Some((hart.csrs.satp, tag_bits, bounds.base, u64::from(bounds.top)))
+        } else {
+            Some((hart.csrs.satp, tag_bits, 0, 0))
+        }
+    }
+
     fn enter_trap(&mut self, trap: Trap, outbox: &mut Outbox) {
         let mut trap = trap;
         if let TrapCause::Debug(cause) = trap.cause {
@@ -822,6 +874,9 @@ impl Machine {
         if self.options.sbi
             && trap.cause == TrapCause::Exception(ExceptionCause::EnvironmentCallFromSupervisor)
         {
+            if self.harts[current].registers[17] == 0x5246_4e43 {
+                self.invalidate_decode_cache();
+            }
             sbi::handle_ecall(
                 &mut self.harts,
                 self.hart_count,
@@ -842,6 +897,13 @@ impl Machine {
         {
             trap.value = 0;
         }
+        if !trap.cause.is_interrupt() {
+            let record = (trap, pc, self.last_word, current);
+            self.last_fault = Some(record);
+            if self.options.symbolize && is_capability_trap(trap.cause) {
+                self.pending_fault = Some(record);
+            }
+        }
         if self.options.trace {
             let slot = outbox.send(Stamp::Count(self.cycle), b"trace", b"trap");
             outbox.integer(slot, b"cause", trap.cause.code());
@@ -854,6 +916,7 @@ impl Machine {
         }
         let hart = &mut self.harts[current];
         if !trap.cause.is_interrupt() && hart.trap_target(&trap) == pc {
+            self.pending_fault = Some((trap, pc, self.last_word, current));
             self.end = Some(EndReason::TrapLoop);
             return;
         }
@@ -864,32 +927,8 @@ impl Machine {
     }
 
     fn fetch(&mut self) -> Result<(Option<u32>, u64, u32), Trap> {
-        let current = self.current;
-        let pc = self.harts[current].pc;
-        self.fetch_check(pc, true)?;
-        let address = self.options.isa.xlen.unsigned(pc);
-        let physical = self.fetch_physical(address)?;
-        let low = self.bus.memory.read(physical, 2) as u32;
-        if low & 3 != 3 {
-            let hart = &self.harts[current];
-            if hart.y && hart.capability_mode() {
-                return Ok((self.decoder.expand_capability_mode(low as u16), 2, low));
-            }
-            return Ok((self.decoder.expand(low as u16), 2, low));
-        }
-        self.fetch_check(pc.wrapping_add(2), false)?;
-        let next = self.options.isa.xlen.unsigned(address.wrapping_add(2));
-        let high_physical = if next & 0xfff != 0 {
-            let high_physical = physical.wrapping_add(2);
-            if !self.fetch_allowed(high_physical) {
-                return Err(Trap::exception(AccessKind::Execute.access_fault(), next));
-            }
-            high_physical
-        } else {
-            self.fetch_physical(next)?
-        };
-        let word = low | ((self.bus.memory.read(high_physical, 2) as u32) << 16);
-        Ok((Some(word), 4, word))
+        let (word, length, encoding, _, _) = self.fetch_with_phys()?;
+        Ok((word, length, encoding))
     }
 
     fn fetch_allowed(&self, physical: u64) -> bool {
@@ -993,6 +1032,46 @@ impl Machine {
             return Err(Trap::exception(AccessKind::Execute.access_fault(), address));
         }
         Ok(physical)
+    }
+
+    fn fetch_with_phys(&mut self) -> Result<(Option<u32>, u64, u32, u64, u64), Trap> {
+        let current = self.current;
+        let pc = self.harts[current].pc;
+        self.fetch_check(pc, true)?;
+        let address = self.options.isa.xlen.unsigned(pc);
+        let physical = self.fetch_physical(address)?;
+        let low = self.bus.memory.read(physical, 2) as u32;
+        if low & 3 != 3 {
+            let hart = &self.harts[current];
+            if hart.y && hart.capability_mode() {
+                return Ok((
+                    self.decoder.expand_capability_mode(low as u16),
+                    2,
+                    low,
+                    physical,
+                    physical,
+                ));
+            }
+            return Ok((self.decoder.expand(low as u16), 2, low, physical, physical));
+        }
+        self.fetch_check(pc.wrapping_add(2), false)?;
+        let next = self.options.isa.xlen.unsigned(address.wrapping_add(2));
+        let high_physical = if next & 0xfff != 0 {
+            let high_physical = physical.wrapping_add(2);
+            if !self.fetch_allowed(high_physical) {
+                return Err(Trap::exception(AccessKind::Execute.access_fault(), next));
+            }
+            high_physical
+        } else {
+            self.fetch_physical(next)?
+        };
+        let word = low | ((self.bus.memory.read(high_physical, 2) as u32) << 16);
+        Ok((Some(word), 4, word, physical, high_physical))
+    }
+
+    fn invalidate_decode_cache(&mut self) {
+        self.decode_cache.clear();
+        self.bus.memory.clear_exec_pages();
     }
 
     fn is_breakpoint(&self, address: u64) -> bool {
@@ -1237,6 +1316,7 @@ impl Machine {
                 || hart.stall != 0
                 || hart.waiting_until.is_some()
                 || hart.csrs.pending_interrupts() & hart.csrs.mie != 0
+                || self.pending_fault.is_some()
             {
                 return;
             }
@@ -1246,31 +1326,81 @@ impl Machine {
             if self.harts[0].csrs.mcountinhibit & 1 == 0 {
                 self.harts[0].csrs.mcycle = self.harts[0].csrs.mcycle.wrapping_add(1);
             }
-            let (word, length, encoding) = match self.fetch() {
-                Ok(fetched) => fetched,
-                Err(trap) => {
-                    if self.end.is_some() {
-                        return;
+            let use_cache = self.options.decode_cache;
+            if use_cache && self.bus.memory.exec_dirty {
+                self.invalidate_decode_cache();
+            }
+            let pc = self.harts[0].pc;
+            let cached = if use_cache {
+                match self.decode_cache_key(pc) {
+                    Some((satp, tag_bits, pcc_lo, pcc_hi)) => {
+                        self.decode_cache
+                            .lookup(pc, satp, tag_bits, pcc_lo, pcc_hi)
                     }
-                    self.enter_trap(trap, outbox);
-                    continue;
+                    None => None,
                 }
+            } else {
+                None
             };
-            let operation = match word {
-                Some(word) => self.decoder.decode(word),
-                None => None,
-            };
-            let operation = match operation {
-                Some(operation) => operation,
+            let (operation, word, encoding, length) = match cached {
+                Some(hit) => {
+                    if self.harts[0].y {
+                        self.harts[0].y_registers.pcc.address = pc;
+                    }
+                    hit
+                }
                 None => {
-                    self.enter_trap(Trap::illegal(encoding), outbox);
-                    continue;
+                    let (word, length, encoding, phys_low, phys_high) = match self.fetch_with_phys()
+                    {
+                        Ok(fetched) => fetched,
+                        Err(trap) => {
+                            if self.end.is_some() {
+                                return;
+                            }
+                            self.last_word = 0;
+                            self.enter_trap(trap, outbox);
+                            continue;
+                        }
+                    };
+                    let operation = match word {
+                        Some(word) => self.decoder.decode(word),
+                        None => None,
+                    };
+                    let operation = match operation {
+                        Some(operation) => operation,
+                        None => {
+                            self.last_word = encoding;
+                            self.enter_trap(Trap::illegal(encoding), outbox);
+                            continue;
+                        }
+                    };
+                    let word = match word {
+                        Some(word) => word,
+                        None => encoding,
+                    };
+                    if use_cache
+                        && let Some((satp, tag_bits, pcc_lo, pcc_hi)) = self.decode_cache_key(pc)
+                    {
+                        self.bus.memory.mark_exec_page(phys_low);
+                        if (phys_high >> 12) != (phys_low >> 12) {
+                            self.bus.memory.mark_exec_page(phys_high);
+                        }
+                        self.decode_cache.insert(
+                            pc,
+                            satp,
+                            tag_bits,
+                            pcc_lo,
+                            pcc_hi,
+                            operation,
+                            word,
+                            encoding,
+                            length,
+                        );
+                    }
+                    (operation, word, encoding, length)
                 }
             };
-            let word = match word {
-                Some(word) => word,
-                None => encoding,
-            };
+            self.last_word = word;
             let mut processor = Processor::new(
                 &mut self.bus,
                 &mut self.harts[0],
@@ -1283,6 +1413,13 @@ impl Machine {
                 result = Err(Trap::illegal(encoding));
             }
             let next_pc = processor.next_pc;
+            if use_cache
+                && (operation == Operation::FenceI
+                    || operation == Operation::SfenceVma
+                    || !self.record.csr_writes.is_empty())
+            {
+                self.invalidate_decode_cache();
+            }
             match result {
                 Ok(()) => {
                     self.harts[0].pc = next_pc;
@@ -1453,6 +1590,7 @@ impl Machine {
             encoding,
             length,
         );
+        self.last_word = word;
         let mut result = operation.execute(&mut processor, word);
         if processor.invalid_register {
             result = Err(Trap::illegal(encoding));
@@ -1519,6 +1657,20 @@ impl Machine {
         };
         hart.trigger_outputs |= firing.outputs;
         firing.trap()
+    }
+}
+
+fn is_capability_trap(cause: TrapCause) -> bool {
+    match cause {
+        TrapCause::Exception(
+            ExceptionCause::Cheri
+            | ExceptionCause::CheriInstructionAccess
+            | ExceptionCause::CheriLoadAccess
+            | ExceptionCause::CheriLoadPageFault
+            | ExceptionCause::CheriStoreAccess
+            | ExceptionCause::CheriStorePageFault,
+        ) => true,
+        _ => false,
     }
 }
 
