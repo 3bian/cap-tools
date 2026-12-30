@@ -8,6 +8,7 @@ use cap_common::facts::column::Column;
 use cap_common::facts::kind::Kind as FactKind;
 use cap_common::facts::relation::Relation;
 use cap_common::facts::writer::Writer;
+use cap_common::lisp::kind::Kind as LispKind;
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::lisp::span::Span;
@@ -28,6 +29,8 @@ use crate::safety::Safety;
 use crate::source::child;
 use crate::source::get;
 use crate::source::head;
+use crate::source::is_map;
+use crate::source::is_vector;
 use crate::source::next;
 use crate::text::Name;
 use crate::text::Text;
@@ -340,10 +343,12 @@ fn statement(
         let mut c = child(system, nodes, found, 1)?;
         while c != NO_NODE {
             let n = get(system, nodes, c)?;
-            if head(system, nodes, c)?.is_some()
-                && n.start.offset <= lo
-                && hi <= n.start.offset + n.length
-            {
+            let is_call_or_form = head(system, nodes, c)?.is_some()
+                || (n.kind == LispKind::List
+                    && n.first != NO_NODE
+                    && !is_map(system, nodes, c)?
+                    && !is_vector(system, nodes, c)?);
+            if is_call_or_form && n.start.offset <= lo && hi <= n.start.offset + n.length {
                 inner = c;
             }
             c = next(system, nodes, c)?;

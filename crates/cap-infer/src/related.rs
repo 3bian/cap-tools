@@ -151,7 +151,7 @@ impl Function {
         }
         let mut v = 0;
         while v < self.var_count {
-            if key.vars & (1u64 << v) != 0
+            if key.vars & (1u128 << v) != 0
                 && (self.is_addressed(&self.vars[v].name) || !self.vars[v].ty.is_integer())
             {
                 return None;
@@ -422,7 +422,7 @@ impl Function {
         let mut d = 0;
         while d < self.dim_count {
             let x = self.dims[d];
-            if x.kind == KEY && x.vars & (1u64 << v) != 0 || x.kind == EXTENT && x.var as usize == v
+            if x.kind == KEY && x.vars & (1u128 << v) != 0 || x.kind == EXTENT && x.var as usize == v
             {
                 state.rel.forget(d);
             }
@@ -505,7 +505,7 @@ impl Function {
                 return Ok(None);
             }
             let nonneg = self.vars[v].nonneg;
-            let k = match self.intern(s, 1u64 << v, false, nonneg) {
+            let k = match self.intern(s, 1u128 << v, false, nonneg) {
                 Some(k) => k,
                 None => return Ok(None),
             };
@@ -599,7 +599,7 @@ impl Function {
         }
         let name = self.vars[x].name;
         let nonneg = self.vars[x].nonneg;
-        let k = match self.intern(name, 1u64 << x, false, nonneg) {
+        let k = match self.intern(name, 1u128 << x, false, nonneg) {
             Some(k) => k,
             None => return plan,
         };

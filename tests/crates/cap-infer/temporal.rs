@@ -302,6 +302,20 @@ fn deep_nesting_fails_closed() {
 }
 
 #[test]
+fn large_variable_scope_does_not_hit_r010() {
+    let mut bindings = String::new();
+    for i in 0..160 {
+        bindings.push_str(&format!("v{i} (the i32 {i}) "));
+    }
+    let src = module(&format!(
+        "(defn f [] i32\n  (let [{bindings}]\n    (add.trap v0 v159)))\n"
+    ));
+    let r = infer("t-many-vars", &src, &[]);
+    assert_eq!(r.status, 0, "{}", r.report);
+    assert!(!r.report.contains(":code R010,"), "{}", r.report);
+}
+
+#[test]
 fn a_locals_address_dies_with_its_let() {
     let src = module(
         "(defn f [] u32

@@ -16,7 +16,7 @@ use crate::options::{FLAGS as INFER_FLAGS, Options, PATH, Path};
 use crate::pass::Infer;
 use crate::whole_tree::{ManifestConfig, run_manifest};
 
-pub static FLAGS: [Flag; 21] = [
+pub static FLAGS: [Flag; 23] = [
     Flag::new(
         b"INPUT",
         Takes::Position,
@@ -73,6 +73,8 @@ pub static FLAGS: [Flag; 21] = [
     INFER_FLAGS[4],
     INFER_FLAGS[5],
     INFER_FLAGS[6],
+    INFER_FLAGS[7],
+    INFER_FLAGS[8],
     TARGET_FLAGS[0],
     TARGET_FLAGS[1],
     TARGET_FLAGS[2],
@@ -249,9 +251,12 @@ pub fn run(system: &mut System) -> i32 {
     }
 
     options.set_target(&target);
-    options.format = common.format;
+    if options.format == cap_common::report::format::Format::Human {
+        options.format = common.format;
+    }
     options.color = common.color;
     options.quiet = common.quiet;
+    options.report_only = options.report.is_active() && output_length == 0;
 
     if manifest_cfg.has_manifest() {
         return run_manifest(system, &options, &manifest_cfg, &codes, &mut reporter);

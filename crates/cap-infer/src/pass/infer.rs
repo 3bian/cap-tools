@@ -38,9 +38,11 @@ use crate::octagon::DEFAULT_OCTAGON_STEPS;
 use crate::octagon::OctVerdict;
 use crate::octagon::OctagonSpatial;
 use crate::options::Options;
+use crate::purecap_port::PurecapPort;
 use crate::raii::Raii;
 use crate::reason::Reason;
 use crate::reason::Wrong;
+use crate::report::Report;
 use crate::retrofit::NllIssueKind;
 use crate::retrofit::NllLeasePass;
 use crate::retrofit::WildnessPass;
@@ -86,6 +88,7 @@ pub struct Infer {
     pub leasing: Leasing,
     pub(super) scanning: bool,
     pub writer: Option<Writer>,
+    pub report: Report,
     pub settle: Settle,
     pub concurrency: ConcurrencyAnalysis,
 }
@@ -450,6 +453,8 @@ impl Infer {
                 if options.map_locations {
                     file_length = self.place(system, nodes, &mut f.span, &mut file)?;
                 }
+                self.report
+                    .push_finding(&file[..file_length], name.get(), &f);
                 if let Some(d) = self
                     .gate
                     .run(&self.codes, &f, &file[..file_length], with_fix)
@@ -662,6 +667,7 @@ impl Infer {
             leasing: Leasing::new(),
             scanning: false,
             writer: None,
+            report: Report::new(),
             settle: Settle::new(),
             concurrency: ConcurrencyAnalysis::new(),
         })
@@ -808,7 +814,7 @@ impl Infer {
                 return Err(lisp(e));
             }
         };
-        let mut out = if report {
+        let mut out = if report && !options.report_only {
             match Output::new(system, output, PAGES) {
                 Ok(o) => Some(o),
                 Err(e) => {
@@ -863,6 +869,15 @@ impl Infer {
             result = if self.scanning {
                 self.leasing.scan_form(system, &mut nodes)
             } else {
+                if report && (options.report.is_active() || !options.facts.is_empty()) {
+                    PurecapPort::new(options.pointer_bytes).scan_form(
+                        system,
+                        &mut nodes,
+                        input,
+                        0,
+                        &mut self.report,
+                    );
+                }
                 self.form(
                     system, options, input, &mut nodes, &mut out, &mut facts, reporter, report,
                 )
@@ -880,6 +895,12 @@ impl Infer {
             && result.is_ok()
         {
             result = Err(window(e));
+        }
+        if report
+            && result.is_ok()
+            && let Some(w) = &mut facts
+        {
+            self.report.write_facts(system, w, options.unit);
         }
         if given {
             self.writer = facts;
@@ -914,7 +935,18 @@ impl Infer {
         };
         let r = self.passes(system, options, input, output, &mut reporter);
         match r {
-            Ok(n) => outcome.signatures = n,
+            Ok(n) => {
+                outcome.signatures = n;
+                if options.report.is_active() {
+                    let sink = if options.report_only {
+                        output
+                    } else {
+                        File::OUTPUT
+                    };
+                    self.report
+                        .render(system, sink, options.report, options.format, options.color);
+                }
+            }
             Err(e) => {
                 let span = Span::new(0, cap_common::lisp::position::Position::new(), 0);
                 if let Some(mut d) =

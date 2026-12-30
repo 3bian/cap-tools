@@ -1163,7 +1163,7 @@ impl Function {
             let k = self.keys[l.base as usize];
             let mut v = 0;
             while v < self.var_count {
-                if k.vars == 1u64 << v && self.vars[v].param != NONE && k.text == self.vars[v].name
+                if k.vars == 1u128 << v && self.vars[v].param != NONE && k.text == self.vars[v].name
                 {
                     size.present = true;
                     size.param = self.vars[v].param;

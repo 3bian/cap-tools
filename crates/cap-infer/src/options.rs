@@ -12,12 +12,13 @@ use cap_common::target::target::Target;
 
 use crate::ignore::Ignore;
 pub use crate::options::path::Path;
+use crate::report::ReportView;
 use crate::safety::Checks;
 use crate::safety::Enforcement;
 
 pub const CONTRACTS: usize = 32;
 
-pub const FLAGS: [Flag; 7] = [
+pub const FLAGS: [Flag; 9] = [
     Flag::new(
         b"--contracts",
         Takes::Value,
@@ -37,6 +38,12 @@ pub const FLAGS: [Flag; 7] = [
         b"write this file's inferred signatures as extern contracts",
     ),
     Flag::new(
+        b"--format",
+        Takes::Value,
+        b"FMT",
+        b"report output format: human or lisp",
+    ),
+    Flag::new(
         b"--ignore-raii",
         Takes::Nothing,
         b"",
@@ -53,6 +60,12 @@ pub const FLAGS: [Flag; 7] = [
         Takes::Nothing,
         b"",
         b"compile regions whose temporal safety is unproven, wrapped as (unsafe {:ignore :temporal})",
+    ),
+    Flag::new(
+        b"--report",
+        Takes::Value,
+        b"VIEW",
+        b"emit unified report: summary, hotspots, purecap, or all",
     ),
     Flag::new(
         b"--strict-safety",
@@ -84,6 +97,8 @@ pub struct Options {
     pub source: Option<cap_common::system::file::File>,
     pub map_locations: bool,
     pub quiet: bool,
+    pub report: ReportView,
+    pub report_only: bool,
 }
 
 impl Options {
@@ -118,6 +133,8 @@ impl Options {
             source: None,
             map_locations: false,
             quiet: false,
+            report: ReportView::None,
+            report_only: false,
         }
     }
 
@@ -141,6 +158,28 @@ impl Options {
                 Some(p) => {
                     self.contracts[self.contract_count] = p;
                     self.contract_count += 1;
+                    true
+                }
+                None => false,
+            };
+        }
+        if flag == b"--format" {
+            return match value {
+                b"human" => {
+                    self.format = Format::Human;
+                    true
+                }
+                b"lisp" => {
+                    self.format = Format::Lisp;
+                    true
+                }
+                _ => false,
+            };
+        }
+        if flag == b"--report" {
+            return match ReportView::parse(value) {
+                Some(view) => {
+                    self.report = view;
                     true
                 }
                 None => false,

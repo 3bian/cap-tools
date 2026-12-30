@@ -11,7 +11,7 @@ pub struct Dim {
     pub kind: u8,
     pub key: u8,
     pub text: Name,
-    pub vars: u64,
+    pub vars: u128,
     pub var: u8,
     pub param: u8,
 }

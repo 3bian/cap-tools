@@ -1,7 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
-pub const VARS: usize = 64;
+pub const VARS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Aliases {

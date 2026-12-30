@@ -288,8 +288,8 @@ impl Function {
         if !inside {
             return;
         }
-        if index.is_constant_of(0) && v < 64 {
-            state.zt_nz |= 1u64 << v;
+        if index.is_constant_of(0) && v < crate::aliases::VARS {
+            state.zt_nz |= 1u128 << v;
         }
         if let Some(len) = self.extent_of(&base, true)
             && let Some(at) = self.lin_of(&index, true)
@@ -520,8 +520,8 @@ impl Function {
             Some(n) => n,
             None => return Ok(None),
         };
-        let mut vars = 0u64;
-        let mut base_key_vars = 0u64;
+        let mut vars = 0u128;
+        let mut base_key_vars = 0u128;
         if let Some(k) = self.key_of(system, nodes, module, base)? {
             base_key_vars = self.keys[k as usize].vars;
         }
@@ -814,7 +814,7 @@ impl Function {
                     return Ok(Length::unknown(Reason::MissingBound));
                 }
                 let nonneg = self.vars[v].nonneg;
-                return Ok(match self.intern(s, 1u64 << v, false, nonneg) {
+                return Ok(match self.intern(s, 1u128 << v, false, nonneg) {
                     Some(k) => Length::key(k),
                     None => Length::unknown(Reason::MissingBound),
                 });
@@ -1588,8 +1588,12 @@ impl Function {
         let s1 = self.zt_source(system, nodes, module, state, a1)?;
         let s2 = self.zt_source(system, nodes, module, state, a2)?;
         if let (Some((v1, i1)), Some((v2, i2))) = (s1, s2) {
-            let nz1 = i1.is_constant_of(0) && v1 < 64 && state.zt_nz & (1u64 << v1) != 0;
-            let nz2 = i2.is_constant_of(0) && v2 < 64 && state.zt_nz & (1u64 << v2) != 0;
+            let nz1 = i1.is_constant_of(0)
+                && v1 < crate::aliases::VARS
+                && state.zt_nz & (1u128 << v1) != 0;
+            let nz2 = i2.is_constant_of(0)
+                && v2 < crate::aliases::VARS
+                && state.zt_nz & (1u128 << v2) != 0;
             if nz1 && !nz2 {
                 self.assume_zt_nonzero(state, v2, i2);
             } else if nz2 && !nz1 {
@@ -1664,7 +1668,7 @@ impl Function {
                 let (mask, _, _) = state.aliases.get(x);
                 if base.mask == 0 || mask == 0 || mask & base.mask != 0 {
                     state.zt[x] = false;
-                    state.zt_nz &= !(1u64 << x);
+                    state.zt_nz &= !(1u128 << x);
                 }
             }
             if state.zt_src[x] != NONE {

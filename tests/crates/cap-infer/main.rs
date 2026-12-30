@@ -156,7 +156,17 @@ fn run_pass_target(
     let mut i = 0;
     while i < flags.len() {
         let flag = flags[i];
-        let value = if flag == "--contracts" || flag == "--emit-signatures" {
+        if flag == "--format" {
+            i += 1;
+            options.format = match flags[i] {
+                "human" => Format::Human,
+                "lisp" => Format::Lisp,
+                other => panic!("unknown format {other}"),
+            };
+            i += 1;
+            continue;
+        }
+        let value = if flag == "--contracts" || flag == "--emit-signatures" || flag == "--report" {
             i += 1;
             flags[i]
         } else {
@@ -168,6 +178,7 @@ fn run_pass_target(
         );
         i += 1;
     }
+    options.report_only = options.report.is_active();
     let out_path = dir.join("out.lisp");
     let report_path = dir.join("report.lisp");
     let out = system
@@ -214,4 +225,56 @@ fn run_pass_target(
 
 pub fn module(forms: &str) -> String {
     format!("(ns m {{:stage :checked}})\n{forms}")
+}
+
+#[test]
+fn unified_report_views_emit_human_lisp_and_infer_finding_facts() {
+    let src = module(
+        "(defn hazard [p (ptr u8)] u64\n\
+           (let [raw (cast u64 p)\n\
+                 forged (cast (ptr u8) 4096)]\n\
+             (bit-xor raw 1)))\n",
+    );
+    let r_purecap = infer_target(
+        "report_purecap_lisp",
+        &src,
+        "rv64imafdcy",
+        &["--report", "purecap", "--format", "lisp"],
+    );
+    assert_eq!(r_purecap.status, 0, "{}", r_purecap.report);
+    assert!(
+        r_purecap.output.contains("(report {:view :purecap"),
+        "expected Clojure LISP report:\n{}",
+        r_purecap.output
+    );
+    assert!(
+        r_purecap.output.contains(":kind :ptr-to-int-cast"),
+        "expected ptr-to-int-cast finding:\n{}",
+        r_purecap.output
+    );
+    assert!(
+        r_purecap.output.contains(":kind :int-to-ptr-forge"),
+        "expected int-to-ptr-forge finding:\n{}",
+        r_purecap.output
+    );
+    assert!(
+        r_purecap.facts.contains("(facts infer_finding "),
+        "expected infer_finding relational facts:\n{}",
+        r_purecap.facts
+    );
+
+    let r_human = infer_target(
+        "report_all_human",
+        &src,
+        "rv64imafdcy",
+        &["--report", "all", "--format", "human"],
+    );
+    assert_eq!(r_human.status, 0, "{}", r_human.report);
+    assert!(
+        r_human.output.contains("cap-infer report [view=all]")
+            && r_human.output.contains("hotspots:")
+            && r_human.output.contains("purecap/ptr-to-int-cast"),
+        "expected human report with hotspots and purecap finding:\n{}",
+        r_human.output
+    );
 }

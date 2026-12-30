@@ -28,7 +28,7 @@ pub struct State {
     pub byte_scaled: [bool; VARS],
     pub zt_src: [u8; VARS],
     pub zt_off: [Length; VARS],
-    pub zt_nz: u64,
+    pub zt_nz: u128,
 }
 
 impl State {

@@ -662,3 +662,20 @@ fn lisp_direct_retrofitting_expansion_five_case_suite() {
         }) == Err(RepairRejectReason::CrossFfiPanicUnwind)
     );
 }
+
+#[test]
+fn two_arg_free_helper_is_not_tagged_as_record_destructor() {
+    let source = "\
+(ns mod {:language :c})
+(record Wksp [n u32])
+(record Alloc [tag u32])
+(defn Wksp_free [w (ptr Wksp), a Alloc] unit (return unit))
+";
+    let r = crate::infer("two-arg-free-not-destructor", source, &[]);
+    assert_eq!(r.status, 0, "{}", r.report);
+    assert!(
+        !r.output.contains(":destructor Wksp_free"),
+        "2-arg *_free must not be tagged as :destructor:\n{}",
+        r.output
+    );
+}

@@ -733,7 +733,19 @@ impl Raii {
                 return Ok(());
             }
             let p_type = next(system, nodes, first_p)?;
-            if let Some(rec) = pointed_record(system, nodes, p_type)?
+            let after_p = if p_type != NO_NODE {
+                let n = next(system, nodes, p_type)?;
+                if n != NO_NODE && is_map(system, nodes, n)? {
+                    next(system, nodes, n)?
+                } else {
+                    n
+                }
+            } else {
+                NO_NODE
+            };
+            if p_type != NO_NODE
+                && after_p == NO_NODE
+                && let Some(rec) = pointed_record(system, nodes, p_type)?
                 && is_destructor_name(fname.get(), rec.get())
             {
                 self.set_record_dtor(&rec, &fname);

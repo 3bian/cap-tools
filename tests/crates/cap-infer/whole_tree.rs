@@ -699,3 +699,84 @@ fn defer_cross_tu_warnings_defers_w019_w020_w022_raii_while_keeping_w032_immedia
         w032_deferred.report
     );
 }
+
+#[test]
+fn manifest_report_emits_purecap_hotspots_and_infer_finding_facts() {
+    let dir = scratch_dir("wt-manifest-report");
+    write(
+        &dir,
+        "port.lisp",
+        r#"(ns port {:language :c})
+(declare sink [p (ptr u8)] unit)
+(defn _start [p (ptr u8)] i32
+  (let [raw (cast u64 p)]
+    (unsafe {:ignore :spatial, :safety "imported with --ignore-spatial: `p` passed to `sink`"}
+      (sink p))
+    (return (cast i32 raw))))
+"#,
+    );
+    write(
+        &dir,
+        "port.build.lisp",
+        r#"(build-manifest
+  {:version 1
+   :output "port"
+   :entry "_start"
+   :bits 64
+   :units
+   [{:object "port.o" :source-lisp "port.lisp"}]})
+"#,
+    );
+
+    let facts = dir.join("port.facts");
+    let r = run_infer_cli(
+        &dir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imacy",
+            "--abi",
+            "lp64",
+            "--manifest",
+            "port.build.lisp",
+            "--report",
+            "all",
+            "--facts",
+            facts.to_str().unwrap(),
+        ],
+    );
+    let stdout = as_str(&r.stdout);
+    let stderr = as_str(&r.stderr);
+    assert_eq!(r.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stdout.contains("cap-infer report [view=all]"), "{stdout}");
+    assert!(stdout.contains("ptr-to-int-cast"), "{stdout}");
+    assert!(stdout.contains("unresolved-cross-tu"), "{stdout}");
+
+    let ftext = std::fs::read_to_string(&facts).unwrap();
+    assert!(ftext.contains("(facts infer_finding "), "{ftext}");
+    assert!(ftext.contains("ptr-to-int-cast"), "{ftext}");
+    assert!(ftext.contains("unresolved-cross-tu"), "{ftext}");
+
+    let lisp_r = run_infer_cli(
+        &dir,
+        &[
+            "--color",
+            "never",
+            "--target",
+            "rv64imacy",
+            "--abi",
+            "lp64",
+            "--manifest",
+            "port.build.lisp",
+            "--report",
+            "purecap",
+            "--format",
+            "lisp",
+        ],
+    );
+    let lout = as_str(&lisp_r.stdout);
+    assert_eq!(lisp_r.status.code(), Some(0), "{}", as_str(&lisp_r.stderr));
+    assert!(lout.trim_start().starts_with("(report {:view :purecap"), "{lout}");
+    assert!(lout.contains(":domain :purecap"), "{lout}");
+}

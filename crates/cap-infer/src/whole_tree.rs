@@ -24,6 +24,7 @@ use cap_common::report::color::RED;
 use cap_common::report::color::RESET;
 use cap_common::report::color::YELLOW;
 use cap_common::report::diagnostic::Diagnostic;
+use cap_common::report::format::Format;
 use cap_common::report::reporter::Reporter;
 use cap_common::report::severity::Severity;
 use cap_common::system::access::Access;
@@ -44,6 +45,9 @@ use cap_common::window::worklist::Worklist;
 
 use crate::options::Options;
 use crate::options::PATH;
+use crate::purecap_port::PurecapPort;
+use crate::report::Report;
+use crate::report::ReportEntry;
 use crate::safety::EnforcedBy;
 pub use crate::whole_tree::manifest_config::ManifestConfig;
 
@@ -321,7 +325,7 @@ impl FnContext {
             counted_by_mask: 0,
             zero_term_mask: 0,
             bound_const: [0; 4],
-            counted_by_param: [0xff; 4],
+            counted_by_param: [0xffu8; 4],
             null_safe: false,
             allocates: false,
             unknown_call_on_param: false,
@@ -603,7 +607,7 @@ impl WholeTree {
             tier: TIER_UNREACHABLE,
             blame_max_tier: TIER_UNREACHABLE,
             bound_const: [0; 4],
-            counted_by_param: [0xff; 4],
+            counted_by_param: [0xffu8; 4],
             edge_head: NONE,
             blame_count: 0,
             may_free_mask: 0,
@@ -859,6 +863,54 @@ fn check_condition_bounds(
         {
             fctx.null_safe = true;
         }
+    }
+}
+
+fn collect_whole_tree_report(system: &mut System, wt: &mut WholeTree, report: &mut Report) {
+    let mut ubuf = [0u8; PATH];
+    let mut cbuf = [0u8; NAME_MAX];
+    let mut kbuf = [0u8; NAME_MAX];
+    let scount = wt.sites.length();
+    let mut si = 0u64;
+    while si < scount {
+        let mut rec = [0u8; SITE_REC];
+        if wt.sites.get(system, si, &mut rec).is_ok() {
+            let site = UnsafeSite::decode(&rec);
+            if site.resolved == 0 {
+                let un = wt.unit_path(system, site.unit, &mut ubuf);
+                let cn = wt.sym_name(system, site.caller, &mut cbuf);
+                let kn = if site.callee != NONE {
+                    wt.sym_name(system, site.callee, &mut kbuf)
+                } else {
+                    0
+                };
+                let enforced: &[u8] = if site.enforced_by_cheri != 0 {
+                    b"hardware-cheri"
+                } else {
+                    b"none"
+                };
+                let domain: &[u8] = match site.kind {
+                    KIND_TEMPORAL => b"temporal",
+                    KIND_RAII => b"raii",
+                    _ => b"spatial",
+                };
+                let subject: &[u8] = if kn > 0 { &kbuf[..kn] } else { &cbuf[..cn] };
+                report.push(ReportEntry::new(
+                    &ubuf[..un],
+                    site.offset.saturating_add(1),
+                    &cbuf[..cn],
+                    domain,
+                    b"unresolved-cross-tu",
+                    b"warning",
+                    b"unproven",
+                    enforced,
+                    subject,
+                    b"unresolved cross-TU unsafe region",
+                    b"add contract or narrow capability across call boundary",
+                ));
+            }
+        }
+        si += 1;
     }
 }
 
@@ -1563,7 +1615,22 @@ fn parse_safety_callee(safety: &[u8], out: &mut [u8; NAME_MAX]) -> usize {
     0
 }
 
-fn pass1_scan_units(system: &mut System, wt: &mut WholeTree, temp_dir: &[u8]) {
+fn pass1_scan_units(
+    system: &mut System,
+    wt: &mut WholeTree,
+    temp_dir: &[u8],
+    options: &Options,
+    report: &mut Report,
+) {
+    let scan_purecap = options.report.includes_domain(b"purecap");
+    let ptr_bytes = if options.pointer_bytes > 0 {
+        u64::from(options.pointer_bytes)
+    } else if wt.is_cheri_hw {
+        16
+    } else {
+        8
+    };
+    let mut purecap = PurecapPort::new(ptr_bytes);
     let unit_count = wt.unit_meta.length() as u32;
     let mut u = 0u32;
     let mut path_buf = [0u8; PATH];
@@ -1621,11 +1688,16 @@ fn pass1_scan_units(system: &mut System, wt: &mut WholeTree, temp_dir: &[u8]) {
                 || entry.kind == FormKind::Defn
                 || entry.kind == FormKind::Extern
                 || entry.kind == FormKind::Declare
+                || (scan_purecap
+                    && (entry.kind == FormKind::Def || entry.kind == FormKind::Record))
             {
                 reader.restart();
                 FormIndex::seek_to_form(&mut reader.input, &entry);
                 reader.position.offset = entry.byte_offset;
                 if let Ok(true) = reader.run(system, &mut nodes) {
+                    if scan_purecap {
+                        purecap.scan_form(system, &mut nodes, &path_buf[..pn], 0, report);
+                    }
                     if entry.kind == FormKind::Ns {
                         if let Ok(Some(amap)) = nodes.child(system, 0, 2)
                             && map_lookup(system, &mut nodes, amap, b":compartment") != NO_NODE
@@ -1634,7 +1706,7 @@ fn pass1_scan_units(system: &mut System, wt: &mut WholeTree, temp_dir: &[u8]) {
                         }
                     } else if entry.kind == FormKind::Extern || entry.kind == FormKind::Declare {
                         parse_extern_contract(system, wt, &mut nodes);
-                    } else {
+                    } else if entry.kind == FormKind::Defn {
                         scan_defn(
                             system,
                             wt,
@@ -2361,13 +2433,21 @@ pub fn run_manifest(
         }
     }
 
-    pass1_scan_units(system, &mut wt, dir_slice);
+    let mut report = Report::new();
+    pass1_scan_units(system, &mut wt, dir_slice, options, &mut report);
     pass2_fixed_point(system, &mut wt);
     pass2_evaluate_sites_and_bugs(system, &mut wt, codes, reporter, &mut facts_writer);
     pass3_reachability(system, &mut wt, cfg, dir_slice);
 
+    if options.report.is_active() {
+        collect_whole_tree_report(system, &mut wt, &mut report);
+    }
+
     if let Some(w) = &mut facts_writer {
         write_whole_tree_facts(system, &mut wt, w, manifest_path);
+        if options.report.is_active() {
+            report.write_facts(system, w, 0);
+        }
         let _ = w.finish(system);
     }
     if let Some(f) = facts_file {
@@ -2375,14 +2455,34 @@ pub fn run_manifest(
     }
 
     if !options.quiet {
-        let colored = options.color.enabled(system, File::OUTPUT);
-        write_summary(
-            system,
-            &mut wt,
-            manifest_path,
-            &facts_buf[..facts_len],
-            colored,
-        );
+        if options.report.is_active() {
+            if options.format != Format::Lisp {
+                let colored = options.color.enabled(system, File::OUTPUT);
+                write_summary(
+                    system,
+                    &mut wt,
+                    manifest_path,
+                    &facts_buf[..facts_len],
+                    colored,
+                );
+            }
+            report.render(
+                system,
+                File::OUTPUT,
+                options.report,
+                options.format,
+                options.color,
+            );
+        } else {
+            let colored = options.color.enabled(system, File::OUTPUT);
+            write_summary(
+                system,
+                &mut wt,
+                manifest_path,
+                &facts_buf[..facts_len],
+                colored,
+            );
+        }
     }
 
     let failed = wt.x001_count > 0

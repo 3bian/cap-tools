@@ -100,11 +100,13 @@ pub fn get(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Node, E
 }
 
 pub fn head(system: &mut System, nodes: &mut Nodes, index: u32) -> Result<Option<Name>, Error> {
-    let Some(mut stream) = FormStream::enter_list(system, nodes, index).map_err(lisp)? else {
-        return Ok(None);
+    let mut stream = match FormStream::enter_list(system, nodes, index).map_err(lisp)? {
+        Some(s) => s,
+        None => return Ok(None),
     };
-    let Some(first) = stream.next_symbol(system, nodes).map_err(lisp)? else {
-        return Ok(None);
+    let first = match stream.next_symbol(system, nodes).map_err(lisp)? {
+        Some(f) => f,
+        None => return Ok(None),
     };
     symbol(system, nodes, first)
 }

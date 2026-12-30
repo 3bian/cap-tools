@@ -125,11 +125,13 @@ pub struct Function {
 }
 
 impl Function {
-    fn add_var(&mut self, state: &mut State, name: Name, ty: TypeInfo) -> Result<usize, Error> {
+    fn add_var(&mut self, state: &mut State, name: Name, ty: TypeInfo) -> Option<usize> {
         if self.var_count == VARS {
-            return Err(Error::Limit(
-                b"more variables in scope than inference keeps",
-            ));
+            if let Some(outer) = self.find_var(&name) {
+                self.forget_var(state, outer);
+                self.rel_forget_var(state, outer);
+            }
+            return None;
         }
         let v = self.var_count;
         self.var_count += 1;
@@ -147,11 +149,9 @@ impl Function {
             state.zt_src[v] = NONE;
             state.zt_off[v] = Length::unknown(Reason::MissingBound);
             self.slice_len_key[v] = NONE;
+            state.zt_nz &= !(1u128 << v);
         }
-        if v < 64 {
-            state.zt_nz &= !(1u64 << v);
-        }
-        Ok(v)
+        Some(v)
     }
 
     fn address_taken(&mut self, x: Name) {
@@ -312,9 +312,7 @@ impl Function {
         if x < VARS {
             state.zt_src[x] = v.zt_src;
             state.zt_off[x] = v.zt_off;
-        }
-        if x < 64 {
-            state.zt_nz &= !(1u64 << x);
+            state.zt_nz &= !(1u128 << x);
         }
         if v.provenance.kind != crate::value::FROM_NOTHING && self.vars[x].param == NONE {
             self.vars[x].provenance = v.provenance;
@@ -374,27 +372,36 @@ impl Function {
                         Some(t) => t,
                         None => self.type_of(&v),
                     };
-                    let x = self.add_var(state, name, ty)?;
-                    self.vars[x].type_text = written;
-                    if mutable && ty.is_integer() && !self.vars[x].nonneg {
-                        let start = v.linear.is_constant() && v.linear.constant >= 0
-                            || v.linear.known
-                                && v.linear.minus == NONE
-                                && v.linear.constant >= 0
-                                && self.nonneg(state, v.linear.base);
-                        self.vars[x].nonneg = start && self.is_counter(&name);
-                    } else if !mutable
-                        && ty.is_integer()
-                        && v.linear.known
-                        && v.linear.minus == NONE
-                        && v.linear.constant >= 0
-                        && self.nonneg(state, v.linear.base)
-                    {
-                        self.vars[x].nonneg = true;
+                    if let Some(x) = self.add_var(state, name, ty) {
+                        self.vars[x].type_text = written;
+                        if mutable && ty.is_integer() && !self.vars[x].nonneg {
+                            let start = v.linear.is_constant() && v.linear.constant >= 0
+                                || v.linear.known
+                                    && v.linear.minus == NONE
+                                    && v.linear.constant >= 0
+                                    && self.nonneg(state, v.linear.base);
+                            self.vars[x].nonneg = start && self.is_counter(&name);
+                        } else if !mutable
+                            && ty.is_integer()
+                            && v.linear.known
+                            && v.linear.minus == NONE
+                            && v.linear.constant >= 0
+                            && self.nonneg(state, v.linear.base)
+                        {
+                            self.vars[x].nonneg = true;
+                        }
+                        let plan = self.rel_plan(x, &rhs);
+                        self.bind(state, x, &v);
+                        self.rel_apply(state, &plan);
+                    } else if v.reaches() && v.mask != 0 {
+                        self.expose(
+                            state,
+                            &v,
+                            Reason::HandBuiltContainer,
+                            false,
+                            &Provenance::none(),
+                        );
                     }
-                    let plan = self.rel_plan(x, &rhs);
-                    self.bind(state, x, &v);
-                    self.rel_apply(state, &plan);
                 }
                 if e == NO_NODE {
                     break;
@@ -696,13 +703,13 @@ impl Function {
     pub fn forget_var(&mut self, state: &mut State, v: usize) {
         let mut k = 0;
         while k < self.key_count {
-            if self.keys[k].live && self.keys[k].vars & (1u64 << v) != 0 {
+            if self.keys[k].live && self.keys[k].vars & (1u128 << v) != 0 {
                 self.forget_key(state, k as u8);
             }
             k += 1;
         }
-        if v < 64 {
-            state.zt_nz &= !(1u64 << v);
+        if v < VARS {
+            state.zt_nz &= !(1u128 << v);
         }
         let mut x = 0;
         while x < VARS {
@@ -758,8 +765,17 @@ impl Function {
         self.depth += 1;
         if let Some(name) = symbol(system, nodes, name_node)? {
             let ty = self.type_of(&v);
-            let x = self.add_var(&mut yes, name, ty)?;
-            self.bind(&mut yes, x, &v);
+            if let Some(x) = self.add_var(&mut yes, name, ty) {
+                self.bind(&mut yes, x, &v);
+            } else if v.reaches() && v.mask != 0 {
+                self.expose(
+                    &mut yes,
+                    &v,
+                    Reason::HandBuiltContainer,
+                    false,
+                    &Provenance::none(),
+                );
+            }
         }
         let va = self.expr(system, nodes, module, &mut yes, a)?;
         self.pop_vars(&mut yes, count);
@@ -770,7 +786,7 @@ impl Function {
         Ok(va.join(&vb))
     }
 
-    pub fn intern(&mut self, text: Name, vars: u64, memory: bool, nonneg: bool) -> Option<u8> {
+    pub fn intern(&mut self, text: Name, vars: u128, memory: bool, nonneg: bool) -> Option<u8> {
         let mut k = 0;
         while k < self.key_count {
             if self.keys[k].live && self.keys[k].text == text && self.keys[k].vars == vars {
@@ -845,7 +861,7 @@ impl Function {
             Some(n) => n,
             None => return Ok(None),
         };
-        let mut vars = 0u64;
+        let mut vars = 0u128;
         let mut memory = false;
         self.reads(system, nodes, module, node, &mut vars, &mut memory)?;
         let mut nonneg = false;
@@ -1367,71 +1383,72 @@ impl Function {
             }
             if let Some(name) = symbol(system, nodes, p)? {
                 let ty = module.types.describe(system, nodes, t)?;
-                let v = self.add_var(state, name, ty)?;
-                self.vars[v].type_text = type_text(system, nodes, t)?;
-                self.vars[v].param = index;
-                self.vars[v].insert = Insert::at(system, nodes, map, t)?;
-                let mut prov = Provenance::none();
-                prov.kind = FROM_PARAM;
-                prov.a = name.short_or_empty();
-                prov.param = index;
-                self.vars[v].provenance = prov;
-                if ty.is_pointer() {
-                    let mut site =
-                        Site::new(crate::site::Kind::Param, name, span(system, nodes, p)?);
-                    site.param = index;
-                    if let Some(s) = self.site_at(get(system, nodes, p)?.id, site) {
-                        state.site[s] = crate::state::LIVE;
-                        state.aliases.add(v, 1 << s, 1 << s, 0);
-                    }
-                    state.length[v] = if ty.one {
-                        Length::constant(1)
-                    } else if ty.is_slice {
-                        let mut lt = Text::new();
-                        lt.put(b"(len ");
-                        lt.put(name.get());
-                        lt.put(b")");
-                        if let Some(ln) = Name::from(lt.get())
-                            && let Some(k) = self.intern(ln, 1u64 << v, false, true)
-                        {
-                            self.slice_len_key[v] = k;
-                            Length::key(k)
+                if let Some(v) = self.add_var(state, name, ty) {
+                    self.vars[v].type_text = type_text(system, nodes, t)?;
+                    self.vars[v].param = index;
+                    self.vars[v].insert = Insert::at(system, nodes, map, t)?;
+                    let mut prov = Provenance::none();
+                    prov.kind = FROM_PARAM;
+                    prov.a = name.short_or_empty();
+                    prov.param = index;
+                    self.vars[v].provenance = prov;
+                    if ty.is_pointer() {
+                        let mut site =
+                            Site::new(crate::site::Kind::Param, name, span(system, nodes, p)?);
+                        site.param = index;
+                        if let Some(s) = self.site_at(get(system, nodes, p)?.id, site) {
+                            state.site[s] = crate::state::LIVE;
+                            state.aliases.add(v, 1 << s, 1 << s, 0);
+                        }
+                        state.length[v] = if ty.one {
+                            Length::constant(1)
+                        } else if ty.is_slice {
+                            let mut lt = Text::new();
+                            lt.put(b"(len ");
+                            lt.put(name.get());
+                            lt.put(b")");
+                            if let Some(ln) = Name::from(lt.get())
+                                && let Some(k) = self.intern(ln, 1u128 << v, false, true)
+                            {
+                                self.slice_len_key[v] = k;
+                                Length::key(k)
+                            } else {
+                                Length::unknown(Reason::MissingBound)
+                            }
                         } else {
                             Length::unknown(Reason::MissingBound)
+                        };
+                        state.behind[v] = if ty.one || ty.is_slice {
+                            Length::constant(0)
+                        } else {
+                            Length::unknown(Reason::MissingBound)
+                        };
+                    }
+                    if map != NO_NODE {
+                        let mut c = crate::source::lookup(system, nodes, map, b":counted-by")?;
+                        if c == NO_NODE {
+                            c = crate::source::lookup(system, nodes, map, b":sized-by")?;
                         }
-                    } else {
-                        Length::unknown(Reason::MissingBound)
-                    };
-                    state.behind[v] = if ty.one || ty.is_slice {
-                        Length::constant(0)
-                    } else {
-                        Length::unknown(Reason::MissingBound)
-                    };
-                }
-                if map != NO_NODE {
-                    let mut c = crate::source::lookup(system, nodes, map, b":counted-by")?;
-                    if c == NO_NODE {
-                        c = crate::source::lookup(system, nodes, map, b":sized-by")?;
-                    }
-                    if c == NO_NODE {
-                        c = crate::source::lookup(system, nodes, map, b":counted-by-or-null")?;
-                    }
-                    if c == NO_NODE {
-                        c = crate::source::lookup(system, nodes, map, b":sized-by-or-null")?;
-                    }
-                    if c == NO_NODE {
-                        c = crate::source::lookup(system, nodes, map, b":ended-by")?;
-                    }
-                    if let Some(k) = integer(system, nodes, c)? {
-                        self.vars[v].counted = true;
-                        self.vars[v].counted_constant = k;
-                    } else if let Some(n) = symbol(system, nodes, c)? {
-                        self.vars[v].counted = true;
-                        self.vars[v].counted_name = n;
-                    }
-                    let zt = crate::source::lookup(system, nodes, map, b":zero-terminated")?;
-                    if zt != NO_NODE && crate::module::is_true(system, nodes, zt)? {
-                        self.vars[v].zero_terminated = true;
+                        if c == NO_NODE {
+                            c = crate::source::lookup(system, nodes, map, b":counted-by-or-null")?;
+                        }
+                        if c == NO_NODE {
+                            c = crate::source::lookup(system, nodes, map, b":sized-by-or-null")?;
+                        }
+                        if c == NO_NODE {
+                            c = crate::source::lookup(system, nodes, map, b":ended-by")?;
+                        }
+                        if let Some(k) = integer(system, nodes, c)? {
+                            self.vars[v].counted = true;
+                            self.vars[v].counted_constant = k;
+                        } else if let Some(n) = symbol(system, nodes, c)? {
+                            self.vars[v].counted = true;
+                            self.vars[v].counted_name = n;
+                        }
+                        let zt = crate::source::lookup(system, nodes, map, b":zero-terminated")?;
+                        if zt != NO_NODE && crate::module::is_true(system, nodes, zt)? {
+                            self.vars[v].zero_terminated = true;
+                        }
                     }
                 }
             }
@@ -1448,7 +1465,7 @@ impl Function {
                     {
                         self.vars[v].counted_param = self.vars[w].param;
                         let nonneg = self.vars[w].nonneg;
-                        if let Some(k) = self.intern(n, 1u64 << w, false, nonneg) {
+                        if let Some(k) = self.intern(n, 1u128 << w, false, nonneg) {
                             state.length[v] = Length::key(k);
                         }
                     }
@@ -1490,7 +1507,7 @@ impl Function {
             self.rel_forget_var(state, v);
             let mut k = 0;
             while k < self.key_count {
-                if self.keys[k].vars & (1u64 << v) != 0 {
+                if self.keys[k].vars & (1u128 << v) != 0 {
                     self.keys[k].live = false;
                 }
                 k += 1;
@@ -1612,14 +1629,14 @@ impl Function {
         nodes: &mut Nodes,
         module: &mut Module,
         node: u32,
-        vars: &mut u64,
+        vars: &mut u128,
         memory: &mut bool,
     ) -> Result<(), Error> {
         let n = get(system, nodes, node)?;
         if n.kind == Kind::Symbol {
             if let Some(s) = symbol(system, nodes, node)? {
                 if let Some(v) = self.find_var(&s) {
-                    *vars |= 1u64 << v;
+                    *vars |= 1u128 << v;
                 } else if module.member(system, &Name::new(), &s)?.is_some() {
                     *memory = true;
                 }
@@ -2274,7 +2291,7 @@ impl Function {
                         } else {
                             TypeInfo::other()
                         };
-                        if let Ok(vid) = self.add_var(&mut cs, bn, ty)
+                        if let Some(vid) = self.add_var(&mut cs, bn, ty)
                             && ty.one
                         {
                             cs.length[vid] = Length::constant(1);
@@ -2382,7 +2399,7 @@ impl Function {
             }
             if var.ty.is_integer() || var.ty.shape == Shape::Other {
                 let nonneg = var.nonneg;
-                if let Some(k) = self.intern(name, 1u64 << v, false, nonneg) {
+                if let Some(k) = self.intern(name, 1u128 << v, false, nonneg) {
                     value.linear = Length::key(k);
                 }
             }
