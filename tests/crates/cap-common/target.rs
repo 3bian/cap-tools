@@ -457,6 +457,33 @@ fn capability_abi_names_are_ordinary_bad_values() {
 }
 
 #[test]
+fn riscv64y_linux_gnu_triples_map_to_purecap_l64pc128d() {
+    for triple in ["riscv64y-linux-gnu", "riscv64y-unknown-linux-gnu"] {
+        let t = ok(triple);
+        assert_eq!(named(&t).0, "rv64imafdcy", "{triple}");
+        assert_eq!(capabilities(&t), "y hardware false", "{triple}");
+        assert!(t.capabilities.purecap(), "{triple}");
+        assert!(t.capabilities.y_hardware(), "{triple}");
+        assert!(t.has(b"rv64"), "{triple}");
+        assert!(t.has(b"rvy"), "{triple}");
+        assert!(t.has(b"purecap"), "{triple}");
+        assert!(t.has(b"cheri"), "{triple}");
+        assert!(t.has(b"lp64d"), "{triple}");
+        assert!(t.has(b"hosted"), "{triple}");
+        assert!(t.has(b"a"), "{triple}");
+        assert!(t.has(b"d"), "{triple}");
+        assert!(t.has(b"c"), "{triple}");
+        assert_eq!(
+            t.dynamic_linker(),
+            b"/lib/ld-linux-riscv64-l64pc128d.so.1",
+            "{triple}"
+        );
+    }
+    let rv64 = ok("rv64imafdc");
+    assert_eq!(rv64.dynamic_linker(), b"/lib/ld-linux-riscv64-lp64d.so.1");
+}
+
+#[test]
 fn the_old_flags_are_not_target_flags() {
     for flag in ["--cheri", "--pointers"] {
         let mut t = Target::new();

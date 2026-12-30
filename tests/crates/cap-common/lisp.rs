@@ -246,3 +246,23 @@ fn map_lookup_and_faults() {
     assert_eq!(shape_of(b"{:a 1 :b}", &[]).1, Some(":b".into()));
     assert_eq!(shape_of(b"{(x) 1}", &[]).1, Some("".into()));
 }
+
+#[test]
+fn meta_keys_kept_accepts_atomic_order_keys() {
+    use cap_common::lisp::shape;
+    let dir = scratch_dir("meta-keys-kept");
+    let path = dir.join("input.lisp");
+    std::fs::write(&path, b"{:order :acq-rel, :failure-order :relaxed}").unwrap();
+    let mut system = System::new();
+    let file = system
+        .open(path.to_str().unwrap().as_bytes(), Access::Read)
+        .ok()
+        .unwrap();
+    let directory = dir.to_str().unwrap().as_bytes().to_vec();
+    let window = Input::new(&mut system, file, None, 16).ok().unwrap();
+    let mut reader = Reader::new(window, 0, Limits::new());
+    let mut nodes = Nodes::new(&mut system, &directory, 16).ok().unwrap();
+    assert!(reader.run(&mut system, &mut nodes).ok().unwrap());
+    assert!(shape::meta_keys_kept(&mut system, &mut nodes, 0, false).ok().unwrap());
+    let _ = system.close(file);
+}

@@ -2,7 +2,8 @@
    Every non-lexical rule `<rule>` maps 1-to-1 to `parse_<rule>` across
    `crates/cap-common/src/target/isa.rs` and `crates/cap-common/src/target/target/parse.rs`. *)
 
-target_spec      = isa_part , { "-" , variant } ;
+target_spec      = target_triple | isa_part , { "-" , variant } ;
+target_triple    = "riscv64y" , [ "-" , "unknown" ] , "-" , "linux" , "-" , "gnu" ;
 isa_part         = isa_string | PROFILE_NAME , extensions ;
 variant          = "softcaps" | "hybrid" ;
 

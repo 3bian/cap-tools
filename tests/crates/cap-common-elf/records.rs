@@ -460,3 +460,59 @@ fn relocation_numbers_match_the_psabi() {
         assert!(RelocationType::find(name.as_bytes()).is_some(), "{name}");
     }
 }
+
+#[test]
+fn gnu_symbol_versioning_constants_and_records_round_trip() {
+    use cap_common_elf::dynamic::Dynamic;
+    use cap_common_elf::section_type::SectionType;
+    use cap_common_elf::version::Version;
+
+    assert_eq!(SectionType::GnuVerdef.number(), 0x6fff_fffd);
+    assert_eq!(SectionType::GnuVerneed.number(), 0x6fff_fffe);
+    assert_eq!(SectionType::GnuVersym.number(), 0x6fff_ffff);
+    assert!(SectionType::from_number(0x6fff_fffd) == SectionType::GnuVerdef);
+    assert!(SectionType::from_number(0x6fff_fffe) == SectionType::GnuVerneed);
+    assert!(SectionType::from_number(0x6fff_ffff) == SectionType::GnuVersym);
+
+    assert_eq!(Dynamic::VERSYM, 0x6fff_fff0);
+    assert_eq!(Dynamic::VERDEF, 0x6fff_fffc);
+    assert_eq!(Dynamic::VERDEFNUM, 0x6fff_fffd);
+    assert_eq!(Dynamic::VERNEED, 0x6fff_fffe);
+    assert_eq!(Dynamic::VERNEEDNUM, 0x6fff_ffff);
+    assert_eq!(Version::NDX_LOCAL, 0);
+    assert_eq!(Version::NDX_GLOBAL, 1);
+    assert_eq!(Version::DEF_CURRENT, 1);
+    assert_eq!(Version::NEED_CURRENT, 1);
+
+    let h = Version::hash(b"GLIBC_2.27");
+    assert_ne!(h, 0);
+
+    let mut vd = [0u8; Version::VERDEF_SIZE];
+    assert_eq!(
+        Version::write_verdef(Version::FLG_BASE, 2, 1, h, 20, 28, &mut vd),
+        Version::VERDEF_SIZE
+    );
+    assert_eq!(Version::read_verdef(&vd), (1, Version::FLG_BASE, 2, 1, h, 20, 28));
+
+    let mut vda = [0u8; Version::VERDAUX_SIZE];
+    assert_eq!(Version::write_verdaux(42, 8, &mut vda), Version::VERDAUX_SIZE);
+    assert_eq!(Version::read_verdaux(&vda), (42, 8));
+
+    let mut vn = [0u8; Version::VERNEED_SIZE];
+    assert_eq!(Version::write_verneed(2, 17, 16, 48, &mut vn), Version::VERNEED_SIZE);
+    assert_eq!(Version::read_verneed(&vn), (1, 2, 17, 16, 48));
+
+    let mut vna = [0u8; Version::VERNAUX_SIZE];
+    assert_eq!(
+        Version::write_vernaux(h, Version::FLG_WEAK, 3, 99, 0, &mut vna),
+        Version::VERNAUX_SIZE
+    );
+    assert_eq!(Version::read_vernaux(&vna), (h, Version::FLG_WEAK, 3, 99, 0));
+
+    let mut vs = [0u8; Version::VERSYM_SIZE];
+    assert_eq!(
+        Version::write_versym(2 | Version::NDX_HIDDEN, &mut vs),
+        Version::VERSYM_SIZE
+    );
+    assert_eq!(Version::read_versym(&vs), 2 | Version::NDX_HIDDEN);
+}

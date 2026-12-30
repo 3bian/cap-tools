@@ -309,6 +309,31 @@ impl Target {
         Ok(())
     }
 
+    pub fn dynamic_linker(&self) -> &'static [u8] {
+        let purecap_y =
+            self.capabilities.y_hardware() && self.capabilities.purecap() && self.isa.bits == 64;
+        if purecap_y {
+            return match self.abi {
+                Some(Abi::Lp64d) => b"/lib/ld-linux-riscv64-l64pc128d.so.1",
+                Some(Abi::Lp64f) => b"/lib/ld-linux-riscv64-l64pc128f.so.1",
+                _ => b"/lib/ld-linux-riscv64-l64pc128.so.1",
+            };
+        }
+        if self.isa.bits == 64 {
+            match self.abi {
+                Some(Abi::Lp64d) => b"/lib/ld-linux-riscv64-lp64d.so.1",
+                Some(Abi::Lp64f) => b"/lib/ld-linux-riscv64-lp64f.so.1",
+                _ => b"/lib/ld-linux-riscv64-lp64.so.1",
+            }
+        } else {
+            match self.abi {
+                Some(Abi::Ilp32d) => b"/lib/ld-linux-riscv32-ilp32d.so.1",
+                Some(Abi::Ilp32f) => b"/lib/ld-linux-riscv32-ilp32f.so.1",
+                _ => b"/lib/ld-linux-riscv32-ilp32.so.1",
+            }
+        }
+    }
+
     pub fn has(&self, feature: &[u8]) -> bool {
         let c = self.capabilities;
         match feature {

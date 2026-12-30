@@ -99,7 +99,7 @@ impl Set {
                 }
                 r += 1;
             }
-            if !found {
+            if !found && !self.partial {
                 return Err(Problem::new(
                     b"E003",
                     &[

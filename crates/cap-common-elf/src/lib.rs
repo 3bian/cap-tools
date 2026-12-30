@@ -25,4 +25,5 @@ pub mod section_type;
 pub mod segment;
 pub mod strings;
 pub mod symbol;
+pub mod version;
 pub mod writer;

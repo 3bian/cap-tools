@@ -19,6 +19,20 @@ pub static RUST_RV64: [Part; 3] = [
         text: include_bytes!("../../../tables/runtime/src/pool-rv64.lisp"),
     },
 ];
+pub static RUST_RV64_Y: [Part; 3] = [
+    Part {
+        name: b"rustlib",
+        text: include_bytes!("../../../tables/lib/rust.lisp"),
+    },
+    Part {
+        name: b"rustsys",
+        text: include_bytes!("../../../tables/runtime/src/rust-system-y.lisp"),
+    },
+    Part {
+        name: b"pool",
+        text: include_bytes!("../../../tables/runtime/src/pool-y.lisp"),
+    },
+];
 pub static RV32: [Part; 5] = [
     Part {
         name: b"start",
@@ -122,7 +136,7 @@ pub static RV64_Y: [Part; 4] = [
     },
     Part {
         name: b"int128",
-        text: include_bytes!("../../../tables/runtime/support/int128-rv64.lisp"),
+        text: include_bytes!("../../../tables/runtime/support/int128-y.lisp"),
     },
 ];
 
@@ -149,8 +163,12 @@ pub fn parts_for_target(target: &crate::target::target::Target) -> &'static [Par
 }
 
 pub fn rust_parts_for_target(target: &crate::target::target::Target) -> &'static [Part] {
-    if !target.has(b"soft-caps") && !target.has(b"cheri") && target.base.bits() == 64 {
-        &RUST_RV64
+    if !target.has(b"soft-caps") && target.base.bits() == 64 {
+        if target.has(b"cheri") {
+            &RUST_RV64_Y
+        } else {
+            &RUST_RV64
+        }
     } else {
         &[]
     }

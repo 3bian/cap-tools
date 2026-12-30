@@ -80,13 +80,18 @@ fn tcp_listen_connect_accept_and_poll() {
 
 #[test]
 fn unix_listen_connect_accept_and_poll() {
-    let dir = scratch_dir("system-unix");
-    let path = dir.join("socket");
+    let path = std::env::temp_dir().join(format!(
+        "cap-sys-unix-{}-{:?}.sock",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&path);
     let mut system = System::new();
     let (listener, client, server) =
         pair(&mut system, Socket::Unix, path.to_str().unwrap().as_bytes());
     talk(&mut system, client, server);
     system.close(listener);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

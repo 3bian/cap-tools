@@ -106,3 +106,45 @@ fn constraints_pick_c_jr_over_c_mv() {
     let mv = set.decode(0x80aa, false).unwrap();
     assert_eq!(set.rows[mv].name.get(), b"c.mv");
 }
+
+#[test]
+fn load_for_target_skips_unrelated_tables_with_exact_parity() {
+    let mut system = System::new();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cap-common-riscv-target");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_bytes = dir.to_str().unwrap().as_bytes();
+
+    for spec in ["rv64imac", "rv64imafdcy", "rv32emc_xcheriot"] {
+        let mut t = if spec == "rv64imafdcy" {
+            target(&mut system, &[("--target", spec), ("--allow-draft", "y=0.9.10")])
+        } else {
+            target(&mut system, &[("--target", spec)])
+        };
+        t.check(&mut system, dir_bytes).ok().unwrap();
+
+        let mut full = Box::new(Set::new());
+        Tables::load(&mut system, dir_bytes, Flavour::from_target(&t), &mut full)
+            .ok()
+            .unwrap();
+        full.select(&t).ok().unwrap();
+        full.validate().ok().unwrap();
+
+        let mut scoped = Box::new(Set::new());
+        Tables::load_for_target(&mut system, dir_bytes, &t, &mut scoped)
+            .ok()
+            .unwrap();
+        scoped.select(&t).ok().unwrap();
+        scoped.validate().ok().unwrap();
+
+        assert!(
+            scoped.table_count < 30,
+            "{spec}: expected < 30 loaded tables, got {}",
+            scoped.table_count
+        );
+        assert_eq!(
+            scoped.usable_count(),
+            full.usable_count(),
+            "{spec}: usable_count mismatch between load_for_target and full load"
+        );
+    }
+}

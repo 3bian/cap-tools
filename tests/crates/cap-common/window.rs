@@ -258,3 +258,24 @@ fn chunking_and_ring_size_do_not_change_output() {
         pages *= 2;
     }
 }
+
+#[test]
+fn window_error_formats_errno_operation_path_pool_and_hint() {
+    let mut buf = [0u8; 320];
+    let n = cap_common::window::error::Error::System(28).format_context(
+        b"flush",
+        b"/tmp/build/out.o",
+        4,
+        &mut buf,
+    );
+    let msg = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(msg.contains("window flush failed: OS I/O error (errno 28)"), "{msg}");
+    assert!(msg.contains("/tmp/build/out.o"), "{msg}");
+    assert!(msg.contains("--window-pages=4"), "{msg}");
+    assert!(msg.contains("pool="), "{msg}");
+    assert!(msg.contains("--window-pages 2 --temp-dir /tmp"), "{msg}");
+
+    let n2 = cap_common::window::error::Error::Pool.format_context(b"alloc", b"", 2, &mut buf);
+    let msg2 = std::str::from_utf8(&buf[..n2]).unwrap();
+    assert!(msg2.contains("page pool exhausted"), "{msg2}");
+}

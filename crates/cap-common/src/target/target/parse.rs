@@ -101,6 +101,9 @@ impl Target {
         directory: &[u8],
         given: &[u8],
     ) -> Result<(Isa, bool, bool), Problem> {
+        if let Some(named) = Target::parse_target_triple(given) {
+            return Ok((named, false, false));
+        }
         let mut stream = ByteStream::new(given);
         let isa_text = stream.take_while(is_not_dash);
         let mut softcaps = false;
@@ -128,6 +131,18 @@ impl Target {
         }
         let named = Target::parse_isa_part(system, directory, isa_text)?;
         Ok((named, softcaps, hybrid))
+    }
+
+    fn parse_target_triple(given: &[u8]) -> Option<Isa> {
+        match given {
+            b"riscv64y-linux-gnu" | b"riscv64y-unknown-linux-gnu" => {
+                match Isa::parse(b"rv64imafdc_y") {
+                    Ok(isa) => isa,
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn parse_variant(

@@ -12,6 +12,7 @@ pub mod validate;
 
 use cap_common::system::system::System;
 use cap_common::target::problem::Problem;
+use cap_common::target::target::Target;
 use set::Set;
 
 use crate::flavour::Flavour;
@@ -562,6 +563,54 @@ pub const SUMMARY: &[u8] = include_bytes!("../../../tables/summary.lisp");
 pub struct Tables {}
 
 impl Tables {
+    pub fn ensure_for_target(
+        system: &mut System,
+        directory: &[u8],
+        target: &Target,
+        set: &mut Set,
+    ) -> Result<(), Problem> {
+        let flavour = Flavour::from_target(target);
+        let mut i = 0;
+        while let Some((name, bytes)) = Tables::get(flavour, i) {
+            let table_key: &[u8] = if name == b"cheriot" { b"xcheriot" } else { name };
+            if set.table(table_key).is_none() && Set::table_matches_target(bytes, target) {
+                set.read(system, directory, bytes, name)?;
+            }
+            i += 1;
+        }
+        let mut needed = [0u8; 24];
+        while let Some(len) = set.missing_import(&mut needed) {
+            let mut found = false;
+            let mut j = 0;
+            while let Some((name, bytes)) = Tables::get(flavour, j) {
+                if name == &needed[..len] {
+                    set.read(system, directory, bytes, name)?;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_table_for_mnemonic(flavour: Flavour, mnemonic: &[u8]) -> Option<&'static [u8]> {
+        if mnemonic.is_empty() {
+            return None;
+        }
+        let mut i = 0;
+        while let Some((name, bytes)) = Tables::get(flavour, i) {
+            if table_defines_mnemonic(bytes, mnemonic) {
+                return Some(name);
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub fn get(flavour: Flavour, index: usize) -> Option<(&'static [u8], &'static [u8])> {
         if index < RISCV.len() {
             return Some(RISCV[index]);
@@ -582,6 +631,7 @@ impl Tables {
         flavour: Flavour,
         set: &mut Set,
     ) -> Result<(), Problem> {
+        set.partial = false;
         set.read_operands(system, directory, OPERANDS)?;
         let mut i = 0;
         while let Some((name, bytes)) = Tables::get(flavour, i) {
@@ -590,4 +640,46 @@ impl Tables {
         }
         Ok(())
     }
+
+    pub fn load_for_target(
+        system: &mut System,
+        directory: &[u8],
+        target: &Target,
+        set: &mut Set,
+    ) -> Result<(), Problem> {
+        set.partial = true;
+        set.read_operands(system, directory, OPERANDS)?;
+        Tables::ensure_for_target(system, directory, target, set)
+    }
+}
+
+fn table_defines_mnemonic(bytes: &[u8], mnemonic: &[u8]) -> bool {
+    let mlen = mnemonic.len();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 6 + mlen < len {
+        if bytes[i] == b'(' {
+            let prefix_len = if bytes[i + 1..].starts_with(b"insn ") {
+                6
+            } else if bytes[i + 1..].starts_with(b"alias ") {
+                7
+            } else {
+                0
+            };
+            if prefix_len > 0 {
+                let mut pos = i + prefix_len;
+                while pos < len && bytes[pos] == b' ' {
+                    pos += 1;
+                }
+                if pos + mlen < len
+                    && &bytes[pos..pos + mlen] == mnemonic
+                    && (bytes[pos + mlen] <= b' ' || bytes[pos + mlen] == b'[' || bytes[pos + mlen] == b'{')
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }

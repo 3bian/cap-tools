@@ -278,6 +278,10 @@ pub fn meta_keys_kept(
             if !is_origin(system, nodes, key.next)? {
                 return Ok(false);
             }
+        } else if !binding && (word == b":order" || word == b":failure-order") {
+            if v.kind != Kind::Symbol {
+                return Ok(false);
+            }
         } else if key.kind != Kind::Symbol
             || word.len() < 2
             || word[0] != b':'

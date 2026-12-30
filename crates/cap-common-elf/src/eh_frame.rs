@@ -17,8 +17,14 @@ pub const CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 pub const CFA_NOP: u8 = 0x00;
 pub const CFA_OFFSET: u8 = 0x80;
 pub const CFA_OFFSET_EXTENDED: u8 = 0x05;
+pub const CFA_OFFSET_EXTENDED_SF: u8 = 0x11;
+pub const CFA_REGISTER: u8 = 0x09;
+pub const CFA_REMEMBER_STATE: u8 = 0x0a;
 pub const CFA_RESTORE: u8 = 0xc0;
 pub const CFA_RESTORE_EXTENDED: u8 = 0x06;
+pub const CFA_RESTORE_STATE: u8 = 0x0b;
+pub const CFA_SAME_VALUE: u8 = 0x08;
+pub const CFA_UNDEFINED: u8 = 0x07;
 pub const PE_ABS_PTR: u8 = 0x00;
 pub const PE_DATAREL: u8 = 0x30;
 pub const PE_DATAREL_SDATA4: u8 = PE_DATAREL | PE_SDATA4;
@@ -92,6 +98,26 @@ pub fn encode_offset(reg: u64, factored: u64, out: &mut [u8]) -> usize {
     }
 }
 
+pub fn encode_offset_sf(reg: u64, factored: i64, out: &mut [u8]) -> usize {
+    if out.len() < 1 + 2 * leb::MOST {
+        return 0;
+    }
+    out[0] = CFA_OFFSET_EXTENDED_SF;
+    let n1 = put_uleb(reg, &mut out[1..]);
+    let n2 = put_sleb(factored, &mut out[1 + n1..]);
+    1 + n1 + n2
+}
+
+pub fn encode_register(reg: u64, target: u64, out: &mut [u8]) -> usize {
+    if out.len() < 1 + 2 * leb::MOST {
+        return 0;
+    }
+    out[0] = CFA_REGISTER;
+    let n1 = put_uleb(reg, &mut out[1..]);
+    let n2 = put_uleb(target, &mut out[1 + n1..]);
+    1 + n1 + n2
+}
+
 pub fn encode_restore(reg: u64, out: &mut [u8]) -> usize {
     if out.len() < 1 + leb::MOST {
         return 0;
@@ -103,6 +129,22 @@ pub fn encode_restore(reg: u64, out: &mut [u8]) -> usize {
         out[0] = CFA_RESTORE_EXTENDED;
         1 + put_uleb(reg, &mut out[1..])
     }
+}
+
+pub fn encode_same_value(reg: u64, out: &mut [u8]) -> usize {
+    if out.len() < 1 + leb::MOST {
+        return 0;
+    }
+    out[0] = CFA_SAME_VALUE;
+    1 + put_uleb(reg, &mut out[1..])
+}
+
+pub fn encode_undefined(reg: u64, out: &mut [u8]) -> usize {
+    if out.len() < 1 + leb::MOST {
+        return 0;
+    }
+    out[0] = CFA_UNDEFINED;
+    1 + put_uleb(reg, &mut out[1..])
 }
 
 pub fn scan_fdes(eh_frame: &[u8], eh_frame_vaddr: u64, out: &mut [HdrEntry]) -> usize {

@@ -57,6 +57,7 @@ pub struct Set {
     pub scr_count: usize,
     pub modified: [(Name, Name); 64],
     pub modified_count: usize,
+    pub partial: bool,
     pub separated: usize,
     pub compresses: [Compress; COMPRESSES],
     pub compress_count: usize,
@@ -198,6 +199,32 @@ impl Set {
         None
     }
 
+    pub fn missing_import(&self, out: &mut [u8; 24]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.import_count {
+            let table = self.imports[i].0.get();
+            if self.table(table).is_none() {
+                let len = table.len();
+                out[..len].copy_from_slice(table);
+                return Some(len);
+            }
+            i += 1;
+        }
+        let mut r = 0;
+        while r < self.row_count {
+            if self.rows[r].alias && !self.rows[r].of_table.is_empty() {
+                let table = self.rows[r].of_table.get();
+                if self.table(table).is_none() {
+                    let len = table.len();
+                    out[..len].copy_from_slice(table);
+                    return Some(len);
+                }
+            }
+            r += 1;
+        }
+        None
+    }
+
     pub const fn new() -> Set {
         Set {
             tables: [Table::new(); TABLES],
@@ -216,6 +243,7 @@ impl Set {
             scr_count: 0,
             modified: [(Name::empty(), Name::empty()); 64],
             modified_count: 0,
+            partial: false,
             separated: 0,
             compresses: [Compress::new(Name::empty(), Name::empty()); COMPRESSES],
             compress_count: 0,
@@ -394,6 +422,93 @@ impl Set {
             i += 1;
         }
         None
+    }
+
+    pub fn table_matches_target(bytes: &[u8], target: &Target) -> bool {
+        let mut i = 0;
+        let len = bytes.len();
+        while i < len {
+            skip_ws_and_comments(bytes, &mut i);
+            if i >= len || bytes[i] != b'(' {
+                return true;
+            }
+            i += 1;
+            skip_ws_and_comments(bytes, &mut i);
+            let head = next_token(bytes, &mut i);
+            if head != b"table" {
+                return true;
+            }
+            skip_ws_and_comments(bytes, &mut i);
+            let _name = next_token(bytes, &mut i);
+            skip_ws_and_comments(bytes, &mut i);
+            if i >= len || bytes[i] != b'{' {
+                return true;
+            }
+            i += 1;
+            let mut bases: u8 = 0;
+            let mut has_bases = false;
+            let mut has_modules = false;
+            let mut modules_ok = true;
+            let bits = target.isa.bits;
+            let y = target.capabilities.y_hardware();
+            while i < len {
+                skip_ws_and_comments(bytes, &mut i);
+                if i >= len || bytes[i] == b'}' {
+                    break;
+                }
+                let key = next_token(bytes, &mut i);
+                skip_ws_and_comments(bytes, &mut i);
+                if key == b":bases" {
+                    has_bases = true;
+                    if i < len && bytes[i] == b'[' {
+                        i += 1;
+                        while i < len {
+                            skip_ws_and_comments(bytes, &mut i);
+                            if i >= len || bytes[i] == b']' {
+                                if i < len {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            bases |= base_bit(next_token(bytes, &mut i));
+                        }
+                    } else {
+                        bases |= base_bit(next_token(bytes, &mut i));
+                    }
+                } else if key == b":modules" {
+                    has_modules = true;
+                    if i < len && bytes[i] == b'[' {
+                        i += 1;
+                        while i < len {
+                            skip_ws_and_comments(bytes, &mut i);
+                            if i >= len || bytes[i] == b']' {
+                                if i < len {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            if !module_held(next_token(bytes, &mut i), target, y) {
+                                modules_ok = false;
+                            }
+                        }
+                    } else if !module_held(next_token(bytes, &mut i), target, y) {
+                        modules_ok = false;
+                    }
+                } else {
+                    skip_value(bytes, &mut i);
+                }
+            }
+            if !has_bases || !has_modules {
+                return true;
+            }
+            let base_ok = (bases & RV32 != 0 && bits == 32)
+                || (bases & RV64 != 0 && bits == 64)
+                || (bases & RV32E != 0 && bits == 32 && target.isa.embedded)
+                || (bases & RV64Y != 0 && bits == 64 && y)
+                || (bases & RV32Y != 0 && bits == 32 && y);
+            return base_ok && modules_ok;
+        }
+        true
     }
 
     pub fn usable(&self, name: &[u8]) -> Option<usize> {
@@ -1137,8 +1252,58 @@ impl Set {
     }
 }
 
+fn base_bit(name: &[u8]) -> u8 {
+    match name {
+        b"rv32" => RV32,
+        b"rv64" => RV64,
+        b"rv32e" => RV32E,
+        b"rv64y" => RV64Y,
+        b"rv32y" => RV32Y,
+        _ => 0,
+    }
+}
+
 fn code(e: Error) -> &'static [u8] {
     e.code().as_bytes()
+}
+
+fn is_delim(b: u8) -> bool {
+    b <= b' '
+        || b == b','
+        || b == b'('
+        || b == b')'
+        || b == b'['
+        || b == b']'
+        || b == b'{'
+        || b == b'}'
+        || b == b';'
+}
+
+fn module_held(m: &[u8], target: &Target, y: bool) -> bool {
+    match m {
+        b"i" => true,
+        b"y" => y,
+        b"zcy" => y && target.has(b"zcy"),
+        b"v" => {
+            target.has(b"v")
+                || target.has(b"zve32x")
+                || target.has(b"zve32f")
+                || target.has(b"zve64x")
+                || target.has(b"zve64f")
+                || target.has(b"zve64d")
+        }
+        b"system" | b"s" | b"aliases" => true,
+        b"xcheriot" => target.capabilities.cheriot_hardware(),
+        _ => target.has(m),
+    }
+}
+
+fn next_token<'a>(bytes: &'a [u8], i: &mut usize) -> &'a [u8] {
+    let start = *i;
+    while *i < bytes.len() && !is_delim(bytes[*i]) {
+        *i += 1;
+    }
+    &bytes[start..*i]
 }
 
 fn reading(e: Error, what: &[u8], form: u32) -> Problem {
@@ -1157,6 +1322,70 @@ fn reading(e: Error, what: &[u8], form: u32) -> Problem {
 
 fn shape(parts: &[&[u8]]) -> Problem {
     Problem::new(b"E002", parts)
+}
+
+fn skip_value(bytes: &[u8], i: &mut usize) {
+    let len = bytes.len();
+    skip_ws_and_comments(bytes, i);
+    if *i >= len {
+        return;
+    }
+    let ch = bytes[*i];
+    if ch == b'"' {
+        *i += 1;
+        while *i < len {
+            if bytes[*i] == b'\\' && *i + 1 < len {
+                *i += 2;
+            } else if bytes[*i] == b'"' {
+                *i += 1;
+                break;
+            } else {
+                *i += 1;
+            }
+        }
+    } else if ch == b'[' || ch == b'(' || ch == b'{' {
+        let mut depth = 0usize;
+        while *i < len {
+            let b = bytes[*i];
+            if b == b'"' {
+                skip_value(bytes, i);
+                continue;
+            }
+            if b == b';' {
+                skip_ws_and_comments(bytes, i);
+                continue;
+            }
+            if b == b'[' || b == b'(' || b == b'{' {
+                depth += 1;
+            } else if b == b']' || b == b')' || b == b'}' {
+                depth = depth.saturating_sub(1);
+                *i += 1;
+                if depth == 0 {
+                    break;
+                }
+                continue;
+            }
+            *i += 1;
+        }
+    } else {
+        let _ = next_token(bytes, i);
+    }
+}
+
+fn skip_ws_and_comments(bytes: &[u8], i: &mut usize) {
+    let len = bytes.len();
+    while *i < len {
+        let b = bytes[*i];
+        if b <= b' ' || b == b',' {
+            *i += 1;
+        } else if b == b';' {
+            while *i < len && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
 }
 
 fn unknown(parts: &[&[u8]]) -> Problem {
