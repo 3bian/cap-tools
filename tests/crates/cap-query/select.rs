@@ -407,3 +407,29 @@ fn whole_tree_manifest_queries_reachability_tier_and_callee_blame() {
         "{out_blame}"
     );
 }
+
+#[test]
+fn query_infer_finding_relation_rows() {
+    let dir = scratch_dir("infer-finding-query");
+    let facts = write(
+        &dir,
+        "port.facts",
+        r#"(relation infer_finding [unit u64, file str, line u64, function str, domain sym, kind sym, severity sym, verdict sym, enforced_by sym, subject str, detail str, action str] {:key [unit file line function domain kind subject]})
+(facts infer_finding
+  [0 "port.lisp" 4 "to_int" purecap pointer-to-int-cast warning unproven hardware-cheri "p" "pointer-to-int cast" "use uintptr_t"]
+  [0 "port.lisp" 9 "copy_buf" spatial unresolved-cross-tu warning unproven none "sink" "unresolved site" "add contract"])
+"#,
+    );
+    let out = ok(
+        &dir,
+        &[
+            &facts,
+            "(select [function domain kind] {:from infer_finding, :where (eq domain purecap)})",
+        ],
+    );
+    assert_eq!(
+        rows(&out),
+        vec!["\"to_int\" purecap pointer-to-int-cast"],
+        "{out}"
+    );
+}
