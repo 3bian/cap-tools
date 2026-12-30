@@ -153,6 +153,7 @@ impl Tool {
 fn has_cross_prefix(name: &[u8]) -> bool {
     name.starts_with(b"riscv64-")
         || name.starts_with(b"riscv64c-")
+        || name.starts_with(b"riscv64y-")
         || name.starts_with(b"riscv32-")
         || name.starts_with(b"riscv32c-")
         || name.starts_with(b"cheriot-")

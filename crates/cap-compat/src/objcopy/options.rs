@@ -276,7 +276,7 @@ fn copy_back(system: &mut System, from: File, path: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-fn fail(system: &mut System, file: &[u8], what: &[u8]) -> i32 {
+fn fail_msg(system: &mut System, file: &[u8], what: &[u8]) -> i32 {
     let _ = system.write(File::ERROR, b"cap-compat-objcopy: ");
     let _ = system.write(File::ERROR, file);
     let _ = system.write(File::ERROR, b": ");
@@ -334,13 +334,13 @@ fn run_with_defaults(system: &mut System, line: &Words, strip_default: bool) -> 
     let path = line.get(input_at);
     let file = match system.open(path, Access::Read) {
         Ok(f) => f,
-        Err(_) => return fail(system, path, b"No such file"),
+        Err(_) => return fail_msg(system, path, b"No such file"),
     };
     let mut input = match Input::new(system, file, None, 16) {
         Ok(i) => i,
         Err(_) => {
             system.close(file);
-            return fail(system, path, b"cannot be read");
+            return fail_msg(system, path, b"cannot be read");
         }
     };
     let output: &[u8] = match (o.output_flag, o.output) {
@@ -359,7 +359,7 @@ fn run_with_defaults(system: &mut System, line: &Words, strip_default: bool) -> 
         Err(_) => {
             input.finish();
             system.close(file);
-            return fail(system, output, b"cannot be written");
+            return fail_msg(system, output, b"cannot be written");
         }
     };
     let result = if o.spec.binary {
@@ -371,11 +371,11 @@ fn run_with_defaults(system: &mut System, line: &Words, strip_default: bool) -> 
     system.close(file);
     if result.is_err() {
         system.close(target);
-        return fail(system, output, b"cannot be written");
+        return fail_msg(system, output, b"cannot be written");
     }
     if in_place && copy_back(system, target, output).is_err() {
         system.close(target);
-        return fail(system, output, b"cannot be written");
+        return fail_msg(system, output, b"cannot be written");
     }
     system.close(target);
     0

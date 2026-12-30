@@ -14,7 +14,21 @@ const DEFAULT_RV64: &[u8] = b"rv64imac";
 pub const TARGET: usize = 512;
 
 #[allow(clippy::type_complexity)]
-static TRIPLES: [(&[u8], Option<&[u8]>, Option<&[u8]>, Option<&[u8]>, &[u8]); 14] = [
+static TRIPLES: [(&[u8], Option<&[u8]>, Option<&[u8]>, Option<&[u8]>, &[u8]); 16] = [
+    (
+        b"riscv64y-linux-gnu",
+        Some(b"rv64imafdc"),
+        Some(b"l64pc128d"),
+        None,
+        b"hosted",
+    ),
+    (
+        b"riscv64y-unknown-linux-gnu",
+        Some(b"rv64imafdc"),
+        Some(b"l64pc128d"),
+        None,
+        b"hosted",
+    ),
     (
         b"riscv64gc-unknown-linux-gnu",
         Some(b"rv64gc"),
@@ -172,6 +186,13 @@ fn cheriot_cpu(cpu: &[u8]) -> bool {
 pub fn clang_triple(triple: &[u8]) -> Result<ClangTriple, &'static [u8]> {
     let freebsd_major = freebsd_major_version(triple);
     let purecap_vendor = contains_bytes(triple, b"-purecap-") || triple.ends_with(b"-purecap");
+    if triple.starts_with(b"riscv64y") && (triple.len() == 8 || triple[8] == b'-') {
+        return Ok(ClangTriple {
+            default_march: b"rv64imafdc",
+            default_mabi: Some(b"l64pc128d"),
+            freebsd_major,
+        });
+    }
     if triple.starts_with(b"riscv64c") && (triple.len() == 8 || triple[8] == b'-') {
         return Ok(ClangTriple {
             default_march: b"rv64imac",

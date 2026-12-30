@@ -575,3 +575,102 @@ fn lto_and_verdict_axioms_flags_forwarded() {
         r.stdout
     );
 }
+
+#[test]
+fn version_script_symbolic_functions_soname_and_rv64y_triple_forward() {
+    let dir = scratch("ld-ver-flags-rv64y");
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "-shared",
+            "--version-script=lib.map",
+            "-Bsymbolic-functions",
+            "-soname",
+            "libdemo.so.1",
+            "-o",
+            "libdemo.so",
+            "a.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("--version-script lib.map"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("-Bsymbolic-functions"), "{}", r.stdout);
+    assert!(r.stdout.contains("--soname libdemo.so.1"), "{}", r.stdout);
+
+    let r = compat(
+        &dir,
+        "ld",
+        &[
+            "--print",
+            "--pie",
+            "--dynamic-linker=/lib/ld-linux-riscv64-l64pc128d.so.1",
+            "-o",
+            "app",
+            "a.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("--dynamic-linker /lib/ld-linux-riscv64-l64pc128d.so.1"),
+        "{}",
+        r.stdout
+    );
+
+    // Verify riscv64y-linux-gnu and riscv64y-unknown-linux-gnu triples in cap-compat-gcc
+    for triple in ["riscv64y-linux-gnu", "riscv64y-unknown-linux-gnu"] {
+        let ma = compat(
+            &dir,
+            "gcc",
+            &[&format!("--target={triple}"), "-print-multiarch"],
+        );
+        assert_eq!(ma.status, 0, "{triple}: {}", ma.stderr);
+        assert_eq!(ma.stdout, "riscv64y-linux-gnu\n");
+
+        std::fs::write(dir.join("probe.c"), "int ok(void) { return 0; }\n").unwrap();
+        let pr = compat(
+            &dir,
+            "gcc",
+            &[
+                "--print",
+                &format!("--target={triple}"),
+                "-c",
+                "probe.c",
+                "-o",
+                "probe.o",
+            ],
+        );
+        assert_eq!(pr.status, 0, "{triple}: {}", pr.stderr);
+        assert!(pr.stdout.contains("rv64imafdcy"), "{triple}: {}", pr.stdout);
+        assert!(pr.stdout.contains("--allow-draft y=0.9.10"), "{triple}: {}", pr.stdout);
+    }
+
+    // Verify -Wl,--version-script= and -Wl,-Bsymbolic-functions forwarding via cap-compat-gcc
+    let pr = compat(
+        &dir,
+        "gcc",
+        &[
+            "--print",
+            "--target=riscv64y-linux-gnu",
+            "-shared",
+            "-nostdlib",
+            "-Wl,--version-script=lib.map,-Bsymbolic-functions,-soname,libx.so.1",
+            "probe.c",
+            "-o",
+            "libx.so",
+        ],
+    );
+    assert_eq!(pr.status, 0, "{}", pr.stderr);
+    assert!(
+        pr.stdout.contains("--version-script=lib.map"),
+        "{}",
+        pr.stdout
+    );
+    assert!(pr.stdout.contains("-Bsymbolic-functions"), "{}", pr.stdout);
+}

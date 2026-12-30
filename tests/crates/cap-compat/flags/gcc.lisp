@@ -25,6 +25,8 @@
 (flag "--print-file-name=" value "FILE" "print the path to FILE")
 (flag "--print-libgcc-file-name" nothing "print the runtime library path")
 (flag "--print-multi-directory" nothing "print the multilib directory")
+(flag "--report" value "VIEW" "forward a cap-infer report view (summary|hotspots|purecap|all)")
+(flag "--report=" value "VIEW" "forward a cap-infer report view (summary|hotspots|purecap|all)")
 (flag "--sysroot" value "DIR" "resolve system headers and CRT/libraries under DIR")
 (flag "--sysroot=" value "DIR" "resolve system headers and CRT/libraries under DIR")
 (flag "--target=" value "TRIPLE" "Clang target triple")

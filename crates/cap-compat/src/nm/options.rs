@@ -233,7 +233,7 @@ impl Options {
     }
 }
 
-fn fail(system: &mut System, file: &[u8], what: &[u8]) -> i32 {
+fn fail_msg(system: &mut System, file: &[u8], what: &[u8]) -> i32 {
     let _ = system.write(File::ERROR, b"cap-compat-nm: ");
     let _ = system.write(File::ERROR, file);
     let _ = system.write(File::ERROR, b": ");
@@ -275,7 +275,7 @@ fn list_members(
             m.name(),
         )? {
             out.flush(system);
-            let _ = fail(system, m.name(), b"no symbols");
+            let _ = fail_msg(system, m.name(), b"no symbols");
         }
     }
     Ok(())
@@ -356,7 +356,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
     };
     let mut store = match Store::new(system, directory, RECORD, 64) {
         Ok(s) => s,
-        Err(_) => return fail(system, directory, b"cannot make a temporary file there"),
+        Err(_) => return fail_msg(system, directory, b"cannot make a temporary file there"),
     };
     let mut table = SymbolTable::new();
     let mut out = OutBuf::new();
@@ -370,7 +370,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
             Ok(f) => f,
             Err(_) => {
                 out.flush(system);
-                status = fail(system, path, b"No such file");
+                status = fail_msg(system, path, b"No such file");
                 continue;
             }
         };
@@ -378,7 +378,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
             Ok(i) => i,
             Err(_) => {
                 system.close(file);
-                status = fail(system, path, b"cannot be read");
+                status = fail_msg(system, path, b"cannot be read");
                 continue;
             }
         };
@@ -408,7 +408,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     out.flush(system);
-                    let _ = fail(system, path, b"no symbols");
+                    let _ = fail_msg(system, path, b"no symbols");
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -418,7 +418,7 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
         system.close(file);
         if let Err(e) = result {
             out.flush(system);
-            status = fail(
+            status = fail_msg(
                 system,
                 path,
                 if e == Error::Archive && got == 8 && magic == *THIN {

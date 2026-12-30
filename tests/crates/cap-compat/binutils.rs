@@ -217,9 +217,9 @@ fn an_ordinary_archive_links_with_cap_ld() {
     assert_eq!(r.status, 0, "{}", r.stderr);
     let r = compat(&dir, "nm", &["prog"]);
     assert!(r.stdout.contains(" T helper\n"), "{}", r.stdout);
-    let r = compat(&dir, "ar", &["x", "libhelp.a"]);
+    let r = compat(&dir, "ar", &["z", "libhelp.a"]);
     assert_eq!(r.status, 1);
-    assert!(r.stderr.contains("'x'"), "{}", r.stderr);
+    assert!(r.stderr.contains("'z'"), "{}", r.stderr);
 }
 
 #[test]
@@ -439,4 +439,47 @@ fn assembler_emit_lisp_parity_and_target_forwarding() {
     assert_eq!(side.status, 0, "{}", side.stderr);
     assert!(dir.join("sub/boot.o").is_file());
     assert!(dir.join("mirror/sub/boot.s.lisp").is_file());
+}
+
+#[test]
+fn ar_extracts_all_selected_and_thin_members() {
+    let dir = scratch("ar-extract");
+    std::fs::write(dir.join("one.s"), ".text\n.globl one\none:\n ret\n").unwrap();
+    std::fs::write(dir.join("two.s"), ".text\n.globl two\ntwo:\n ret\n").unwrap();
+    let r = compat(&dir, "as", &["-o", "one.o", "one.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let r = compat(&dir, "as", &["-o", "two.o", "two.s"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let orig_one = std::fs::read(dir.join("one.o")).unwrap();
+    let orig_two = std::fs::read(dir.join("two.o")).unwrap();
+
+    let r = compat(&dir, "ar", &["rcs", "libpair.a", "one.o", "two.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+
+    // Extract all members into a clean subdirectory (matching GNU libtool `ar x`)
+    let ext_all = dir.join("ext-all");
+    std::fs::create_dir_all(&ext_all).unwrap();
+    let r = crate::cap(&ext_all, "cap-compat", &["ar", "xv", "../libpair.a"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("x - one.o"), "{}", r.stdout);
+    assert!(r.stdout.contains("x - two.o"), "{}", r.stdout);
+    assert_eq!(std::fs::read(ext_all.join("one.o")).unwrap(), orig_one);
+    assert_eq!(std::fs::read(ext_all.join("two.o")).unwrap(), orig_two);
+
+    // Extract only a selected member with `xo` modifier
+    let ext_one = dir.join("ext-one");
+    std::fs::create_dir_all(&ext_one).unwrap();
+    let r = crate::cap(&ext_one, "cap-compat", &["ar", "xo", "../libpair.a", "two.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(!ext_one.join("one.o").exists());
+    assert_eq!(std::fs::read(ext_one.join("two.o")).unwrap(), orig_two);
+
+    // Extract from a thin archive
+    let r = compat(&dir, "ar", &["--thin", "rc", "thinpair.a", "one.o"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let ext_thin = dir.join("ext-thin");
+    std::fs::create_dir_all(&ext_thin).unwrap();
+    let r = crate::cap(&ext_thin, "cap-compat", &["ar", "x", "../thinpair.a"]);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert_eq!(std::fs::read(ext_thin.join("one.o")).unwrap(), orig_one);
 }

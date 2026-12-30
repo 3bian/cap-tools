@@ -22,13 +22,14 @@ const COLOR: u8 = 35;
 const COLOR_DIAG: u8 = 36;
 const COMPARTMENT: u8 = 29;
 const DEFSYM: u8 = 14;
+const DYNAMIC_LINKER: u8 = 42;
 const EMIT_BUILD_MANIFEST: u8 = 37;
 const EMIT_VERDICT_AXIOMS: u8 = 41;
 const EMULATION: u8 = 17;
 static EMULATIONS: [&[u8]; 2] = [b"elf64lriscv", b"elf32lriscv"];
 const ENTRY: u8 = 3;
 
-pub static FLAGS: [Flag; 104] = [
+pub static FLAGS: [Flag; 111] = [
     Flag::new(b"-(", Style::Single, NOTHING),
     Flag::new(b"-)", Style::Single, NOTHING),
     Flag::new(b"--allow-multiple-definition", Style::Single, NOTHING),
@@ -44,8 +45,8 @@ pub static FLAGS: [Flag; 104] = [
     Flag::new(b"--discard-all", Style::Single, NOTHING),
     Flag::new(b"--discard-locals", Style::Single, NOTHING),
     Flag::new(b"--discard-none", Style::Single, NOTHING),
-    Flag::new(b"--dynamic-linker", Style::Separate, NOTHING),
-    Flag::new(b"--dynamic-linker=", Style::Joined, NOTHING),
+    Flag::new(b"--dynamic-linker", Style::Separate, DYNAMIC_LINKER),
+    Flag::new(b"--dynamic-linker=", Style::Joined, DYNAMIC_LINKER),
     Flag::new(b"--eh-frame-hdr", Style::Single, NOTHING),
     Flag::new(
         b"--emit-build-manifest",
@@ -99,6 +100,8 @@ pub static FLAGS: [Flag; 104] = [
     Flag::new(b"--script=", Style::Joined, SCRIPT),
     Flag::new(b"--section-start=", Style::Joined, SECTION_START),
     Flag::new(b"--shared", Style::Single, SHARED),
+    Flag::new(b"--soname", Style::Separate, SONAME),
+    Flag::new(b"--soname=", Style::Joined, SONAME),
     Flag::new(b"--sort-common", Style::Single, NOTHING),
     Flag::new(b"--sort-section", Style::Separate, NOTHING),
     Flag::new(b"--sort-section=", Style::Joined, NOTHING),
@@ -110,11 +113,14 @@ pub static FLAGS: [Flag; 104] = [
     Flag::new(b"--undefined=", Style::Joined, NOTHING),
     Flag::new(b"--verbose", Style::Single, NOTHING),
     Flag::new(b"--version", Style::Single, VERSION),
+    Flag::new(b"--version-script", Style::Separate, VERSION_SCRIPT),
+    Flag::new(b"--version-script=", Style::Joined, VERSION_SCRIPT),
     Flag::new(b"--warn-common", Style::Single, NOTHING),
     Flag::new(b"--whole-archive", Style::Single, WHOLE),
     Flag::new(b"-Bdynamic", Style::Single, NOTHING),
     Flag::new(b"-Bstatic", Style::Single, NOTHING),
     Flag::new(b"-Bsymbolic", Style::Single, SYMBOLIC),
+    Flag::new(b"-Bsymbolic-functions", Style::Single, SYMBOLIC_FUNCTIONS),
     Flag::new(b"-E", Style::Single, NOTHING),
     Flag::new(b"-EL", Style::Single, NOTHING),
     Flag::new(b"-L", Style::Separate, LIBRARY_DIR),
@@ -129,6 +135,8 @@ pub static FLAGS: [Flag; 104] = [
     Flag::new(b"-X", Style::Single, NOTHING),
     Flag::new(b"-dn", Style::Single, NOTHING),
     Flag::new(b"-dy", Style::Single, NOTHING),
+    Flag::new(b"-dynamic-linker", Style::Separate, DYNAMIC_LINKER),
+    Flag::new(b"-dynamic-linker=", Style::Joined, DYNAMIC_LINKER),
     Flag::new(b"-e", Style::Separate, ENTRY),
     Flag::new(b"-flto", Style::Single, LTO),
     Flag::new(b"-h", Style::Separate, SONAME_OR_HELP),
@@ -142,8 +150,8 @@ pub static FLAGS: [Flag; 104] = [
     Flag::new(b"-rpath=", Style::Joined, NOTHING),
     Flag::new(b"-s", Style::Single, STRIP),
     Flag::new(b"-shared", Style::Single, SHARED),
-    Flag::new(b"-soname", Style::Separate, NOTHING),
-    Flag::new(b"-soname=", Style::Joined, NOTHING),
+    Flag::new(b"-soname", Style::Separate, SONAME),
+    Flag::new(b"-soname=", Style::Joined, SONAME),
     Flag::new(b"-static", Style::Single, NOTHING),
     Flag::new(b"-u", Style::Separate, NOTHING),
     Flag::new(b"-v", Style::Single, VERSION),
@@ -215,12 +223,15 @@ const RELOCATABLE: u8 = 8;
 const SCRIPT: u8 = 2;
 const SECTION_START: u8 = 5;
 const SHARED: u8 = 9;
+const SONAME: u8 = 45;
 const SONAME_OR_HELP: u8 = 33;
 const STRIP: u8 = 18;
 const SYMBOLIC: u8 = 10;
+const SYMBOLIC_FUNCTIONS: u8 = 44;
 const TEMP_DIR: u8 = 22;
 const TEXT: u8 = 4;
 const VERSION: u8 = 20;
+const VERSION_SCRIPT: u8 = 43;
 const WHOLE: u8 = 25;
 const Z: u8 = 13;
 
@@ -249,6 +260,7 @@ pub struct Options {
     pub temp_dir: Option<Value>,
     pub shared: Option<usize>,
     pub symbolic: bool,
+    pub symbolic_functions: bool,
     pub compartment: bool,
     pub cap: Words,
     pub inputs: Words,
@@ -291,6 +303,7 @@ impl Options {
             temp_dir: None,
             shared: None,
             symbolic: false,
+            symbolic_functions: false,
             compartment: false,
             cap: Words::new(),
             inputs: Words::new(),
@@ -365,6 +378,13 @@ impl Options {
                     self.symbolic = true;
                     true
                 }
+                SYMBOLIC_FUNCTIONS => {
+                    self.symbolic_functions = true;
+                    true
+                }
+                DYNAMIC_LINKER => self.cap.add(b"--dynamic-linker") && self.cap.add(v),
+                VERSION_SCRIPT => self.cap.add(b"--version-script") && self.cap.add(v),
+                SONAME | SONAME_OR_HELP => self.cap.add(b"--soname") && self.cap.add(v),
                 PIE => self.cap.add(b"--pie"),
                 NO_GC | NO_PIE | NOTHING => true,
                 ICF => {
@@ -480,7 +500,6 @@ impl Options {
                 NO_LISP => self.cap.add(b"--no-lisp"),
                 LTO => self.cap.add(b"--lto"),
                 EMIT_VERDICT_AXIOMS => self.cap.add(b"--emit-verdict-axioms") && self.cap.add(v),
-                SONAME_OR_HELP => true,
                 VERSION => {
                     self.version = true;
                     true
@@ -547,6 +566,8 @@ pub fn run(system: &mut System, line: &Words, directory: &[u8]) -> i32 {
         c.arg(b"-shared");
         if o.symbolic {
             c.arg(b"-Bsymbolic");
+        } else if o.symbolic_functions {
+            c.arg(b"-Bsymbolic-functions");
         }
     }
     let mut k = 0;

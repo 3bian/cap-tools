@@ -6,7 +6,7 @@ use cap_common::system::access::Access;
 use cap_common::system::file::File;
 use cap_common::system::system::System;
 use cap_common::text::number::decimal;
-use cap_common::text::path::dirname;
+use cap_common::text::path::{basename, dirname};
 use cap_common::window::input::Input;
 use cap_common_elf::error::Error;
 use cap_obj::archive_builder::{ArchiveBuilder, PATH};
@@ -18,7 +18,7 @@ pub use super::place::Place;
 pub use super::request::Request;
 
 const AR_HELP: &[u8] = b"\
-Usage: cap-compat-ar [-]{dmpqrst}[abcDfiPsSTuvU] [member] archive [file...]
+Usage: cap-compat-ar [-]{dmpqrstx}[abcDfioPsSTuvU] [member] archive [file...]
        cap-compat-ar [--thin] [options] archive [file...]
 Cap ar-compatible archive tool.
 Operations:
@@ -29,10 +29,12 @@ Operations:
   r[abiu]      Insert or replace archive members
   s            Write or refresh the archive symbol table
   t            List member names stored in the archive
+  x            Extract members from the archive
 Modifiers:
   [a|b|i]      Position files after or before [member]
   c            Create archive silently when missing
   D            Write zeroed timestamps and owner IDs (default)
+  o            Preserve original timestamps (accepted for compatibility)
   P            Match member paths verbatim
   s            Include a symbol index in the archive
   S            Omit the archive symbol index
@@ -69,6 +71,91 @@ fn copy_back(system: &mut System, from: File, path: &[u8]) -> Result<(), i32> {
     }
     system.close(to);
     Ok(())
+}
+
+fn extract_members(
+    system: &mut System,
+    ar: &ArchiveBuilder,
+    archive: &[u8],
+    line: &Words,
+    from: usize,
+    verbose: bool,
+    full_paths: bool,
+) -> i32 {
+    let mut old: Option<Input> = None;
+    let mut old_file: Option<File> = None;
+    if !ar.thin()
+        && let Ok(f) = system.open(archive, Access::Read)
+    {
+        match Input::new(system, f, None, 16) {
+            Ok(i) => {
+                old = Some(i);
+                old_file = Some(f);
+            }
+            Err(_) => system.close(f),
+        }
+    }
+    let all = from >= line.count();
+    let mut status = 0;
+    let mut k = 0;
+    while k < ar.count() {
+        let shown = ar.member_shown(k);
+        let raw_name = ar.member_name(k);
+        if !all {
+            let mut matched = false;
+            let mut j = from;
+            while j < line.count() {
+                let mut want = [0u8; PATH];
+                let wn = ar.name_for(line.get(j), &mut want);
+                if raw_name == &want[..wn] || shown == line.get(j) || basename(shown) == line.get(j)
+                {
+                    matched = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !matched {
+                k += 1;
+                continue;
+            }
+        }
+        let target_name = if full_paths { raw_name } else { basename(shown) };
+        if target_name.is_empty() || target_name == b"." || target_name == b".." {
+            k += 1;
+            continue;
+        }
+        let mut out_path = [0u8; PATH];
+        let olen = if target_name.len() > PATH {
+            PATH
+        } else {
+            target_name.len()
+        };
+        out_path[..olen].copy_from_slice(&target_name[..olen]);
+        match system.open(&out_path[..olen], Access::Write) {
+            Ok(out_file) => {
+                ar.copy_member_to(system, &mut old, k, out_file);
+                system.close(out_file);
+                if verbose {
+                    let _ = system.write(File::OUTPUT, b"x - ");
+                    let _ = system.write(File::OUTPUT, &out_path[..olen]);
+                    let _ = system.write(File::OUTPUT, b"\n");
+                }
+            }
+            Err(_) => {
+                say(system, &[&out_path[..olen], b": cannot extract member"]);
+                status = 1;
+                break;
+            }
+        }
+        k += 1;
+    }
+    if let Some(mut i) = old {
+        i.finish();
+    }
+    if let Some(f) = old_file {
+        system.close(f);
+    }
+    status
 }
 
 fn print_members(
@@ -156,6 +243,7 @@ pub fn request(letters: &[u8]) -> Result<Request, u8> {
             b'm' => Some(Operation::Move),
             b't' => Some(Operation::List),
             b'p' => Some(Operation::Print),
+            b'x' => Some(Operation::Extract),
             _ => None,
         };
         if let Some(o) = op {
@@ -168,7 +256,7 @@ pub fn request(letters: &[u8]) -> Result<Request, u8> {
         }
         match c {
             b'c' => r.create_quietly = true,
-            b'D' | b'u' | b'U' => {}
+            b'D' | b'o' | b'u' | b'U' => {}
             b'P' => r.full_paths = true,
             b'T' => r.thin = true,
             b'v' => r.verbose = true,
@@ -353,6 +441,17 @@ pub fn run(system: &mut System, line: &Words) -> i32 {
     }
     if r.operation == Operation::Print {
         return print_members(system, &ar, archive, line, next, r.verbose);
+    }
+    if r.operation == Operation::Extract {
+        return extract_members(
+            system,
+            &ar,
+            archive,
+            line,
+            next,
+            r.verbose,
+            r.full_paths,
+        );
     }
     let mut position = ar.count();
     if let Some(p) = relative_to {

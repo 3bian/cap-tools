@@ -97,6 +97,7 @@ fn sample(name: &str, dir: &Path) -> String {
         "PARAM" => "asan-stack=1".to_string(),
         "LLVMOPT" => "--no-cap-table-relocs".to_string(),
         "MODE" => "safe".to_string(),
+        "VIEW" => "purecap".to_string(),
         _ if name.contains('|') => name.split('|').next().unwrap().to_string(),
         _ => panic!("no sample for {name}"),
     }

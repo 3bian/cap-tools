@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Delete,
+    Extract,
     Index,
     List,
     Move,

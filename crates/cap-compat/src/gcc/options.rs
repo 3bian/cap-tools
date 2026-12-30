@@ -59,7 +59,7 @@ const F: u8 = 14;
 const FACTS: u8 = 71;
 const FACTS_DIR: u8 = 72;
 
-pub static FLAGS: [Flag; 98] = [
+pub static FLAGS: [Flag; 100] = [
     Flag::new(b"-", Style::Single, NOTHING),
     Flag::new(b"--", Style::Single, END_OPTIONS),
     Flag::new(b"--as-version", Style::Separate, AS_VERSION),
@@ -95,6 +95,8 @@ pub static FLAGS: [Flag; 98] = [
     Flag::new(b"--print-file-name=", Style::Joined, PRINT_FILE_NAME),
     Flag::new(b"--print-libgcc-file-name", Style::Single, PRINT_LIBGCC),
     Flag::new(b"--print-multi-directory", Style::Single, PRINT_MULTI_DIR),
+    Flag::new(b"--report", Style::Separate, REPORT),
+    Flag::new(b"--report=", Style::Joined, REPORT),
     Flag::new(b"--sysroot", Style::Separate, SYSROOT),
     Flag::new(b"--sysroot=", Style::Joined, SYSROOT),
     Flag::new(b"--target=", Style::Joined, CLANG_TARGET),
@@ -180,7 +182,7 @@ static F_PASSED: [&[u8]; 5] = [
     b"short-wchar",
 ];
 
-static F_TRUE: [&[u8]; 61] = [
+static F_TRUE: [&[u8]; 72] = [
     b"no-common",
     b"common",
     b"no-PIE",
@@ -203,8 +205,19 @@ static F_TRUE: [&[u8]; 61] = [
     b"trivial-auto-var-init=pattern",
     b"stack-usage",
     b"save-optimization-record",
+    b"asynchronous-unwind-tables",
     b"no-asynchronous-unwind-tables",
+    b"unwind-tables",
     b"no-unwind-tables",
+    b"gnu89-inline",
+    b"no-gnu89-inline",
+    b"merge-all-constants",
+    b"no-merge-all-constants",
+    b"math-errno",
+    b"no-math-errno",
+    b"rounding-math",
+    b"no-tree-loop-distribute-patterns",
+    b"excess-precision=standard",
     b"no-delete-null-pointer-checks",
     b"no-builtin",
     b"no-builtin-wcslen",
@@ -307,6 +320,7 @@ const PRINT_MULTIARCH: u8 = 54;
 const PRINT_MULTI_DIR: u8 = 50;
 const PRINT_PROG_NAME: u8 = 56;
 const PRINT_SEARCH_DIRS: u8 = 55;
+const REPORT: u8 = 82;
 
 static STANDARDS: [&[u8]; 8] = [
     b"c99", b"gnu99", b"c11", b"gnu11", b"c17", b"gnu17", b"c++23", b"gnu++23",
@@ -365,6 +379,7 @@ pub struct Options {
     pub emit_lisp: EmitLisp,
     pub emit_lisp_dir: Option<Value>,
     pub build_manifest: Option<Value>,
+    pub report: Option<Value>,
     pub no_lisp: bool,
     pub print: bool,
     pub version: Option<Value>,
@@ -872,6 +887,10 @@ impl Options {
                 self.build_manifest = Some(at);
                 true
             }
+            REPORT => {
+                self.report = Some(at);
+                true
+            }
             NO_LISP => {
                 self.no_lisp = true;
                 self.emit_lisp = EmitLisp::None;
@@ -1007,6 +1026,7 @@ impl Options {
             emit_lisp: EmitLisp::None,
             emit_lisp_dir: None,
             build_manifest: None,
+            report: None,
             no_lisp: false,
             print: false,
             version: None,
@@ -1180,7 +1200,16 @@ impl Options {
                 }
                 k += 1;
             }
-            if last_part == b"-T" || last_part == b"-u" || last_part == b"-e" || last_part == b"-z"
+            if last_part == b"-T"
+                || last_part == b"-u"
+                || last_part == b"-e"
+                || last_part == b"-z"
+                || last_part == b"--version-script"
+                || last_part == b"-soname"
+                || last_part == b"--soname"
+                || last_part == b"-h"
+                || last_part == b"--dynamic-linker"
+                || last_part == b"-dynamic-linker"
             {
                 self.link_expects_arg = true;
             }
@@ -1589,7 +1618,7 @@ pub fn all(
         if o.print {
             c.write(system);
         } else {
-        let status = match Runner::from_directory(directory, b"cap-compat") {
+        let mut status = match Runner::from_directory(directory, b"cap-compat") {
             Some(runner) => {
                 if !o.deps_only && !sequential && c.count() > 1 {
                     runner.run_pipeline(system, &c)
@@ -1601,6 +1630,31 @@ pub fn all(
         };
             if status == 0 && user_facts && fnn > 0 {
                 append_compilation_fact(system, o, line, &facts[..fnn], unit);
+            }
+            if status == 0
+                && let Some(rv) = o.report
+                && let Some(src_lisp) = lisp_outs.source
+                && !o.print
+            {
+                let mut rc = Commands::new();
+                rc.add(b"cap-infer");
+                push_color(system, o.color, &mut rc);
+                rc.arg(b"--temp-dir");
+                rc.arg(temp);
+                target_flags(o, line, &mut rc);
+                rc.arg(b"--report");
+                rc.arg(value(line, rv));
+                if user_facts && fnn > 0 {
+                    rc.arg(b"--facts");
+                    rc.arg(&facts[..fnn]);
+                }
+                rc.arg(src_lisp);
+                if let Some(runner) = Runner::from_directory(directory, b"cap-compat") {
+                    let rstat = runner.run_commands(system, &rc);
+                    if rstat != 0 {
+                        status = rstat;
+                    }
+                }
             }
             if status == 0 && deps {
                 let target_default: &[u8] = if o.deps_only && o.output.is_none() {
@@ -1850,6 +1904,35 @@ pub fn all(
         Some(runner) => runner.run_commands(system, &c),
         None => 1,
     };
+    let mut status = status;
+    if status == 0
+        && !o.no_lisp
+        && !o.print
+        && let Some(rv) = o.report
+    {
+        let mut mb = [0u8; PATH];
+        let manifest_slice: &[u8] = if let Some(mv) = o.build_manifest {
+            value(line, mv)
+        } else {
+            let mn = concat(&[output, b".build.lisp"], &mut mb).unwrap_or(0);
+            &mb[..mn]
+        };
+        if !manifest_slice.is_empty() && system.size(manifest_slice).is_ok() {
+            let mut rc = Commands::new();
+            rc.add(b"cap-infer");
+            push_color(system, o.color, &mut rc);
+            rc.arg(b"--temp-dir");
+            rc.arg(temp);
+            target_flags(o, line, &mut rc);
+            rc.arg(b"--manifest");
+            rc.arg(manifest_slice);
+            rc.arg(b"--report");
+            rc.arg(value(line, rv));
+            if let Some(runner) = Runner::from_directory(directory, b"cap-compat") {
+                status = runner.run_commands(system, &rc);
+            }
+        }
+    }
     remove_all(system, &made);
     if status != 0 {
         remove_all(system, &link_lisp_made);
@@ -2230,6 +2313,15 @@ fn language_of(path: &[u8], cxx: bool) -> Language {
         }
     }
     let s = &path[dot..];
+    let mut is_versioned_so = false;
+    let mut k = 0;
+    while k + 4 < path.len() {
+        if &path[k..k + 4] == b".so." {
+            is_versioned_so = true;
+            break;
+        }
+        k += 1;
+    }
     if s == b".c" || s == b".i" || s == b".h" {
         if cxx { Language::Cxx } else { Language::C }
     } else if s == b".cc" || s == b".cpp" || s == b".cxx" || s == b".C" || s == b".c++" {
@@ -2238,7 +2330,15 @@ fn language_of(path: &[u8], cxx: bool) -> Language {
         Language::Assembler
     } else if s == b".S" || s == b".sx" {
         Language::AssemblerCpp
-    } else if s == b".o" || s == b".obj" || s == b".a" || s == b".so" {
+    } else if s == b".o"
+        || s == b".os"
+        || s == b".oS"
+        || s == b".op"
+        || s == b".obj"
+        || s == b".a"
+        || s == b".so"
+        || is_versioned_so
+    {
         Language::Object
     } else if cxx {
         Language::Cxx
@@ -2511,9 +2611,15 @@ pub fn run(system: &mut System, tool: Tool, name: &[u8], line: &Words, directory
         return 0;
     }
     if o.probe_multiarch {
+        let is_rv64y = match given(line, o.triple) {
+            Some(t) => t.starts_with(b"riscv64y"),
+            None => false,
+        };
         let _ = system.write(
             File::OUTPUT,
-            if is_rv32 {
+            if is_rv64y {
+                b"riscv64y-linux-gnu\n"
+            } else if is_rv32 {
                 b"riscv32-elf\n"
             } else {
                 b"riscv64-linux-gnu\n"

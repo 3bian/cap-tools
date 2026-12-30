@@ -2502,3 +2502,67 @@ fn sysroot_resolves_headers_crt_startfiles_and_libc_directly() {
         "-nostdinc must suppress automatic sysroot include dirs"
     );
 }
+
+#[test]
+fn glibc_os_and_versioned_so_inputs_are_treated_as_objects() {
+    let dir = scratch("glibc-os-inputs");
+    let link = compat(
+        &dir,
+        "gcc",
+        &[
+            "--print",
+            "-nostdlib",
+            "-nostartfiles",
+            "-r",
+            "-o",
+            "Scrt1.o",
+            "start.os",
+            "init.oS",
+            "libc.so.6",
+        ],
+    );
+    assert_eq!(link.status, 0, "{}", link.stderr);
+    assert!(
+        !link.stdout.contains("cap-lang-cc"),
+        ".os/.oS/.so.6 inputs must not be sent to cap-lang-cc:\n{}",
+        link.stdout
+    );
+    assert!(
+        link.stdout.contains("start.os")
+            && link.stdout.contains("init.oS")
+            && link.stdout.contains("libc.so.6"),
+        "{}",
+        link.stdout
+    );
+}
+
+#[test]
+fn report_flag_forwards_thinly_to_cap_infer() {
+    let dir = scratch("compat-report");
+    std::fs::write(
+        dir.join("p.c"),
+        "unsigned long to_int(int *p) { return (unsigned long)p; }\n",
+    )
+    .unwrap();
+    let r = compat(
+        &dir,
+        "gcc",
+        &[
+            "-march=rv64imacy",
+            "-mabi=l64pc128",
+            "--report=purecap",
+            "-c",
+            "p.c",
+            "-o",
+            "p.o",
+        ],
+    );
+    assert_eq!(r.status, 0, "stderr:\n{}", r.stderr);
+    assert!(
+        r.stdout.contains("cap-infer report [view=purecap]")
+            && r.stdout.contains("ptr-to-int-cast"),
+        "stdout:\n{}\nstderr:\n{}",
+        r.stdout,
+        r.stderr
+    );
+}
