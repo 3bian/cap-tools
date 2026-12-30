@@ -309,6 +309,18 @@ impl Reader {
         out.length = root.length;
         out.node = root.id;
         if root.kind != Kind::List || root.first == NO_NODE {
+            if root.start.line == 1 {
+                let mut tok = [0u8; 32];
+                if let Ok(len) = self.text(system, &root, &mut tok)
+                    && len > 0
+                    && (tok[0] == b'.' || tok[0] == b'#')
+                {
+                    return Err(bad(
+                        &root,
+                        b"expected a CAP LISP form (looks like GNU assembly; pass --gnu or use cap-cc / cap-lang-asm)",
+                    ));
+                }
+            }
             return Err(bad(&root, b"expected a label, directive or instruction"));
         }
         let head = self.node(system, root.first)?;

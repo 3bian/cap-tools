@@ -46,6 +46,10 @@ impl Symbols {
             index: take(&b, 28, 4) as u32,
             previous: take(&b, 32, 8),
             string: take(&b, 40, 4) as u32,
+            alias: {
+                let raw = take(&b, 44, 4) as u32;
+                if raw == 0 { u32::MAX } else { raw - 1 }
+            },
         })
     }
 
@@ -77,6 +81,16 @@ impl Symbols {
         put(&mut b, 28, 4, s.index as u64);
         put(&mut b, 32, 8, s.previous);
         put(&mut b, 40, 4, s.string as u64);
+        put(
+            &mut b,
+            44,
+            4,
+            if s.alias == u32::MAX {
+                0
+            } else {
+                (s.alias as u64) + 1
+            },
+        );
         match self.store.set(system, name as u64, &b) {
             Ok(()) => Ok(()),
             Err(e) => Err(window(e)),

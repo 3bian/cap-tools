@@ -3,15 +3,16 @@
 
 use cap_common::window::arena::{Arena, BytePool};
 use cap_common_elf::eh_frame::{
-    CFA_NOP, encode_advance, encode_def_cfa, encode_def_cfa_offset, encode_def_cfa_register,
-    encode_offset, encode_restore, write_cie,
+    CFA_NOP, CFA_REMEMBER_STATE, CFA_RESTORE_STATE, encode_advance, encode_def_cfa,
+    encode_def_cfa_offset, encode_def_cfa_register, encode_offset, encode_offset_sf,
+    encode_register, encode_restore, encode_same_value, encode_undefined, write_cie,
 };
 use cap_common_elf::field::Field;
 use cap_common_elf::flags::Flags;
 use cap_common_elf::leb;
 use cap_common_elf::relocation_type::RelocationType;
 use cap_common_elf::section_type::SectionType;
-use cap_common_riscv::encoding::registers::{float, integer};
+use cap_common_riscv::encoding::registers::{capability, float};
 use crate::assembler::{Assembler, Pass};
 use crate::fault::Fault;
 use crate::object::sections::Recorded;
@@ -27,6 +28,7 @@ pub struct Cfi {
     start: u64,
     last_pc: u64,
     ops_start: usize,
+    cfa_offset: i64,
     lsda_sym: u32,
     personality_sym: u32,
 }
@@ -50,6 +52,7 @@ impl Assembler {
                 Some(p) => p.used(),
                 None => 0,
             };
+            self.cfi.cfa_offset = 0;
             self.cfi.lsda_sym = NO_SYMBOL;
             self.cfi.personality_sym = NO_SYMBOL;
             return Ok(());
@@ -104,12 +107,20 @@ impl Assembler {
             if let Some(reg) = self.cfi_register(s, 0)
                 && let Some(off) = self.constant(&s.operands[1].expr)?
             {
+                self.cfi.cfa_offset = off;
                 let n = encode_def_cfa(reg, off as u64, &mut buf);
                 self.cfi.push_ops(&buf[..n]);
             }
         } else if name == b".cfi_def_cfa_offset" && s.count >= 1 {
             if let Some(off) = self.constant(&s.operands[0].expr)? {
+                self.cfi.cfa_offset = off;
                 let n = encode_def_cfa_offset(off as u64, &mut buf);
+                self.cfi.push_ops(&buf[..n]);
+            }
+        } else if name == b".cfi_adjust_cfa_offset" && s.count >= 1 {
+            if let Some(delta) = self.constant(&s.operands[0].expr)? {
+                self.cfi.cfa_offset = self.cfi.cfa_offset.wrapping_add(delta);
+                let n = encode_def_cfa_offset(self.cfi.cfa_offset as u64, &mut buf);
                 self.cfi.push_ops(&buf[..n]);
             }
         } else if name == b".cfi_def_cfa_register" && s.count >= 1 {
@@ -117,14 +128,22 @@ impl Assembler {
                 let n = encode_def_cfa_register(reg, &mut buf);
                 self.cfi.push_ops(&buf[..n]);
             }
-        } else if name == b".cfi_offset" && s.count >= 2 {
+        } else if (name == b".cfi_offset" || name == b".cfi_rel_offset") && s.count >= 2 {
             if let Some(reg) = self.cfi_register(s, 0)
-                && let Some(off) = self.constant(&s.operands[1].expr)?
+                && let Some(raw_off) = self.constant(&s.operands[1].expr)?
             {
-                let unit = (self.bits() / 8) as u64;
-                let mag = if off < 0 { (-off) as u64 } else { off as u64 };
-                let factored = mag / unit.max(1);
-                let n = encode_offset(reg, factored, &mut buf);
+                let off = if name == b".cfi_rel_offset" {
+                    raw_off.wrapping_sub(self.cfi.cfa_offset)
+                } else {
+                    raw_off
+                };
+                let unit = (self.bits() / 8) as i64;
+                let step = if unit > 0 { unit } else { 1 };
+                let n = if off <= 0 {
+                    encode_offset(reg, (-off / step) as u64, &mut buf)
+                } else {
+                    encode_offset_sf(reg, -(off / step), &mut buf)
+                };
                 self.cfi.push_ops(&buf[..n]);
             }
         } else if name == b".cfi_restore"
@@ -132,6 +151,29 @@ impl Assembler {
             && let Some(reg) = self.cfi_register(s, 0)
         {
             let n = encode_restore(reg, &mut buf);
+            self.cfi.push_ops(&buf[..n]);
+        } else if name == b".cfi_remember_state" {
+            self.cfi.push_ops(&[CFA_REMEMBER_STATE]);
+        } else if name == b".cfi_restore_state" {
+            self.cfi.push_ops(&[CFA_RESTORE_STATE]);
+        } else if name == b".cfi_undefined"
+            && s.count >= 1
+            && let Some(reg) = self.cfi_register(s, 0)
+        {
+            let n = encode_undefined(reg, &mut buf);
+            self.cfi.push_ops(&buf[..n]);
+        } else if name == b".cfi_same_value"
+            && s.count >= 1
+            && let Some(reg) = self.cfi_register(s, 0)
+        {
+            let n = encode_same_value(reg, &mut buf);
+            self.cfi.push_ops(&buf[..n]);
+        } else if name == b".cfi_register"
+            && s.count >= 2
+            && let Some(reg) = self.cfi_register(s, 0)
+            && let Some(target) = self.cfi_register(s, 1)
+        {
+            let n = encode_register(reg, target, &mut buf);
             self.cfi.push_ops(&buf[..n]);
         }
         Ok(())
@@ -148,7 +190,7 @@ impl Assembler {
         if e.is_name() {
             let mut w = [0u8; 32];
             let n = self.text(e.plus, &mut w);
-            if let Some(r) = integer(&w[..n]) {
+            if let Some(r) = capability(&w[..n]) {
                 return Some(r as u64);
             }
             if let Some(f) = float(&w[..n]) {
@@ -316,6 +358,7 @@ impl Cfi {
             start: 0,
             last_pc: 0,
             ops_start: 0,
+            cfa_offset: 0,
             lsda_sym: NO_SYMBOL,
             personality_sym: NO_SYMBOL,
         }
@@ -338,6 +381,7 @@ impl Cfi {
             p.clear();
         }
         self.active = false;
+        self.cfa_offset = 0;
         self.lsda_sym = NO_SYMBOL;
         self.personality_sym = NO_SYMBOL;
     }

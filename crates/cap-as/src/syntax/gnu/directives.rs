@@ -138,6 +138,31 @@ impl Gnu {
                 return Ok(());
             }
             b".section" | b".pushsection" => return self.parse_section_directive(asm, name, rest),
+            b".symver" => {
+                let mut parts = [(0usize, 0usize); OPERANDS];
+                let n = split(rest, &mut parts);
+                if n < 2 || n > 3 {
+                    return Err(
+                        self.fault(b"E002", &[b"expected .symver SYMBOL, ALIAS@VERSION [, remove]"])
+                    );
+                }
+                let q = self.push_queue()?;
+                self.queue[q].form = Form::Directive;
+                self.queue[q].set_name(b".symver");
+                let sym = asm.intern(trim(&rest[parts[0].0..parts[0].1]))?;
+                let alias = unquote(trim(&rest[parts[1].0..parts[1].1]));
+                let mut ab = [0u8; TEXT];
+                let al = if alias.len() > TEXT { TEXT } else { alias.len() };
+                ab[..al].copy_from_slice(&alias[..al]);
+                self.queue[q].push(Operand::expr(Expr::symbol(sym)));
+                self.queue[q].push_text(&ab[..al], NO_SYMBOL);
+                if n == 3 {
+                    let vis = trim(&rest[parts[2].0..parts[2].1]);
+                    let vid = asm.intern(vis)?;
+                    self.queue[q].push(Operand::expr(Expr::symbol(vid)));
+                }
+                return Ok(());
+            }
             b".type" => {
                 let mut parts = [(0usize, 0usize); OPERANDS];
                 let n = split_arguments(rest, &mut parts);

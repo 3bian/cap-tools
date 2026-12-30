@@ -788,6 +788,21 @@ impl Assembler {
             }
             r += 1;
         }
+        if let Some(table_name) =
+            cap_common_riscv::tables::Tables::find_table_for_mnemonic(self.flavour, name)
+        {
+            return Assembler::at(
+                b"A001",
+                &[
+                    b"`",
+                    name,
+                    b"` needs features this target lacks (table ",
+                    table_name,
+                    b")",
+                ],
+                s,
+            );
+        }
         if let Some(m) = missing::module(self.flavour, name) {
             return Assembler::at(
                 b"A001",

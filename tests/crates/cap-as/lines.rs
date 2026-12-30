@@ -319,6 +319,21 @@ fn objects_with_a_line_table_round_trip() {
 }
 
 #[test]
+fn gnu_syntax_line_one_e002_emits_gnu_hint() {
+    let dir = folder("gnu-hint");
+    for src in [
+        ".text\naddi a0, a0, 1\n",
+        ".globl main\nmain:\nret\n",
+    ] {
+        let out = fails(&dir, src, &["--target", "rv64imac"], "E002");
+        assert!(
+            out.contains("--gnu") && out.contains("cap-lang-asm"),
+            "expected GNU-assembly hint on line-1 E002, got:\n{out}"
+        );
+    }
+}
+
+#[test]
 fn insn_facts_name_each_instruction() {
     let dir = folder("lines");
     let source = dir.join("f.lisp");

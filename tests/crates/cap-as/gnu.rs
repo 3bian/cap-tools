@@ -309,3 +309,82 @@ fn semicolon_separated_macro_invocations_are_all_expanded() {
     ));
     assert_eq!(with_macros.section(".text"), plain.section(".text"));
 }
+
+#[test]
+fn set_alias_to_undefined_external_symbol_redirects_relocation() {
+    let dir = folder("gnu-set-undef-alias");
+    let object = gnu(
+        &dir,
+        ".set memmove, __GI_memmove\n.text\n.globl f\nf:\ncall memmove\nret\n",
+    );
+    let elf = Elf::read(object);
+    let syms = String::from_utf8_lossy(elf.section(".strtab"));
+    assert!(
+        syms.contains("__GI_memmove"),
+        "expected call memmove to redirect to __GI_memmove: {syms}"
+    );
+}
+
+#[test]
+fn yadd_tprel_add_is_accepted_on_rv64y() {
+    let dir = folder("gnu-yadd-tprel");
+    let path = dir.join("tprel.s");
+    std::fs::write(
+        &path,
+        ".text\n.globl f\nf:\n.option push\n.option norelax\nlui t1, %tprel_hi(errno)\nyadd t1, tp, t1, %tprel_add(errno)\n.option pop\nret\n",
+    )
+    .unwrap();
+    let r = run(
+        &dir,
+        &[
+            "--gnu",
+            path.to_str().unwrap(),
+            "--target",
+            "rv64imafdcy_zicsr_zifencei",
+            "--allow-draft",
+            "y=0.9.10",
+            "--abi",
+            "lp64d",
+        ],
+        b"",
+    );
+    assert_eq!(r.status, 0, "{}", r.stderr);
+}
+
+#[test]
+fn legacy_frsr_and_fssr_pseudos_assemble_to_frcsr_and_fscsr() {
+    let dir = folder("gnu-frsr-fssr");
+    let p_leg = dir.join("leg.s");
+    let p_mod = dir.join("mod.s");
+    std::fs::write(&p_leg, ".text\nfrsr a0\nfssr a1\nfssr a2, a1\n").unwrap();
+    std::fs::write(&p_mod, ".text\nfrcsr a0\nfscsr a1\nfscsr a2, a1\n").unwrap();
+    let r1 = run(
+        &dir,
+        &["--gnu", p_leg.to_str().unwrap(), "--target", "rv64imafdc"],
+        b"",
+    );
+    let r2 = run(
+        &dir,
+        &["--gnu", p_mod.to_str().unwrap(), "--target", "rv64imafdc"],
+        b"",
+    );
+    assert_eq!(r1.status, 0, "{}", r1.stderr);
+    assert_eq!(r2.status, 0, "{}", r2.stderr);
+    let legacy = Elf::read(r1.stdout);
+    let modern = Elf::read(r2.stdout);
+    assert_eq!(legacy.section(".text"), modern.section(".text"));
+}
+
+#[test]
+fn chained_weak_set_aliases_resolve_in_either_order() {
+    let dir = folder("gnu-chained-weak-set");
+    let fwd = Elf::read(gnu(
+        &dir,
+        ".text\n.globl __foo\n__foo:\nret\n.weak foo\n.set foo, __foo\n.weak __GI_foo\n.set __GI_foo, foo\n",
+    ));
+    let rev = Elf::read(gnu(
+        &dir,
+        ".text\n.globl __foo\n__foo:\nret\n.weak __GI_foo\n.set __GI_foo, foo\n.weak foo\n.set foo, __foo\n",
+    ));
+    assert_eq!(fwd.section(".text"), rev.section(".text"));
+}

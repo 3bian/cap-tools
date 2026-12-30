@@ -13,6 +13,7 @@ pub struct Symbol {
     pub index: u32,
     pub previous: u64,
     pub string: u32,
+    pub alias: u32,
 }
 
 impl Symbol {
@@ -28,6 +29,7 @@ impl Symbol {
             index: 0,
             previous: 0,
             string: 0,
+            alias: u32::MAX,
         }
     }
 

@@ -619,5 +619,7 @@ impl Lines {
 }
 
 fn window(e: cap_common::window::error::Error) -> Fault {
-    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
+    let mut detail = [0u8; 256];
+    let dn = e.format_context(b"line-table", b"", 0, &mut detail);
+    Fault::bare(e.code().as_bytes(), &[&detail[..dn]])
 }

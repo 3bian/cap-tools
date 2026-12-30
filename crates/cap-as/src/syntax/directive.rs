@@ -7,14 +7,14 @@ use cap_common_elf::leb;
 use cap_common_elf::relocation_type::{Number, RelocationType};
 use cap_common_elf::section_names::defaults;
 use cap_common_elf::section_type::SectionType;
-use crate::assembler::{Assembler, Pass, Place};
+use crate::assembler::{Assembler, Pass};
 use crate::fault::Fault;
 use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, USED, VARIANT, WEAK};
 use crate::syntax::statement::{Expr, HERE, Kind, NO_SYMBOL, Operator, Statement};
 
 pub const CHERIOT_VENDOR: &[u8] = b"CHERIOT1";
 
-const NAMES: [(&[u8], Directive); 54] = [
+const NAMES: [(&[u8], Directive); 55] = [
     (b".2byte", Directive::Half),
     (b".4byte", Directive::Word),
     (b".8byte", Directive::Dword),
@@ -64,6 +64,7 @@ const NAMES: [(&[u8], Directive); 54] = [
     (b".space", Directive::Zero),
     (b".string", Directive::Asciz),
     (b".subsection", Directive::Subsection),
+    (b".symver", Directive::Symver),
     (b".text", Directive::Text),
     (b".type", Directive::Type),
     (b".uleb128", Directive::Uleb128),
@@ -109,6 +110,7 @@ pub enum Directive {
     Size,
     Sleb128,
     Subsection,
+    Symver,
     Text,
     Type,
     Uleb128,
@@ -189,31 +191,74 @@ impl Assembler {
         if e.is_name()
             || (e.minus == NO_SYMBOL && e.operator == Operator::None && e.plus != NO_SYMBOL)
         {
-            match self.place(e.plus)? {
-                Place::Defined(section, v) => {
-                    let mut sym = self.symbol(id)?;
-                    let value = (v as i64).wrapping_add(e.addend) as u64;
-                    if sym.value != value || sym.section != section as u16 + 1 {
-                        self.changed = true;
-                    }
-                    sym.flags |= DEFINED;
-                    sym.value = value;
-                    sym.section = section as u16 + 1;
-                    sym.pass = self.pass;
-                    if e.plus != HERE && e.addend == 0 {
-                        let target = self.symbol(e.plus)?;
-                        if target.kind != 0 {
-                            sym.kind = target.kind;
-                        }
-                        if target.sized {
-                            sym.size = target.size;
-                            sym.sized = true;
-                        }
-                    }
-                    return self.set_symbol(id, &sym);
+            if e.plus == HERE {
+                let (section, v) = self.here()?;
+                let mut sym = self.symbol(id)?;
+                let value = (v as i64).wrapping_add(e.addend) as u64;
+                if sym.value != value || sym.section != section as u16 + 1 {
+                    self.changed = true;
                 }
-                Place::Unknown => return Ok(()),
-                _ => {}
+                sym.flags |= DEFINED;
+                sym.value = value;
+                sym.section = section as u16 + 1;
+                sym.alias = NO_SYMBOL;
+                sym.pass = self.pass;
+                return self.set_symbol(id, &sym);
+            }
+            let mut target_id = e.plus;
+            let mut hops = 0;
+            while hops < 8 {
+                let t = self.symbol(target_id)?;
+                if !t.has(DEFINED) && t.alias != NO_SYMBOL && t.alias != target_id {
+                    target_id = t.alias;
+                    hops += 1;
+                } else {
+                    break;
+                }
+            }
+            let target = self.symbol(target_id)?;
+            if target.has(ABSOLUTE) {
+                let mut sym = self.symbol(id)?;
+                let value = (target.value as i64).wrapping_add(e.addend) as u64;
+                if sym.value != value || !sym.has(ABSOLUTE) {
+                    self.changed = true;
+                }
+                sym.flags |= ABSOLUTE | DEFINED;
+                sym.value = value;
+                sym.section = 0;
+                sym.alias = NO_SYMBOL;
+                sym.pass = self.pass;
+                return self.set_symbol(id, &sym);
+            }
+            if target.has(DEFINED) && target.section > 0 {
+                let mut sym = self.symbol(id)?;
+                let value = (target.value as i64).wrapping_add(e.addend) as u64;
+                if sym.value != value || sym.section != target.section || !sym.has(DEFINED) {
+                    self.changed = true;
+                }
+                sym.flags |= DEFINED;
+                sym.value = value;
+                sym.section = target.section;
+                sym.alias = NO_SYMBOL;
+                sym.pass = self.pass;
+                if e.addend == 0 {
+                    if target.kind != 0 {
+                        sym.kind = target.kind;
+                    }
+                    if target.sized {
+                        sym.size = target.size;
+                        sym.sized = true;
+                    }
+                }
+                return self.set_symbol(id, &sym);
+            }
+            if self.pass == 1 {
+                return Ok(());
+            }
+            if e.addend == 0 {
+                let mut sym = self.symbol(id)?;
+                sym.alias = target_id;
+                return self.set_symbol(id, &sym);
             }
         }
         if self.stage == Pass::Size {
@@ -554,6 +599,7 @@ impl Assembler {
                 self.sections.switch(to);
                 Ok(())
             }
+            Directive::Symver => self.symver(s),
             Directive::Uleb128 | Directive::Sleb128 => self.leb128(s, d == Directive::Sleb128),
             Directive::Loc => self.line_loc(s),
             Directive::File => self.line_file(s),
@@ -889,6 +935,67 @@ impl Assembler {
         sym.size = v as u64;
         sym.sized = true;
         self.set_symbol(id, &sym)
+    }
+
+    fn symver(&mut self, s: &Statement) -> Result<(), Fault> {
+        if s.count < 2 || !s.operands[0].expr.is_name() {
+            return Err(Assembler::at(
+                b"E002",
+                &[b"expected (.symver SYMBOL \"ALIAS@VERSION\" [remove])"],
+                s,
+            ));
+        }
+        let mut alias = [0u8; 512];
+        let alen = self.operand_name(s, 1, &mut alias);
+        if alen == 0 {
+            return Err(Assembler::at(
+                b"E002",
+                &[b".symver needs a versioned symbol name containing @"],
+                s,
+            ));
+        }
+        let mut has_at = false;
+        let mut i = 0;
+        while i < alen {
+            if alias[i] == b'@' {
+                has_at = true;
+                break;
+            }
+            i += 1;
+        }
+        if !has_at {
+            return Err(Assembler::at(
+                b"A002",
+                &[b".symver alias must contain @version"],
+                s,
+            ));
+        }
+        let mut remove = false;
+        if s.count >= 3 {
+            let mut vis = [0u8; 32];
+            let vn = self.operand_name(s, 2, &mut vis);
+            if &vis[..vn] == b"remove" {
+                remove = true;
+            } else if &vis[..vn] != b"local" && &vis[..vn] != b"hidden" && &vis[..vn] != b"visibility"
+            {
+                return Err(Assembler::at(
+                    b"A002",
+                    &[b"unknown .symver visibility ", &vis[..vn]],
+                    s,
+                ));
+            }
+        }
+        if self.stage != Pass::Encode {
+            return Ok(());
+        }
+        let src_id = s.operands[0].expr.plus;
+        let alias_id = self.intern(&alias[..alen])?;
+        if self.symver_count == crate::assembler::SYMVERS {
+            return Err(Assembler::at(b"R010", &[b"too many .symver directives"], s));
+        }
+        self.symvers[self.symver_count] = (src_id, alias_id, remove);
+        self.symver_count += 1;
+        Ok(())
     }
 
     pub fn vendor_symbol(&mut self, name: &[u8]) -> Result<u32, Fault> {

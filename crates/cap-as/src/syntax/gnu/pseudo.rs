@@ -94,7 +94,10 @@ impl Gnu {
             };
             if let Some(m) = mapped {
                 s.set_name(m);
-            } else if s.count >= 2 && is_cap_reg_expr(asm, &s.operands[0].expr) {
+            } else if s.count >= 2
+                && (is_cap_reg_expr(asm, &s.operands[0].expr)
+                    || is_cap_reg_expr(asm, &s.operands[1].expr))
+            {
                 let cap_mapped: Option<&[u8]> = match s.name() {
                     b"mv" | b"move" if s.count == 2 => Some(b"ymv"),
                     b"addi" if s.count == 3 => Some(b"yaddi"),
@@ -140,8 +143,8 @@ impl Gnu {
                 self.li(asm, o[0], value)?;
                 Ok(true)
             }
-            b"la" | b"lla" | b"lga" | b"llc" | b"lgc" if count == 2 => {
-                let got = name == b"lga" || name == b"lgc";
+            b"la" | b"lla" | b"lga" | b"llc" | b"lgc" | b"cllc" | b"clgc" if count == 2 => {
+                let got = name == b"lga" || name == b"lgc" || name == b"clgc";
                 let label = self.pcrel_label(asm)?;
                 self.emit_label(label)?;
                 let mut hi = o[1].expr;
@@ -287,6 +290,19 @@ impl Gnu {
                     _ => b"csrci",
                 };
                 self.emit_instruction(row, &[o[0], o[1]])?;
+                Ok(true)
+            }
+            b"frsr" if count == 1 => {
+                self.emit_instruction(b"frcsr", &[o[0]])?;
+                Ok(true)
+            }
+            b"fssr" if count == 1 => {
+                let zero = self.reg(asm, b"zero")?;
+                self.emit_instruction(b"fscsr", &[zero, o[0]])?;
+                Ok(true)
+            }
+            b"fssr" if count == 2 => {
+                self.emit_instruction(b"fscsr", &[o[0], o[1]])?;
                 Ok(true)
             }
             b"fscsr" | b"fsrm" | b"fsflags" | b"fsrmi" | b"fsflagsi" if count == 1 => {

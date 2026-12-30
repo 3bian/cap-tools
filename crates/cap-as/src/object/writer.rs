@@ -23,11 +23,87 @@ use crate::assembler::Assembler;
 use crate::fault::Fault;
 use crate::object::sections::NO_GROUP;
 use crate::object::sections::{MAX_SUBSECTIONS, NONE, SECTION_NAME};
-use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, Symbol, VARIANT, WEAK};
+use crate::object::symbols::{ABSOLUTE, DEFINED, GLOBAL, LOCAL, NAMED, Symbol, USED, VARIANT, WEAK};
 
 const ATTRIBUTES: usize = 1024;
 
 impl Assembler {
+    fn apply_symvers(&mut self) -> Result<(), Fault> {
+        let count = self.symver_count;
+        let mut i = 0;
+        while i < count {
+            let (src_id, alias_id, mut remove) = self.symvers[i];
+            i += 1;
+            let mut src = self.symbol(src_id)?;
+            let mut abuf = [0u8; 512];
+            let alen = self.text(alias_id, &mut abuf);
+            let mut first_at = alen;
+            let mut at_count = 0usize;
+            let mut k = 0;
+            while k < alen {
+                if abuf[k] == b'@' {
+                    if first_at == alen {
+                        first_at = k;
+                    }
+                    at_count += 1;
+                } else if first_at != alen {
+                    break;
+                }
+                k += 1;
+            }
+            if first_at == alen || at_count == 0 {
+                continue;
+            }
+            let ver_start = first_at + at_count;
+            let mut norm = [0u8; 512];
+            let target_id = if at_count >= 3 {
+                let want_at = if src.has(DEFINED) { 2 } else { 1 };
+                if src.has(DEFINED) {
+                    remove = true;
+                }
+                let mut pos = 0;
+                norm[..first_at].copy_from_slice(&abuf[..first_at]);
+                pos += first_at;
+                let mut a = 0;
+                while a < want_at {
+                    norm[pos] = b'@';
+                    pos += 1;
+                    a += 1;
+                }
+                let vlen = alen - ver_start;
+                norm[pos..pos + vlen].copy_from_slice(&abuf[ver_start..alen]);
+                pos += vlen;
+                self.intern(&norm[..pos])?
+            } else {
+                alias_id
+            };
+            if !src.has(DEFINED) {
+                src.flags |= NAMED | USED;
+                self.set_symbol(src_id, &src)?;
+                if self.symver_rename_count < crate::assembler::SYMVERS {
+                    self.symver_renames[self.symver_rename_count] = (src_id, target_id);
+                    self.symver_rename_count += 1;
+                }
+                continue;
+            }
+            let mut target = self.symbol(target_id)?;
+            target.section = src.section;
+            target.value = src.value;
+            target.size = src.size;
+            target.sized = src.sized;
+            target.kind = src.kind;
+            let bind_flag = if src.has(WEAK) { WEAK } else { GLOBAL };
+            target.flags = (src.flags & !(LOCAL | GLOBAL | WEAK)) | DEFINED | NAMED | bind_flag;
+            self.set_symbol(target_id, &target)?;
+            if remove && src_id != target_id {
+                src.flags &= !(GLOBAL | WEAK);
+                src.flags |= LOCAL;
+                self.set_symbol(src_id, &src)?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_embed_summary(&mut self, summary: &mut [u8; 4096]) -> Result<(usize, u64), Fault> {
         if self.embed_lisp_length == 0 {
             return Ok((0, 0));
@@ -180,6 +256,17 @@ impl Assembler {
         let n = self.text(id, &mut t);
         let dot_l = n == 2 && t[0] == b'.' && t[1] == b'L';
         Ok((s, list_of(&s, dot_l)))
+    }
+
+    fn symver_name(&self, id: u32) -> u32 {
+        let mut i = 0;
+        while i < self.symver_rename_count {
+            if self.symver_renames[i].0 == id {
+                return self.symver_renames[i].1;
+            }
+            i += 1;
+        }
+        id
     }
 
     pub fn write_object(&mut self, output: &mut Output) -> Result<(), Fault> {
@@ -587,6 +674,7 @@ impl Assembler {
         shstrtab: &mut Strings,
         bits: u32,
     ) -> Result<(), Fault> {
+        self.apply_symvers()?;
         let mut index = 1u32;
         let mut mains = 0u32;
         let mut i = 0;
@@ -647,7 +735,8 @@ impl Assembler {
                     s.index = next;
                     next += 1;
                     let mut t = [0u8; 4096];
-                    let n = self.text(id, &mut t);
+                    let name_id = self.symver_name(id);
+                    let n = self.text(name_id, &mut t);
                     s.string = match strtab.add(&mut self.system, &t[..n]) {
                         Ok(o) => o,
                         Err(e) => return Err(elf(e)),

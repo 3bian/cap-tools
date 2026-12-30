@@ -39,6 +39,7 @@ pub const FAULTS: usize = 1000;
 const PASSES: u32 = 24;
 pub const PATH: usize = 1024;
 pub const PCREL: usize = 256;
+pub const SYMVERS: usize = 256;
 
 pub struct Assembler {
     pub system: System,
@@ -77,6 +78,10 @@ pub struct Assembler {
     pub fault_total: u64,
     pub lines: Lines,
     pub cfi: Cfi,
+    pub symvers: [(u32, u32, bool); SYMVERS],
+    pub symver_count: usize,
+    pub symver_renames: [(u32, u32); SYMVERS],
+    pub symver_rename_count: usize,
     pub facts: Option<crate::facts::Facts>,
     pub lisp_out: Option<cap_common::window::output::Output>,
 }
@@ -474,10 +479,14 @@ impl Assembler {
             fault_total: 0,
             lines: Lines::new(),
             cfi: Cfi::new(),
+            symvers: [(0, 0, false); SYMVERS],
+            symver_count: 0,
+            symver_renames: [(0, 0); SYMVERS],
+            symver_rename_count: 0,
             facts: None,
             lisp_out: None,
         };
-        if let Err(p) = Tables::load(&mut a.system, &d[..dn], flavour, &mut a.set) {
+        if let Err(p) = Tables::load_for_target(&mut a.system, &d[..dn], &a.target, &mut a.set) {
             return Err((a.system, Fault::bare(p.code, &[p.text()])));
         }
         if let Err(p) = a.set.select(&a.target) {
@@ -545,10 +554,21 @@ impl Assembler {
             let (parent, offset) = self.sections.here(&mut self.system, section)?;
             return Ok(Place::Defined(parent, offset));
         }
-        let mut sym = self.symbol(name)?;
+        let mut target = name;
+        let mut hops = 0;
+        while hops < 8 {
+            let sym = self.symbol(target)?;
+            if !sym.has(DEFINED) && sym.alias != NO_SYMBOL && sym.alias != target {
+                target = sym.alias;
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+        let mut sym = self.symbol(target)?;
         if sym.flags & USED == 0 {
             sym.flags |= USED;
-            self.set_symbol(name, &sym)?;
+            self.set_symbol(target, &sym)?;
         }
         if sym.has(ABSOLUTE) {
             return Ok(Place::Absolute(sym.value as i64));
@@ -644,6 +664,17 @@ impl Assembler {
         if self.stage != Pass::Encode {
             return Ok(());
         }
+        let mut symbol = symbol;
+        let mut hops = 0;
+        while symbol != NO_SYMBOL && hops < 8 {
+            let sym = self.symbol(symbol)?;
+            if !sym.has(DEFINED) && sym.alias != NO_SYMBOL && sym.alias != symbol {
+                symbol = sym.alias;
+                hops += 1;
+            } else {
+                break;
+            }
+        }
         let section = self.current()?;
         let mut r = Recorded {
             offset,
@@ -693,6 +724,15 @@ impl Assembler {
         }
         self.target.isa.extensions = extensions;
         self.compressed = extensions.has(b"c") || extensions.has(b"zca");
+        let dn = self.directory_length;
+        if let Err(p) = Tables::ensure_for_target(
+            &mut self.system,
+            &self.directory[..dn],
+            &self.target,
+            &mut self.set,
+        ) {
+            return Err(Fault::bare(p.code, &[p.text()]));
+        }
         if let Err(p) = self.set.select(&self.target) {
             return Err(Fault::bare(p.code, &[p.text()]));
         }
@@ -715,6 +755,10 @@ impl Assembler {
         self.relax = self.relax_default;
         self.paired = false;
         self.option_depth = 0;
+        if self.stage == Pass::Encode {
+            self.symver_count = 0;
+            self.symver_rename_count = 0;
+        }
         source.gnu.reset();
         let mut statement = Statement::new();
         if source.gnu_input {
@@ -924,11 +968,13 @@ fn relaxable(kind: RelocationType) -> bool {
 }
 
 fn system_fault(e: cap_common::window::error::Error) -> Fault {
-    Fault::bare(e.code().as_bytes(), &[b"a window failed"])
+    let mut detail = [0u8; 256];
+    let dn = e.format_context(b"assemble", b"", 0, &mut detail);
+    Fault::bare(e.code().as_bytes(), &[&detail[..dn]])
 }
 
 fn tprel_add(s: &Statement) -> bool {
-    s.name() == b"add"
+    (s.name() == b"add" || s.name() == b"yadd")
         && s.count == 4
         && s.operands[3].kind == Kind::Expr
         && s.operands[3].expr.operator == Operator::TprelAdd

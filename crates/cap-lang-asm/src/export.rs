@@ -111,6 +111,29 @@ fn emit_stmt(
         }
         return Ok(());
     }
+    if head == b".symver" {
+        out.write(system, b".symver").map_err(Error::Window)?;
+        let mut idx = 0usize;
+        while !stream.is_empty() {
+            let c = match stream.next_node(system, nodes)? {
+                Some(i) => i,
+                None => break,
+            };
+            out.write(system, if idx == 0 { b" " } else { b", " })
+                .map_err(Error::Window)?;
+            let cn = nodes.get(system, c)?;
+            if idx == 1 && cn.kind == Kind::Text {
+                let mut sb = [0u8; WORD];
+                let sl = nodes.text(system, &cn, &mut sb)?.min(WORD);
+                out.write(system, &sb[..sl]).map_err(Error::Window)?;
+            } else {
+                emit_operand(system, nodes, c, out)?;
+            }
+            idx += 1;
+        }
+        out.write(system, b"\n").map_err(Error::Window)?;
+        return Ok(());
+    }
     let mnemonic: &[u8] = if head == b".capability" {
         b".chericap"
     } else if head == b".capability-ro" {

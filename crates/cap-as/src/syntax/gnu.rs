@@ -283,7 +283,9 @@ impl Gnu {
             None => return Err(Fault::bare(b"C006", &[b"no store"])),
         };
         if let Err(e) = r {
-            return Err(Fault::bare(e.code().as_bytes(), &[b"a window failed"]));
+            let mut detail = [0u8; 256];
+            let dn = e.format_context(b"gnu-keep", b"", asm.pages, &mut detail);
+            return Err(Fault::bare(e.code().as_bytes(), &[&detail[..dn]]));
         }
         Ok(at)
     }
@@ -551,7 +553,11 @@ impl Gnu {
             let dn = asm.directory_length;
             match Bytes::new(&mut asm.system, &d[..dn], asm.pages) {
                 Ok(b) => self.bodies = Some(b),
-                Err(e) => return Err(Fault::bare(e.code().as_bytes(), &[b"a window failed"])),
+                Err(e) => {
+                    let mut detail = [0u8; 256];
+                    let dn = e.format_context(b"gnu-store", &d[..dn], asm.pages, &mut detail);
+                    return Err(Fault::bare(e.code().as_bytes(), &[&detail[..dn]]));
+                }
             }
         }
         match &mut self.bodies {
@@ -564,7 +570,11 @@ impl Gnu {
         match &mut self.bodies {
             Some(b) => match b.copy(&mut asm.system, at, out) {
                 Ok(_) => Ok(()),
-                Err(e) => Err(Fault::bare(e.code().as_bytes(), &[b"a window failed"])),
+                Err(e) => {
+                    let mut detail = [0u8; 256];
+                    let dn = e.format_context(b"gnu-read", b"", asm.pages, &mut detail);
+                    Err(Fault::bare(e.code().as_bytes(), &[&detail[..dn]]))
+                }
             },
             None => Err(Fault::bare(b"C006", &[b"no store"])),
         }
