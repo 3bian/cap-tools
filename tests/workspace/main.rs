@@ -1000,6 +1000,10 @@ fn ebnf_grammars_match_parsers() {
             ],
         ),
         (
+            "crates/cap-ld/src/version_script/grammar.ebnf",
+            &["crates/cap-ld/src/version_script.rs"],
+        ),
+        (
             "crates/cap-make/src/cargo/grammar.ebnf",
             &["crates/cap-make/src/cargo/manifest.rs"],
         ),
@@ -1036,4 +1040,20 @@ fn ebnf_grammars_match_parsers() {
         }
     }
     assert_clean("EBNF 1-to-1 parser coverage", problems);
+}
+
+#[test]
+fn cap_tool_router_parity_passes() {
+    assert_clean(
+        "cap TOOL_NAMES and cap-make install PROGRAMS parity",
+        checks::cap_tool_router_parity(&root()),
+    );
+}
+
+#[test]
+fn self_hosting_subset_passes() {
+    assert_clean(
+        "workspace self-hosting Base Rust subset",
+        checks::self_hosting_subset(&root()),
+    );
 }

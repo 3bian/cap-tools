@@ -681,6 +681,9 @@ pub fn strict_ascii(root: &Path) -> Vec<String> {
             paths.push(p);
         }
     }
+    paths.extend(files(&root.join("examples/cheribsd"), ".sh"));
+    paths.extend(files(&root.join("examples/cheri-linux"), ".sh"));
+    paths.extend(files(&root.join("skills"), "SKILL.md"));
     paths.extend(files(&root.join("crates"), ".rs"));
     paths.extend(files(&root.join("tables"), ""));
     let mut problems = Vec::new();
@@ -689,6 +692,14 @@ pub fn strict_ascii(root: &Path) -> Vec<String> {
             continue;
         };
         for (idx, line) in bytes.split(|&b| b == b'\n').enumerate() {
+            if line.windows(3).any(|w| w == [0xe2, 0x80, 0x94] || w == [0xe2, 0x80, 0x93]) {
+                problems.push(format!(
+                    "{}:{}: Unicode em-dash/en-dash found (ALL-030 forbids em-dashes and en-dashes)",
+                    relative(root, &path),
+                    idx + 1
+                ));
+                break;
+            }
             if line.iter().any(|&b| b >= 0x80) {
                 problems.push(format!(
                     "{}:{}: non-ASCII byte found (ALL-025 requires strict 7-bit ASCII)",
@@ -1064,4 +1075,243 @@ pub fn local_only_ci(root: &Path) -> Vec<String> {
         }
     }
     problems
+}
+
+pub fn cap_tool_router_parity(root: &Path) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut problems = Vec::new();
+    let mut bin_crates = BTreeSet::new();
+    let crates_dir = root.join("crates");
+    if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("src/main.rs").is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    bin_crates.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut expected_tools: BTreeSet<String> = bin_crates
+        .iter()
+        .filter_map(|c| c.strip_prefix("cap-").map(|s| s.to_string()))
+        .collect();
+    for alias in ["cc", "c++", "rustc"] {
+        expected_tools.insert(alias.to_string());
+    }
+
+    let mut expected_programs: BTreeSet<String> = bin_crates.clone();
+    for alias in ["cap-cc", "cap-c++", "cap-rustc", "cap-lang-c++"] {
+        expected_programs.insert(alias.to_string());
+    }
+
+    let cmd_path = root.join("crates/cap/src/command.rs");
+    let cmd_text = std::fs::read_to_string(&cmd_path).unwrap_or_default();
+    let actual_tools = extract_byte_strings_in_block(&cmd_text, "pub static TOOL_NAMES:");
+    for missing in expected_tools.difference(&actual_tools) {
+        problems.push(format!(
+            "crates/cap/src/command.rs TOOL_NAMES is missing `{missing}`"
+        ));
+    }
+    for extra in actual_tools.difference(&expected_tools) {
+        problems.push(format!(
+            "crates/cap/src/command.rs TOOL_NAMES has stale entry `{extra}`"
+        ));
+    }
+
+    let inst_path = root.join("crates/cap-make/src/install.rs");
+    let inst_text = std::fs::read_to_string(&inst_path).unwrap_or_default();
+    let actual_programs = extract_second_tuple_byte_strings(&inst_text, "pub static PROGRAMS:");
+    for missing in expected_programs.difference(&actual_programs) {
+        problems.push(format!(
+            "crates/cap-make/src/install.rs PROGRAMS is missing `{missing}`"
+        ));
+    }
+    for extra in actual_programs.difference(&expected_programs) {
+        problems.push(format!(
+            "crates/cap-make/src/install.rs PROGRAMS has stale entry `{extra}`"
+        ));
+    }
+    problems
+}
+
+fn extract_byte_strings_in_block(text: &str, marker: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(start) = text.find(marker) else {
+        return out;
+    };
+    let rest = &text[start..];
+    let Some(eq) = rest.find('=') else {
+        return out;
+    };
+    let Some(end) = rest[eq..].find("];") else {
+        return out;
+    };
+    let body = &rest[eq..eq + end];
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'b' && bytes[i + 1] == b'"' {
+            i += 2;
+            let s = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if let Ok(val) = std::str::from_utf8(&bytes[s..i]) {
+                out.insert(val.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_second_tuple_byte_strings(
+    text: &str,
+    marker: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(start) = text.find(marker) else {
+        return out;
+    };
+    let rest = &text[start..];
+    let Some(eq) = rest.find('=') else {
+        return out;
+    };
+    let Some(end) = rest[eq..].find("];") else {
+        return out;
+    };
+    let body = &rest[eq..eq + end];
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut index = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'b' && bytes[i + 1] == b'"' {
+            i += 2;
+            let s = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if index % 2 == 1 {
+                if let Ok(val) = std::str::from_utf8(&bytes[s..i]) {
+                    out.insert(val.to_string());
+                }
+            }
+            index += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn self_hosting_subset(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let crates_dir = root.join("crates");
+    let mut stack = vec![crates_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    == Some("crates/cap-common/src/system")
+                {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let stripped = strip_rust_comments_and_strings(&text);
+            for (idx, line) in stripped.lines().enumerate() {
+                let line_no = idx + 1;
+                for (needle, why) in [
+                    ("async fn ", "`async fn` is outside the self-hosted Base Rust subset"),
+                    ("async move ", "`async move` is outside the self-hosted Base Rust subset"),
+                    ("macro_rules!", "`macro_rules!` is outside the self-hosted Base Rust subset"),
+                    ("&dyn ", "`&dyn` trait objects are outside the self-hosted Base Rust subset"),
+                    ("&mut dyn ", "`&mut dyn` trait objects are outside the self-hosted Base Rust subset"),
+                    ("Box<dyn ", "`Box<dyn>` is outside the self-hosted Base Rust subset"),
+                ] {
+                    if line.contains(needle) {
+                        problems.push(format!("{rel}:{line_no}: {why}"));
+                    }
+                }
+            }
+        }
+    }
+    problems.sort();
+    problems
+}
+
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
