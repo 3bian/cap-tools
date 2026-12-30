@@ -72,3 +72,6 @@
   {:key [unit node]})
 (relation callee_blame [unit u64, callee str, count u64, tier sym]
   {:key [unit callee]})
+(relation infer_finding [unit u64, file str, line u64, function str, domain sym,
+    kind sym, severity sym, verdict sym, enforced_by sym, subject str, detail str, action str]
+  {:key [unit file line function domain kind subject]})

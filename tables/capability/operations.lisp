@@ -8,6 +8,8 @@
   {:load 0x20, :store 0x4, :execute 0x100, :load-cap 0x40, :store-cap 0x40,
     :load-mutable 0x8, :system 0x80, :global 0x1, :load-global 0x2,
     :store-local 0x10, :seal 0x400, :unseal 0x200, :user0 0x800})
+(policy rvy {:rodata-cap-relocs :forbidden})
+(policy cheriot {:rodata-cap-relocs :loader})
 
 (operation cap-address [cap] ptraddr
   {:rvy integer, :cheriot cgetaddr, :soft address, :none address})

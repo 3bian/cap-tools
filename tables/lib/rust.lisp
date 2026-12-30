@@ -16,6 +16,13 @@
     (if (lt (and (xor self sum) (xor rhs sum)) 0) (make (option i128))
       (make (option i128) sum))))
 
+(defn u32.checked_add [self u32, rhs u32] (option u32)
+  (let [sum (the u32 (add.wrap self rhs))]
+    (if (lt sum self) (make (option u32)) (make (option u32) sum))))
+
+(defn u32.checked_sub [self u32, rhs u32] (option u32)
+  (if (lt self rhs) (make (option u32)) (make (option u32) (sub.wrap self rhs))))
+
 (defn u64.checked_add [self u64, rhs u64] (option u64)
   (let [sum (the u64 (add.wrap self rhs))]
     (if (lt sum self) (make (option u64)) (make (option u64) sum))))
@@ -43,6 +50,11 @@
     (if (eq self -1) (i128.checked_neg rhs)
       (let [p (the i128 (mul.wrap self rhs))]
         (if (eq (div.trap p self) rhs) (make (option i128) p) (make (option i128)))))))
+
+(defn u32.checked_mul [self u32, rhs u32] (option u32)
+  (if (eq self 0) (make (option u32) 0)
+    (let [p (the u32 (mul.wrap self rhs))]
+      (if (eq (div.trap p self) rhs) (make (option u32) p) (make (option u32))))))
 
 (defn u64.checked_mul [self u64, rhs u64] (option u64)
   (if (eq self 0) (make (option u64) 0)
@@ -153,6 +165,36 @@
       (set! i (add.trap i 1)))
     out))
 
+(defn u16.to_be_bytes [self u16] (array u8 2)
+  (let
+    [^:mut out (the (array u8 2) (make (array u8 2))), ^:mut v (the u16 self),
+      ^:mut i (the usize 0)]
+    (while (lt i 2)
+      (set! (index out (sub.trap 1 i)) (cast u8 v))
+      (set! v (shr.trap v 8))
+      (set! i (add.trap i 1)))
+    out))
+
+(defn u32.to_be_bytes [self u32] (array u8 4)
+  (let
+    [^:mut out (the (array u8 4) (make (array u8 4))), ^:mut v (the u32 self),
+      ^:mut i (the usize 0)]
+    (while (lt i 4)
+      (set! (index out (sub.trap 3 i)) (cast u8 v))
+      (set! v (shr.trap v 8))
+      (set! i (add.trap i 1)))
+    out))
+
+(defn u64.to_be_bytes [self u64] (array u8 8)
+  (let
+    [^:mut out (the (array u8 8) (make (array u8 8))), ^:mut v (the u64 self),
+      ^:mut i (the usize 0)]
+    (while (lt i 8)
+      (set! (index out (sub.trap 7 i)) (cast u8 v))
+      (set! v (shr.trap v 8))
+      (set! i (add.trap i 1)))
+    out))
+
 (defn u16.from_le_bytes [bytes (array u8 2)] u16
   (or (cast u16 (index bytes 0)) (shl.mask (cast u16 (index bytes 1)) 8)))
 
@@ -185,6 +227,29 @@
 
 (defn i128.from_le_bytes [bytes (array u8 16)] i128
   (cast i128 (u128.from_le_bytes bytes)))
+
+(defn u16.from_be_bytes [bytes (array u8 2)] u16
+  (or (shl.mask (cast u16 (index bytes 0)) 8) (cast u16 (index bytes 1))))
+
+(defn u32.from_be_bytes [bytes (array u8 4)] u32
+  (let [^:mut out (the u32 0), ^:mut i (the usize 0)]
+    (while (lt i 4)
+      (set! out (or (shl.mask out 8) (cast u32 (index bytes i))))
+      (set! i (add.trap i 1)))
+    out))
+
+(defn u64.from_be_bytes [bytes (array u8 8)] u64
+  (let [^:mut out (the u64 0), ^:mut i (the usize 0)]
+    (while (lt i 8)
+      (set! out (or (shl.mask out 8) (cast u64 (index bytes i))))
+      (set! i (add.trap i 1)))
+    out))
+
+(defn i32.from_be_bytes [bytes (array u8 4)] i32
+  (cast i32 (u32.from_be_bytes bytes)))
+
+(defn i64.from_be_bytes [bytes (array u8 8)] i64
+  (cast i64 (u64.from_be_bytes bytes)))
 
 (defn i64.unsigned_abs [self i64] u64
   (if (lt self 0) (sub.wrap 0 (cast u64 self)) (cast u64 self)))
@@ -437,6 +502,15 @@
 (defn u8.to_ascii_uppercase [self u8] u8
   (if (if (ge self 97) (le self 122) false) (sub.trap self 32) self))
 
+(defn slice.eq_ignore_ascii_case [self (slice u8), other (slice u8)] bool
+  (if (ne (count self) (count other)) (return false))
+  (let [^:mut i (the usize 0), n (the usize (count self))]
+    (while (lt i n)
+      (if (ne (u8.to_ascii_uppercase (index self i)) (u8.to_ascii_uppercase (index other i)))
+        (return false))
+      (set! i (add.trap i 1)))
+    true))
+
 (defn slice.contains_slice [self (slice u8), needle (slice u8)] bool
   (if (eq (count needle) 0) true
     (if (gt (count needle) (count self)) false
@@ -626,6 +700,10 @@
 (defn u64.rotate_right [self u64, n u32] u64
   (let [k (the u64 (and (cast u64 n) 63))]
     (if (eq k 0) self (or (shr.mask self k) (shl.mask self (sub.wrap 64 k))))))
+
+(defn u16.swap_bytes [self u16] u16
+  (or (shl.mask (and self 255) 8)
+    (shr.mask self 8)))
 
 (defn u32.swap_bytes [self u32] u32
   (or (or (shl.mask (and self 255) 24)
