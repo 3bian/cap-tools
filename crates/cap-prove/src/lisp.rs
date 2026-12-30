@@ -88,6 +88,66 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn bind_make_fields(&mut self, src: &[u8], start: usize, end: usize, agg: &[u8]) {
+        let mut p = start + 1;
+        skip_ws(src, &mut p);
+        let head = match read_sym(src, &mut p) {
+            Some(h) => h,
+            None => return,
+        };
+        if head != b"make" {
+            return;
+        }
+        skip_ws(src, &mut p);
+        if skip_sexpr(src, &mut p).is_none() {
+            return;
+        }
+        skip_ws(src, &mut p);
+        if p >= end || src[p] != b'{' {
+            return;
+        }
+        p += 1;
+        while p < end {
+            skip_ws(src, &mut p);
+            if p >= end || src[p] == b'}' {
+                break;
+            }
+            let kw = match read_sym(src, &mut p) {
+                Some(k) => k,
+                None => break,
+            };
+            let fname = if !kw.is_empty() && kw[0] == b':' {
+                &kw[1..]
+            } else {
+                kw
+            };
+            let fval = self.walk_expr(src, &mut p);
+            if let Some(ev) = fval
+                && !fname.is_empty()
+            {
+                let mut key = [0u8; MAX_NAME];
+                let mut klen = 0usize;
+                let mut i = 0;
+                while i < agg.len() && klen < MAX_NAME {
+                    key[klen] = agg[i];
+                    klen += 1;
+                    i += 1;
+                }
+                if klen < MAX_NAME {
+                    key[klen] = b'.';
+                    klen += 1;
+                }
+                let mut j = 0;
+                while j < fname.len() && klen < MAX_NAME {
+                    key[klen] = fname[j];
+                    klen += 1;
+                    j += 1;
+                }
+                self.bind_local(&key[..klen], ev);
+            }
+        }
+    }
+
     fn emit_vc(&mut self, kind: VcKind, suffix: &[u8], goal: u16) {
         self.emit_vc_with_trap(kind, suffix, goal, -1);
     }
@@ -209,7 +269,17 @@ impl<'a> BodyWalker<'a> {
         }
         let start = *pos;
         if src[*pos] != b'(' {
-            let tok = read_sym(src, pos)?;
+            if src[*pos] == b'{' || src[*pos] == b'[' || src[*pos] == b'"' || src[*pos] == b'^' {
+                let _ = skip_sexpr(src, pos);
+                return None;
+            }
+            let tok = match read_sym(src, pos) {
+                Some(t) => t,
+                None => {
+                    *pos += 1;
+                    return None;
+                }
+            };
             if tok == b"true" {
                 return self.out.exprs.bool_lit(true);
             }
@@ -264,6 +334,36 @@ impl<'a> BodyWalker<'a> {
             let v = self.walk_expr(src, pos);
             *pos = end;
             return v;
+        }
+
+        if head == b"field" {
+            skip_ws(src, pos);
+            let recv = read_sym(src, pos);
+            skip_ws(src, pos);
+            let fld = read_sym(src, pos);
+            *pos = end;
+            if let (Some(r), Some(f)) = (recv, fld) {
+                let mut key = [0u8; MAX_NAME];
+                let mut klen = 0usize;
+                let mut i = 0;
+                while i < r.len() && klen < MAX_NAME {
+                    key[klen] = r[i];
+                    klen += 1;
+                    i += 1;
+                }
+                if klen < MAX_NAME {
+                    key[klen] = b'.';
+                    klen += 1;
+                }
+                let mut j = 0;
+                while j < f.len() && klen < MAX_NAME {
+                    key[klen] = f[j];
+                    klen += 1;
+                    j += 1;
+                }
+                return self.lookup_var(&key[..klen]);
+            }
+            return None;
         }
 
         if head == b"begin" || head == b"do" {
@@ -345,7 +445,12 @@ impl<'a> BodyWalker<'a> {
                         Some(n) => n,
                         None => break,
                     };
+                    skip_ws(src, pos);
+                    let val_start = *pos;
                     let bval = self.walk_expr(src, pos);
+                    if bval.is_none() && val_start < *pos && src[val_start] == b'(' {
+                        self.bind_make_fields(src, val_start, *pos, bname);
+                    }
                     if let Some(ev) = bval
                         && self.local_count < MAX_LOCALS
                     {

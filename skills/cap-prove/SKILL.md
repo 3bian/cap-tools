@@ -103,6 +103,9 @@ cap prove validate [--isa rv64imc|rv64imcy|cheriot] --emit-proofs src.proof.lisp
 # Source-level cap-opt translation validation:
 cap prove validate-opt [--only PREFIX] [--emit-proofs opt.proof.lisp] before.lisp after.lisp
 
+# Functional equivalence between two CAP LISP files (auto-checked by cap-kernel with :axioms 0):
+cap prove equiv --fn FN --check --emit-proofs equiv.proof.lisp a.lisp b.lisp
+
 # Object-level relational machine-code equivalence (rv64-equiv):
 cap prove validate-equiv [--isa rv64imc|rv64imcy|cheriot] --symbol FN --params N [--pre PRED] [--emit-proofs equiv.proof.lisp] before.o after.o
 ```
@@ -159,6 +162,7 @@ Standalone files contain `(theorem ...)` and `(rv64-refines ...)` forms. Manual 
 | `contra` | `(contra I J)` | Closes any goal when hypotheses `I` and `J` are direct negations. |
 | `refl` | `(refl)` | Closes `(= a a)`. |
 | `const-eval` | `(const-eval)` | Closes a ground boolean expression that constant-evaluates to `true`. |
+| `rvwmo-litmus` | `(rvwmo-litmus NAME :events [...] :rf [...] :co [...] :expect forbidden\|allowed)` | Native `cap-kernel` RVWMO weak-memory litmus verifier checking PPO, `fence`, `lr`/`sc`, and release-acquire ordering with zero external tools. |
 | `axiom` | `(axiom NAME)` | Opt-in trusted step; **rejected** unless `--allow-axioms` is passed, and always counted in `:axioms`. |
 
 ## Machine-Code Refinement (`rv64-refines`)

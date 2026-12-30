@@ -3,6 +3,7 @@
 
 pub mod verdict;
 
+use cap_common::command::tool::Tool;
 use cap_common::lisp::form_index::{FormIndex, FormKind};
 use cap_common::options::common::VERSION;
 use cap_common::report::color::{BOLD, CYAN, Color, GREEN, PLACEHOLDER, RED, RESET};
@@ -38,6 +39,7 @@ enum Mode {
     Validate,
     ValidateOpt,
     ValidateEquiv,
+    Equiv,
     Upgrade,
     Compose,
     ValidateRules,
@@ -47,6 +49,7 @@ enum Mode {
 pub fn run(system: &mut System) -> i32 {
     let mut mode = Mode::Prove;
     let mut allow_axioms = false;
+    let mut check_kernel = false;
     let mut erase_traps = false;
     let mut no_cache = false;
     let mut emit_witness = false;
@@ -141,6 +144,9 @@ pub fn run(system: &mut System) -> i32 {
                 } else if s == b"validate-equiv" {
                     print_mode_help(system, Mode::ValidateEquiv, color);
                     return 0;
+                } else if s == b"equiv" {
+                    print_mode_help(system, Mode::Equiv, color);
+                    return 0;
                 } else if s == b"upgrade" {
                     print_mode_help(system, Mode::Upgrade, color);
                     return 0;
@@ -170,6 +176,9 @@ pub fn run(system: &mut System) -> i32 {
             subcommand_given = true;
         } else if i == 1 && a == b"validate-equiv" {
             mode = Mode::ValidateEquiv;
+            subcommand_given = true;
+        } else if i == 1 && a == b"equiv" {
+            mode = Mode::Equiv;
             subcommand_given = true;
         } else if i == 1 && a == b"upgrade" {
             mode = Mode::Upgrade;
@@ -220,6 +229,8 @@ pub fn run(system: &mut System) -> i32 {
             }
         } else if a == b"--allow-axioms" {
             allow_axioms = true;
+        } else if a == b"--check" {
+            check_kernel = true;
         } else if a == b"--erase-traps" {
             erase_traps = true;
         } else if a == b"--no-cache" {
@@ -245,12 +256,12 @@ pub fn run(system: &mut System) -> i32 {
                 write_error(system, color, b"V004", b"--require expects a symbol name");
                 return 2;
             }
-        } else if a == b"--only" {
+        } else if a == b"--only" || a == b"--fn" {
             i += 1;
             if let Some(vn) = system.arguments(i, &mut arg) {
                 only_len = copy_into(&arg[..vn], &mut only);
             } else {
-                write_error(system, color, b"V004", b"--only expects a prefix");
+                write_error(system, color, b"V004", b"--only/--fn expects a name");
                 return 2;
             }
         } else if a == b"--proofs" {
@@ -288,7 +299,8 @@ pub fn run(system: &mut System) -> i32 {
             } else if obj_len == 0
                 && (mode == Mode::Validate
                     || mode == Mode::ValidateOpt
-                    || mode == Mode::ValidateEquiv)
+                    || mode == Mode::ValidateEquiv
+                    || mode == Mode::Equiv)
             {
                 obj_len = copy_into(a, &mut obj_path);
             } else {
@@ -358,6 +370,10 @@ pub fn run(system: &mut System) -> i32 {
             b"V003",
             b"validate-opt requires BEFORE.lisp and AFTER.lisp",
         );
+        return 2;
+    }
+    if mode == Mode::Equiv && obj_len == 0 {
+        write_error(system, color, b"V003", b"equiv requires A.lisp and B.lisp");
         return 2;
     }
     if mode == Mode::ValidateEquiv && (obj_len == 0 || symbol_len == 0) {
@@ -455,7 +471,7 @@ pub fn run(system: &mut System) -> i32 {
         return if failed == 0 && proved > 0 { 0 } else { 1 };
     }
 
-    if mode == Mode::ValidateOpt {
+    if mode == Mode::ValidateOpt || mode == Mode::Equiv {
         let mut after_buf = [0u8; MAX_FILE];
         let after_len = match read_file(system, &obj_path[..obj_len], &mut after_buf) {
             Some(n) => n,
@@ -466,18 +482,76 @@ pub fn run(system: &mut System) -> i32 {
         };
         let mut emit_buf = [0u8; MAX_PROOFS_OUT];
         let mut emit_len = 0usize;
-        let (proved, failed) = validate_opt_source(
+        let (proved, mut failed) = validate_opt_source(
             src,
             &after_buf[..after_len],
             &only[..only_len],
             &mut emit_buf,
             &mut emit_len,
         );
+        if mode == Mode::Equiv && failed == 0 && proved > 0 {
+            match check_script(system, &emit_buf[..emit_len], false) {
+                Ok(res) if res.axioms == 0 && res.checked > 0 => {}
+                _ => {
+                    failed += 1;
+                    let _ = system.write(
+                        File::ERROR,
+                        b"error[V003]: cap-kernel rejected emitted equivalence certificate\n",
+                    );
+                }
+            }
+        }
         if proofs_out_len > 0
             && !write_file(system, &proofs_out[..proofs_out_len], &emit_buf[..emit_len])
         {
             let _ = system.write(File::ERROR, b"error[V004]: cannot write --emit-proofs\n");
             return 2;
+        }
+        if mode == Mode::Equiv && check_kernel && failed == 0 && proved > 0 {
+            let mut temp_path = [0u8; 64];
+            let (cert_path, remove_temp): (&[u8], bool) = if proofs_out_len > 0 {
+                (&proofs_out[..proofs_out_len], false)
+            } else {
+                let mut pos = 0usize;
+                let prefix = b"/tmp/cap-prove-equiv-";
+                let mut j = 0;
+                while j < prefix.len() {
+                    temp_path[pos] = prefix[j];
+                    pos += 1;
+                    j += 1;
+                }
+                let mut digits = [0u8; 20];
+                let dn = decimal(system.process() as u64, &mut digits);
+                j = 0;
+                while j < dn && pos + 12 < temp_path.len() {
+                    temp_path[pos] = digits[j];
+                    pos += 1;
+                    j += 1;
+                }
+                let suffix = b".proof.lisp";
+                j = 0;
+                while j < suffix.len() && pos < temp_path.len() {
+                    temp_path[pos] = suffix[j];
+                    pos += 1;
+                    j += 1;
+                }
+                if !write_file(system, &temp_path[..pos], &emit_buf[..emit_len]) {
+                    let _ = system.write(File::ERROR, b"error[V004]: cannot write temp proof\n");
+                    return 2;
+                }
+                (&temp_path[..pos], true)
+            };
+            if let Some(tool) = Tool::find(system)
+                && tool.exists(system, b"cap-kernel")
+            {
+                let rc = tool.spawn_exact(system, b"cap-kernel", &[cert_path]);
+                if rc != 0 {
+                    failed += 1;
+                }
+            }
+            if remove_temp {
+                let _ = system.remove(cert_path);
+            }
         }
         let mut v = Verdict::new();
         v.proved = proved;
@@ -959,12 +1033,15 @@ Commands:\n\
   validate              prove and validate machine code in OBJECT.o (Tier 3)\n\
   validate-opt          prove source equivalence BEFORE.lisp vs AFTER.lisp\n\
   validate-equiv        prove object equivalence BEFORE.o vs AFTER.o\n\
+  equiv                 prove LISP equivalence A.lisp vs B.lisp via cap-kernel\n\
   upgrade               discharge cap-infer :unproven sites to :proven\n\
   help [COMMAND]        show this help, or a command's help\n\
 \n\
 Options:\n\
   --isa ISA             rv64imc|rv64imcy|cheriot (validate / validate-equiv)\n\
   --symbol NAME         symbol name (validate-equiv)\n\
+  --fn NAME             function name filter (equiv)\n\
+  --check               re-verify emitted proof via standalone cap-kernel\n\
   --params N            parameter count 0..8 (validate-equiv)\n\
   --proofs FILE         manual proof certificates (Tier 2)\n\
   --emit-proofs FILE    write kernel-checkable proof certificates\n\
@@ -989,10 +1066,13 @@ fn print_help_lisp(system: &mut System) {
 (command validate \"INPUT OBJECT\" \"prove and validate machine code in OBJECT.o (Tier 3)\")\n\
 (command validate-opt \"BEFORE AFTER\" \"prove source equivalence BEFORE.lisp vs AFTER.lisp\")\n\
 (command validate-equiv \"BEFORE AFTER\" \"prove object equivalence BEFORE.o vs AFTER.o\")\n\
+(command equiv \"A B\" \"prove LISP equivalence A.lisp vs B.lisp via cap-kernel\")\n\
 (command upgrade \"INPUT\" \"discharge cap-infer :unproven sites to :proven\")\n\
 (command help \"[COMMAND]\" \"show this help, or a command's help\")\n\
 (flag \"--isa\" value \"ISA\" \"rv64imc|rv64imcy|cheriot\")\n\
 (flag \"--symbol\" value \"NAME\" \"symbol name (validate-equiv)\")\n\
+(flag \"--fn\" value \"NAME\" \"function name filter (equiv)\")\n\
+(flag \"--check\" nothing \"re-verify emitted proof via standalone cap-kernel\")\n\
 (flag \"--params\" value \"N\" \"parameter count 0..8 (validate-equiv)\")\n\
 (flag \"--proofs\" value \"FILE\" \"manual proof certificates (Tier 2)\")\n\
 (flag \"--emit-proofs\" value \"FILE\" \"write kernel-checkable proof certificates\")\n\
@@ -1072,6 +1152,22 @@ Options:\n\
   --symbol NAME         symbol name to compare (required)\n\
   --params N            parameter count 0..8 (default 1)\n\
   --isa ISA             rv64imc|rv64imcy|cheriot (default rv64imc)\n\
+  --emit-proofs FILE    write kernel-checkable proof certificates\n\
+  -h, --help            show this help\n\
+  -V, --version         print version\n"
+        }
+        Mode::Equiv => {
+            b"Prove CAP LISP functional equivalence A.lisp vs B.lisp via cap-kernel.\n\
+\n\
+Usage: cap-prove equiv [OPTIONS] A.lisp B.lisp\n\
+\n\
+Arguments:\n\
+  A.lisp                first Cap LISP source file\n\
+  B.lisp                second Cap LISP source file\n\
+\n\
+Options:\n\
+  --fn NAME             compare only function matching NAME\n\
+  --check               re-verify emitted proof via standalone cap-kernel\n\
   --emit-proofs FILE    write kernel-checkable proof certificates\n\
   -h, --help            show this help\n\
   -V, --version         print version\n"

@@ -1,6 +1,7 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod rvwmo;
 mod wave4;
 
 use cap_common::system::system::System;

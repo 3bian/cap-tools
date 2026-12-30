@@ -16,6 +16,7 @@ use crate::check::{Context, Reject, Stats, check_theorem_form, read_token};
 use crate::expr::{skip_sexpr, skip_ws};
 use crate::inspect::{show_symbol, write_hashes};
 use crate::rv64::{check_asm_refines_form, check_rv64_equiv_form, check_rv64_form, load_rv64_set};
+use crate::rvwmo::check_rvwmo_form;
 
 static FLAGS: [Flag; 4] = [
     Flag::new(
@@ -95,6 +96,10 @@ pub fn check_script(system: &mut System, src: &[u8], allow_axioms: bool) -> Resu
             stats.checked += 1;
             stats.rv64_validated += 1;
             stats.axioms += ctx.axioms_used;
+        } else if head == b"rvwmo-litmus" {
+            check_rvwmo_form(src, &mut pos)?;
+            stats.checked += 1;
+            stats.rv64_validated += 1;
         } else if head == b"depends" {
             let _sym = read_token(src, &mut pos).ok_or(Reject::Syntax)?;
             skip_sexpr(src, &mut pos).ok_or(Reject::Syntax)?;

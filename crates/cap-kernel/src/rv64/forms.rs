@@ -10,7 +10,8 @@ use crate::check::{Context, MAX_HYPS, Reject, expect_close, read_token};
 use crate::expr::{Expr, Exprs, MAX_NAME, skip_sexpr, skip_ws};
 
 use super::abi::{
-    apply_callee_contract, call_instruction_len, emit_cut_obligation, find_callee,
+    apply_callee_contract, call_instruction_len, check_tail_callee_contract, emit_cut_obligation,
+    find_callee, tail_jump_instruction_ok,
 };
 use super::callee_contract::CalleeContract;
 use super::cap_param::CapParam;
@@ -47,6 +48,8 @@ pub fn check_asm_refines_form(
     let mut init_hyps = [0u16; MAX_HYPS];
     let mut init_hyp_count = 0usize;
     let mut spec_expr: Option<u16> = None;
+    let mut callees = [CalleeContract::empty(); MAX_CALLEES];
+    let mut callee_count = 0usize;
     let mut proof_spans: [(usize, usize); MAX_PATHS * 2] = [(0, 0); MAX_PATHS * 2];
     let mut proof_count = 0usize;
 
@@ -148,6 +151,8 @@ pub fn check_asm_refines_form(
                 init_hyps[init_hyp_count] = ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?;
                 init_hyp_count += 1;
             }
+        } else if key == b":callees" {
+            parse_callees(&mut ctx.exprs, src, pos, &mut callees, &mut callee_count)?;
         } else if key == b":spec" {
             spec_expr = Some(ctx.exprs.parse(src, pos).ok_or(Reject::Syntax)?);
         } else if key == b":deps" {
@@ -197,7 +202,7 @@ pub fn check_asm_refines_form(
             &[],
             &init_hyps[..init_hyp_count],
             &[],
-            &[],
+            &callees[..callee_count],
             spec,
             &mut exp,
         )?;
@@ -213,7 +218,7 @@ pub fn check_asm_refines_form(
             &[],
             &init_hyps[..init_hyp_count],
             &[],
-            &[],
+            &callees[..callee_count],
             spec,
             &mut exp,
         )?;
@@ -981,6 +986,20 @@ pub fn explore_function_ext(
             let name = set.rows[dec.row].name.get();
 
             if let Some(callee) = find_callee(callees, st.pc) {
+                if callee.is_tail {
+                    tail_jump_instruction_ok(set, code, st.pc, name, &dec.values)?;
+                    check_tail_callee_contract(
+                        isa,
+                        callee,
+                        params,
+                        cap_params,
+                        &mut st,
+                        exprs,
+                        spec_expr,
+                        out,
+                    )?;
+                    break;
+                }
                 let call_len = call_instruction_len(set, code, st.pc, name, step_bytes)?;
                 apply_callee_contract(callee, params, cap_params, &mut st, exprs, out)?;
                 st.pc += call_len;
@@ -1127,6 +1146,15 @@ pub(super) fn parse_callees(
                         c.post[c.post_count] = e;
                         c.post_count += 1;
                     }
+                }
+            } else if k == b":tail" {
+                let flag = read_token(src, pos).ok_or(Reject::Syntax)?;
+                if flag == b"true" {
+                    c.is_tail = true;
+                } else if flag == b"false" {
+                    c.is_tail = false;
+                } else {
+                    return Err(Reject::Syntax);
                 }
             } else if k == b":ret" {
                 c.ret_var = exprs.parse(src, pos).ok_or(Reject::Syntax)?;

@@ -440,3 +440,83 @@ fn stdlib_lemmas_verify_zero_axioms_and_survive_regalloc_reassignment() {
     let _ = fs::remove_file(&reg1);
     let _ = fs::remove_file(&reg2);
 }
+
+#[test]
+fn equiv_command_proves_and_rejects_with_standalone_kernel() {
+    let a = temp_path("equiv_a.lisp");
+    let b = temp_path("equiv_b.lisp");
+    let bad = temp_path("equiv_bad.lisp");
+    let pf = temp_path("equiv_ok.proof.lisp");
+
+    fs::write(
+        &a,
+        br#"(ns eq {:stage :checked})
+(defn double-add [x i32] i32
+  (add.wrap x x))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &b,
+        br#"(ns eq {:stage :checked})
+(defn double-add [x i32] i32
+  (mul.wrap x 2))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &bad,
+        br#"(ns eq {:stage :checked})
+(defn double-add [x i32] i32
+  (add.wrap x 1))
+"#,
+    )
+    .unwrap();
+
+    let ok = Command::new(bin("cap-prove"))
+        .args([
+            "equiv",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "--fn",
+            "double-add",
+            "--check",
+            "--emit-proofs",
+            pf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ok_out = String::from_utf8_lossy(&ok.stdout);
+    let ok_err = String::from_utf8_lossy(&ok.stderr);
+    assert!(ok.status.success(), "equiv failed:\n{ok_out}\n{ok_err}");
+    assert!(ok_out.contains(":axioms 0"), "{ok_out}");
+
+    let k = Command::new(bin("cap-kernel")).arg(&pf).output().unwrap();
+    assert!(
+        k.status.success(),
+        "cap-kernel rejected equiv proof:\n{}\n{}",
+        String::from_utf8_lossy(&k.stdout),
+        String::from_utf8_lossy(&k.stderr)
+    );
+
+    let fail = Command::new(bin("cap-prove"))
+        .args([
+            "equiv",
+            a.to_str().unwrap(),
+            bad.to_str().unwrap(),
+            "--fn",
+            "double-add",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail.status.success(),
+        "non-equivalent LISP must be rejected"
+    );
+
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+    let _ = fs::remove_file(&bad);
+    let _ = fs::remove_file(&pf);
+}

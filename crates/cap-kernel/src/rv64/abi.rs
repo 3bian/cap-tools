@@ -253,6 +253,37 @@ pub(super) fn check_return_abi_and_spec(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_tail_callee_contract(
+    isa: TargetIsa,
+    callee: &CalleeContract,
+    params: &[u16],
+    cap_params: &[CapParam],
+    st: &mut PathState,
+    exprs: &mut Exprs,
+    spec_expr: u16,
+    out: &mut Exploration,
+) -> Result<(), Reject> {
+    if st.regs[2] != SymVal::StackPtr(0) || st.regs[1] != SymVal::CalleeSaved(1) {
+        return Err(Reject::Rv64Failed);
+    }
+    let saved: &[usize] = match isa {
+        TargetIsa::Cheriot => &CALLEE_SAVED_RV32E,
+        TargetIsa::Rv64Imc | TargetIsa::Rv64Imcy => &CALLEE_SAVED_RV64,
+    };
+    let mut c = 0;
+    while c < saved.len() {
+        let r = saved[c];
+        if st.regs[r] != SymVal::CalleeSaved(r as u8) {
+            return Err(Reject::Rv64Failed);
+        }
+        c += 1;
+    }
+    apply_callee_contract(callee, params, cap_params, st, exprs, out)?;
+    st.regs[1] = SymVal::CalleeSaved(1);
+    check_return_abi_and_spec(isa, st, exprs, spec_expr, out)
+}
+
 pub(super) fn emit_cap_mem_obligations(
     isa: TargetIsa,
     st: &PathState,
@@ -389,4 +420,42 @@ pub(super) fn find_callee(callees: &[CalleeContract], pc: usize) -> Option<&Call
         i += 1;
     }
     None
+}
+
+pub(super) fn tail_jump_instruction_ok(
+    set: &Set,
+    code: &[u8],
+    pc: usize,
+    name: &[u8],
+    values: &[i64],
+) -> Result<(), Reject> {
+    if name == b"c.j" {
+        return Ok(());
+    }
+    if (name == b"jal" || name == b"cjal") && !values.is_empty() && values[0] == 0 {
+        return Ok(());
+    }
+    if name == b"c.jr" && !values.is_empty() && values[0] != 1 {
+        return Ok(());
+    }
+    if (name == b"jalr" || name == b"cjalr")
+        && values.len() >= 2
+        && values[0] == 0
+        && values[1] != 1
+    {
+        return Ok(());
+    }
+    if name == b"auipc" && pc + 8 <= code.len() {
+        let w2 = u32::from_le_bytes([code[pc + 4], code[pc + 5], code[pc + 6], code[pc + 7]]);
+        if let Some(dec2) = decode(set, w2) {
+            let n2 = set.rows[dec2.row].name.get();
+            if (n2 == b"jalr" || n2 == b"cjalr")
+                && dec2.values[0] == 0
+                && dec2.values[1] != 1
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(Reject::Rv64Failed)
 }

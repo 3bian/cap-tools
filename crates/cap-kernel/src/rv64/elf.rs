@@ -9,7 +9,6 @@ use cap_common_elf::binding::Binding;
 use cap_common_elf::reader::Reader;
 use cap_common_elf::section_type::SectionType;
 use cap_common_elf::symbol::Symbol;
-use cap_common_riscv::flavour::Flavour;
 use cap_common_riscv::tables::Tables;
 use cap_common_riscv::tables::set::Set;
 
@@ -25,14 +24,11 @@ pub fn load_rv64_set(system: &mut System, set: &mut Set) -> Result<(), Reject> {
 
 pub fn load_target_set(system: &mut System, isa: TargetIsa, set: &mut Set) -> Result<(), Reject> {
     let dir = b"/tmp";
-    let (flavour, triple): (Flavour, &[u8]) = match isa {
-        TargetIsa::Rv64Imc => (Flavour::Plain, b"rv64imc"),
-        TargetIsa::Rv64Imcy => (Flavour::Y, b"rv64imcy"),
-        TargetIsa::Cheriot => (Flavour::Cheriot, b"rv32emc_xcheriot"),
+    let triple: &[u8] = match isa {
+        TargetIsa::Rv64Imc => b"rv64imc",
+        TargetIsa::Rv64Imcy => b"rv64imcy",
+        TargetIsa::Cheriot => b"rv32emc_xcheriot",
     };
-    if Tables::load(system, dir, flavour, set).is_err() {
-        return Err(Reject::Rv64Failed);
-    }
     let mut target = Target::new();
     if target.parse(b"--target", triple).is_err() {
         return Err(Reject::Rv64Failed);
@@ -41,6 +37,9 @@ pub fn load_target_set(system: &mut System, isa: TargetIsa, set: &mut Set) -> Re
         return Err(Reject::Rv64Failed);
     }
     if target.check(system, dir).is_err() {
+        return Err(Reject::Rv64Failed);
+    }
+    if Tables::load_for_target(system, dir, &target, set).is_err() {
         return Err(Reject::Rv64Failed);
     }
     if set.select(&target).is_err() {

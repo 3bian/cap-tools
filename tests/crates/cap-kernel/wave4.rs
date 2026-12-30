@@ -248,3 +248,77 @@ fn fuzz_malformed_truncated_and_deeply_nested_proofs_and_elfs() {
         assert!(r.is_err(), "corrupt ELF {iter} must be rejected cleanly");
     }
 }
+
+#[test]
+fn tail_jump_abi_verifies_valid_sibling_jump_and_rejects_forged_stack_or_saved_regs() {
+    // Valid tail-call wrapper:
+    //   0: addi a0, a0, 1  (0x00150513)
+    //   4: jal  zero, 0    (0x0000006f) -- sibling tail-jump at pc=4 with sp==0, ra & s0..s11 intact
+    let mut sys = System::new();
+    let valid_tail = br#"
+(asm-refines :isa rv64imc :symbol tail_ok
+  :code [0x00150513 0x0000006f]
+  :params [x]
+  :pre [(>= x 0) (<= x 100)]
+  :callees [(4 :tail true :pre [(>= arg0 1)] :post [(= rv (+ arg0 10))] :ret rv)]
+  :spec (+ x 11)
+  :proofs [(farkas [(0 1)] 1)
+           (eq-split (farkas [(2 :le 1)] 1) (farkas [(2 :ge 1)] 1))])
+"#;
+    let stats = check_script(&mut sys, valid_tail, false).unwrap_or_else(|e| {
+        panic!(
+            "valid tail-jump certificate rejected: {}",
+            String::from_utf8_lossy(e.message())
+        )
+    });
+    assert_eq!(stats.checked, 1);
+    assert_eq!(stats.axioms, 0);
+
+    // Forged #1: leaves stack pointer non-zero (`addi sp, sp, -16` = 0xff010113) before tail jump!
+    let forged_sp = br#"
+(asm-refines :isa rv64imc :symbol tail_bad_sp
+  :code [0xff010113 0x00150513 0x0000006f]
+  :params [x]
+  :pre [(>= x 0) (<= x 100)]
+  :callees [(8 :tail true :pre [(>= arg0 1)] :post [(= rv (+ arg0 10))] :ret rv)]
+  :spec (+ x 11)
+  :proofs [(farkas [(0 1)] 1)
+           (eq-split (farkas [(2 :le 1)] 1) (farkas [(2 :ge 1)] 1))])
+"#;
+    assert!(
+        check_script(&mut sys, forged_sp, false).is_err(),
+        "forged tail-jump with nonzero sp MUST be rejected"
+    );
+
+    // Forged #2: clobbers callee-saved register `s0` (`addi s0, s0, 1` = 0x00140413) before tail jump!
+    let forged_s0 = br#"
+(asm-refines :isa rv64imc :symbol tail_bad_s0
+  :code [0x00140413 0x00150513 0x0000006f]
+  :params [x]
+  :pre [(>= x 0) (<= x 100)]
+  :callees [(8 :tail true :pre [(>= arg0 1)] :post [(= rv (+ arg0 10))] :ret rv)]
+  :spec (+ x 11)
+  :proofs [(farkas [(0 1)] 1)
+           (eq-split (farkas [(2 :le 1)] 1) (farkas [(2 :ge 1)] 1))])
+"#;
+    assert!(
+        check_script(&mut sys, forged_s0, false).is_err(),
+        "forged tail-jump with clobbered s0 MUST be rejected"
+    );
+
+    // Forged #3: clobbers `ra` (`addi ra, ra, 1` = 0x00108093) before tail jump!
+    let forged_ra = br#"
+(asm-refines :isa rv64imc :symbol tail_bad_ra
+  :code [0x00108093 0x00150513 0x0000006f]
+  :params [x]
+  :pre [(>= x 0) (<= x 100)]
+  :callees [(8 :tail true :pre [(>= arg0 1)] :post [(= rv (+ arg0 10))] :ret rv)]
+  :spec (+ x 11)
+  :proofs [(farkas [(0 1)] 1)
+           (eq-split (farkas [(2 :le 1)] 1) (farkas [(2 :ge 1)] 1))])
+"#;
+    assert!(
+        check_script(&mut sys, forged_ra, false).is_err(),
+        "forged tail-jump with clobbered ra MUST be rejected"
+    );
+}
