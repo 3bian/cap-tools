@@ -425,6 +425,22 @@ impl Typing {
                 let tl = w.len();
                 Ok(Some(self.tys.intern(&mut self.system, &t[..tl])?))
             }
+            (b"option", b"flatten") => {
+                let inner = self.tys.element(&mut self.system, b, 1)?;
+                let mut v = [0u8; NAME];
+                let vl = self.fresh(b"f", &mut v);
+                self.out.truncate(mark);
+                self.write(b"(if-some [")?;
+                self.write(&v[..vl])?;
+                self.write(b" ")?;
+                self.write(p)?;
+                self.write(b"] ")?;
+                self.write(&v[..vl])?;
+                self.write(b" (make ")?;
+                self.write_type(inner)?;
+                self.write(b"))")?;
+                Ok(Some(inner))
+            }
             (b"option", b"take") => {
                 let mut v = [0u8; NAME];
                 let vl = self.fresh(b"t", &mut v);
@@ -450,6 +466,36 @@ impl Typing {
                 self.write(p)?;
                 self.write(if m == b"is_ok" { b") :ok)" } else { b") :err)" })?;
                 Ok(Some(bool_))
+            }
+            (b"result", b"unwrap_or_default") => {
+                let element = self.tys.element(&mut self.system, b, 1)?;
+                let e = self.resolve(element)?;
+                let default: &[u8] = if e == self.tys.bool_ {
+                    b"false"
+                } else if self.is_integer(e) {
+                    b"0"
+                } else {
+                    return Ok(None);
+                };
+                let mut v = [0u8; NAME];
+                let vl = self.fresh(b"r", &mut v);
+                self.out.truncate(mark);
+                self.write(b"(let [")?;
+                self.write(&v[..vl])?;
+                self.write(b" (the ")?;
+                self.write_type(b)?;
+                self.write(b" ")?;
+                self.write(p)?;
+                self.write(b")] (if (eq (tag ")?;
+                self.write(&v[..vl])?;
+                self.write(b") :ok) (field ")?;
+                self.write(&v[..vl])?;
+                self.write(b" ok.0) (the ")?;
+                self.write_type(element)?;
+                self.write(b" ")?;
+                self.write(default)?;
+                self.write(b")))")?;
+                Ok(Some(element))
             }
             (b"result", b"ok") | (b"result", b"err") => {
                 let case: &[u8] = if m == b"ok" { b"ok" } else { b"err" };
@@ -1190,6 +1236,7 @@ fn std_result(m: &[u8]) -> Std {
         | b"saturating_mul"
         | b"max"
         | b"min"
+        | b"clamp"
         | b"abs"
         | b"pow"
         | b"rotate_left"

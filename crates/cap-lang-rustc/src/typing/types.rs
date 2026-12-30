@@ -285,6 +285,17 @@ impl Typing {
         if l == 0 || l + 2 > NAME {
             return Ok(None);
         }
+        if !self.in_contract && !t[..l].contains(&b'.') && self.marked(b"d/", &t[..l])? {
+            let mut key = [0u8; NAME];
+            key[..2].copy_from_slice(b"v/");
+            key[2..2 + l].copy_from_slice(&t[..l]);
+            let e = self.scope.item(&mut self.system, &key[..2 + l])?;
+            return Ok(if e.item == Item::Value && e.extra == 0 && e.ty != UNKNOWN {
+                Some(e.ty)
+            } else {
+                None
+            });
+        }
         let mut full = [0u8; 512];
         if let Some(fl) = self.resolved_path(&t[..l], &mut full)
             && fl + 2 <= NAME
@@ -297,6 +308,32 @@ impl Typing {
             if ql > 0 && ql + 2 <= NAME {
                 t[..ql].copy_from_slice(&q[..ql]);
                 l = ql;
+            } else if !self.in_contract && l + 2 <= NAME {
+                let mut lk = [0u8; NAME];
+                lk[..2].copy_from_slice(b"L/");
+                lk[2..2 + l].copy_from_slice(&t[..l]);
+                let le = self.scope.item(&mut self.system, &lk[..2 + l])?;
+                if le.item == Item::Value && le.ty != UNKNOWN {
+                    let m = self.text(le.ty);
+                    let ml = m.length;
+                    let mut orig = [0u8; NAME];
+                    orig[..l].copy_from_slice(&t[..l]);
+                    lk[..2].copy_from_slice(b"A/");
+                    let ae = self.scope.item(&mut self.system, &lk[..2 + l])?;
+                    let ol = if ae.item == Item::Value && ae.ty != UNKNOWN {
+                        let a = self.text(ae.ty);
+                        orig[..a.length].copy_from_slice(a.get());
+                        a.length
+                    } else {
+                        l
+                    };
+                    if ml + 1 + ol + 2 <= NAME {
+                        t[..ml].copy_from_slice(m.get());
+                        t[ml] = b'.';
+                        t[ml + 1..ml + 1 + ol].copy_from_slice(&orig[..ol]);
+                        l = ml + 1 + ol;
+                    }
+                }
             }
         }
         if t[..l].contains(&b'.') {
@@ -317,6 +354,7 @@ impl Typing {
                     return Ok(Some(re.ty));
                 }
             }
+            return Ok(None);
         }
         if self.in_contract {
             if self.origin != UNKNOWN {
@@ -348,6 +386,9 @@ impl Typing {
         key[..2].copy_from_slice(b"v/");
         key[2..2 + l].copy_from_slice(&t[..l]);
         let e = self.scope.item(&mut self.system, &key[..2 + l])?;
+        if self.marked(b"d/", &t[..l])? && e.extra != 0 {
+            return Ok(None);
+        }
         Ok(if e.item == Item::Value && e.ty != UNKNOWN {
             Some(e.ty)
         } else {

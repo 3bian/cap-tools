@@ -58,6 +58,7 @@ impl Typing {
         self.write(b" ")?;
         let shift = word == b"shl.trap" || word == b"shr.trap";
         let known = a != UNKNOWN && a != self.integer;
+        let b_mark = self.out.mark();
         let b = self.expression(
             second,
             if shift {
@@ -68,6 +69,17 @@ impl Typing {
                 want
             },
         )?;
+        if shift && known && b != UNKNOWN && b != self.integer && b != a {
+            let mut prefix = [0u8; 48];
+            let mut pw = TextBuf::new(&mut prefix);
+            put(&mut pw, b"(cast ");
+            let at = self.text(a);
+            put(&mut pw, at.get());
+            put(&mut pw, b" ");
+            let pl = pw.len();
+            self.out.insert(b_mark, &prefix[..pl])?;
+            self.write(b")")?;
+        }
         self.write(b")")?;
         let t = if known || shift {
             a

@@ -98,8 +98,8 @@ fn for_async_gen_union_and_let_else_emit() {
     );
     assert!(out.contains("(union Word"), "{out}");
     assert!(out.contains("(future u32)"), "{out}");
-    assert!(out.contains("(let-pat (Some base) opt "), "{out}");
-    assert!(out.contains("(return 0)"), "{out}");
+    assert!(out.contains("(match opt ((Some base)"), "{out}");
+    assert!(out.contains("(_ (begin") && out.contains("(return 0)"), "{out}");
     assert!(out.contains("(for-iter i (range #u32 0 #u32 4)"), "{out}");
     assert!(out.contains("(async-block"), "{out}");
     assert!(out.contains("(await fut)"), "{out}");
@@ -274,4 +274,31 @@ fn rust_stdlib_and_contract_tables_parse_as_lisp() {
     assert!(contracts.contains("(ns rust"));
     assert!(contracts.contains("__rust_alloc"));
     assert!(contracts.contains("(extern rust/str.trim"));
+}
+
+#[test]
+fn selfhost_parity_builtin_mangling_out_of_order_consts_and_shift_width() {
+    let out = import_ok(
+        "r24-selfhost-parity",
+        "const BIG: usize = SMALL + 2;\n\
+         const SMALL: usize = 4;\n\
+         fn fail(x: u32) -> u32 { x + 1 }\n\
+         pub fn check(opt: Option<u32>, h: u32, buf: &[u8; BIG]) -> u64 {\n\
+             let Some(v) = opt else { return 0; };\n\
+             let f = fail(v);\n\
+             let mask = 1u64 << (h & 63u32);\n\
+             (f as u64) + mask + (buf.len() as u64)\n\
+         }\n",
+    );
+    assert!(
+        out.contains("(defn fail_ {:private true} [x u32] u32"),
+        "{out}"
+    );
+    assert!(out.contains("(fail_ v)"), "{out}");
+    assert!(out.contains("(match opt ((Some v)"), "{out}");
+    assert!(
+        out.contains("(shl.trap 1 (cast u64") || out.contains("(shl.trap #u64 1 (cast u64"),
+        "{out}"
+    );
+    assert!(out.contains("(array u8 6)"), "{out}");
 }

@@ -98,6 +98,8 @@ pub struct Typing {
     in_constant: bool,
     in_contract: bool,
     scanning: bool,
+    const_resolved: bool,
+    const_unresolved: bool,
     mut_entries: [(u64, u64); 64],
     mut_count: usize,
     exporting: bool,
@@ -168,6 +170,10 @@ impl Typing {
             && self.out.output.finish(&mut self.system).is_ok()
     }
 
+    pub fn has_unresolved_const(&self) -> bool {
+        self.const_unresolved
+    }
+
     pub fn new(
         mut system: System,
         directory: &[u8],
@@ -236,6 +242,8 @@ impl Typing {
             in_constant: false,
             in_contract: false,
             scanning: false,
+            const_resolved: false,
+            const_unresolved: false,
             mut_entries: [(0, 0); 64],
             mut_count: 0,
             exporting: false,

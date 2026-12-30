@@ -273,17 +273,26 @@ impl Typing {
                     } else {
                         local_len
                     };
+                    let mut mod_cand = [0u8; 512];
+                    let mod_cand_len = if fl + 1 + orig_len <= mod_cand.len() {
+                        mod_cand[..fl].copy_from_slice(&full[..fl]);
+                        mod_cand[fl] = b'.';
+                        mod_cand[fl + 1..fl + 1 + orig_len].copy_from_slice(&t[..orig_len]);
+                        fl + 1 + orig_len
+                    } else {
+                        0
+                    };
                     let is_mod = local_len > 0
                         && local[0].is_ascii_lowercase()
                         && (self.marked(b"p/", &local[..local_len])?
                             || (unesc_local != local_len
-                                && self.marked(b"p/", &local[..unesc_local])?));
-                    if is_mod && fl + 1 + orig_len <= full.len() {
-                        let mut m = [0u8; 512];
-                        m[..fl].copy_from_slice(&full[..fl]);
-                        m[fl] = b'.';
-                        m[fl + 1..fl + 1 + orig_len].copy_from_slice(&t[..orig_len]);
-                        let module = self.tys.intern(&mut self.system, &m[..fl + 1 + orig_len])?;
+                                && self.marked(b"p/", &local[..unesc_local])?)
+                            || (mod_cand_len > 0
+                                && self.marked(b"m/", &mod_cand[..mod_cand_len])?));
+                    if is_mod && mod_cand_len > 0 {
+                        let module = self
+                            .tys
+                            .intern(&mut self.system, &mod_cand[..mod_cand_len])?;
                         let mut key = [0u8; NAME];
                         key[..2].copy_from_slice(b"u/");
                         key[2..2 + unesc_local].copy_from_slice(&local[..unesc_local]);
@@ -294,9 +303,18 @@ impl Typing {
                             module,
                             0,
                         )?;
-                        skipped += 1;
-                        item = after_item;
-                        continue;
+                        let mut rx = [0u8; NAME];
+                        let also_item = self
+                            .scope
+                            .item(&mut self.system, &mod_cand[..mod_cand_len])?
+                            .item
+                            != Item::None
+                            || self.follow_reexport(&mod_cand[..mod_cand_len], &mut rx)? > 0;
+                        if !also_item {
+                            skipped += 1;
+                            item = after_item;
+                            continue;
+                        }
                     }
                     if &a[..al] != b":as" && fl + 1 + l <= full.len() {
                         let mut m = [0u8; 512];
@@ -365,28 +383,43 @@ impl Typing {
     fn import_path(&mut self, path: u32, full: &mut [u8; 512]) -> Result<usize, Problem> {
         let mut t = [0u8; NAME];
         let l = self.word(path, &mut t)?;
-        if let Some(ol) = self.resolved_path(&t[..l], full) {
-            return Ok(ol);
-        }
-        let mut first_end = 0;
-        while first_end < l && t[first_end] != b'.' {
-            first_end += 1;
-        }
-        if first_end > 0 && first_end + 2 <= NAME {
-            let key = self.key(b"u/", &t[..first_end]);
-            let e = self.scope.item(&mut self.system, &key.0[..key.1])?;
-            if e.item == Item::Value && e.ty != UNKNOWN {
-                let m = self.text(e.ty);
-                let tail = &t[first_end..l];
-                if m.length + tail.len() <= full.len() {
-                    full[..m.length].copy_from_slice(m.get());
-                    full[m.length..m.length + tail.len()].copy_from_slice(tail);
-                    return Ok(m.length + tail.len());
-                }
+        let out_len = if let Some(ol) = self.resolved_path(&t[..l], full) {
+            ol
+        } else {
+            let mut first_end = 0;
+            while first_end < l && t[first_end] != b'.' {
+                first_end += 1;
             }
+            if first_end > 0 && first_end + 2 <= NAME {
+                let key = self.key(b"u/", &t[..first_end]);
+                let e = self.scope.item(&mut self.system, &key.0[..key.1])?;
+                if e.item == Item::Value && e.ty != UNKNOWN {
+                    let m = self.text(e.ty);
+                    let tail = &t[first_end..l];
+                    if m.length + tail.len() <= full.len() {
+                        full[..m.length].copy_from_slice(m.get());
+                        full[m.length..m.length + tail.len()].copy_from_slice(tail);
+                        m.length + tail.len()
+                    } else {
+                        full[..l].copy_from_slice(&t[..l]);
+                        l
+                    }
+                } else {
+                    full[..l].copy_from_slice(&t[..l]);
+                    l
+                }
+            } else {
+                full[..l].copy_from_slice(&t[..l]);
+                l
+            }
+        };
+        let mut rx = [0u8; NAME];
+        let rl = self.follow_reexport(&full[..out_len], &mut rx)?;
+        if rl > 0 && rl <= full.len() {
+            full[..rl].copy_from_slice(&rx[..rl]);
+            return Ok(rl);
         }
-        full[..l].copy_from_slice(&t[..l]);
-        Ok(l)
+        Ok(out_len)
     }
 
     pub(crate) fn import_qualified(&mut self, full: &[u8]) -> Result<(), Problem> {

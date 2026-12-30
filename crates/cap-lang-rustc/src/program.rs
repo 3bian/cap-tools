@@ -566,6 +566,15 @@ pub fn run(caller: &mut System) -> i32 {
     if result.is_ok() {
         result = reading(&mut typing, between, pages, true);
     }
+    let mut const_pass = 0;
+    while result.is_ok() && typing.has_unresolved_const() && const_pass < 8 {
+        const_pass += 1;
+        match reading_constants(&mut typing, between, pages) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(p) => result = Err(p),
+        }
+    }
     if result.is_ok() {
         result = reading(&mut typing, between, pages, false);
     }
@@ -756,6 +765,17 @@ fn reading(typing: &mut Typing, file: Handle, pages: u32, first: bool) -> Result
     } else {
         typing.second(&mut reader)
     };
+    reader.input.finish();
+    result
+}
+
+fn reading_constants(typing: &mut Typing, file: Handle, pages: u32) -> Result<bool, Problem> {
+    let input = match Input::new(typing.system_mut(), file, None, pages) {
+        Ok(i) => i,
+        Err(e) => return Err(crate::tys::window(e)),
+    };
+    let mut reader = Reader::new(input, 0, Limits::new());
+    let result = typing.first_constants(&mut reader);
     reader.input.finish();
     result
 }

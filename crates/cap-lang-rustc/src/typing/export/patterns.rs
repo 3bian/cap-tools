@@ -219,7 +219,7 @@ impl Typing {
             };
             if path.count > prefix.count && path.extends(prefix) {
                 let s = &path.steps[prefix.count];
-                let k = &s.key.as_slice();
+                let k = s.key.as_slice();
                 if k.len() > start.len() && k.starts_with(start) && k[start.len()].is_ascii_digit()
                 {
                     return true;

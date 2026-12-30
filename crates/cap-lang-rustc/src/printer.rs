@@ -6,7 +6,7 @@ use cap_common::window::output::Output;
 
 use crate::problem::Problem;
 
-pub const SIZE: usize = 524288;
+pub const SIZE: usize = 1048576;
 
 pub struct Printer {
     pub output: Output,

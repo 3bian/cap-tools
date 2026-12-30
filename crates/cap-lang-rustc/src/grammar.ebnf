@@ -81,12 +81,12 @@ path              = path_segment , { "::" , ( path_segment | generic_arguments )
 path_segment      = identifier | "self" | "super" | "crate" | "Self" ;
 
 block             = "{" , [ statements ] , "}" ;
-statements        = let_statement , [ statements ]
+statements        = { attribute } , ( let_statement , [ statements ]
                   | const_statement , [ statements ]
                   | use_statement , [ statements ]
                   | ";" , [ statements ]
                   | block_expression , ( tail , [ ";" , [ statements ] ] | [ statements ] )
-                  | expression , [ ";" , [ statements ] ] ;
+                  | expression , [ ";" , [ statements ] ] ) ;
 let_statement     = "let" , pattern , [ ":" , type_expression ] , "=" , expression , ";" ;
 const_statement   = "const" , identifier , ":" , type_expression , "=" , expression , ";" ;
 use_statement     = "use" , use_path , ";" ;

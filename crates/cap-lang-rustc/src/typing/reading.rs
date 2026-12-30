@@ -154,10 +154,46 @@ impl Typing {
         self.origin = UNKNOWN;
         self.own = true;
         self.unit = UNKNOWN;
+        self.const_resolved = false;
+        self.const_unresolved = false;
         let r = self.gather_all(reader);
         self.own = false;
         r?;
         self.refix_contracts()
+    }
+
+    pub fn first_constants(&mut self, reader: &mut Reader) -> Result<bool, Problem> {
+        self.origin = UNKNOWN;
+        self.own = true;
+        self.const_resolved = false;
+        self.const_unresolved = false;
+        let mut h = [0u8; NAME];
+        loop {
+            match reader.run(&mut self.system, &mut self.nodes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.own = false;
+                    return Ok(self.const_resolved);
+                }
+                Err(e) => {
+                    self.own = false;
+                    return Err(nodes_error(e));
+                }
+            }
+            let hl = match self.head(0, &mut h) {
+                Ok(l) => l,
+                Err(p) => {
+                    self.own = false;
+                    return Err(p);
+                }
+            };
+            if &h[..hl] == b"defconst"
+                && let Err(p) = self.gather(0)
+            {
+                self.own = false;
+                return Err(p);
+            }
+        }
     }
 
     fn gather_all(&mut self, reader: &mut Reader) -> Result<(), Problem> {

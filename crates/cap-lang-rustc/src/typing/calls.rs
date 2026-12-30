@@ -79,7 +79,35 @@ impl Typing {
                 }
                 None => UNKNOWN,
             };
-            self.expression(at, want)?;
+            let arg_mark = self.out.mark();
+            let got = self.expression(at, want)?;
+            if want != UNKNOWN
+                && self.tys.is(&mut self.system, want, b"option")
+                && self.tys.is(&mut self.system, got, b"lease")
+            {
+                let want_inner = self.tys.element(&mut self.system, want, 1)?;
+                let got_inner = self.tys.element(&mut self.system, got, 2)?;
+                if self.tys.is(&mut self.system, want_inner, b"lease")
+                    && self.tys.is(&mut self.system, got_inner, b"option")
+                {
+                    let mut v = [0u8; NAME];
+                    let vl = self.fresh(b"r", &mut v);
+                    let mut head = [0u8; NAME + 16];
+                    let mut hw = TextBuf::new(&mut head);
+                    put(&mut hw, b"(if-some [");
+                    put(&mut hw, &v[..vl]);
+                    put(&mut hw, b" ");
+                    let hl = hw.len();
+                    self.out.insert(arg_mark, &head[..hl])?;
+                    self.write(b"] (make ")?;
+                    self.write_type(want)?;
+                    self.write(b" ")?;
+                    self.write(&v[..vl])?;
+                    self.write(b") (make ")?;
+                    self.write_type(want)?;
+                    self.write(b"))")?;
+                }
+            }
             at = self.next(at)?;
             k += 1;
         }
@@ -1018,7 +1046,35 @@ impl Typing {
                 }
                 None => UNKNOWN,
             };
-            self.expression(at, want)?;
+            let arg_mark = self.out.mark();
+            let got = self.expression(at, want)?;
+            if want != UNKNOWN
+                && self.tys.is(&mut self.system, want, b"option")
+                && self.tys.is(&mut self.system, got, b"lease")
+            {
+                let want_inner = self.tys.element(&mut self.system, want, 1)?;
+                let got_inner = self.tys.element(&mut self.system, got, 2)?;
+                if self.tys.is(&mut self.system, want_inner, b"lease")
+                    && self.tys.is(&mut self.system, got_inner, b"option")
+                {
+                    let mut v = [0u8; NAME];
+                    let vl = self.fresh(b"r", &mut v);
+                    let mut head = [0u8; NAME + 16];
+                    let mut hw = TextBuf::new(&mut head);
+                    put(&mut hw, b"(if-some [");
+                    put(&mut hw, &v[..vl]);
+                    put(&mut hw, b" ");
+                    let hl = hw.len();
+                    self.out.insert(arg_mark, &head[..hl])?;
+                    self.write(b"] (make ")?;
+                    self.write_type(want)?;
+                    self.write(b" ")?;
+                    self.write(&v[..vl])?;
+                    self.write(b") (make ")?;
+                    self.write_type(want)?;
+                    self.write(b"))")?;
+                }
+            }
             at = self.next(at)?;
             k += 1;
         }

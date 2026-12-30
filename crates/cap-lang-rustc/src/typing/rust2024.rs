@@ -736,13 +736,11 @@ impl Typing {
         let diverge = self.next(expr)?;
         let rest = self.next(diverge)?;
         let scope_mark = self.scope.enter();
-        self.write(b"(let-pat ")?;
+        self.write(b"(match ")?;
+        let et = self.expression(expr, UNKNOWN)?;
+        self.write(b" (")?;
         self.copy(pat)?;
         self.write(b" ")?;
-        let et = self.expression(expr, UNKNOWN)?;
-        self.write(b" ")?;
-        let never = self.tys.never;
-        self.expression(diverge, never)?;
         self.bind_simple_pattern(pat, et)?;
         let bt = if rest != NO_NODE {
             self.depth += 1;
@@ -750,10 +748,14 @@ impl Typing {
             self.depth -= 1;
             t
         } else {
+            self.write(b"()")?;
             self.tys.unit
         };
         self.scope.leave(scope_mark);
-        self.write(b")")?;
+        self.write(b") (_ ")?;
+        let never = self.tys.never;
+        self.expression(diverge, never)?;
+        self.write(b"))")?;
         Ok(bt)
     }
 

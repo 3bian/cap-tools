@@ -162,9 +162,9 @@ fn string<'a>(s: &mut ByteStream<'a>) -> &'a [u8] {
             let _ = s.next();
         }
     }
-    let slice = s.slice_from(start);
+    let end = s.offset();
     let _ = s.next();
-    slice
+    &s.bytes()[start..end]
 }
 
 fn word<'a>(s: &mut ByteStream<'a>) -> &'a [u8] {

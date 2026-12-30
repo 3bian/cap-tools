@@ -486,6 +486,7 @@ impl Typing {
                         && self.flag_true(map, b":contracts")?)
                 {
                     self.origin = self.tys.intern(&mut self.system, &name[..nl])?;
+                    self.mark_name(b"m/", &name[..nl])?;
                 }
             }
             return Ok(());
@@ -778,6 +779,10 @@ impl Typing {
                         key[..2].copy_from_slice(b"v/");
                         key[2..2 + nl].copy_from_slice(&name[..nl]);
                         if self.own || self.refixing {
+                            let prev = self.scope.item(&mut self.system, &key[..2 + nl])?;
+                            if prev.item != Item::Value || prev.ty == UNKNOWN {
+                                self.const_resolved = true;
+                            }
                             self.scope.define(
                                 &mut self.system,
                                 &key[..2 + nl],
@@ -806,6 +811,7 @@ impl Typing {
                             }
                         }
                     } else if self.own {
+                        self.const_unresolved = true;
                         let mut key = [0u8; NAME];
                         key[..2].copy_from_slice(b"v/");
                         key[2..2 + nl].copy_from_slice(&name[..nl]);

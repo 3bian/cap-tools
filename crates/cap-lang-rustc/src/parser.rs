@@ -746,7 +746,8 @@ impl Parser {
     }
 
     pub fn starts_statement(&self) -> bool {
-        self.at(b"let")
+        self.at(b"#")
+            || self.at(b"let")
             || self.at(b"const")
             || self.at(b"use")
             || self.at(b";")
@@ -1048,6 +1049,12 @@ impl Parser {
 }
 
 pub fn is_escaped_head(name: &[u8]) -> bool {
+    if cap_common::text::words::one_of(
+        name,
+        &[b"fail", b"ghost", b"handle", b"new", b"old", b"spawn"],
+    ) {
+        return true;
+    }
     if !forms::is_head(name) {
         return false;
     }

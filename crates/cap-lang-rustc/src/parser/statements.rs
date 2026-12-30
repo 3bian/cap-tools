@@ -106,8 +106,13 @@ impl Parser {
             .insert(mark, if mutable { b"(let [^:mut " } else { b"(let [" })
     }
 
-    /// `statements = let_statement , [ statements ] | const_statement , [ statements ] | use_statement , [ statements ] | ";" , [ statements ] | block_expression , ( tail , [ ";" , [ statements ] ] | [ statements ] ) | expression , [ ";" , [ statements ] ] ;`
+    /// `statements = { attribute } , ( let_statement , [ statements ] | const_statement , [ statements ] | use_statement , [ statements ] | ";" , [ statements ] | block_expression , ( tail , [ ";" , [ statements ] ] | [ statements ] ) | expression , [ ";" , [ statements ] ] ) ;`
     pub fn statements(&mut self, ctx: ParseCtx) -> Result<u32, Problem> {
+        let attr_mark = self.out.mark();
+        while self.at(b"#") {
+            self.attribute(attr_mark, ctx)?;
+        }
+        self.out.truncate(attr_mark);
         if self.at(b"let") {
             self.out.line(self.indent)?;
             self.let_statement(ctx)?;
