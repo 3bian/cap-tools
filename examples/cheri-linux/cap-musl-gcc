@@ -1,24 +1,33 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # GCC-compatible driver wrapper that builds static purecap RV64Y musl programs using cap-tools.
 # Expects CAP_MUSL_TOOLS and CAP_MUSL_SYSROOT to be set by the caller.
-set -euo pipefail
+set -eu
 
 TOOLS="${CAP_MUSL_TOOLS:?CAP_MUSL_TOOLS must be set}"
 SYSROOT="${CAP_MUSL_SYSROOT:?CAP_MUSL_SYSROOT must be set}"
 
+TMPDIR_W=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_W"' EXIT
+
 COMPILE_ONLY=0
 RELOCATABLE=0
 OUT=""
-ARGS=()
 PASS_NEXT=""
+ARGS_FILE="$TMPDIR_W/args.list"
+: > "$ARGS_FILE"
+
 for a in "$@"; do
-  if [[ -n "$PASS_NEXT" ]]; then
-    if [[ "$PASS_NEXT" == "-o" ]]; then OUT="$a"; else ARGS+=("$PASS_NEXT" "$a"); fi
+  if [ -n "$PASS_NEXT" ]; then
+    if [ "$PASS_NEXT" = "-o" ]; then
+      OUT="$a"
+    else
+      printf '%s\n%s\n' "$PASS_NEXT" "$a" >> "$ARGS_FILE"
+    fi
     PASS_NEXT=""
     continue
   fi
   case "$a" in
-    -c|-S|-E) COMPILE_ONLY=1; ARGS+=("$a") ;;
+    -c|-S|-E) COMPILE_ONLY=1; printf '%s\n' "$a" >> "$ARGS_FILE" ;;
     -r) RELOCATABLE=1 ;;
     -nostdlib|-static|-Wl,*) ;;
     -o) PASS_NEXT="-o" ;;
@@ -26,62 +35,79 @@ for a in "$@"; do
     -lm|-lresolv|-lc|-lgcc|-lrt|-lpthread) ;;
     -falign-*|-fno-guess-branch-probability|-finline-limit=*|-fno-builtin-strlen|-funsigned-char|-fomit-frame-pointer|-fno-unwind-tables|-fno-asynchronous-unwind-tables|-fstrict-aliasing|-fno-strict-aliasing) ;;
     -include|-isystem|-MF|-MT|-MQ|-x) PASS_NEXT="$a" ;;
-    *) ARGS+=("$a") ;;
+    *) printf '%s\n' "$a" >> "$ARGS_FILE" ;;
   esac
 done
 
-BASE_FLAGS=(
-  --target=riscv64-unknown-linux-musl
-  -march=rv64imafdcy_zicsr_zifencei
-  -mabi=l64pc128d
-  -mcmodel=medany
-  --ignore-temporal
-  --ignore-spatial
-  -std=gnu11
-  -nostdinc
-  -ffreestanding
-  -isystem "$SYSROOT/include"
-)
+run_gcc() {
+  "$TOOLS/cap-compat-gcc" \
+    --target=riscv64-unknown-linux-musl \
+    -march=rv64imafdcy_zicsr_zifencei \
+    -mabi=l64pc128d \
+    -mcmodel=medany \
+    --ignore-temporal \
+    --ignore-spatial \
+    -std=gnu11 \
+    -nostdinc \
+    -ffreestanding \
+    -isystem "$SYSROOT/include" \
+    "$@"
+}
 
-if [[ "$COMPILE_ONLY" -eq 1 ]]; then
-  if [[ -n "$OUT" ]]; then
-    exec "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${ARGS[@]}" -o "$OUT"
+if [ "$COMPILE_ONLY" -eq 1 ]; then
+  set --
+  while IFS= read -r item; do
+    set -- "$@" "$item"
+  done < "$ARGS_FILE"
+  if [ -n "$OUT" ]; then
+    run_gcc "$@" -o "$OUT"
   else
-    exec "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${ARGS[@]}"
+    run_gcc "$@"
   fi
+  exit $?
 fi
 
-if [[ "$RELOCATABLE" -eq 1 ]]; then
-  LINK_INPUTS=()
-  for a in "${ARGS[@]}"; do
-    case "$a" in
-      *.o|*.a) LINK_INPUTS+=("$a") ;;
+if [ "$RELOCATABLE" -eq 1 ]; then
+  set --
+  while IFS= read -r item; do
+    case "$item" in
+      *.o|*.a) set -- "$@" "$item" ;;
     esac
-  done
-  exec "$TOOLS/cap-compat-ld" -r -o "$OUT" "${LINK_INPUTS[@]}"
+  done < "$ARGS_FILE"
+  "$TOOLS/cap-compat-ld" -r -o "$OUT" "$@"
+  exit $?
 fi
 
-TMPDIR_L="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_L"' EXIT
-CFLAGS_L=()
-LINK_INPUTS=()
+CFLAGS_FILE="$TMPDIR_W/cflags.list"
+LINKS_FILE="$TMPDIR_W/links.list"
+: > "$CFLAGS_FILE"
+: > "$LINKS_FILE"
 IDX=0
-for a in "${ARGS[@]}"; do
-  case "$a" in
+while IFS= read -r item; do
+  case "$item" in
     *.c|*.S|*.s)
-      OBJ="$TMPDIR_L/in_$IDX.o"
-      IDX=$((IDX+1))
-      "$TOOLS/cap-compat-gcc" "${BASE_FLAGS[@]}" "${CFLAGS_L[@]}" -c "$a" -o "$OBJ"
-      LINK_INPUTS+=("$OBJ")
+      OBJ="$TMPDIR_W/in_$IDX.o"
+      IDX=$((IDX + 1))
+      set --
+      while IFS= read -r cf; do
+        set -- "$@" "$cf"
+      done < "$CFLAGS_FILE"
+      run_gcc "$@" -c "$item" -o "$OBJ"
+      printf '%s\n' "$OBJ" >> "$LINKS_FILE"
       ;;
-    *.o|*.a) LINK_INPUTS+=("$a") ;;
+    *.o|*.a) printf '%s\n' "$item" >> "$LINKS_FILE" ;;
     -l*|-L*) ;;
-    *) CFLAGS_L+=("$a") ;;
+    *) printf '%s\n' "$item" >> "$CFLAGS_FILE" ;;
   esac
-done
+done < "$ARGS_FILE"
 
-exec "$TOOLS/cap-compat-ld" -static --gc-sections -o "${OUT:-a.out}" \
+set --
+while IFS= read -r obj; do
+  set -- "$@" "$obj"
+done < "$LINKS_FILE"
+
+"$TOOLS/cap-compat-ld" -static --gc-sections -o "${OUT:-a.out}" \
   "$SYSROOT/lib/crt1.o" "$SYSROOT/lib/crti.o" \
-  "${LINK_INPUTS[@]}" \
+  "$@" \
   --start-group "$SYSROOT/lib/libc.a" --end-group \
   "$SYSROOT/lib/crtn.o"

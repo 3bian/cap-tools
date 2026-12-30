@@ -1,43 +1,52 @@
-#!/usr/bin/env bash
-# Boot a cap-tools-built purecap RV64Y CHERI-Linux Image with the BusyBox sample rootfs
-# and live VirtIO-net networking in cap-riscv.
+#!/bin/sh
+# Boot a cap-tools-built purecap RV64Y CHERI-Linux Image with the BusyBox
+# initramfs and live VirtIO-net networking in cap-riscv.
 #
 # Usage:
 #   examples/cheri-linux/run-linux.sh <Image> <rootfs.cpio> [--selftest] [--tools DIR]
-set -euo pipefail
+set -eu
 
-if [[ $# -lt 2 ]]; then
+if [ "$#" -lt 2 ]; then
   echo "Usage: $0 <Image> <rootfs.cpio> [--selftest] [--tools DIR]" >&2
   exit 1
 fi
 
-IMAGE="$(realpath "$1")"
-ROOTFS="$(realpath "$2")"
+IMAGE=$(realpath "$1")
+ROOTFS=$(realpath "$2")
 shift 2
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-TOOLS="${CAP_TOOLS_DIR:-}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+TOOLS="${CAP_TOOLS:-${CAP_TOOLS_DIR:-}}"
 SELFTEST=0
 
-while [[ $# -gt 0 ]]; do
+while [ "$#" -gt 0 ]; do
   case "$1" in
     --selftest) SELFTEST=1; shift ;;
     --tools) TOOLS="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 <Image> <rootfs.cpio> [--selftest] [--tools DIR]"
+      exit 0
+      ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
 
-if [[ -z "$TOOLS" ]]; then
-  if [[ -x "$REPO_ROOT/target/release/cap-riscv" ]]; then
+if [ -z "$TOOLS" ]; then
+  if command -v cap-riscv >/dev/null 2>&1; then
+    TOOLS=$(dirname -- "$(command -v cap-riscv)")
+  elif [ -x "$HOME/cap-tools/cap-riscv" ]; then
+    TOOLS="$HOME/cap-tools"
+  elif [ -x "$REPO_ROOT/target/release/cap-riscv" ]; then
     TOOLS="$REPO_ROOT/target/release"
   else
-    TOOLS="$HOME/cap-tools"
+    echo "error: cap-riscv not found (set PATH or pass --tools DIR)" >&2
+    exit 1
   fi
 fi
 
 CMDLINE="earlycon=sbi console=ttyS0 pty.legacy_count=0"
-if [[ "$SELFTEST" -eq 1 ]]; then
+if [ "$SELFTEST" -eq 1 ]; then
   CMDLINE="$CMDLINE cap.selftest=1"
 fi
 
