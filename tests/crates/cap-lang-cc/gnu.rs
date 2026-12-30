@@ -320,3 +320,157 @@ fn wrapv_signed_left_shift_uses_mask_not_trap() {
         "did not expect shl.trap under -fwrapv:\n{out}"
     );
 }
+
+#[test]
+fn extern_global_asm_label_redeclaration_emits_alias() {
+    let out = typed(
+        &[],
+        "extern int foo (int x) __asm (\"xyzzy\");\n\
+         int bar (int x) { return x; }\n\
+         extern __typeof (bar) foo __attribute ((weak, alias (\"bar\")));\n\
+         extern int dfoo;\n\
+         extern __typeof (dfoo) dfoo __asm (\"abccb\");\n\
+         int dfoo = 1;\n",
+    );
+    assert!(
+        out.contains("(.globl abccb) (.set abccb dfoo)"),
+        "expected extern __asm(\"abccb\") global redeclaration to emit alias:\n{out}"
+    );
+}
+
+#[test]
+fn tls_model_and_access_attributes_are_accepted() {
+    let out = typed(
+        &[],
+        "extern __thread int errno_slot __attribute__((tls_model(\"initial-exec\")));\n\
+         extern int read_buf(const void *p, int n) __attribute__((__access__(read_only, 1, 2)));\n\
+         int read_errno(void) { return errno_slot + read_buf(0, 0); }\n",
+    );
+    assert!(out.contains("(defn read_errno "), "{out}");
+}
+
+#[test]
+fn typedef_mode_sync_synchronize_and_mempcpy_stpcpy_builtins_work() {
+    let out = typed(
+        &[],
+        "typedef int reg_t __attribute__((__mode__(__word__)));\n\
+         typedef unsigned unwind_ptr_t __attribute__((__mode__(__pointer__)));\n\
+         typedef unsigned long exc_cls_t __attribute__((__mode__(__DI__)));\n\
+         typedef unsigned int fpu_t __attribute__((__mode__(__SI__)));\n\
+         struct s { exc_cls_t c; reg_t w; unwind_ptr_t p; fpu_t f; };\n\
+         void *copy_end(void *d, const void *s, unsigned long n) {\n\
+             __sync_synchronize();\n\
+             return __builtin_mempcpy(d, s, n);\n\
+         }\n\
+         char *copy_str_end(char *d, const char *s) {\n\
+             return __builtin_stpcpy(d, s);\n\
+         }\n",
+    );
+    assert!(out.contains("(atomic-fence :seq-cst)"), "{out}");
+    assert!(out.contains("(c/mempcpy "), "{out}");
+    assert!(out.contains("(c/stpcpy "), "{out}");
+}
+
+#[test]
+fn libc_hidden_proto_and_hidden_def_alias_pattern_works() {
+    let out = typed(
+        &[],
+        "extern int hidden_fn(int);\n\
+         extern __typeof(hidden_fn) hidden_fn __asm__(\"__GI_hidden_fn\") __attribute__((visibility(\"hidden\")));\n\
+         int hidden_fn(int x) { return x + 1; }\n\
+         extern __typeof(hidden_fn) __EI_hidden_fn __asm__(\"hidden_fn\");\n\
+         extern __typeof(hidden_fn) __EI_hidden_fn __attribute__((alias(\"__GI_hidden_fn\")));\n\
+         extern __typeof(hidden_fn) alias_hidden __attribute__((weak, alias(\"__GI_hidden_fn\")));\n",
+    );
+    assert!(out.contains("(.set __GI_hidden_fn hidden_fn)"), "{out}");
+    assert!(out.contains("(.weak alias_hidden) (.set alias_hidden __GI_hidden_fn)"), "{out}");
+    assert!(!out.contains("(.set hidden_fn __EI_hidden_fn)"), "{out}");
+    assert!(!out.contains("(defalias __EI_hidden_fn"), "{out}");
+}
+
+#[test]
+fn atomic_compare_exchange_casts_mismatched_expected_pointer() {
+    let out = typed(
+        &[],
+        "int f(int *p, unsigned int exp) {\n\
+             return __atomic_compare_exchange_n(p, &exp, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);\n\
+         }\n\
+         int g(int *p, void *exp) {\n\
+             return __atomic_compare_exchange_n(p, exp, 2, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);\n\
+         }\n",
+    );
+    assert!(out.contains("(cast (ptr i32) "), "{out}");
+}
+
+#[test]
+fn wide_string_with_embedded_nul_emits_valid_lisp() {
+    let out = typed(&[], "const int *w = L\"a\\0b\";\n");
+    assert!(out.contains("(def w "), "{out}");
+}
+
+#[test]
+fn ieee754_float_builtins_and_frame_address_lower_cleanly() {
+    let out = typed(
+        &[],
+        "double f_inf(void) { return __builtin_inf() + __builtin_huge_val(); }\n\
+         float f_nan(void) { return __builtin_nanf(\"\") + __builtin_nansf(\"\"); }\n\
+         long double f_ldbl(long double a, long double b) {\n\
+             return __builtin_copysignl(__builtin_huge_vall(), b) + __builtin_nanl(\"\");\n\
+         }\n\
+         int f_cls(double x) {\n\
+             return __builtin_isfinite(x) + __builtin_isinf_sign(x) + __builtin_signbit(x);\n\
+         }\n\
+         void *f_fp(void) { return __builtin_frame_address(0); }\n",
+    );
+    assert!(out.contains("(defn f_inf "), "{out}");
+    assert!(out.contains("(defn f_ldbl "), "{out}");
+    assert!(out.contains("(defn f_cls "), "{out}");
+    assert!(out.contains("(defn f_fp "), "{out}");
+}
+
+#[test]
+fn header_extern_asm_rename_emits_declaration_for_inline_caller() {
+    let out = typed(
+        &[],
+        "extern const char arr[10];\n\
+         extern __typeof(arr) arr __asm__(\"__GI_arr\") __attribute__((visibility(\"hidden\")));\n\
+         static inline char get0(void) { return arr[0]; }\n\
+         char entry(void) { return get0(); }\n",
+    );
+    assert!(out.contains("(def ^{:extern true} c/__GI_arr "), "{out}");
+}
+
+#[test]
+fn gnu_inline_with_asm_redirect_does_not_export_global_alias() {
+    let before = typed(
+        &[],
+        "extern int foo(int x) __asm__(\"__GI_foo\");\n\
+         extern __inline __attribute__((__gnu_inline__)) int foo(int x) { return x + 1; }\n\
+         int caller(int y) { return foo(y); }\n",
+    );
+    assert!(!before.contains("(.globl __GI_foo)"), "{before}");
+    assert!(before.contains(":private true"), "{before}");
+
+    let after = typed(
+        &[],
+        "extern __inline __attribute__((__gnu_inline__)) int bar(int x) { return x + 2; }\n\
+         extern __typeof(bar) bar __asm__(\"__GI_bar\") __attribute__((visibility(\"hidden\")));\n\
+         int caller(int y) { return bar(y); }\n",
+    );
+    assert!(!after.contains("(.globl __GI_bar)"), "{after}");
+    assert!(after.contains(":private true"), "{after}");
+}
+
+#[test]
+fn block_scope_extern_typeof_function_emits_extern_not_global_def() {
+    let out = typed(
+        &[],
+        "extern void foo(void);\n\
+         void caller(void) {\n\
+             extern __typeof__(foo) foo __attribute__((weak));\n\
+             if (foo != 0) foo();\n\
+         }\n",
+    );
+    assert!(out.contains("(extern c/foo {:abi :c, :weak true} [] unit)"), "{out}");
+    assert!(!out.contains("(def ^{:extern true"), "{out}");
+}

@@ -22,7 +22,7 @@ use crate::options::{FLAGS, Options, PATH, Pass};
 use crate::pass;
 use crate::typing::passes::{self, Context};
 
-static ACCEPTED: [&[u8]; 16] = [
+static ACCEPTED: [&[u8]; 18] = [
     b"-g",
     b"-nostdinc",
     b"-nostdinc++",
@@ -30,8 +30,10 @@ static ACCEPTED: [&[u8]; 16] = [
     b"-ffunction-sections",
     b"-fdata-sections",
     b"-fomit-frame-pointer",
+    b"-fexceptions",
     b"-fno-exceptions",
     b"-fno-cxx-exceptions",
+    b"-frtti",
     b"-fno-rtti",
     b"-fno-c++-static-destructors",
     b"-fno-asynchronous-unwind-tables",
@@ -73,6 +75,25 @@ pub fn run(system: &mut System) -> i32 {
             Ok(true) => {}
             Err(b"C001") if arguments.value() == b"-ffreestanding" => {
                 let _ = options.target.parse(b"--environment", b"freestanding");
+                continue;
+            }
+            Err(b"C001")
+                if arguments.value() == b"-fno-exceptions"
+                    || arguments.value() == b"-fno-cxx-exceptions" =>
+            {
+                options.no_exceptions = true;
+                continue;
+            }
+            Err(b"C001") if arguments.value() == b"-fexceptions" => {
+                options.no_exceptions = false;
+                continue;
+            }
+            Err(b"C001") if arguments.value() == b"-fno-rtti" => {
+                options.no_rtti = true;
+                continue;
+            }
+            Err(b"C001") if arguments.value() == b"-frtti" => {
+                options.no_rtti = false;
                 continue;
             }
             Err(b"C001") if accepted(arguments.value()) => continue,

@@ -86,3 +86,148 @@ Task generator(int n, std::coroutine_handle<> h) {
     assert!(out.contains("(coro-resume h)"), "{out}");
     assert!(out.contains("(coro-destroy h)"), "{out}");
 }
+
+#[test]
+fn purecap_rv64y_predefined_macros_and_align_builtins() {
+    let r_cpp = cc(
+        &[
+            "--language",
+            "c++",
+            "--target",
+            "riscv64y-linux-gnu",
+            "-dM",
+            "-E",
+        ],
+        "",
+    );
+    assert_eq!(r_cpp.status, 0, "{}", r_cpp.stderr);
+    for needle in [
+        "#define __CHERI_PURE_CAPABILITY__ 2",
+        "#define __SIZEOF_POINTER__ 16",
+        "#define __INTPTR_TYPE__ __intcap",
+        "#define __UINTPTR_TYPE__ unsigned __intcap",
+        "#define __INTPTR_WIDTH__ 128",
+        "#define __UINTPTR_WIDTH__ 128",
+        "#define __STDCPP_DEFAULT_NEW_ALIGNMENT__ 16",
+    ] {
+        assert!(
+            r_cpp.stdout.contains(needle),
+            "missing `{needle}` in C++ -dM output"
+        );
+    }
+
+    let r_c = cc(&["--target", "riscv64y-linux-gnu", "-dM", "-E"], "");
+    assert_eq!(r_c.status, 0, "{}", r_c.stderr);
+    for needle in [
+        "#define __CHERI_PURE_CAPABILITY__ 2",
+        "#define __UINTPTR_TYPE__ unsigned __intcap",
+        "#define __INTPTR_WIDTH__ 128",
+        "#define __UINTPTR_WIDTH__ 128",
+    ] {
+        assert!(
+            r_c.stdout.contains(needle),
+            "missing `{needle}` in C -dM output"
+        );
+    }
+
+    let align = cc(
+        &["import", "--target", "riscv64y-linux-gnu"],
+        "#if !__has_builtin(__builtin_align_up) || !__has_builtin(__builtin_align_down) || !__has_builtin(__builtin_is_aligned)\n#error \"missing align builtins\"\n#endif\nvoid *align_ptr(void *p) {\n    void *u = __builtin_align_up(p, 16);\n    return __builtin_align_down(u, 16);\n}\n",
+    );
+    assert_eq!(align.status, 0, "{}", align.stderr);
+}
+
+#[test]
+fn purecap_rv64y_capability_atomics_and_c_constraint_asm() {
+    let atomics = cc(
+        &["import", "--target", "riscv64y-linux-gnu"],
+        r#"
+void *cap_atomic_ops(_Atomic(void *) *slot, void *exp, void *des) {
+    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    __atomic_store_n(slot, des, __ATOMIC_RELEASE);
+    __atomic_compare_exchange_n(slot, &exp, des, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+    return __atomic_exchange_n(slot, cur, __ATOMIC_ACQ_REL);
+}
+"#,
+    );
+    assert_eq!(atomics.status, 0, "{}", atomics.stderr);
+    assert!(
+        atomics.stdout.contains("(compare-and-set-vals! "),
+        "{}",
+        atomics.stdout
+    );
+    assert!(
+        atomics.stdout.contains("(reset-vals! "),
+        "{}",
+        atomics.stdout
+    );
+
+    let asm = cc(
+        &["import", "--target", "riscv64y-linux-gnu"],
+        r#"
+void *cap_asm_wrapper(void *buf) {
+    void *out;
+    __asm__ volatile ("ymv %0, %1" : "=C"(out) : "C"(buf));
+    __asm__ volatile ("yaddi %0, %0, 8" : "+C"(out));
+    return out;
+}
+"#,
+    );
+    assert_eq!(asm.status, 0, "{}", asm.stderr);
+    assert!(asm.stdout.contains("\"=C\""), "{}", asm.stdout);
+    assert!(asm.stdout.contains("\"+C\""), "{}", asm.stdout);
+}
+
+#[test]
+fn no_exceptions_and_no_rtti_enforce_x005() {
+    let no_eh = cc(
+        &["--language", "c++", "-fno-exceptions"],
+        "int f(int x) { try { throw x; } catch (...) { return 0; } }\n",
+    );
+    assert_ne!(no_eh.status, 0);
+    assert!(no_eh.stderr.contains("error[X005]"), "{}", no_eh.stderr);
+
+    let no_rtti = cc(
+        &["--language", "c++", "-fno-rtti"],
+        "struct B { virtual int f() { return 1; } };\nstruct D : B {};\nD *g(B *b) { return dynamic_cast<D *>(b); }\n",
+    );
+    assert_ne!(no_rtti.status, 0);
+    assert!(no_rtti.stderr.contains("error[X005]"), "{}", no_rtti.stderr);
+}
+
+#[test]
+fn builtin_uint128_t_and_kr_c_parameter_lists_parse_and_import() {
+    let u128_src = r#"
+typedef unsigned long u64;
+u64 mul_hi(u64 lhs, u64 rhs) {
+    __uint128_t const product = (__uint128_t)lhs * (__uint128_t)rhs;
+    __int128_t const signed_prod = (__int128_t)product;
+    return (u64)(product >> 64) + (u64)signed_prod;
+}
+"#;
+    let r = cc(&["import", "--target", "riscv64y-linux-gnu"], u128_src);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+
+    let kr_src = r#"
+struct node { int kind; };
+static int calcsize(n)
+    struct node *n;
+{
+    return n->kind;
+}
+int add_pair(a, b)
+    int a, b;
+{
+    return a + b;
+}
+int implicit_int(x)
+{
+    return x + 1;
+}
+"#;
+    let kr = cc(&["import", "--target", "riscv64y-linux-gnu"], kr_src);
+    assert_eq!(kr.status, 0, "{}", kr.stderr);
+    assert!(kr.stdout.contains("calcsize"), "{}", kr.stdout);
+    assert!(kr.stdout.contains("add_pair"), "{}", kr.stdout);
+    assert!(kr.stdout.contains("implicit_int"), "{}", kr.stdout);
+}

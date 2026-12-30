@@ -14,7 +14,8 @@ use crate::typing::source::{
 };
 use crate::typing::state::NO_BODY;
 use crate::typing::types::{
-    I8, I16, I32, I64, ISIZE, Kind, NO_LENGTH, U8, U16, U32, U64, USIZE,
+    F32, F64, F128, I8, I16, I32, I64, I128, INTCAP, ISIZE, Kind, NO_LENGTH, U8, U16, U32, U64,
+    U128, UINTCAP, USIZE,
 };
 
 use super::Typing;
@@ -53,7 +54,12 @@ impl Typing {
         let name = self.name_at(system, nodes, at, 1)?;
         let mut t = child(system, nodes, at, 2)?;
         let mut callback = false;
+        let mut mode: Option<Name> = None;
         if is_map(system, nodes, t)? {
+            let m = lookup(system, nodes, t, b":mode")?;
+            if m != NO_NODE {
+                mode = symbol(system, nodes, m)?;
+            }
             if self.callback_attribute(system, nodes, t)? {
                 callback = true;
             } else if !self.quiet_typedef_attributes(system, nodes, t)? {
@@ -67,6 +73,71 @@ impl Typing {
             ISIZE
         } else {
             self.ctype(system, nodes, t)?
+        };
+        let ty = match mode {
+            Some(m) => {
+                let signed = self.types.get(self.types.plain(ty)).signed;
+                match m.get() {
+                    b"QI" | b"__QI__" | b"byte" | b"__byte__" => {
+                        if signed {
+                            I8
+                        } else {
+                            U8
+                        }
+                    }
+                    b"HI" | b"__HI__" => {
+                        if signed {
+                            I16
+                        } else {
+                            U16
+                        }
+                    }
+                    b"SI" | b"__SI__" => {
+                        if signed {
+                            I32
+                        } else {
+                            U32
+                        }
+                    }
+                    b"DI" | b"__DI__" => {
+                        if signed {
+                            I64
+                        } else {
+                            U64
+                        }
+                    }
+                    b"TI" | b"__TI__" => {
+                        if signed {
+                            I128
+                        } else {
+                            U128
+                        }
+                    }
+                    b"SF" | b"__SF__" => F32,
+                    b"DF" | b"__DF__" => F64,
+                    b"TF" | b"__TF__" => F128,
+                    b"word" | b"__word__" | b"unwind_word" | b"__unwind_word__" => {
+                        if self.types.target.long >= 8 {
+                            if signed { I64 } else { U64 }
+                        } else if signed {
+                            I32
+                        } else {
+                            U32
+                        }
+                    }
+                    b"pointer" | b"__pointer__" => {
+                        if self.types.target.pointer > self.types.target.long {
+                            if signed { INTCAP } else { UINTCAP }
+                        } else if signed {
+                            ISIZE
+                        } else {
+                            USIZE
+                        }
+                    }
+                    _ => ty,
+                }
+            }
+            None => ty,
         };
         let ty = if callback {
             self.types.callback(ty)?

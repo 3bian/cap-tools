@@ -1061,8 +1061,10 @@ impl Parser {
             | Keyword::Bool
             | Keyword::Complex
             | Keyword::Int128
+            | Keyword::Int128T
             | Keyword::Intcap
             | Keyword::IntcapT
+            | Keyword::Uint128T
             | Keyword::UintcapT
             | Keyword::AutoType
             | Keyword::Struct
@@ -1193,6 +1195,9 @@ impl Parser {
                         self.utf8(system, c)?;
                     }
                 } else {
+                    if (c < 0x20 && c != 9 && c != 10 && c != 13) || c == 0x7f {
+                        text = false;
+                    }
                     self.utf8(system, c)?;
                 }
             }

@@ -31,25 +31,50 @@ pub const ATTRIBUTES: [&[u8]; 11] = [
     b"weak",
 ];
 
-pub const BUILTINS: [&[u8]; 25] = [
+pub const BUILTINS: [&[u8]; 50] = [
     b"__builtin_abort",
+    b"__builtin_align_down",
+    b"__builtin_align_up",
     b"__builtin_alloca",
     b"__builtin_choose_expr",
     b"__builtin_COLUMN",
     b"__builtin_complex",
     b"__builtin_constant_p",
+    b"__builtin_copysign",
+    b"__builtin_copysignf",
+    b"__builtin_copysignl",
     b"__builtin_expect",
     b"__builtin_FILE",
     b"__builtin_FUNCTION",
+    b"__builtin_huge_val",
+    b"__builtin_huge_valf",
+    b"__builtin_huge_vall",
+    b"__builtin_inf",
+    b"__builtin_inff",
+    b"__builtin_infl",
+    b"__builtin_is_aligned",
+    b"__builtin_isfinite",
     b"__builtin_isinf",
+    b"__builtin_isinf_sign",
     b"__builtin_isnan",
     b"__builtin_LINE",
     b"__builtin_memcmp",
     b"__builtin_memcpy",
     b"__builtin_memmove",
+    b"__builtin_mempcpy",
     b"__builtin_memset",
+    b"__builtin_nan",
+    b"__builtin_nanf",
+    b"__builtin_nanl",
+    b"__builtin_nans",
+    b"__builtin_nansf",
+    b"__builtin_nansl",
     b"__builtin_offsetof",
     b"__builtin_prefetch",
+    b"__builtin_signbit",
+    b"__builtin_signbitf",
+    b"__builtin_signbitl",
+    b"__builtin_stpcpy",
     b"__builtin_strlen",
     b"__builtin_trap",
     b"__builtin_types_compatible_p",
@@ -124,6 +149,18 @@ impl Predefined {
                 let caps = target.capabilities;
                 if caps.hardware() && caps.purecap() {
                     self.redefine(b"__SIZEOF_POINTER__", b"16");
+                    if target.isa.bits == 64 {
+                        self.redefine(b"__SIZEOF_INTPTR__", b"16");
+                        self.redefine(b"__INTPTR_TYPE__", b"__intcap");
+                        self.redefine(b"__UINTPTR_TYPE__", b"unsigned __intcap");
+                        self.redefine(b"__INTPTR_WIDTH__", b"128");
+                        self.redefine(b"__UINTPTR_WIDTH__", b"128");
+                        self.redefine(b"__PTRADDR_TYPE__", b"long unsigned int");
+                        self.redefine(b"__SIZEOF_PTRADDR__", b"8");
+                        self.redefine(b"__CHERI_CAPABILITY_WIDTH__", b"128");
+                        self.redefine(b"__CHERI_ADDRESS_BITS__", b"64");
+                        self.redefine(b"__STDCPP_DEFAULT_NEW_ALIGNMENT__", b"16");
+                    }
                 }
             }
         } else if Conditions::new(dialect, target, switches).fact(b"cheriot") {
@@ -145,11 +182,26 @@ impl Predefined {
                 self.redefine(b"__SIZEOF_WCHAR_T__", b"2");
             }
         }
+        self.define(b"__VERSION__", b"\"13.2.0\"");
+        self.define(b"__USER_LABEL_PREFIX__", b"");
         if !gcc.is_empty() {
             let parts = version_parts(gcc);
             self.redefine(b"__GNUC__", parts[0]);
             self.redefine(b"__GNUC_MINOR__", parts[1]);
             self.redefine(b"__GNUC_PATCHLEVEL__", parts[2]);
+            let mut vbuf = [0u8; 64];
+            let mut vn = 0usize;
+            vbuf[vn] = b'"';
+            vn += 1;
+            let mut vi = 0usize;
+            while vi < gcc.len() && vn + 1 < vbuf.len() {
+                vbuf[vn] = gcc[vi];
+                vn += 1;
+                vi += 1;
+            }
+            vbuf[vn] = b'"';
+            vn += 1;
+            self.redefine(b"__VERSION__", &vbuf[..vn]);
         }
         if !clang.is_empty() {
             let parts = version_parts(clang);
@@ -398,6 +450,19 @@ impl Predefined {
             },
         );
         self.define(b"__SIZEOF_INTPTR__", pointer);
+        let intptr_width: &[u8] = if capability {
+            if caps.format == Format::Cheriot {
+                b"64"
+            } else {
+                b"128"
+            }
+        } else if long64 {
+            b"64"
+        } else {
+            b"32"
+        };
+        self.define(b"__INTPTR_WIDTH__", intptr_width);
+        self.define(b"__UINTPTR_WIDTH__", intptr_width);
         if capability {
             self.define(
                 b"__PTRADDR_TYPE__",

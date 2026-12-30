@@ -16,8 +16,8 @@ use crate::typing::source::{
     bytes, child, first, get, head, is_head, is_vector, lookup, next, symbol,
 };
 use crate::typing::types::{
-    BOOL, CF32, CF64, CF128, F32, F64, F128, I32, ISIZE, Kind, LABEL, NO_LENGTH, U16, U32, USIZE,
-    VOID,
+    BOOL, CF32, CF64, CF128, F32, F64, F128, I8, I32, ISIZE, Kind, LABEL, NO_LENGTH, U8, U16, U32,
+    USIZE, VOID,
 };
 
 use super::Typing;
@@ -418,6 +418,7 @@ impl Typing {
         if let Some(what) = unsupported_call(s.get()) {
             return Err(self.uncovered(&[what]));
         }
+        let orig = s;
         let s = self.unbuiltin(system, &s)?;
         match self.decls.find(system, &s)? {
             Some(e) if e.meaning == Meaning::Function => Ok(e.ty),
@@ -425,6 +426,37 @@ impl Typing {
                 Err(self.uncovered(&[b"a call of `", s.get(), b"`, which is not a function"]))
             }
             None => {
+                if let Some(lib) = gnu::library(orig.get()) {
+                    let pv = self.types.pointer(VOID)?;
+                    let ch = if self.types.target.char_signed { I8 } else { U8 };
+                    let pc = self.types.pointer(ch)?;
+                    let ft = match lib {
+                        b"memcpy" | b"mempcpy" | b"memmove" => {
+                            self.types.function(pv, &[pv, pv, USIZE], false)?
+                        }
+                        b"memset" | b"memchr" => {
+                            self.types.function(pv, &[pv, I32, USIZE], false)?
+                        }
+                        b"rawmemchr" => self.types.function(pv, &[pv, I32], false)?,
+                        b"bzero" => self.types.function(VOID, &[pv, USIZE], false)?,
+                        b"memcmp" | b"strncmp" => {
+                            self.types.function(I32, &[pv, pv, USIZE], false)?
+                        }
+                        b"strcpy" | b"stpcpy" | b"strcat" => {
+                            self.types.function(pc, &[pc, pc], false)?
+                        }
+                        b"strncpy" | b"stpncpy" | b"strncat" => {
+                            self.types.function(pc, &[pc, pc, USIZE], false)?
+                        }
+                        b"strcmp" => self.types.function(I32, &[pc, pc], false)?,
+                        b"strchr" | b"strrchr" => self.types.function(pc, &[pc, I32], false)?,
+                        b"strlen" => self.types.function(USIZE, &[pc], false)?,
+                        b"strnlen" => self.types.function(USIZE, &[pc, USIZE], false)?,
+                        b"abort" => self.types.function(VOID, &[], false)?,
+                        _ => self.types.function(pv, &[pv], true)?,
+                    };
+                    return Ok(ft);
+                }
                 let w = s.get();
                 if w.len() > 10 && &w[..10] == b"__builtin_" {
                     return Err(self.uncovered(&[b"`", w, b"`"]));

@@ -1800,7 +1800,7 @@ impl Parser {
         let base = self.cpp.class_at(c).base;
         let mut k = self.cpp.class_at(c);
         k.polymorphic = slots.count > 0;
-        k.rtti = k.polymorphic;
+        k.rtti = k.polymorphic && !self.no_rtti;
         k.slots = slots.count as u32;
         k.vptr = k.polymorphic && (base == NONE || !self.cpp.class_at(base).polymorphic);
         k.destructor = k.user_destructor || (base != NONE && self.cpp.class_at(base).destructor);

@@ -469,7 +469,8 @@ impl Types {
             Kind::Int | Kind::Bool | Kind::Float | Kind::Pointer => true,
             _ => false,
         };
-        scalar && e.size >= 1 && e.size <= 8 && e.owner == 0
+        let cap_width = e.size == 16 && (e.kind == Kind::Pointer || e.intcap);
+        scalar && ((e.size >= 1 && e.size <= 8) || cap_width) && e.owner == 0
     }
 
     pub fn long(&self, signed: bool) -> u32 {

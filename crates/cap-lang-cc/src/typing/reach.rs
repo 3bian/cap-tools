@@ -313,6 +313,9 @@ impl Typing {
         let part = child(system, nodes, 0, 2)?;
         let private = (is_map(system, nodes, part)?
             && (lookup(system, nodes, part, b":static")? != NO_NODE
+                || (!self.cpp
+                    && lookup(system, nodes, part, b":extern")? != NO_NODE
+                    && lookup(system, nodes, part, b":inline")? != NO_NODE)
                 || (self.cpp
                     && (lookup(system, nodes, part, b":inline")? != NO_NODE
                         || lookup(system, nodes, part, b":cpp/made")? != NO_NODE))))

@@ -15,6 +15,8 @@ fn sample(name: &str, dir: &std::path::Path) -> String {
         "ISA[-VARIANT]" => "rv64imac".to_string(),
         "ABI" => "lp64".to_string(),
         "MODULE=VER,..." => "zicsr=2.0".to_string(),
+        "FMT" => "human".to_string(),
+        "VIEW" => "purecap".to_string(),
         _ => name.split('|').next().unwrap().to_string(),
     }
 }

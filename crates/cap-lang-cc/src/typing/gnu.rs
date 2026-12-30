@@ -11,7 +11,7 @@ use crate::typing::fault::Fault;
 use crate::typing::source::{
     bytes, child, first, get, head, is_head, is_map, is_vector, next, symbol,
 };
-use crate::typing::types::{BOOL, F64, I32, Kind, LABEL, U16, U32, U64, USIZE, VOID};
+use crate::typing::types::{BOOL, F32, F64, F128, I32, Kind, LABEL, U16, U32, U64, USIZE, VOID};
 
 use super::Typing;
 
@@ -467,7 +467,7 @@ impl Typing {
             b"__builtin_unreachable" => self.w(system, b"(unreachable)"),
             b"__builtin_trap" => self.w(system, b"(trap)"),
             b"__builtin_return_address" => self.w(system, b"(return-address)"),
-            b"__builtin_frame_address" => self.w(system, b"(cast (ptr u8) 0)"),
+            b"__builtin_frame_address" => self.w(system, b"(the (ptr u8) nil)"),
             b"__builtin_extract_return_addr" => {
                 if a == NO_NODE {
                     return Err(
@@ -543,6 +543,138 @@ impl Typing {
                 self.w(system, b") (cast ")?;
                 self.w(system, tspell.get())?;
                 self.w(system, b" (the i32 0))) false)))")
+            }
+            b"__builtin_isfinite" => {
+                if a == NO_NODE {
+                    return Err(self.uncovered(&[b"`__builtin_isfinite` without an argument"]));
+                }
+                let ta = self.type_of(system, nodes, a)?;
+                let tmp = self.tag(b"__cap_fp", b"");
+                let mut tspell = cap_infer::text::Text::new();
+                self.types.spell(ta, &mut tspell);
+                self.w(system, b"(let [")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, a, ta)?;
+                self.w(system, b"] (cast i32 (eq (fsub ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b") (cast ")?;
+                self.w(system, tspell.get())?;
+                self.w(system, b" (the i32 0)))))")
+            }
+            b"__builtin_isinf_sign" => {
+                if a == NO_NODE {
+                    return Err(self.uncovered(&[b"`__builtin_isinf_sign` without an argument"]));
+                }
+                let ta = self.type_of(system, nodes, a)?;
+                let tmp = self.tag(b"__cap_fp", b"");
+                let mut tspell = cap_infer::text::Text::new();
+                self.types.spell(ta, &mut tspell);
+                self.w(system, b"(let [")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" ")?;
+                self.value(system, nodes, a, ta)?;
+                self.w(system, b"] (if (eq ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b") (if (ne (fsub ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b") (cast ")?;
+                self.w(system, tspell.get())?;
+                self.w(system, b" (the i32 0))) (if (lt ")?;
+                self.w(system, tmp.get())?;
+                self.w(system, b" (cast ")?;
+                self.w(system, tspell.get())?;
+                self.w(system, b" (the i32 0))) (the i32 -1) (the i32 1)) (the i32 0)) (the i32 0)))")
+            }
+            b"__builtin_huge_val" | b"__builtin_inf" => {
+                self.w(system, b"(cast.bits f64 (the u64 0x7ff0000000000000))")
+            }
+            b"__builtin_huge_valf" | b"__builtin_inff" => {
+                self.w(system, b"(cast.bits f32 (the u32 0x7f800000))")
+            }
+            b"__builtin_huge_vall" | b"__builtin_infl" => self.w(
+                system,
+                b"(cast.bits f128 (the u128 0x7fff0000000000000000000000000000))",
+            ),
+            b"__builtin_nan" | b"__builtin_nans" => {
+                self.w(system, b"(cast.bits f64 (the u64 0x7ff8000000000000))")
+            }
+            b"__builtin_nanf" | b"__builtin_nansf" => {
+                self.w(system, b"(cast.bits f32 (the u32 0x7fc00000))")
+            }
+            b"__builtin_nanl" | b"__builtin_nansl" => self.w(
+                system,
+                b"(cast.bits f128 (the u128 0x7fff8000000000000000000000000000))",
+            ),
+            b"__builtin_signbit" | b"__builtin_signbitf" | b"__builtin_signbitl" => {
+                if a == NO_NODE {
+                    return Err(self.uncovered(&[b"`", name.get(), b"` without an argument"]));
+                }
+                let ta = if name.is(b"__builtin_signbitf") {
+                    F32
+                } else if name.is(b"__builtin_signbitl") {
+                    F128
+                } else {
+                    self.type_of(system, nodes, a)?
+                };
+                let sz = self.types.get(self.types.plain(ta)).size;
+                if sz == 4 {
+                    self.w(system, b"(cast i32 (shr.mask (cast.bits u32 ")?;
+                    self.value(system, nodes, a, F32)?;
+                    self.w(system, b") (the u32 31)))")
+                } else if sz == 16 {
+                    self.w(system, b"(cast i32 (shr.mask (cast.bits u128 ")?;
+                    self.value(system, nodes, a, F128)?;
+                    self.w(system, b") (the u128 127)))")
+                } else {
+                    self.w(system, b"(cast i32 (shr.mask (cast.bits u64 ")?;
+                    self.value(system, nodes, a, F64)?;
+                    self.w(system, b") (the u64 63)))")
+                }
+            }
+            b"__builtin_copysign" | b"__builtin_copysignf" | b"__builtin_copysignl" => {
+                let b = if a == NO_NODE {
+                    NO_NODE
+                } else {
+                    next(system, nodes, a)?
+                };
+                if a == NO_NODE || b == NO_NODE {
+                    return Err(self.uncovered(&[b"`", name.get(), b"` without two arguments"]));
+                }
+                if name.is(b"__builtin_copysignf") {
+                    self.w(system, b"(cast.bits f32 (or (and (cast.bits u32 ")?;
+                    self.value(system, nodes, a, F32)?;
+                    self.w(system, b") (the u32 0x7fffffff)) (and (cast.bits u32 ")?;
+                    self.value(system, nodes, b, F32)?;
+                    self.w(system, b") (the u32 0x80000000))))")
+                } else if name.is(b"__builtin_copysignl") {
+                    self.w(system, b"(cast.bits f128 (or (and (cast.bits u128 ")?;
+                    self.value(system, nodes, a, F128)?;
+                    self.w(
+                        system,
+                        b") (the u128 0x7fffffffffffffffffffffffffffffff)) (and (cast.bits u128 ",
+                    )?;
+                    self.value(system, nodes, b, F128)?;
+                    self.w(
+                        system,
+                        b") (the u128 0x80000000000000000000000000000000))))",
+                    )
+                } else {
+                    self.w(system, b"(cast.bits f64 (or (and (cast.bits u64 ")?;
+                    self.value(system, nodes, a, F64)?;
+                    self.w(
+                        system,
+                        b") (the u64 0x7fffffffffffffff)) (and (cast.bits u64 ",
+                    )?;
+                    self.value(system, nodes, b, F64)?;
+                    self.w(system, b") (the u64 0x8000000000000000))))")
+                }
             }
             b"setjmp" | b"_setjmp" | b"sigsetjmp" | b"__sigsetjmp" | b"__builtin_setjmp" => {
                 if a == NO_NODE {
@@ -1096,7 +1228,29 @@ impl Typing {
             b"__builtin_operator_delete" => Ok(VOID),
             b"__builtin_is_aligned" => Ok(BOOL),
             b"__builtin_object_size" | b"__builtin_dynamic_object_size" => Ok(USIZE),
-            b"__builtin_constant_p" | b"__builtin_isnan" | b"__builtin_isinf" => Ok(I32),
+            b"__builtin_constant_p"
+            | b"__builtin_isnan"
+            | b"__builtin_isinf"
+            | b"__builtin_isfinite"
+            | b"__builtin_isinf_sign"
+            | b"__builtin_signbit"
+            | b"__builtin_signbitf"
+            | b"__builtin_signbitl" => Ok(I32),
+            b"__builtin_huge_valf"
+            | b"__builtin_inff"
+            | b"__builtin_nanf"
+            | b"__builtin_nansf"
+            | b"__builtin_copysignf" => Ok(F32),
+            b"__builtin_huge_val"
+            | b"__builtin_inf"
+            | b"__builtin_nan"
+            | b"__builtin_nans"
+            | b"__builtin_copysign" => Ok(F64),
+            b"__builtin_huge_vall"
+            | b"__builtin_infl"
+            | b"__builtin_nanl"
+            | b"__builtin_nansl"
+            | b"__builtin_copysignl" => Ok(F128),
             b"setjmp" | b"_setjmp" | b"sigsetjmp" | b"__sigsetjmp" | b"__builtin_setjmp"
             | b"fegetround" | b"fesetround" | b"fetestexcept" | b"feclearexcept" => Ok(I32),
             b"longjmp"
@@ -2614,11 +2768,25 @@ pub fn immediate_constraint(c: &[u8]) -> bool {
 pub fn library(name: &[u8]) -> Option<&'static [u8]> {
     match name {
         b"__builtin_memcpy" => Some(b"memcpy"),
+        b"__builtin_mempcpy" => Some(b"mempcpy"),
         b"__builtin_memmove" => Some(b"memmove"),
         b"__builtin_memset" => Some(b"memset"),
         b"__builtin_memcmp" => Some(b"memcmp"),
+        b"__builtin_memchr" => Some(b"memchr"),
+        b"__builtin_rawmemchr" => Some(b"rawmemchr"),
+        b"__builtin_bzero" => Some(b"bzero"),
+        b"__builtin_strcpy" => Some(b"strcpy"),
+        b"__builtin_stpcpy" => Some(b"stpcpy"),
+        b"__builtin_strncpy" => Some(b"strncpy"),
+        b"__builtin_stpncpy" => Some(b"stpncpy"),
+        b"__builtin_strcat" => Some(b"strcat"),
+        b"__builtin_strncat" => Some(b"strncat"),
         b"__builtin_strcmp" => Some(b"strcmp"),
+        b"__builtin_strncmp" => Some(b"strncmp"),
+        b"__builtin_strchr" => Some(b"strchr"),
+        b"__builtin_strrchr" => Some(b"strrchr"),
         b"__builtin_strlen" => Some(b"strlen"),
+        b"__builtin_strnlen" => Some(b"strnlen"),
         b"__builtin_abort" => Some(b"abort"),
         _ => None,
     }
@@ -2688,6 +2856,26 @@ fn special(name: &[u8]) -> bool {
         | b"__builtin_complex"
         | b"__builtin_isnan"
         | b"__builtin_isinf"
+        | b"__builtin_isfinite"
+        | b"__builtin_isinf_sign"
+        | b"__builtin_huge_val"
+        | b"__builtin_huge_valf"
+        | b"__builtin_huge_vall"
+        | b"__builtin_inf"
+        | b"__builtin_inff"
+        | b"__builtin_infl"
+        | b"__builtin_nan"
+        | b"__builtin_nanf"
+        | b"__builtin_nanl"
+        | b"__builtin_nans"
+        | b"__builtin_nansf"
+        | b"__builtin_nansl"
+        | b"__builtin_signbit"
+        | b"__builtin_signbitf"
+        | b"__builtin_signbitl"
+        | b"__builtin_copysign"
+        | b"__builtin_copysignf"
+        | b"__builtin_copysignl"
         | b"__builtin_addressof"
         | b"__builtin_launder"
         | b"__builtin_alloca"

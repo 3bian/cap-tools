@@ -38,6 +38,7 @@ pub mod unit;
 use cap_common::window::arena::{Arena, BytePool};
 
 use crate::buffer::Buffer;
+use crate::cpp::evaluate::Evaluation;
 use crate::cpp::state::{
     ASM_NAMES, AUTOS, BLOCKS, FRAMES, FULLS, HASH_CAP, NAME, OPEN, Open, Operand, PARAMETERS,
     PARAMS, Qualified, Range, TAGS, TEMPS, Temp, VARIABLES, Variable, WARNINGS, Frame, Full,
@@ -182,7 +183,7 @@ pub struct Cpp {
     pub(crate) ref_shrink: u64,
     special_pattern: Range,
     special_member: usize,
-    pub(crate) evaluation: crate::cpp::evaluate::Evaluation,
+    pub(crate) evaluation: Evaluation,
     trial_unknown: bool,
     trial: bool,
     autos: [(u64, u8); AUTOS],

@@ -3,7 +3,7 @@
 
 use crate::parse::dialect::Dialect;
 
-pub const TABLE: [(&[u8], Keyword, u8); 85] = [
+pub const TABLE: [(&[u8], Keyword, u8); 87] = [
     (b"_Alignas", Keyword::Alignas, 1),
     (b"_Alignof", Keyword::Alignof, 1),
     (b"_Atomic", Keyword::Atomic, 1),
@@ -43,6 +43,7 @@ pub const TABLE: [(&[u8], Keyword, u8); 85] = [
     (b"__inline", Keyword::Inline, 0),
     (b"__inline__", Keyword::Inline, 0),
     (b"__int128", Keyword::Int128, 0),
+    (b"__int128_t", Keyword::Int128T, 0),
     (b"__intcap", Keyword::Intcap, 0),
     (b"__intcap_t", Keyword::IntcapT, 0),
     (b"__label__", Keyword::Label, 0),
@@ -54,6 +55,7 @@ pub const TABLE: [(&[u8], Keyword, u8); 85] = [
     (b"__thread", Keyword::ThreadLocal, 0),
     (b"__typeof", Keyword::Typeof, 0),
     (b"__typeof__", Keyword::Typeof, 0),
+    (b"__uint128_t", Keyword::Uint128T, 0),
     (b"__uintcap_t", Keyword::UintcapT, 0),
     (b"__volatile", Keyword::Volatile, 0),
     (b"__volatile__", Keyword::Volatile, 0),
@@ -129,8 +131,10 @@ pub enum Keyword {
     Inline,
     Int,
     Int128,
+    Int128T,
     Intcap,
     IntcapT,
+    Uint128T,
     UintcapT,
     Label,
     Long,

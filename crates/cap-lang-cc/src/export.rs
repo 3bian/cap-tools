@@ -20,6 +20,7 @@ use cap_common::system::system::System;
 use cap_common::window::output::Output;
 use cap_infer::text::{Name, Text};
 
+use crate::export::cpp::Classes;
 use crate::export::kept::Kept;
 use crate::typing::fault::Fault;
 use crate::typing::source::{get, lisp};
@@ -76,7 +77,7 @@ pub struct Export {
     cpp: bool,
     leases: [Name; 64],
     lease_count: usize,
-    classes: crate::export::cpp::Classes,
+    classes: Classes,
     tags: [(Name, &'static [u8]); TAGS],
     tag_count: usize,
     scanning: bool,
@@ -260,7 +261,7 @@ impl Export {
             cpp: false,
             leases: [Name::new(); 64],
             lease_count: 0,
-            classes: crate::export::cpp::Classes::new(),
+            classes: Classes::new(),
             tags: [(Name::new(), b""); TAGS],
             tag_count: 0,
             scanning: false,

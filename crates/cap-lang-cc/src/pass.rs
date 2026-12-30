@@ -375,6 +375,16 @@ fn run_pass(
             switches,
         );
     }
+    if !options.undef && options.dialect.cpp {
+        if options.no_exceptions {
+            predefined.command_undefine(b"__EXCEPTIONS");
+            predefined.command_undefine(b"__cpp_exceptions");
+        }
+        if options.no_rtti {
+            predefined.command_undefine(b"__GXX_RTTI");
+            predefined.command_undefine(b"__cpp_rtti");
+        }
+    }
     let input = &options.input[..options.input_length];
     if !options.undef && (options.assembler || input.ends_with(b".S") || input.ends_with(b".sx")) {
         predefined.put(&[b"#define __ASSEMBLER__ 1\n"]);
@@ -425,6 +435,8 @@ fn run_pass(
     let scope = Scope::new(system, directory, pages)?;
     let long64 = crate::typing::pass::target(&options.target, false, false).long == 8;
     let mut parser = Parser::new(p, statement, hoisted, out, scope, long64);
+    parser.no_exceptions = options.no_exceptions;
+    parser.no_rtti = options.no_rtti;
     let result = match parser.dialect.cpp {
         true => match parser.cpp.open(system, directory, pages) {
             Ok(()) => parse(system, &mut parser, name, options.compartment.as_slice()),

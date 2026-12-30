@@ -36,6 +36,8 @@ pub struct Parser {
     pub(crate) long64: bool,
     pub(crate) hold: u32,
     pub(crate) cpp: crate::cpp::state::Cpp,
+    pub(crate) no_exceptions: bool,
+    pub(crate) no_rtti: bool,
     anonymous: u64,
     ctx: ParseCtx,
     depth: u32,
@@ -43,6 +45,9 @@ pub struct Parser {
     fn_param_count: usize,
     fn_params: [u32; 64],
     function_name: NameBuf,
+    kr_param_count: usize,
+    kr_param_lens: [usize; 32],
+    kr_param_names: [[u8; 64]; 32],
     loc_file: u32,
     loc_line: u32,
     note: [u8; NOTE_LENGTH],
@@ -57,7 +62,10 @@ impl Parser {
             Kind::Identifier => {
                 let n = if t.length <= WORD { t.length } else { 0 };
                 let (k, c11) = Keyword::find(&self.pp.text[..n], self.dialect);
-                if (k == Keyword::IntcapT || k == Keyword::UintcapT)
+                if (k == Keyword::Int128T
+                    || k == Keyword::Uint128T
+                    || k == Keyword::IntcapT
+                    || k == Keyword::UintcapT)
                     && t.name != NO_NAME
                     && self.scope.lookup(system, t.name)?
                 {
@@ -293,6 +301,8 @@ impl Parser {
     pub fn is_name(&self) -> bool {
         self.t.kind == Kind::Identifier
             || self.t.kind == Kind::TypedefName
+            || self.is_keyword(Keyword::Int128T)
+            || self.is_keyword(Keyword::Uint128T)
             || self.is_keyword(Keyword::IntcapT)
             || self.is_keyword(Keyword::UintcapT)
     }
@@ -351,6 +361,8 @@ impl Parser {
             long64,
             hold: 0,
             cpp: crate::cpp::state::Cpp::new(),
+            no_exceptions: false,
+            no_rtti: false,
             anonymous: 0,
             ctx: ParseCtx::new(),
             depth: 0,
@@ -358,6 +370,9 @@ impl Parser {
             fn_param_count: 0,
             fn_params: [NO_NAME; 64],
             function_name: NameBuf::new(),
+            kr_param_count: 0,
+            kr_param_lens: [0; 32],
+            kr_param_names: [[0; 64]; 32],
             loc_file: 0,
             loc_line: 0,
             note: [0; NOTE_LENGTH],

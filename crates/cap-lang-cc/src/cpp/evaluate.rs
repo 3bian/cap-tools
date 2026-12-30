@@ -6712,6 +6712,8 @@ impl Parser {
                     | Keyword::Long
                     | Keyword::Unsigned
                     | Keyword::Signed
+                    | Keyword::Int128T
+                    | Keyword::Uint128T
                     | Keyword::IntcapT
                     | Keyword::UintcapT => true,
                     _ => false,
@@ -6741,6 +6743,8 @@ impl Parser {
                     Keyword::Long => b"long",
                     Keyword::Unsigned => b"unsigned",
                     Keyword::Signed => b"int",
+                    Keyword::Int128T => b"__int128",
+                    Keyword::Uint128T => b"unsigned-__int128",
                     Keyword::IntcapT => b"intcap",
                     Keyword::UintcapT => b"uintcap",
                     _ => b"int",

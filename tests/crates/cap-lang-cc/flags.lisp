@@ -1,6 +1,3 @@
-;; Copyright 3bian Limited and Contributors.
-;; SPDX-License-Identifier: MIT
-
 (program cap-lang-cc "Convert C to plain Cap LISP (specification section 11).")
 (position "PASS" "parse (the default), type, infer, import (all three), or export (Cap LISP to C)")
 (position "INPUT" "the C file to read; standard input when omitted")
@@ -36,10 +33,10 @@
 (flag "--contracts" value "FILE" "extern contracts for functions defined elsewhere")
 (flag "--defer-cross-tu-warnings" nothing "defer unproven external-callee warnings to Stage 5 manifest inference")
 (flag "--emit-signatures" value "FILE" "write this file's inferred signatures as extern contracts")
+(flag "--format" value "FMT" "report output format: human or lisp")
 (flag "--ignore-raii" nothing "allow unproven RAII resource ownership even under --strict-safety")
 (flag "--ignore-spatial" nothing "compile regions whose spatial safety is unproven, wrapped as (unsafe {:ignore :spatial})")
 (flag "--ignore-temporal" nothing "compile regions whose temporal safety is unproven, wrapped as (unsafe {:ignore :temporal})")
-(flag "--strict-safety" nothing "treat unproven RAII, temporal, and spatial sites as errors unless ignored")
 (flag "-h" nothing "show this help")
 (flag "--help" nothing "show this help")
 (flag "-V" nothing "print version")

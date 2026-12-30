@@ -12,7 +12,7 @@ use crate::lex::lexer::Lexer;
 use crate::lex::source::Source;
 
 pub const DEPTH: usize = 64;
-pub const DIRECTORIES: usize = 32;
+pub const DIRECTORIES: usize = 64;
 pub const NOT_FOUND: usize = usize::MAX;
 pub const PATH: usize = 1024;
 const NO_LEXER: Option<Lexer> = None;

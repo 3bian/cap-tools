@@ -74,6 +74,13 @@ impl Parser {
     }
 
     pub(crate) fn cpp_throw_expression(&mut self, system: &mut System) -> Result<(), Error> {
+        if self.no_exceptions {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[b"exceptions are disabled by `-fno-exceptions`"],
+            ));
+        }
         self.advance(system)?;
         if self.is(b";")
             || self.is(b")")
@@ -90,6 +97,13 @@ impl Parser {
     }
 
     pub(crate) fn cpp_try_statement(&mut self, system: &mut System) -> Result<(), Error> {
+        if self.no_exceptions {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[b"exceptions are disabled by `-fno-exceptions`"],
+            ));
+        }
         self.advance(system)?;
         self.write(system, b"(try ")?;
         self.compound_statement(system)?;

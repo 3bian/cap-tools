@@ -12,10 +12,13 @@ use crate::typing::types::{BOOL, Kind, USIZE, VOID};
 
 use super::Typing;
 
-const BUILTINS: [(&[u8], Op, usize); 33] = [
+const BUILTINS: [(&[u8], Op, usize); 37] = [
     (b"__atomic_load_n", Op::Load, 2),
+    (b"__atomic_load", Op::LoadAt, 3),
     (b"__atomic_store_n", Op::Store, 3),
+    (b"__atomic_store", Op::StoreAt, 3),
     (b"__atomic_exchange_n", Op::Exchange, 3),
+    (b"__atomic_exchange", Op::ExchangeAt, 4),
     (b"__atomic_compare_exchange_n", Op::CompareExchange, 6),
     (b"__atomic_compare_exchange", Op::CompareExchangeAt, 6),
     (b"__atomic_fetch_add", Op::FetchThen(b"add.wrap"), 3),
@@ -54,13 +57,17 @@ const BUILTINS: [(&[u8], Op, usize); 33] = [
     (b"__c11_atomic_thread_fence", Op::Fence, 1),
     (b"__c11_atomic_signal_fence", Op::CompilerFence, 1),
     (b"__c11_atomic_is_lock_free", Op::IsLockFree, 1),
+    (b"__sync_synchronize", Op::Fence, 0),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     Load,
+    LoadAt,
     Store,
+    StoreAt,
     Exchange,
+    ExchangeAt,
     CompareExchange,
     CompareExchangeAt,
     FetchThen(&'static [u8]),
@@ -97,14 +104,18 @@ impl Typing {
             return Err(self.uncovered(&[b"`", name, b"` with the wrong number of operands"]));
         }
         if op == Op::Fence || op == Op::CompilerFence {
-            if !self.pure(system, nodes, operands[0])? {
-                return Err(self.uncovered(&[
-                    b"`",
-                    name,
-                    b"` with a memory order that has effects",
-                ]));
-            }
-            let ord = self.atomic_order(system, nodes, operands[0])?;
+            let ord = if count == 0 {
+                b":seq-cst"
+            } else {
+                if !self.pure(system, nodes, operands[0])? {
+                    return Err(self.uncovered(&[
+                        b"`",
+                        name,
+                        b"` with a memory order that has effects",
+                    ]));
+                }
+                self.atomic_order(system, nodes, operands[0])?
+            };
             self.w(
                 system,
                 if op == Op::Fence {
@@ -123,6 +134,8 @@ impl Typing {
         }
         let orders = match op {
             Op::Load => 1,
+            Op::LoadAt | Op::StoreAt => 2,
+            Op::ExchangeAt => 3,
             Op::CompareExchange | Op::CompareExchangeAt => 3,
             _ => 2,
         };
@@ -140,6 +153,8 @@ impl Typing {
         }
         let order: &'static [u8] = match op {
             Op::Load => self.atomic_order(system, nodes, operands[1])?,
+            Op::LoadAt | Op::StoreAt => self.atomic_order(system, nodes, operands[2])?,
+            Op::ExchangeAt => self.atomic_order(system, nodes, operands[3])?,
             Op::Store if count == 2 => b":seq-cst",
             Op::Store | Op::Exchange | Op::FetchThen(_) | Op::ThenFetch(_) => {
                 self.atomic_order(system, nodes, operands[2])?
@@ -169,6 +184,16 @@ impl Typing {
                 self.atomic_view(system, nodes, &view, a)?;
                 self.w(system, b"))")
             }
+            Op::LoadAt => {
+                let pt = self.types.pointer(t)?;
+                self.w(system, b"(set! (deref ")?;
+                self.value(system, nodes, operands[1], pt)?;
+                self.w(system, b") ")?;
+                self.write_order_meta(system, order, b":seq-cst")?;
+                self.w(system, b"(deref (deref ")?;
+                self.atomic_view(system, nodes, &view, a)?;
+                self.w(system, b")))")
+            }
             Op::Store | Op::Exchange => {
                 self.write_order_meta(system, order, b":seq-cst")?;
                 self.w(
@@ -183,6 +208,27 @@ impl Typing {
                 self.w(system, b" ")?;
                 self.value(system, nodes, operands[1], t)?;
                 self.w(system, b")")
+            }
+            Op::StoreAt => {
+                let pt = self.types.pointer(t)?;
+                self.write_order_meta(system, order, b":seq-cst")?;
+                self.w(system, b"(reset! ")?;
+                self.atomic_view(system, nodes, &view, a)?;
+                self.w(system, b" (deref ")?;
+                self.value(system, nodes, operands[1], pt)?;
+                self.w(system, b"))")
+            }
+            Op::ExchangeAt => {
+                let pt = self.types.pointer(t)?;
+                self.w(system, b"(set! (deref ")?;
+                self.value(system, nodes, operands[2], pt)?;
+                self.w(system, b") ")?;
+                self.write_order_meta(system, order, b":seq-cst")?;
+                self.w(system, b"(reset-vals! ")?;
+                self.atomic_view(system, nodes, &view, a)?;
+                self.w(system, b" (deref ")?;
+                self.value(system, nodes, operands[1], pt)?;
+                self.w(system, b")))")
             }
             Op::FetchThen(f) | Op::ThenFetch(f) => {
                 let old = match op {
@@ -205,13 +251,14 @@ impl Typing {
                 self.w(system, if old { b") 0)" } else { b")" })
             }
             Op::CompareExchange | Op::CompareExchangeAt => {
+                let pt = self.types.pointer(t)?;
                 let pure_expected = self.pure(system, nodes, operands[1])?;
                 let exp_local = if !pure_expected {
                     let e = self.tag(b"__cap_exp", b"");
                     self.w(system, b"(let [")?;
                     self.w(system, e.get())?;
                     self.w(system, b" ")?;
-                    self.emit(system, nodes, operands[1])?;
+                    self.value(system, nodes, operands[1], pt)?;
                     self.w(system, b"] ")?;
                     e
                 } else {
@@ -245,14 +292,14 @@ impl Typing {
                 self.atomic_view(system, nodes, &view, a)?;
                 self.w(system, b" (deref ")?;
                 if pure_expected {
-                    self.emit(system, nodes, operands[1])?;
+                    self.value(system, nodes, operands[1], pt)?;
                 } else {
                     self.w(system, exp_local.get())?;
                 }
                 self.w(system, b") ")?;
                 if op == Op::CompareExchangeAt {
                     self.w(system, b"(deref ")?;
-                    self.emit(system, nodes, operands[2])?;
+                    self.value(system, nodes, operands[2], pt)?;
                     self.w(system, b")")?;
                 } else {
                     self.value(system, nodes, operands[2], t)?;
@@ -261,7 +308,7 @@ impl Typing {
                 self.w(system, seen.get())?;
                 self.w(system, b" 0) true (begin (set! (deref ")?;
                 if pure_expected {
-                    self.emit(system, nodes, operands[1])?;
+                    self.value(system, nodes, operands[1], pt)?;
                 } else {
                     self.w(system, exp_local.get())?;
                 }
@@ -289,7 +336,9 @@ impl Typing {
             None => return Ok(VOID),
         };
         match op {
-            Op::Store | Op::Fence | Op::CompilerFence => Ok(VOID),
+            Op::LoadAt | Op::Store | Op::StoreAt | Op::ExchangeAt | Op::Fence | Op::CompilerFence => {
+                Ok(VOID)
+            }
             Op::CompareExchange | Op::CompareExchangeAt | Op::IsLockFree => Ok(BOOL),
             _ => {
                 let t = self.atomic_pointee(system, nodes, name, a)?;
@@ -329,11 +378,18 @@ impl Typing {
         let inner = self.types.get(e.inner);
         let scalar =
             inner.kind == Kind::Int || inner.kind == Kind::Bool || inner.kind == Kind::Pointer;
-        if !scalar || !(inner.size == 1 || inner.size == 2 || inner.size == 4 || inner.size == 8) {
+        let cap_width = inner.size == 16 && (inner.kind == Kind::Pointer || inner.intcap);
+        if !scalar
+            || !(inner.size == 1
+                || inner.size == 2
+                || inner.size == 4
+                || inner.size == 8
+                || cap_width)
+        {
             return Err(self.uncovered(&[
                 b"`",
                 name,
-                b"` on a type that is not a 1-, 2-, 4- or 8-byte scalar",
+                b"` on a type that is not a 1-, 2-, 4- or 8-byte scalar or capability",
             ]));
         }
         Ok(e.inner)

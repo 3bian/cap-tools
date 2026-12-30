@@ -206,7 +206,12 @@ impl Typing {
                 | b"format_arg"
                 | b"sentinel"
                 | b"artificial"
-                | b"optimize" => {}
+                | b"optimize"
+                | b"tls_model"
+                | b"__tls_model__"
+                | b"__access__"
+                | b"constructor"
+                | b"destructor" => {}
                 b"lifetimebound" | b"__lifetimebound__" | b"clang/lifetimebound" => {
                     if !self.has_key(out, b"lifetimebound") {
                         out.put(b", :lifetimebound true");
@@ -593,9 +598,20 @@ impl Typing {
                 let is_static_inline = has_map
                     && lookup(system, nodes, part, b":static")? != NO_NODE
                     && lookup(system, nodes, part, b":inline")? != NO_NODE;
+                let is_extern_inline = !self.cpp
+                    && has_map
+                    && lookup(system, nodes, part, b":extern")? != NO_NODE
+                    && lookup(system, nodes, part, b":inline")? != NO_NODE;
+                if !is_extern_inline {
+                    self.reach_real_defn[i as usize] = true;
+                }
                 let pinned =
                     has_map && self.has_pinned_attr(system, nodes, part, is_static_inline)?;
-                if !self.in_header() || pinned {
+                if is_extern_inline {
+                    if !self.reach_root[i as usize] {
+                        self.reach_static[i as usize] = true;
+                    }
+                } else if !self.in_header() || pinned {
                     self.reach_root[i as usize] = true;
                     self.reach_static[i as usize] = false;
                 } else if !self.cpp {
@@ -1424,10 +1440,37 @@ impl Typing {
                     b"` other than `weak`",
                 ]));
             }
+            let label = self.asm_label;
+            self.asm_label = Text::new();
             let cap = cap_name(&name);
             let t = cap_name(&target);
             if !self.quiet {
-                if self.decls.marked(system, &target, true)? {
+                let export_name = if label.length > 0 {
+                    match Name::from(label.get()) {
+                        Some(n) => n,
+                        None => cap,
+                    }
+                } else {
+                    cap
+                };
+                if label.length > 0 || !self.decls.marked(system, &target, false)? {
+                    let already_self =
+                        self.decls.marked(system, &export_name, false)? && export_name != name;
+                    if !already_self && export_name != t {
+                        self.w(system, b"(asm-global (")?;
+                        self.w(system, if weak { b".weak " } else { b".globl " })?;
+                        self.w(system, export_name.get())?;
+                        self.w(system, b") (.set ")?;
+                        self.w(system, export_name.get())?;
+                        self.w(system, b" ")?;
+                        self.w(system, t.get())?;
+                        self.w(system, b"))\n")?;
+                    } else if already_self && weak {
+                        self.w(system, b"(asm-global (.weak ")?;
+                        self.w(system, export_name.get())?;
+                        self.w(system, b"))\n")?;
+                    }
+                } else if self.decls.marked(system, &target, true)? {
                     self.w(system, b"(defalias ")?;
                     self.w(system, cap.get())?;
                     if weak {
@@ -1479,8 +1522,14 @@ impl Typing {
         if self.asm_label.length > 0 {
             let label = self.asm_label;
             self.asm_label = Text::new();
+            let label_already_defined = match Name::from(label.get()) {
+                Some(ln) => ln != name && self.decls.marked(system, &ln, false)?,
+                None => false,
+            };
             if self.decls.marked(system, &name, false)? {
-                if !self.quiet {
+                let ri = self.reach_index(name.get());
+                let is_real_defn = ri == NO_BODY || self.reach_real_defn[ri as usize];
+                if !self.quiet && !label_already_defined && is_real_defn {
                     self.w(system, b"(asm-global (.globl ")?;
                     self.w(system, label.get())?;
                     self.w(system, b") (.set ")?;
@@ -1641,25 +1690,44 @@ impl Typing {
         }
         if let Some(target) = self.alias(&attrs) {
             let cap = cap_name(&name);
+            let export_name = if asm_label.length > 0 {
+                match Name::from(asm_label.get()) {
+                    Some(n) => n,
+                    None => cap,
+                }
+            } else {
+                cap
+            };
             let t = cap_name(&target);
             if !self.quiet {
-                self.w(system, b"(asm-global ")?;
-                if is_weak_now {
-                    self.w(system, b"(.weak ")?;
-                } else {
-                    self.w(system, b"(.globl ")?;
+                let already_self = export_name != name
+                    && match self.decls.find(system, &export_name)? {
+                        Some(e) => e.cap == export_name,
+                        None => false,
+                    };
+                if !already_self && export_name != t {
+                    self.w(system, b"(asm-global ")?;
+                    if is_weak_now {
+                        self.w(system, b"(.weak ")?;
+                    } else {
+                        self.w(system, b"(.globl ")?;
+                    }
+                    self.w(system, export_name.get())?;
+                    self.w(system, b") (.set ")?;
+                    self.w(system, export_name.get())?;
+                    self.w(system, b" ")?;
+                    self.w(system, t.get())?;
+                    self.w(system, b"))\n")?;
+                    let mut fmeta = Text::new();
+                    if is_weak_now {
+                        fmeta.put(b", :weak true");
+                    }
+                    self.foreign_def(system, cap, &fmeta, ty)?;
+                } else if already_self && is_weak_now {
+                    self.w(system, b"(asm-global (.weak ")?;
+                    self.w(system, export_name.get())?;
+                    self.w(system, b"))\n")?;
                 }
-                self.w(system, cap.get())?;
-                self.w(system, b") (.set ")?;
-                self.w(system, cap.get())?;
-                self.w(system, b" ")?;
-                self.w(system, t.get())?;
-                self.w(system, b"))\n")?;
-                let mut fmeta = Text::new();
-                if is_weak_now {
-                    fmeta.put(b", :weak true");
-                }
-                self.foreign_def(system, cap, &fmeta, ty)?;
             }
             return self.decls.add(
                 system,
@@ -1695,9 +1763,16 @@ impl Typing {
                     self.types.mark_forward(ty);
                 }
                 if let Some(prev) = self.decls.find(system, &name)? {
-                    if weak_bit != 0 && (prev.value & (1i64 << 60)) == 0 {
+                    let needs_weak = weak_bit != 0 && (prev.value & (1i64 << 60)) == 0;
+                    let needs_cap = asm_label.length > 0 && prev.cap != c;
+                    if needs_weak || needs_cap {
                         let mut updated = prev;
-                        updated.value |= weak_bit;
+                        if needs_weak {
+                            updated.value |= weak_bit;
+                        }
+                        if needs_cap {
+                            updated.cap = c;
+                        }
                         self.decls.add(system, &updated)?;
                     }
                     return Ok(());
@@ -1713,7 +1788,17 @@ impl Typing {
                     },
                 );
             }
-            if self.decls.marked(system, &name, true)? {
+            let mut renamed_to_new_cap = false;
+            if asm_label.length > 0
+                && let Some(prev) = self.decls.find(system, &name)?
+                && prev.cap != c
+            {
+                let mut updated = prev;
+                updated.cap = c;
+                self.decls.add(system, &updated)?;
+                renamed_to_new_cap = true;
+            }
+            if self.decls.marked(system, &name, true)? && !renamed_to_new_cap {
                 return Ok(());
             }
             if self.flags.prune_headers && self.in_header() && self.unreached(name.get()) {
@@ -1799,6 +1884,16 @@ impl Typing {
         } else {
             None
         };
+        let mut effective_asm_label = asm_label;
+        if effective_asm_label.length == 0
+            && let Some(prev) = self.decls.find(system, &name)?
+            && prev.meaning == Meaning::Global
+        {
+            let pc = prev.cap.get();
+            if pc.len() > 2 && pc[0] == b'c' && pc[1] == b'/' && &pc[2..] != name.get() {
+                effective_asm_label.put(&pc[2..]);
+            }
+        }
         let decl_ty = prev_complete_ty.unwrap_or(ty);
         self.decls.add(
             system,
@@ -1885,11 +1980,11 @@ impl Typing {
         self.ahead = 0;
         self.in_constexpr_global = saved_ce;
         r?;
-        if !self.quiet && asm_label.length > 0 {
+        if !self.quiet && effective_asm_label.length > 0 {
             self.w(system, b"(asm-global (.globl ")?;
-            self.w(system, asm_label.get())?;
+            self.w(system, effective_asm_label.get())?;
             self.w(system, b") (.set ")?;
-            self.w(system, asm_label.get())?;
+            self.w(system, effective_asm_label.get())?;
             self.w(system, b" ")?;
             self.w(system, name.get())?;
             self.w(system, b"))\n")?;
@@ -2079,7 +2174,9 @@ impl Typing {
                     | b"btf_type_tag"
                     | b"cheri_no_subobject_bounds"
                     | b"cheri_no_provenance"
-                    | b"cheri_subobject_bounds_use_remaining_size" => true,
+                    | b"cheri_subobject_bounds_use_remaining_size"
+                    | b"mode"
+                    | b"__mode__" => true,
                     _ => false,
                 },
                 _ => false,

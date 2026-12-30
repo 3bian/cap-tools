@@ -850,6 +850,18 @@ int sum(int n) {\n\
         out.contains("(mul.wrap (cast usize n) (sizeof i32))"),
         "{out}"
     );
+
+    let one_past = "\
+int vla_end(int n) {\n\
+    int a[n];\n\
+    int *end = &a[n];\n\
+    return (int)(end - &a[0]);\n\
+}\n";
+    let end_out = typed(&[], one_past);
+    assert!(
+        end_out.contains("(addr-of (index a"),
+        "expected &a[n] to preserve (addr-of (index ...)) for one-past-end check:\n{end_out}"
+    );
 }
 
 #[test]

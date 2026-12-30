@@ -44,14 +44,25 @@ impl Typing {
         let mut attrs = Text::new();
         let mut unprototyped = false;
         let mut is_static_always_inline = false;
+        let mut is_extern_inline = false;
+        let mut is_ctor = false;
+        let mut is_dtor = false;
         self.access_count = 0;
         if is_map(system, nodes, part)? {
             unprototyped = lookup(system, nodes, part, b":unprototyped")? != NO_NODE;
             let is_static_fn = lookup(system, nodes, part, b":static")? != NO_NODE;
+            is_extern_inline = !self.cpp
+                && lookup(system, nodes, part, b":extern")? != NO_NODE
+                && lookup(system, nodes, part, b":inline")? != NO_NODE;
+            is_ctor = lookup(system, nodes, part, b":constructor")? != NO_NODE;
+            is_dtor = lookup(system, nodes, part, b":destructor")? != NO_NODE;
             self.set_declaring(name.get());
             let r = self.attributes(system, nodes, part, b"function", &mut attrs);
             self.declaring_length = 0;
             r?;
+            if is_extern_inline && !self.has_key(&attrs, b"private") {
+                attrs.put(b", :private true");
+            }
             is_static_always_inline = (is_static_fn || self.has_key(&attrs, b"private"))
                 && (lookup(system, nodes, part, b":always_inline")? != NO_NODE
                     || super::emit::has_bytes(attrs.get(), b":inline :always"));
@@ -86,7 +97,9 @@ impl Typing {
                 r?;
             }
         }
-        self.inherit_call_attributes(&name, &mut attrs);
+        if !is_extern_inline {
+            self.inherit_call_attributes(&name, &mut attrs);
+        }
         if self.quiet
             && let Some((call, n)) = self.call_attributes(&attrs)
             && n > 0
@@ -184,6 +197,13 @@ impl Typing {
             self.asm_label = Text::new();
             return Ok(());
         }
+        if !is_spec && is_extern_inline {
+            let ri = self.reach_index(name.get());
+            if ri != super::state::NO_BODY && self.reach_real_defn[ri as usize] {
+                self.asm_label = Text::new();
+                return Ok(());
+            }
+        }
         let asm_label = self.asm_label;
         self.asm_label = Text::new();
         let f = self.types.get(ty);
@@ -229,7 +249,7 @@ impl Typing {
         let r = self.function_text(system, nodes, &name, &attrs, params, ty);
         self.ahead = 0;
         r?;
-        if asm_label.length > 0 {
+        if asm_label.length > 0 && !is_extern_inline {
             let cap = cap_name(&name);
             self.w(system, b"(asm-global (.globl ")?;
             self.w(system, asm_label.get())?;
@@ -238,6 +258,28 @@ impl Typing {
             self.w(system, b" ")?;
             self.w(system, cap.get())?;
             self.w(system, b"))\n")?;
+        }
+        if is_ctor {
+            let cap = cap_name(&name);
+            self.w(
+                system,
+                b"(def ^{:private true, :used true, :section \".init_array\"} __cap_ctor_",
+            )?;
+            self.w(system, cap.get())?;
+            self.w(system, b" (fn [] unit) ")?;
+            self.w(system, cap.get())?;
+            self.w(system, b")\n")?;
+        }
+        if is_dtor {
+            let cap = cap_name(&name);
+            self.w(
+                system,
+                b"(def ^{:private true, :used true, :section \".fini_array\"} __cap_dtor_",
+            )?;
+            self.w(system, cap.get())?;
+            self.w(system, b" (fn [] unit) ")?;
+            self.w(system, cap.get())?;
+            self.w(system, b")\n")?;
         }
         Ok(())
     }
@@ -877,6 +919,38 @@ impl Typing {
             return Err(self.uncovered(&[b"a block-scope `extern` with an initializer"]));
         }
         let mut ty = self.ctype(system, nodes, part)?;
+        if self.types.get(ty).kind == Kind::Function {
+            let mut attrs = Text::new();
+            self.set_declaring(name.get());
+            let r = self.attributes(system, nodes, map, b"function", &mut attrs);
+            self.declaring_length = 0;
+            r?;
+            if let Some((call, n)) = self.call_attributes(&attrs)
+                && n > 0
+            {
+                self.note_callee(&name, &call[..n])?;
+            }
+            if self.decls.find(system, &name)?.is_none() {
+                let mut t = Text::new();
+                t.put(b"c/");
+                t.put(name.get());
+                let cap = match Name::from(t.get()) {
+                    Some(n) => n,
+                    None => return Err(Fault::new(b"R010", b"an extern's name is too long")),
+                };
+                self.decls.add(
+                    system,
+                    &Entry {
+                        name,
+                        cap,
+                        meaning: Meaning::Function,
+                        ty,
+                        value: 0,
+                    },
+                )?;
+            }
+            return self.w(system, b"(begin)");
+        }
         if !self.types.get(ty).complete {
             let ee = self.types.get(ty);
             if ee.kind == Kind::Array && self.types.get(ee.inner).complete {
@@ -2028,7 +2102,8 @@ impl Typing {
                 match key.get() {
                     b":static" => is_static = true,
                     b":register" | b":auto" | b":unused" | b":maybe_unused" | b":used"
-                    | b":section" | b":aligned" | b":may_alias" => {}
+                    | b":section" | b":aligned" | b":may_alias" | b":tls_model"
+                    | b":__tls_model__" => {}
                     b":cheri_ccallback" | b":cheriot_ccallback" => is_callback = true,
                     b":asm" => {
                         let v = next(system, nodes, k)?;

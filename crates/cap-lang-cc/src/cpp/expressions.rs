@@ -3582,6 +3582,13 @@ impl Parser {
     }
 
     pub(crate) fn dynamic_cast_expr(&mut self, system: &mut System) -> Result<(), Error> {
+        if self.no_rtti {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[b"RTTI is disabled by `-fno-rtti`"],
+            ));
+        }
         let m = self.mark();
         self.advance(system)?;
         self.expect(system, b"<")?;
@@ -4082,6 +4089,13 @@ impl Parser {
     }
 
     pub(crate) fn typeid_expr(&mut self, system: &mut System) -> Result<(), Error> {
+        if self.no_rtti {
+            return Err(Error::at(
+                b"X005",
+                &self.t,
+                &[b"RTTI is disabled by `-fno-rtti`"],
+            ));
+        }
         self.advance(system)?;
         self.expect(system, b"(")?;
         self.write(system, b"(typeid ")?;

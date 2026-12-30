@@ -1405,7 +1405,11 @@ impl Parser {
             Keyword::Unsigned => s.unsigned += 1,
             Keyword::Bool => s.bool += 1,
             Keyword::Complex => s.complex += 1,
-            Keyword::Int128 => s.int128 += 1,
+            Keyword::Int128 | Keyword::Int128T => s.int128 += 1,
+            Keyword::Uint128T => {
+                s.int128 += 1;
+                s.unsigned += 1;
+            }
             Keyword::Intcap | Keyword::IntcapT => s.intcap += 1,
             Keyword::UintcapT => {
                 s.intcap += 1;
@@ -1527,6 +1531,49 @@ impl Parser {
             self.write(system, b"(fn [] ")
         } else if self.is(b")") {
             self.write(system, b"(fn {:unprototyped true} [] ")
+        } else if !self.dialect.cpp && prev_ctx.param_depth == 0 && self.t.kind == Kind::Identifier
+        {
+            self.kr_param_count = 0;
+            let mut r = self.write(system, b"(fn [");
+            let mut first = true;
+            while r.is_ok() {
+                if self.t.kind != Kind::Identifier {
+                    r = Err(self.expected(b"a parameter name"));
+                    break;
+                }
+                if !first {
+                    r = self.write(system, b", ");
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                first = false;
+                let (word, wlen) = self.pp.word(&self.t);
+                if self.kr_param_count < 32 {
+                    let take = if wlen > 64 { 64 } else { wlen };
+                    self.kr_param_names[self.kr_param_count][..take]
+                        .copy_from_slice(&word[..take]);
+                    self.kr_param_lens[self.kr_param_count] = take;
+                    self.kr_param_count += 1;
+                }
+                r = self.write(system, &word[..wlen]);
+                if r.is_ok() {
+                    r = self.write(system, b" int");
+                }
+                if r.is_ok() {
+                    r = self.advance(system);
+                }
+                if r.is_ok() && self.is(b",") {
+                    r = self.advance(system);
+                } else {
+                    break;
+                }
+            }
+            if r.is_ok() {
+                self.write(system, b"] ")
+            } else {
+                r
+            }
         } else {
             match self.write(system, b"(fn [") {
                 Ok(()) => match self.parameter_type_list(system) {
@@ -1726,7 +1773,7 @@ impl Parser {
             | Keyword::Union
             | Keyword::Enum
             | Keyword::Typeof => Part::Type,
-            Keyword::IntcapT | Keyword::UintcapT => {
+            Keyword::Int128T | Keyword::Uint128T | Keyword::IntcapT | Keyword::UintcapT => {
                 if s.has_type() {
                     Part::None
                 } else {
