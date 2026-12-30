@@ -17,9 +17,9 @@ use crate::report::Report;
 use crate::shape::shape::NAME_BYTES;
 use crate::types::info::{Shape, Ty, UNKNOWN};
 use crate::types::key::Key;
-use crate::types::types::{BF16, BOOL, F16, F128, USIZE, text};
+use crate::types::types::{BF16, BOOL, F16, F128, U8, USIZE, text};
 
-use super::{Binding, Lower, Place, Value, rd};
+use super::{Binding, CAP_BASE, Lower, Place, Value, rd};
 
 impl Lower {
     pub(super) fn complex_form(
@@ -338,21 +338,69 @@ impl Lower {
         match h {
             b"noexcept-expr" => Ok(Value::Reg(self.li(system, out, 1)?)),
             b"throw" => {
-                let mut arg = Value::Reg(self.li(system, out, 0)?);
+                let purecap = self.check.realisation.hardware() && self.check.types.purecap;
+                let mut val = Value::Unit;
+                let mut ty = UNKNOWN;
+                let mut size = self.xlen;
                 if first != NO_NODE {
-                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                    ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
                     let v = self.expression(system, nodes, out, first, ty, report)?;
                     if v == Value::Never {
                         return Ok(Value::Never);
                     }
-                    arg = v;
+                    val = v;
+                    if ty != UNKNOWN {
+                        let sz = self.info(system, ty)?.size;
+                        size = if sz == 0 { 1 } else { sz };
+                    }
                 }
-                self.helper_call(system, out, b"__cap_throw", &[arg], Value::Unit)?;
+                let sz_reg = self.li(system, out, size as i128)?;
+                let buf = if purecap {
+                    self.cap_vreg()
+                } else {
+                    self.vreg()
+                };
+                self.helper_call(
+                    system,
+                    out,
+                    b"__cxa_allocate_exception",
+                    &[Value::Reg(sz_reg)],
+                    Value::Reg(buf),
+                )?;
+                if val != Value::Unit && ty != UNKNOWN {
+                    self.store_place(system, out, Place::new(buf, 0, ty), val)?;
+                }
+                let ptr_u8 = self.check.types.pointer_to(system, U8)?;
+                let tinfo_reg = if let Some(sym) = self.rtti_symbol_for_type(system, ty)? {
+                    self.named_address(system, out, b"global", &sym.0[..sym.1])?
+                } else if purecap {
+                    match self.null(system, out, ptr_u8)? {
+                        Value::Reg(r) => r,
+                        _ => self.li(system, out, 0)?,
+                    }
+                } else {
+                    self.li(system, out, 0)?
+                };
+                let dtor_reg = if purecap {
+                    match self.null(system, out, ptr_u8)? {
+                        Value::Reg(r) => r,
+                        _ => self.li(system, out, 0)?,
+                    }
+                } else {
+                    self.li(system, out, 0)?
+                };
+                self.helper_call(
+                    system,
+                    out,
+                    b"__cxa_throw",
+                    &[Value::Reg(buf), Value::Reg(tinfo_reg), Value::Reg(dtor_reg)],
+                    Value::Unit,
+                )?;
                 self.trap_jump(system, out, Trap::T07)?;
                 Ok(Value::Never)
             }
             b"rethrow" => {
-                self.helper_call(system, out, b"__cap_rethrow", &[], Value::Unit)?;
+                self.helper_call(system, out, b"__cxa_rethrow", &[], Value::Unit)?;
                 self.trap_jump(system, out, Trap::T07)?;
                 Ok(Value::Never)
             }
@@ -402,7 +450,7 @@ impl Lower {
                 self.line(
                     system,
                     out,
-                    &[b".cfi_personality", b"0x1b", b"__cap_eh_personality"],
+                    &[b".cfi_personality", b"0x1b", b"__gxx_personality_v0"],
                 )?;
                 self.line(system, out, &[b".cfi_lsda", b"0x1b", lsda_k.get()])?;
 
@@ -412,8 +460,23 @@ impl Lower {
                 self.jump(system, out, done)?;
 
                 self.put_label(system, out, lpad)?;
-                let exn = self.vreg();
-                self.line(system, out, &[b"addi", reg(exn).get(), b"a0", b"0"])?;
+                let purecap = self.check.realisation.hardware() && self.check.types.purecap;
+                let exn = if purecap {
+                    let r = self.cap_vreg();
+                    let mv: &[u8] = if self.check.realisation
+                        == crate::emit::realisation::Realisation::Rvy
+                    {
+                        b"ymv"
+                    } else {
+                        b"cmove"
+                    };
+                    self.line(system, out, &[mv, reg(r).get(), b"a0"])?;
+                    r
+                } else {
+                    let r = self.vreg();
+                    self.line(system, out, &[b"addi", reg(r).get(), b"a0", b"0"])?;
+                    r
+                };
                 let mut clause = nodes.get(system, first)?.next;
                 let mut handled = false;
                 while clause != NO_NODE {
@@ -423,20 +486,105 @@ impl Lower {
                         let mut ct = [0u8; NAME_BYTES];
                         let cl = text(system, nodes, &ch, &mut ct)?;
                         if &ct[..cl] == b"catch" {
-                            let mut at = ch.next;
-                            if at != NO_NODE {
-                                at = nodes.get(system, at)?.next;
-                            }
-                            if at != NO_NODE {
-                                let maybe_body = nodes.get(system, at)?.next;
-                                let body_start = if maybe_body != NO_NODE {
-                                    maybe_body
+                            let caught = if purecap {
+                                self.cap_vreg()
+                            } else {
+                                self.vreg()
+                            };
+                            self.helper_call(
+                                system,
+                                out,
+                                b"__cxa_begin_catch",
+                                &[Value::Reg(exn)],
+                                Value::Reg(caught),
+                            )?;
+                            let spec = ch.next;
+                            let scope_mark = self.scope.mark();
+                            let typed_mark = self.check.typed.mark();
+                            let mut body_start = spec;
+                            if spec != NO_NODE {
+                                let sn = nodes.get(system, spec)?;
+                                if crate::shape::shape::is_vector(&sn) && sn.first != NO_NODE {
+                                    let ename_at = sn.first;
+                                    let etype_at = nodes.get(system, ename_at)?.next;
+                                    let ety = if etype_at != NO_NODE {
+                                        self.parse_type(system, nodes, etype_at)?
+                                    } else {
+                                        UNKNOWN
+                                    };
+                                    let ename_node = nodes.get(system, ename_at)?;
+                                    let mut eb = [0u8; NAME_BYTES];
+                                    let el = text(system, nodes, &ename_node, &mut eb)?;
+                                    if el > 0 && &eb[..el] != b"_" && ety != UNKNOWN {
+                                        let einfo = self.info(system, ety)?;
+                                        let mut slot = Key::new();
+                                        if self.scope.bind(&eb[..el], ety, &mut slot) {
+                                            self.check.typed.bind_typed(&eb[..el], ety);
+                                            self.slot_line(
+                                                system,
+                                                out,
+                                                b"slot",
+                                                &slot,
+                                                einfo.size,
+                                                einfo.align,
+                                                b"",
+                                            )?;
+                                            let val = self.load_place(
+                                                system,
+                                                out,
+                                                Place::new(caught, 0, ety),
+                                            )?;
+                                            let dst = self.slot_address_raw(
+                                                system,
+                                                out,
+                                                slot.get(),
+                                            )?;
+                                            self.store_place(
+                                                system,
+                                                out,
+                                                Place::new(dst, 0, ety),
+                                                val,
+                                            )?;
+                                        }
+                                    }
+                                    body_start = sn.next;
                                 } else {
-                                    at
-                                };
-                                let _ = self.body(system, nodes, out, body_start, want, report)?;
-                                handled = true;
+                                    let after = sn.next;
+                                    if after != NO_NODE {
+                                        let maybe_body = nodes.get(system, after)?.next;
+                                        body_start = if maybe_body != NO_NODE {
+                                            maybe_body
+                                        } else {
+                                            after
+                                        };
+                                    }
+                                }
                             }
+                            if body_start != NO_NODE {
+                                let _ = self.body(system, nodes, out, body_start, want, report)?;
+                            }
+                            self.scope.leave(scope_mark);
+                            self.check.typed.leave(typed_mark);
+                            self.helper_call(system, out, b"__cxa_end_catch", &[], Value::Unit)?;
+                            handled = true;
+                        } else if &ct[..cl] == b"catch-all" {
+                            let caught = if purecap {
+                                self.cap_vreg()
+                            } else {
+                                self.vreg()
+                            };
+                            self.helper_call(
+                                system,
+                                out,
+                                b"__cxa_begin_catch",
+                                &[Value::Reg(exn)],
+                                Value::Reg(caught),
+                            )?;
+                            if ch.next != NO_NODE {
+                                let _ = self.body(system, nodes, out, ch.next, want, report)?;
+                            }
+                            self.helper_call(system, out, b"__cxa_end_catch", &[], Value::Unit)?;
+                            handled = true;
                         } else if &ct[..cl] == b"finally" {
                             let _ = self.body(system, nodes, out, ch.next, want, report)?;
                         }
@@ -719,7 +867,80 @@ impl Lower {
                 let r = self.li(system, out, 0)?;
                 Ok(Value::Reg(r))
             }
-            b"compound-lit" | b"cast.ptr" | b"cast.const" | b"cast.static" | b"cast.dynamic"
+            b"cast.dynamic" => {
+                if first == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let dst_ty = self.parse_type(system, nodes, first)?;
+                let src_node = nodes.get(system, first)?.next;
+                if src_node == NO_NODE {
+                    return Ok(Value::Unit);
+                }
+                let src_ty = self.type_of(system, nodes, src_node, UNKNOWN, report)?;
+                let src_val = self.expression(system, nodes, out, src_node, src_ty, report)?;
+                if src_val == Value::Never {
+                    return Ok(Value::Never);
+                }
+                if let Value::Reg(sr) = src_val
+                    && let Some(src_ti) = self.rtti_symbol_for_pointee(system, src_ty)?
+                    && let Some(dst_ti) = self.rtti_symbol_for_pointee(system, dst_ty)?
+                {
+                    let sti = self.named_address(system, out, b"global", &src_ti.0[..src_ti.1])?;
+                    let dti = self.named_address(system, out, b"global", &dst_ti.0[..dst_ti.1])?;
+                    let hint = self.li(system, out, -1)?;
+                    let purecap = self.check.realisation.hardware() && self.check.types.purecap;
+                    let res = if purecap {
+                        self.cap_vreg()
+                    } else {
+                        self.vreg()
+                    };
+                    self.helper_call(
+                        system,
+                        out,
+                        b"__dynamic_cast",
+                        &[
+                            Value::Reg(sr),
+                            Value::Reg(sti),
+                            Value::Reg(dti),
+                            Value::Reg(hint),
+                        ],
+                        Value::Reg(res),
+                    )?;
+                    return Ok(Value::Reg(res));
+                }
+                Ok(src_val)
+            }
+            b"typeid" => {
+                if first != NO_NODE {
+                    let an = nodes.get(system, first)?;
+                    let mut ab = [0u8; NAME_BYTES];
+                    if an.kind == Kind::Symbol {
+                        let al = text(system, nodes, &an, &mut ab)?;
+                        if let Some(ti) = self.find_rtti(&ab[..al]) {
+                            let mut copy = [0u8; NAME_BYTES];
+                            let cl = ti.len().min(NAME_BYTES);
+                            copy[..cl].copy_from_slice(&ti[..cl]);
+                            let r = self.named_address(system, out, b"global", &copy[..cl])?;
+                            return Ok(Value::Reg(r));
+                        }
+                    }
+                    let ty = self.type_of(system, nodes, first, UNKNOWN, report)?;
+                    if ty != UNKNOWN {
+                        if let Some(ti) = self.rtti_symbol_for_type(system, ty)? {
+                            let r = self.named_address(system, out, b"global", &ti.0[..ti.1])?;
+                            return Ok(Value::Reg(r));
+                        }
+                        let v = self.expression(system, nodes, out, first, ty, report)?;
+                        if v == Value::Never {
+                            return Ok(Value::Never);
+                        }
+                        return Ok(v);
+                    }
+                }
+                let ptr_u8 = self.check.types.pointer_to(system, U8)?;
+                self.null(system, out, ptr_u8)
+            }
+            b"compound-lit" | b"cast.ptr" | b"cast.const" | b"cast.static"
             | b"cast.reinterpret" | b"unsized-coerce" | b"base-cast" => {
                 if first == NO_NODE {
                     return Ok(Value::Unit);
@@ -957,7 +1178,19 @@ impl Lower {
                     return Ok(Value::Reg(d));
                 }
                 if h == b"select" && n >= 3 {
-                    let d = self.vreg();
+                    let cap_sel = rs[1] >= CAP_BASE && rs[2] >= CAP_BASE;
+                    let d = if cap_sel {
+                        self.cap_vreg()
+                    } else {
+                        self.vreg()
+                    };
+                    let mv: &[u8] = if self.check.realisation
+                        == crate::emit::realisation::Realisation::Rvy
+                    {
+                        b"ymv"
+                    } else {
+                        b"cmove"
+                    };
                     let l_else = self.label();
                     let l_end = self.label();
                     let mut c0 = Key::new();
@@ -969,12 +1202,20 @@ impl Lower {
                     rd(d, &mut dk);
                     let mut a1 = Key::new();
                     rd(rs[1], &mut a1);
-                    self.line(system, out, &[b"addi", dk.get(), a1.get(), b"0"])?;
+                    if cap_sel {
+                        self.line(system, out, &[mv, dk.get(), a1.get()])?;
+                    } else {
+                        self.line(system, out, &[b"addi", dk.get(), a1.get(), b"0"])?;
+                    }
                     self.jump(system, out, l_end)?;
                     self.put_label(system, out, l_else)?;
                     let mut a2 = Key::new();
                     rd(rs[2], &mut a2);
-                    self.line(system, out, &[b"addi", dk.get(), a2.get(), b"0"])?;
+                    if cap_sel {
+                        self.line(system, out, &[mv, dk.get(), a2.get()])?;
+                    } else {
+                        self.line(system, out, &[b"addi", dk.get(), a2.get(), b"0"])?;
+                    }
                     self.put_label(system, out, l_end)?;
                     return Ok(Value::Reg(d));
                 }
@@ -1362,6 +1603,40 @@ impl Lower {
         } else {
             Ok(Value::Reg(self.vreg()))
         }
+    }
+
+    fn rtti_symbol_for_pointee(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+    ) -> Result<Option<([u8; NAME_BYTES], usize)>, Error> {
+        if ty == UNKNOWN {
+            return Ok(None);
+        }
+        let info = self.info(system, ty)?;
+        if info.element != UNKNOWN {
+            return self.rtti_symbol_for_type(system, info.element);
+        }
+        self.rtti_symbol_for_type(system, ty)
+    }
+
+    fn rtti_symbol_for_type(
+        &mut self,
+        system: &mut System,
+        ty: Ty,
+    ) -> Result<Option<([u8; NAME_BYTES], usize)>, Error> {
+        if ty == UNKNOWN || self.rtti_count == 0 {
+            return Ok(None);
+        }
+        let mut tbuf = [0u8; 512];
+        let tl = self.check.types.text(system, ty, &mut tbuf)?;
+        if let Some(ti) = self.find_rtti(&tbuf[..tl]) {
+            let mut out = [0u8; NAME_BYTES];
+            let n = ti.len().min(NAME_BYTES);
+            out[..n].copy_from_slice(&ti[..n]);
+            return Ok(Some((out, n)));
+        }
+        Ok(None)
     }
 
     fn scale_count(

@@ -118,6 +118,9 @@ pub struct Lower {
     pub(super) const_bool_count: usize,
     pub(crate) written: written::Written,
     pub(crate) bounds_elision: bounds_elision::BoundsElision,
+    pub(super) rtti_types: [([u8; NAME_BYTES], usize); 256],
+    pub(super) rtti_syms: [([u8; NAME_BYTES], usize); 256],
+    pub(super) rtti_count: usize,
     pub(super) valid_tag_cache: [(u32, u32); 16],
     pub(super) valid_tag_count: usize,
     pub(super) valid_tag_escaped: [u64; 32],
@@ -270,6 +273,11 @@ impl Lower {
             };
             if ty != UNKNOWN
                 && (self.class(system, ty)? == b"memory"
+                    || shape == Shape::Record
+                    || shape == Shape::Array
+                    || shape == Shape::Tuple
+                    || shape == Shape::Option
+                    || shape == Shape::Variant
                     || shape == Shape::Lease
                     || shape == Shape::Ptr
                     || shape == Shape::Slice)
@@ -345,6 +353,19 @@ impl Lower {
         let mut key = Key::new();
         self.check.types.datum(system, nodes, index, &mut key)?;
         self.emitter.wrap(system, out, key.get())
+    }
+
+    pub(super) fn find_rtti(&self, ty_name: &[u8]) -> Option<&[u8]> {
+        let mut i = 0;
+        while i < self.rtti_count {
+            let tl = self.rtti_types[i].1;
+            if &self.rtti_types[i].0[..tl] == ty_name {
+                let sl = self.rtti_syms[i].1;
+                return Some(&self.rtti_syms[i].0[..sl]);
+            }
+            i += 1;
+        }
+        None
     }
 
     pub fn finish(&mut self, system: &mut System) {
@@ -508,6 +529,9 @@ impl Lower {
                 self.emitter.atom(system, out, linker(&g[..gl]))?;
                 self.emitter.close(system, out)?;
             }
+            b"rtti-info" => {
+                self.rtti_info(system, &mut filter.nodes, &mut filter.output)?;
+            }
             b"def" => {
                 let mut kept = crate::analyze::analyze::Kept::new();
                 self.check
@@ -592,7 +616,7 @@ impl Lower {
         self.top_name[..lgn].copy_from_slice(&link_g[..lgn]);
         self.top_name_length = lgn;
         self.part_symbols = 0;
-        self.expand_const_aggregates(system, nodes, init, 0)?;
+        self.expand_const_aggregates(system, nodes, init, 0, report)?;
         if !constant && self.written.never(&gname[..gn]) {
             self.record_const_expr(system, nodes, &name_node, init)?;
         }
@@ -634,11 +658,23 @@ impl Lower {
                 && !self.written.mutable_type(system, nodes, ty_index)?
                 && attrs_is_cpp_const(system, nodes, attrs)?);
         let sealed = self.check.declarations.sealed(&gname[..gn]);
+        let forbid_rodata_cap_relocs = self.check.realisation.hardware()
+            && self.check.types.purecap
+            && self
+                .check
+                .capabilities
+                .rodata_cap_relocs_forbidden(self.check.realisation);
         let read_only = sealed.is_none()
             && !zero
-            && (constant
-                || (cpp_const || self.written.never(&gname[..gn]))
-                    && self.holds_no_address(system, nodes, whole_init, ty)?);
+            && if forbid_rodata_cap_relocs {
+                (constant || cpp_const || self.written.never(&gname[..gn]))
+                    && self.holds_no_address(system, nodes, whole_init, ty)?
+            } else {
+                constant
+                    || cpp_const
+                    || (self.written.never(&gname[..gn])
+                        && self.holds_no_address(system, nodes, whole_init, ty)?)
+            };
         self.emitter.open(system, out)?;
         self.emitter.atom(system, out, b"global")?;
         self.emitter.atom(system, out, linker(&link_g[..lgn]))?;
@@ -729,6 +765,16 @@ impl Lower {
                     break;
                 }
             }
+            if it.head.get() == b"import" {
+                match self.import(system, &mut it.opened.filter.nodes, report) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
             let mut kept = crate::analyze::analyze::Kept::new();
             if let Err(e) =
                 self.check
@@ -737,7 +783,20 @@ impl Lower {
                 result = Err(e);
                 break;
             }
-            if it.head.get() == b"defconst"
+            let is_const = it.head.get() == b"defconst"
+                || (it.head.get() == b"def"
+                    && match crate::shape::shape::is_const_def(
+                        system,
+                        &mut it.opened.filter.nodes,
+                        0,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    });
+            if is_const
                 && let Err(e) = self.constant(system, &mut it.opened.filter.nodes, None, report)
             {
                 result = Err(e);
@@ -915,6 +974,9 @@ impl Lower {
             const_bool_count: 0,
             written: written::Written::new(),
             bounds_elision: bounds_elision::BoundsElision::new(),
+            rtti_types: [([0; NAME_BYTES], 0); 256],
+            rtti_syms: [([0; NAME_BYTES], 0); 256],
+            rtti_count: 0,
             valid_tag_cache: [(u32::MAX, 0); 16],
             valid_tag_count: 0,
             valid_tag_escaped: [0; 32],
@@ -1012,6 +1074,175 @@ impl Lower {
     ) -> Result<(), Error> {
         self.emitter.atom(system, out, b":private")?;
         self.emitter.atom(system, out, b"true")
+    }
+
+    pub(super) fn rtti_info(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        let root = nodes.get(system, 0)?;
+        let sym_at = nodes.get(system, root.first)?.next;
+        if sym_at == NO_NODE {
+            return Ok(());
+        }
+        let sym_node = nodes.get(system, sym_at)?;
+        let mut raw_sym = [0u8; NAME_BYTES];
+        let rsl = text(system, nodes, &sym_node, &mut raw_sym)?;
+        let lsym = linker(&raw_sym[..rsl]);
+        let map_at = sym_node.next;
+        if map_at == NO_NODE {
+            return Ok(());
+        }
+        let mut seen = 0;
+        while seen < self.rtti_count {
+            let sl = self.rtti_syms[seen].1;
+            if &self.rtti_syms[seen].0[..sl] == lsym {
+                return Ok(());
+            }
+            seen += 1;
+        }
+        let mut ty_name = [0u8; NAME_BYTES];
+        let tnl = match crate::shape::shape::get(system, nodes, map_at, b":type")? {
+            Some(tn) => {
+                let n = nodes.get(system, tn)?;
+                text(system, nodes, &n, &mut ty_name)?
+            }
+            None => 0,
+        };
+        if self.rtti_count < 256 {
+            let idx = self.rtti_count;
+            if tnl > 0 {
+                self.rtti_types[idx].0[..tnl].copy_from_slice(&ty_name[..tnl]);
+                self.rtti_types[idx].1 = tnl;
+            }
+            let sl = lsym.len().min(NAME_BYTES);
+            self.rtti_syms[idx].0[..sl].copy_from_slice(&lsym[..sl]);
+            self.rtti_syms[idx].1 = sl;
+            self.rtti_count += 1;
+        }
+        let mut dname = [0u8; NAME_BYTES];
+        let dnl = match crate::shape::shape::get(system, nodes, map_at, b":name")? {
+            Some(dn) => {
+                let n = nodes.get(system, dn)?;
+                nodes.text(system, &n, &mut dname)?.min(NAME_BYTES)
+            }
+            None => {
+                dname[..tnl].copy_from_slice(&ty_name[..tnl]);
+                tnl
+            }
+        };
+        let mut zts = Key::new();
+        if lsym.starts_with(b"_ZTI") {
+            zts.put(b"_ZTS").put(&lsym[4..]);
+        } else {
+            zts.put(lsym).put(b".name");
+        }
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"global")?;
+        self.emitter.atom(system, out, zts.get())?;
+        self.emitter.open_map(system, out)?;
+        self.emitter.atom(system, out, b":weak")?;
+        self.emitter.atom(system, out, b"true")?;
+        self.emitter.atom(system, out, b":read-only")?;
+        self.emitter.atom(system, out, b"true")?;
+        self.emitter.close(system, out)?;
+        self.emitter.number(system, out, (dnl + 1) as i128)?;
+        self.emitter.number(system, out, 1)?;
+        self.emitter.atom(system, out, b"bytes")?;
+        self.emitter.close(system, out)?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"bytes")?;
+        self.emitter.open_vector(system, out)?;
+        let mut bi = 0;
+        while bi < dnl {
+            self.emitter.number(system, out, dname[bi] as i128)?;
+            bi += 1;
+        }
+        self.emitter.number(system, out, 0)?;
+        self.emitter.close(system, out)?;
+        self.emitter.close(system, out)?;
+
+        let mut base_sym = [0u8; NAME_BYTES];
+        let mut base_len = 0usize;
+        if let Some(bases_at) = crate::shape::shape::get(system, nodes, map_at, b":bases")? {
+            let bn = nodes.get(system, bases_at)?;
+            if bn.kind == Kind::List && bn.first != NO_NODE {
+                let first_base = nodes.get(system, bn.first)?;
+                let mut bname = [0u8; NAME_BYTES];
+                let bl = text(system, nodes, &first_base, &mut bname)?;
+                if let Some(bti) = self.find_rtti(&bname[..bl]) {
+                    let take = bti.len().min(NAME_BYTES);
+                    base_sym[..take].copy_from_slice(&bti[..take]);
+                    base_len = take;
+                }
+            }
+        }
+        let is_cap = self.check.realisation.hardware() && self.check.types.purecap;
+        let ptr_sz = if is_cap {
+            self.check.types.cap
+        } else {
+            self.xlen
+        };
+        let ptr_word: &[u8] = if is_cap { b"capability" } else { b"address" };
+        let slots = if base_len > 0 { 3u64 } else { 2u64 };
+        let vtable_sym: &[u8] = if base_len > 0 {
+            b"_ZTVN10__cxxabiv120__si_class_type_infoE"
+        } else {
+            b"_ZTVN10__cxxabiv117__class_type_infoE"
+        };
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"global")?;
+        self.emitter.atom(system, out, lsym)?;
+        self.emitter.open_map(system, out)?;
+        self.emitter.atom(system, out, b":weak")?;
+        self.emitter.atom(system, out, b"true")?;
+        let forbid_rodata_cap_relocs = is_cap
+            && self
+                .check
+                .capabilities
+                .rodata_cap_relocs_forbidden(self.check.realisation);
+        if !forbid_rodata_cap_relocs {
+            self.emitter.atom(system, out, b":read-only")?;
+            self.emitter.atom(system, out, b"true")?;
+        }
+        self.emitter.close(system, out)?;
+        self.emitter.number(system, out, (slots * ptr_sz) as i128)?;
+        self.emitter.number(system, out, ptr_sz as i128)?;
+        self.emitter.atom(system, out, b"bytes")?;
+        self.emitter.close(system, out)?;
+
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, ptr_word)?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"+")?;
+        self.emitter.atom(system, out, vtable_sym)?;
+        self.emitter.number(system, out, (2 * ptr_sz) as i128)?;
+        self.emitter.close(system, out)?;
+        if is_cap {
+            self.emitter.atom(system, out, b"read-only")?;
+        }
+        self.emitter.close(system, out)?;
+
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, ptr_word)?;
+        self.emitter.atom(system, out, zts.get())?;
+        if is_cap {
+            self.emitter.atom(system, out, b"read-only")?;
+        }
+        self.emitter.close(system, out)?;
+
+        if base_len > 0 {
+            self.emitter.open(system, out)?;
+            self.emitter.atom(system, out, ptr_word)?;
+            self.emitter.atom(system, out, &base_sym[..base_len])?;
+            if is_cap {
+                self.emitter.atom(system, out, b"read-only")?;
+            }
+            self.emitter.close(system, out)?;
+        }
+        Ok(())
     }
 
     pub(super) fn scalar(info: &Info) -> bool {

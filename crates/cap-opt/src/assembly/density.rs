@@ -187,7 +187,7 @@ impl Assembly {
                     let aligned = if hw == b".balign" {
                         a as u64
                     } else if a < 16 {
-                        1u64 << (a as u32)
+                        1u64.wrapping_shl(a as u32)
                     } else {
                         cap_align
                     };

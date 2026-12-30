@@ -62,6 +62,8 @@ fn assembly(
     program.combine(system, r).map_err(lisp)?;
     program.peephole(system).map_err(lisp)?;
     program.tidy(system).map_err(lisp)?;
+    program.tail_merge(system).map_err(lisp)?;
+    program.schedule(system).map_err(lisp)?;
     program.merge_rodata_constants(system, target).map_err(lisp)?;
     if settings.compress {
         program.compress(system, target).map_err(lisp)?;

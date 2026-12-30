@@ -8,6 +8,7 @@ mod pipe;
 mod source;
 mod trace;
 mod wave3;
+mod wave4;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

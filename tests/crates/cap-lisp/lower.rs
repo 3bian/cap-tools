@@ -1558,6 +1558,12 @@ fn globals_larger_than_an_image() {
         "(ns m)\n(record Big [a (array u8 65536), b u8])\n\
          (def H Big (make Big {:a (make (array u8 65536) 1), :b 2}))\n",
     );
+    assert_eq!(r.codes(), Vec::<String>::new(), "{}", r.stderr);
+    let r = crate::cap_lisp(
+        &["--target", "rv64imac"],
+        "(ns m)\n(record BigBits [a (array u8 65536), b u8 {:bits 3}])\n\
+         (def H BigBits (make BigBits {:a (make (array u8 65536) 1), :b 2}))\n",
+    );
     assert_eq!(r.codes(), vec!["F004"], "{}", r.stderr);
 }
 
@@ -2702,21 +2708,34 @@ fn cpp_const_pointer_globals_stay_writable_for_cap_relocs_while_scalars_stay_rod
             .lines()
             .find(|l| l.starts_with("(global ptr_table "))
             .unwrap_or("");
-        assert!(
-            !ptr_line.contains(":read-only true"),
-            "{target}: pointer-bearing :cpp/const global must NOT be read-only (needs __cap_relocs):\n{}",
-            r.stdout
-        );
         let fn_line = r
             .stdout
             .lines()
             .find(|l| l.starts_with("(global fn_const "))
             .unwrap_or("");
-        assert!(
-            !fn_line.contains(":read-only true"),
-            "{target}: function-pointer :cpp/const global must NOT be read-only (needs __cap_relocs):\n{}",
-            r.stdout
-        );
+        if target == "rv64imacy" {
+            assert!(
+                !ptr_line.contains(":read-only true"),
+                "{target}: pointer-bearing :cpp/const global must NOT be read-only (:rodata-cap-relocs :forbidden):\n{}",
+                r.stdout
+            );
+            assert!(
+                !fn_line.contains(":read-only true"),
+                "{target}: function-pointer :cpp/const global must NOT be read-only (:rodata-cap-relocs :forbidden):\n{}",
+                r.stdout
+            );
+        } else {
+            assert!(
+                ptr_line.contains(":read-only true"),
+                "{target}: pointer-bearing :cpp/const global must be read-only (:rodata-cap-relocs :loader):\n{}",
+                r.stdout
+            );
+            assert!(
+                fn_line.contains(":read-only true"),
+                "{target}: function-pointer :cpp/const global must be read-only (:rodata-cap-relocs :loader):\n{}",
+                r.stdout
+            );
+        }
     }
 }
 

@@ -678,8 +678,6 @@ impl Allocate {
         const MAX_SLOTS: usize = 512;
         const SNAME: usize = 64;
         const VMAX: usize = 2048;
-        let w = Error::Window;
-        let cap_size = (self.xlen * 2) as u32;
         let count = self.lines.length();
         let mut names = [[0u8; SNAME]; MAX_SLOTS];
         let mut lens = [0u8; MAX_SLOTS];
@@ -693,6 +691,417 @@ impl Allocate {
         let mut def_off = [0u32; VMAX];
         let mut def_line = [u32::MAX; VMAX];
 
+        if !self.fold_slot_addrs_scan(
+            system,
+            count,
+            &mut names,
+            &mut lens,
+            &mut ssizes,
+            &mut scount,
+            &mut cap_defs,
+            &mut def_kind,
+            &mut def_slot,
+            &mut def_src,
+            &mut def_off,
+            &mut def_line,
+        )? || scount == 0
+        {
+            return Ok(());
+        }
+
+        let mut r_slot = [u16::MAX; VMAX];
+        let mut r_off = [0u32; VMAX];
+        let mut r_bnd = [u32::MAX; VMAX];
+        if !Allocate::fold_slot_addrs_resolve(
+            &ssizes,
+            &cap_defs,
+            &def_kind,
+            &def_slot,
+            &def_src,
+            &def_off,
+            &def_line,
+            &mut r_slot,
+            &mut r_off,
+            &mut r_bnd,
+        ) {
+            return Ok(());
+        }
+
+        if !self.fold_slot_addrs_rewrite(
+            system, count, &names, &lens, &ssizes, &r_slot, &r_off, &r_bnd,
+        )? {
+            return Ok(());
+        }
+        self.fold_slot_addrs_cleanup(
+            system,
+            count,
+            scount,
+            &names,
+            &lens,
+            &r_slot,
+            &mut def_line,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_slot_addrs_cleanup(
+        &mut self,
+        system: &mut System,
+        count: u64,
+        scount: usize,
+        names: &[[u8; 64]; 512],
+        lens: &[u8; 512],
+        r_slot: &[u16; 2048],
+        def_line: &mut [u32; 2048],
+    ) -> Result<(), Error> {
+        const MAX_SLOTS: usize = 512;
+        const VMAX: usize = 2048;
+        let w = Error::Window;
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut dce_round = 0u8;
+        while dce_round < 5 {
+            let mut uses = [0u16; VMAX];
+            let mut i = 0u64;
+            while i < count {
+                let mut record = [0u8; 8];
+                self.lines.get(system, i, &mut record).map_err(w)?;
+                let at = Field::get32(&record, 0) as u64;
+                let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+                if n == 0 || n > LINE {
+                    i += 1;
+                    continue;
+                }
+                let mut line = [0u8; LINE];
+                let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+                tokens(&line[..n], &mut t);
+                if t.count == 0 {
+                    i += 1;
+                    continue;
+                }
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                if head == b"loc" || head == b"label" || head == b"slot" || head == b"param" {
+                    i += 1;
+                    continue;
+                }
+                let skip_first = head == b"addr"
+                    || head == b"csetboundsimm"
+                    || head == b"cmove"
+                    || head == b"cincaddrimm";
+                let mut k = if skip_first { 2 } else { 1 };
+                while k < t.count {
+                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
+                    if let Some(bv) = capability_register(tok)
+                        && (bv as usize) < VMAX
+                    {
+                        uses[bv as usize] = uses[bv as usize].saturating_add(1);
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+            let mut deleted = false;
+            let mut v = 1usize;
+            while v < VMAX {
+                if r_slot[v] != u16::MAX && uses[v] == 0 && def_line[v] != u32::MAX {
+                    let z = [0u8; 8];
+                    self.lines.set(system, def_line[v] as u64, &z).map_err(w)?;
+                    def_line[v] = u32::MAX;
+                    deleted = true;
+                }
+                v += 1;
+            }
+            if !deleted {
+                break;
+            }
+            dce_round += 1;
+        }
+
+        // Same-block dead zero-store elimination: (sc zero (slot S OFF)) immediately
+        // overwritten by (sc VAL (slot S OFF)) before any load/addr/call/control-flow.
+        let mut z_line = [u32::MAX; MAX_SLOTS];
+        let mut z_off = [0u32; MAX_SLOTS];
+        let mut i = 0u64;
+        while i < count {
+            let mut record = [0u8; 8];
+            self.lines.get(system, i, &mut record).map_err(w)?;
+            let at = Field::get32(&record, 0) as u64;
+            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
+            if n == 0 || n > LINE {
+                i += 1;
+                continue;
+            }
+            let mut line = [0u8; LINE];
+            let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
+            tokens(&line[..n], &mut t);
+            if t.count == 0 {
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            if head == b"loc" || head == b"scope-push" || head == b"scope-pop" {
+                i += 1;
+                continue;
+            }
+            if head == b"label"
+                || head == b"call"
+                || head == b"jal"
+                || head == b"cjal"
+                || head == b"return"
+                || head == b"jump-table"
+                || head == b"trap"
+                || head.starts_with(b"b")
+            {
+                let mut si = 0usize;
+                while si < scount {
+                    z_line[si] = u32::MAX;
+                    si += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"slot" {
+                let sname = &line[t.start[3] as usize..t.end[3] as usize];
+                let mut si = 0usize;
+                while si < scount {
+                    if lens[si] as usize == sname.len() && &names[si][..sname.len()] == sname {
+                        let off = Allocate::parse_nonneg_u32(
+                            &line[t.start[4] as usize..t.end[4] as usize],
+                        );
+                        if head == b"sc" && let Some(ov) = off {
+                            let rw = &line[t.start[1] as usize..t.end[1] as usize];
+                            if z_line[si] != u32::MAX && z_off[si] == ov {
+                                let z = [0u8; 8];
+                                self.lines.set(system, z_line[si] as u64, &z).map_err(w)?;
+                                z_line[si] = u32::MAX;
+                            }
+                            if rw == b"zero" {
+                                z_line[si] = i as u32;
+                                z_off[si] = ov;
+                            } else {
+                                z_line[si] = u32::MAX;
+                            }
+                        } else {
+                            z_line[si] = u32::MAX;
+                        }
+                        break;
+                    }
+                    si += 1;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_slot_addrs_resolve(
+        ssizes: &[u32; 512],
+        cap_defs: &[u16; 2048],
+        def_kind: &[u8; 2048],
+        def_slot: &[u16; 2048],
+        def_src: &[u16; 2048],
+        def_off: &[u32; 2048],
+        def_line: &[u32; 2048],
+        r_slot: &mut [u16; 2048],
+        r_off: &mut [u32; 2048],
+        r_bnd: &mut [u32; 2048],
+    ) -> bool {
+        const VMAX: usize = 2048;
+        let mut any_resolved = false;
+        let mut v = 1usize;
+        while v < VMAX {
+            if cap_defs[v] == 1 && def_kind[v] == 1 && def_slot[v] != u16::MAX {
+                let si = def_slot[v] as usize;
+                if ssizes[si] > 0 {
+                    r_slot[v] = def_slot[v];
+                    r_off[v] = def_off[v];
+                    r_bnd[v] = u32::MAX;
+                    any_resolved = true;
+                }
+            }
+            v += 1;
+        }
+        if !any_resolved {
+            return false;
+        }
+        let mut pass = 0u8;
+        while pass < 6 {
+            let mut progress = false;
+            let mut v = 1usize;
+            while v < VMAX {
+                if cap_defs[v] == 1 && r_slot[v] == u16::MAX && def_kind[v] >= 2 {
+                    let a = def_src[v] as usize;
+                    if a < VMAX
+                        && cap_defs[a] == 1
+                        && r_slot[a] != u16::MAX
+                        && def_line[a] < def_line[v]
+                    {
+                        if def_kind[v] == 2 {
+                            r_slot[v] = r_slot[a];
+                            r_off[v] = r_off[a];
+                            r_bnd[v] = if def_off[v] < r_bnd[a] {
+                                def_off[v]
+                            } else {
+                                r_bnd[a]
+                            };
+                            progress = true;
+                        } else if def_kind[v] == 3 {
+                            r_slot[v] = r_slot[a];
+                            r_off[v] = r_off[a];
+                            r_bnd[v] = r_bnd[a];
+                            progress = true;
+                        } else if def_kind[v] == 4 {
+                            let delta = def_off[v];
+                            if let Some(new_off) = r_off[a].checked_add(delta)
+                                && (r_bnd[a] == u32::MAX || delta <= r_bnd[a])
+                            {
+                                r_slot[v] = r_slot[a];
+                                r_off[v] = new_off;
+                                r_bnd[v] = if r_bnd[a] == u32::MAX {
+                                    u32::MAX
+                                } else {
+                                    r_bnd[a] - delta
+                                };
+                                progress = true;
+                            }
+                        }
+                    }
+                }
+                v += 1;
+            }
+            if !progress {
+                break;
+            }
+            pass += 1;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_slot_addrs_rewrite(
+        &mut self,
+        system: &mut System,
+        count: u64,
+        names: &[[u8; 64]; 512],
+        lens: &[u8; 512],
+        ssizes: &[u32; 512],
+        r_slot: &[u16; 2048],
+        r_off: &[u32; 2048],
+        r_bnd: &[u32; 2048],
+    ) -> Result<bool, Error> {
+        const VMAX: usize = 2048;
+        let w = Error::Window;
+        let cap_size = (self.xlen * 2) as u32;
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut rewrote = false;
+        let mut i = 0u64;
+        while i < count {
+            let n = match self.load(system, i)? {
+                Some(n) => n,
+                None => return Ok(false),
+            };
+            let line = self.line;
+            let line = &line[..n];
+            tokens(line, &mut t);
+            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"mem" {
+                let head = &line[t.start[0] as usize..t.end[0] as usize];
+                let acc_sz = if head == b"lc" || head == b"sc" {
+                    cap_size
+                } else if head == b"ld" || head == b"sd" {
+                    8
+                } else if head == b"lw" || head == b"lwu" || head == b"sw" {
+                    4
+                } else if head == b"lh" || head == b"lhu" || head == b"sh" {
+                    2
+                } else if head == b"lb" || head == b"lbu" || head == b"sb" {
+                    1
+                } else {
+                    0
+                };
+                if acc_sz > 0
+                    && let Some(bv) = capability_register(
+                        &line[t.start[3] as usize..t.end[3] as usize],
+                    )
+                    && (bv as usize) < VMAX
+                    && r_slot[bv as usize] != u16::MAX
+                    && let Some(off2) = Allocate::parse_nonneg_u32(
+                        &line[t.start[4] as usize..t.end[4] as usize],
+                    )
+                {
+                    let si = r_slot[bv as usize] as usize;
+                    let total_off = r_off[bv as usize].saturating_add(off2);
+                    let in_bnd = off2.saturating_add(acc_sz) <= r_bnd[bv as usize];
+                    let in_slot = total_off.saturating_add(acc_sz) <= ssizes[si];
+                    if in_bnd && in_slot {
+                        let rw = &line[t.start[1] as usize..t.end[1] as usize];
+                        let sname = &names[si][..lens[si] as usize];
+                        let mut obuf = [0u8; 16];
+                        let olen = cap_common::text::number::decimal(total_off as u64, &mut obuf);
+                        let mut out = [0u8; LINE];
+                        let mut ol = 0usize;
+                        let need = 1 + head.len() + 1 + rw.len() + 7 + sname.len() + 1 + olen + 2;
+                        if need <= LINE {
+                            out[ol] = b'(';
+                            ol += 1;
+                            out[ol..ol + head.len()].copy_from_slice(head);
+                            ol += head.len();
+                            out[ol] = b' ';
+                            ol += 1;
+                            out[ol..ol + rw.len()].copy_from_slice(rw);
+                            ol += rw.len();
+                            out[ol..ol + 7].copy_from_slice(b" (slot ");
+                            ol += 7;
+                            out[ol..ol + sname.len()].copy_from_slice(sname);
+                            ol += sname.len();
+                            out[ol] = b' ';
+                            ol += 1;
+                            out[ol..ol + olen].copy_from_slice(&obuf[..olen]);
+                            ol += olen;
+                            out[ol..ol + 2].copy_from_slice(b"))");
+                            ol += 2;
+                            let new_at = self.text.length();
+                            self.text.add(system, &out[..ol]).map_err(w)?;
+                            let mut rec = [0u8; 8];
+                            Field::put32(&mut rec, 0, new_at as u32);
+                            Field::put32(&mut rec, 4, ol as u32);
+                            self.lines.set(system, i, &rec).map_err(w)?;
+                            rewrote = true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(rewrote)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_slot_addrs_scan(
+        &mut self,
+        system: &mut System,
+        count: u64,
+        names: &mut [[u8; 64]; 512],
+        lens: &mut [u8; 512],
+        ssizes: &mut [u32; 512],
+        scount: &mut usize,
+        cap_defs: &mut [u16; 2048],
+        def_kind: &mut [u8; 2048],
+        def_slot: &mut [u16; 2048],
+        def_src: &mut [u16; 2048],
+        def_off: &mut [u32; 2048],
+        def_line: &mut [u32; 2048],
+    ) -> Result<bool, Error> {
+        const MAX_SLOTS: usize = 512;
+        const SNAME: usize = 64;
+        const VMAX: usize = 2048;
         let mut t = Tokens {
             start: [0; TOKENS],
             end: [0; TOKENS],
@@ -702,21 +1111,21 @@ impl Allocate {
         while i < count {
             let n = match self.load(system, i)? {
                 Some(n) => n,
-                None => return Ok(()),
+                None => return Ok(false),
             };
             let line = self.line;
             let line = &line[..n];
             tokens(line, &mut t);
             if t.count == 0 || t.count == TOKENS {
                 if t.count == TOKENS {
-                    return Ok(());
+                    return Ok(false);
                 }
                 i += 1;
                 continue;
             }
             let head = &line[t.start[0] as usize..t.end[0] as usize];
             if one_of(head, &ABORT) || head == b"asm-text" || head == b"asm-operands" {
-                return Ok(());
+                return Ok(false);
             }
             if t.count >= 2
                 && &line[t.start[1] as usize..t.end[1] as usize] == b"sp"
@@ -730,7 +1139,7 @@ impl Allocate {
                     || head == b"yaddi"
                     || head == b"ymv")
             {
-                return Ok(());
+                return Ok(false);
             }
             if (head == b"slot" || head == b"param") && t.count >= 4 {
                 let sw = &line[t.start[1] as usize..t.end[1] as usize];
@@ -743,7 +1152,7 @@ impl Allocate {
                 if sw.len() <= SNAME {
                     let mut dup = false;
                     let mut si = 0;
-                    while si < scount {
+                    while si < *scount {
                         if lens[si] as usize == sw.len() && &names[si][..sw.len()] == sw {
                             ssizes[si] = 0;
                             dup = true;
@@ -751,11 +1160,11 @@ impl Allocate {
                         }
                         si += 1;
                     }
-                    if !dup && scount < MAX_SLOTS {
-                        names[scount][..sw.len()].copy_from_slice(sw);
-                        lens[scount] = sw.len() as u8;
-                        ssizes[scount] = sz;
-                        scount += 1;
+                    if !dup && *scount < MAX_SLOTS {
+                        names[*scount][..sw.len()].copy_from_slice(sw);
+                        lens[*scount] = sw.len() as u8;
+                        ssizes[*scount] = sz;
+                        *scount += 1;
                     }
                 }
                 i += 1;
@@ -830,7 +1239,7 @@ impl Allocate {
                         {
                             let sname = &line[t.start[3] as usize..t.end[3] as usize];
                             let mut si = 0usize;
-                            while si < scount {
+                            while si < *scount {
                                 if lens[si] as usize == sname.len()
                                     && &names[si][..sname.len()] == sname
                                 {
@@ -894,297 +1303,7 @@ impl Allocate {
             }
             i += 1;
         }
-        if scount == 0 {
-            return Ok(());
-        }
-
-        let mut r_slot = [u16::MAX; VMAX];
-        let mut r_off = [0u32; VMAX];
-        let mut r_bnd = [u32::MAX; VMAX];
-        let mut any_resolved = false;
-        let mut v = 1usize;
-        while v < VMAX {
-            if cap_defs[v] == 1 && def_kind[v] == 1 && def_slot[v] != u16::MAX {
-                let si = def_slot[v] as usize;
-                if ssizes[si] > 0 {
-                    r_slot[v] = def_slot[v];
-                    r_off[v] = def_off[v];
-                    r_bnd[v] = u32::MAX;
-                    any_resolved = true;
-                }
-            }
-            v += 1;
-        }
-        if !any_resolved {
-            return Ok(());
-        }
-        let mut pass = 0u8;
-        while pass < 6 {
-            let mut progress = false;
-            let mut v = 1usize;
-            while v < VMAX {
-                if cap_defs[v] == 1 && r_slot[v] == u16::MAX && def_kind[v] >= 2 {
-                    let a = def_src[v] as usize;
-                    if a < VMAX
-                        && cap_defs[a] == 1
-                        && r_slot[a] != u16::MAX
-                        && def_line[a] < def_line[v]
-                    {
-                        if def_kind[v] == 2 {
-                            r_slot[v] = r_slot[a];
-                            r_off[v] = r_off[a];
-                            r_bnd[v] = if def_off[v] < r_bnd[a] {
-                                def_off[v]
-                            } else {
-                                r_bnd[a]
-                            };
-                            progress = true;
-                        } else if def_kind[v] == 3 {
-                            r_slot[v] = r_slot[a];
-                            r_off[v] = r_off[a];
-                            r_bnd[v] = r_bnd[a];
-                            progress = true;
-                        } else if def_kind[v] == 4 {
-                            let delta = def_off[v];
-                            if let Some(new_off) = r_off[a].checked_add(delta)
-                                && (r_bnd[a] == u32::MAX || delta <= r_bnd[a])
-                            {
-                                r_slot[v] = r_slot[a];
-                                r_off[v] = new_off;
-                                r_bnd[v] = if r_bnd[a] == u32::MAX {
-                                    u32::MAX
-                                } else {
-                                    r_bnd[a] - delta
-                                };
-                                progress = true;
-                            }
-                        }
-                    }
-                }
-                v += 1;
-            }
-            if !progress {
-                break;
-            }
-            pass += 1;
-        }
-
-        let mut rewrote = false;
-        i = 0;
-        while i < count {
-            let n = match self.load(system, i)? {
-                Some(n) => n,
-                None => return Ok(()),
-            };
-            let line = self.line;
-            let line = &line[..n];
-            tokens(line, &mut t);
-            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"mem" {
-                let head = &line[t.start[0] as usize..t.end[0] as usize];
-                let acc_sz = if head == b"lc" || head == b"sc" {
-                    cap_size
-                } else if head == b"ld" || head == b"sd" {
-                    8
-                } else if head == b"lw" || head == b"lwu" || head == b"sw" {
-                    4
-                } else if head == b"lh" || head == b"lhu" || head == b"sh" {
-                    2
-                } else if head == b"lb" || head == b"lbu" || head == b"sb" {
-                    1
-                } else {
-                    0
-                };
-                if acc_sz > 0
-                    && let Some(bv) = capability_register(
-                        &line[t.start[3] as usize..t.end[3] as usize],
-                    )
-                    && (bv as usize) < VMAX
-                    && r_slot[bv as usize] != u16::MAX
-                    && let Some(off2) = Allocate::parse_nonneg_u32(
-                        &line[t.start[4] as usize..t.end[4] as usize],
-                    )
-                {
-                    let si = r_slot[bv as usize] as usize;
-                    let total_off = r_off[bv as usize].saturating_add(off2);
-                    let in_bnd = off2.saturating_add(acc_sz) <= r_bnd[bv as usize];
-                    let in_slot = total_off.saturating_add(acc_sz) <= ssizes[si];
-                    if in_bnd && in_slot {
-                        let rw = &line[t.start[1] as usize..t.end[1] as usize];
-                        let sname = &names[si][..lens[si] as usize];
-                        let mut obuf = [0u8; 16];
-                        let olen = cap_common::text::number::decimal(total_off as u64, &mut obuf);
-                        let mut out = [0u8; LINE];
-                        let mut ol = 0usize;
-                        let need = 1 + head.len() + 1 + rw.len() + 7 + sname.len() + 1 + olen + 2;
-                        if need <= LINE {
-                            out[ol] = b'(';
-                            ol += 1;
-                            out[ol..ol + head.len()].copy_from_slice(head);
-                            ol += head.len();
-                            out[ol] = b' ';
-                            ol += 1;
-                            out[ol..ol + rw.len()].copy_from_slice(rw);
-                            ol += rw.len();
-                            out[ol..ol + 7].copy_from_slice(b" (slot ");
-                            ol += 7;
-                            out[ol..ol + sname.len()].copy_from_slice(sname);
-                            ol += sname.len();
-                            out[ol] = b' ';
-                            ol += 1;
-                            out[ol..ol + olen].copy_from_slice(&obuf[..olen]);
-                            ol += olen;
-                            out[ol..ol + 2].copy_from_slice(b"))");
-                            ol += 2;
-                            let new_at = self.text.length();
-                            self.text.add(system, &out[..ol]).map_err(w)?;
-                            let mut rec = [0u8; 8];
-                            Field::put32(&mut rec, 0, new_at as u32);
-                            Field::put32(&mut rec, 4, ol as u32);
-                            self.lines.set(system, i, &rec).map_err(w)?;
-                            rewrote = true;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        if !rewrote {
-            return Ok(());
-        }
-
-        let mut dce_round = 0u8;
-        while dce_round < 5 {
-            let mut uses = [0u16; VMAX];
-            i = 0;
-            while i < count {
-                let mut record = [0u8; 8];
-                self.lines.get(system, i, &mut record).map_err(w)?;
-                let at = Field::get32(&record, 0) as u64;
-                let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
-                if n == 0 || n > LINE {
-                    i += 1;
-                    continue;
-                }
-                let mut line = [0u8; LINE];
-                let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
-                tokens(&line[..n], &mut t);
-                if t.count == 0 {
-                    i += 1;
-                    continue;
-                }
-                let head = &line[t.start[0] as usize..t.end[0] as usize];
-                if head == b"loc" || head == b"label" || head == b"slot" || head == b"param" {
-                    i += 1;
-                    continue;
-                }
-                let skip_first = head == b"addr"
-                    || head == b"csetboundsimm"
-                    || head == b"cmove"
-                    || head == b"cincaddrimm";
-                let mut k = if skip_first { 2 } else { 1 };
-                while k < t.count {
-                    let tok = &line[t.start[k] as usize..t.end[k] as usize];
-                    if let Some(bv) = capability_register(tok)
-                        && (bv as usize) < VMAX
-                    {
-                        uses[bv as usize] = uses[bv as usize].saturating_add(1);
-                    }
-                    k += 1;
-                }
-                i += 1;
-            }
-            let mut deleted = false;
-            let mut v = 1usize;
-            while v < VMAX {
-                if r_slot[v] != u16::MAX && uses[v] == 0 && def_line[v] != u32::MAX {
-                    let z = [0u8; 8];
-                    self.lines.set(system, def_line[v] as u64, &z).map_err(w)?;
-                    def_line[v] = u32::MAX;
-                    deleted = true;
-                }
-                v += 1;
-            }
-            if !deleted {
-                break;
-            }
-            dce_round += 1;
-        }
-
-        // Same-block dead zero-store elimination: (sc zero (slot S OFF)) immediately
-        // overwritten by (sc VAL (slot S OFF)) before any load/addr/call/control-flow.
-        let mut z_line = [u32::MAX; MAX_SLOTS];
-        let mut z_off = [0u32; MAX_SLOTS];
-        i = 0;
-        while i < count {
-            let mut record = [0u8; 8];
-            self.lines.get(system, i, &mut record).map_err(w)?;
-            let at = Field::get32(&record, 0) as u64;
-            let n = (Field::get32(&record, 4) & !(1 << 31)) as usize;
-            if n == 0 || n > LINE {
-                i += 1;
-                continue;
-            }
-            let mut line = [0u8; LINE];
-            let n = self.text.copy(system, at, &mut line[..n]).map_err(w)?;
-            tokens(&line[..n], &mut t);
-            if t.count == 0 {
-                i += 1;
-                continue;
-            }
-            let head = &line[t.start[0] as usize..t.end[0] as usize];
-            if head == b"loc" || head == b"scope-push" || head == b"scope-pop" {
-                i += 1;
-                continue;
-            }
-            if head == b"label"
-                || head == b"call"
-                || head == b"jal"
-                || head == b"cjal"
-                || head == b"return"
-                || head == b"jump-table"
-                || head == b"trap"
-                || head.starts_with(b"b")
-            {
-                let mut si = 0usize;
-                while si < scount {
-                    z_line[si] = u32::MAX;
-                    si += 1;
-                }
-                i += 1;
-                continue;
-            }
-            if t.count == 5 && &line[t.start[2] as usize..t.end[2] as usize] == b"slot" {
-                let sname = &line[t.start[3] as usize..t.end[3] as usize];
-                let mut si = 0usize;
-                while si < scount {
-                    if lens[si] as usize == sname.len() && &names[si][..sname.len()] == sname {
-                        let off = Allocate::parse_nonneg_u32(
-                            &line[t.start[4] as usize..t.end[4] as usize],
-                        );
-                        if head == b"sc" && let Some(ov) = off {
-                            let rw = &line[t.start[1] as usize..t.end[1] as usize];
-                            if z_line[si] != u32::MAX && z_off[si] == ov {
-                                let z = [0u8; 8];
-                                self.lines.set(system, z_line[si] as u64, &z).map_err(w)?;
-                                z_line[si] = u32::MAX;
-                            }
-                            if rw == b"zero" {
-                                z_line[si] = i as u32;
-                                z_off[si] = ov;
-                            } else {
-                                z_line[si] = u32::MAX;
-                            }
-                        } else {
-                            z_line[si] = u32::MAX;
-                        }
-                        break;
-                    }
-                    si += 1;
-                }
-            }
-            i += 1;
-        }
-        Ok(())
+        Ok(true)
     }
 
     fn gc_add_edge(&mut self, system: &mut System, from: usize, to_hash: u64) -> Result<(), Error> {
@@ -2778,6 +2897,365 @@ impl Allocate {
         Ok(())
     }
 
+    fn rematerialise_constants(
+        &mut self,
+        system: &mut System,
+        orig_max_int: u32,
+        init_caller_busy: &mut [u64; 6],
+    ) -> Result<Option<u32>, Error> {
+        const MAX_V: usize = 1024;
+        const MAX_OUT_LINES: usize = 3072;
+        let w = Error::Window;
+        let count = self.lines.length();
+        let iv_len = self.intervals.length() as usize;
+        if count == 0 || count as usize > 2048 || iv_len <= 1 {
+            return Ok(None);
+        }
+        let max_v = if iv_len < MAX_V { iv_len } else { MAX_V };
+        let mut any_spilled = false;
+        let mut vi = 1usize;
+        while vi < max_v {
+            let r = self.interval(system, vi as u32)?;
+            let fl = Field::get32(&r, 8);
+            if fl & IS_SLOT_REMAP != 0 && fl & OWNED == 0 {
+                any_spilled = true;
+            }
+            vi += 1;
+        }
+        if !any_spilled {
+            return Ok(None);
+        }
+
+        let mut def_count = [0u16; MAX_V];
+        let mut use_count = [0u16; MAX_V];
+        let mut const_def_line = [u32::MAX; MAX_V];
+        let mut bad = [false; MAX_V];
+        let mut t = Tokens {
+            start: [0; TOKENS],
+            end: [0; TOKENS],
+            count: 0,
+        };
+        let mut i = 0u64;
+        while i < count {
+            let n = match self.load(system, i)? {
+                Some(n) => n,
+                None => return Ok(None),
+            };
+            let line = self.line;
+            let line = &line[..n];
+            tokens(line, &mut t);
+            if t.count == 0 || t.count == TOKENS {
+                i += 1;
+                continue;
+            }
+            let head = &line[t.start[0] as usize..t.end[0] as usize];
+            let defines = !one_of(head, &OWN)
+                && !head.starts_with(b".")
+                && !is_branch(head)
+                && !is_store(head)
+                && head != b"jal"
+                && head != b"j"
+                && head != b"cjal"
+                && head != b"ret"
+                && head != b"fence"
+                && head != b"fence.i"
+                && head != b"ebreak"
+                && head != b"ecall";
+            let mut call_bracket_end = line.len();
+            if head == b"call" && t.count >= 2 {
+                let mut bi = t.end[1] as usize;
+                while bi < line.len() {
+                    if line[bi] == b']' {
+                        call_bracket_end = bi;
+                        break;
+                    }
+                    bi += 1;
+                }
+            }
+            let is_cheap_const_line = if head == b"li" && t.count == 3 {
+                is_int_literal(&line[t.start[2] as usize..t.end[2] as usize])
+            } else if head == b"lui" && t.count == 3 {
+                is_int_literal(&line[t.start[2] as usize..t.end[2] as usize])
+            } else if head == b"addi" && t.count == 4 {
+                let src = &line[t.start[2] as usize..t.end[2] as usize];
+                (src == b"zero" || src == b"x0")
+                    && is_int_literal(&line[t.start[3] as usize..t.end[3] as usize])
+            } else {
+                false
+            };
+
+            let mut k = 1usize;
+            while k < t.count {
+                let word = &line[t.start[k] as usize..t.end[k] as usize];
+                if let Some(v) = integer_register(word)
+                    && (v as usize) < max_v
+                    && v > 0
+                {
+                    let idx = v as usize;
+                    let tok_defines = (defines && k == 1)
+                        || (head == b"call" && (t.start[k] as usize) > call_bracket_end);
+                    if head == b"asm-text" || head == b"asm-operands" {
+                        bad[idx] = true;
+                    }
+                    if tok_defines {
+                        def_count[idx] = def_count[idx].saturating_add(1);
+                        if is_cheap_const_line && k == 1 && def_count[idx] == 1 {
+                            const_def_line[idx] = i as u32;
+                        } else {
+                            const_def_line[idx] = u32::MAX;
+                        }
+                    } else {
+                        use_count[idx] = use_count[idx].saturating_add(1);
+                    }
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+
+        let mut selected = [false; MAX_V];
+        let mut sel_count = 0usize;
+        let mut v = 1usize;
+        while v < max_v {
+            if def_count[v] == 1
+                && !bad[v]
+                && const_def_line[v] != u32::MAX
+                && use_count[v] >= 1
+                && use_count[v] <= 6
+            {
+                let r = self.interval(system, v as u32)?;
+                let first = Field::get32(&r, 0);
+                let last = Field::get32(&r, 4);
+                let fl = Field::get32(&r, 8);
+                let clean = (fl & (OWNED | USED_FIRST | IS_FLOAT_ALLOC)) == 0;
+                let spilled = (fl & IS_SLOT_REMAP) != 0;
+                let lowreg_under_spill = self.registers <= 2
+                    && any_spilled
+                    && last.saturating_sub(first) > 2
+                    && use_count[v] <= 4;
+                if clean && (spilled || lowreg_under_spill) {
+                    selected[v] = true;
+                    sel_count += 1;
+                }
+            }
+            v += 1;
+        }
+        if sel_count == 0 {
+            return Ok(None);
+        }
+
+        let mut recs = [[0u8; 8]; MAX_OUT_LINES];
+        let mut out_count = 0usize;
+        let mut next_v = (iv_len as u32).max(1);
+        if orig_max_int != u32::MAX && orig_max_int >= next_v {
+            next_v = orig_max_int + 1;
+        }
+        let mut scratch_line = [0u8; LINE];
+        let mut def_buf = [0u8; LINE];
+        let mut rewrite_buf = [0u8; LINE];
+
+        let mut i = 0u64;
+        while i < count {
+            let mut orig_rec = [0u8; 8];
+            self.lines.get(system, i, &mut orig_rec).map_err(w)?;
+            let at = Field::get32(&orig_rec, 0) as u64;
+            let raw_len = Field::get32(&orig_rec, 4);
+            let hi_flag = raw_len & (1 << 31);
+            let n = (raw_len & !(1 << 31)) as usize;
+            if n == 0 || n > LINE {
+                if out_count >= MAX_OUT_LINES {
+                    return Ok(None);
+                }
+                recs[out_count] = orig_rec;
+                out_count += 1;
+                i += 1;
+                continue;
+            }
+            let got = self.text.copy(system, at, &mut scratch_line[..n]).map_err(w)?;
+            tokens(&scratch_line[..got], &mut t);
+            // Drop original definition lines of selected rematerialised constants.
+            let mut drop_line = false;
+            if t.count >= 2 {
+                let w1 = &scratch_line[t.start[1] as usize..t.end[1] as usize];
+                if let Some(dv) = integer_register(w1)
+                    && (dv as usize) < max_v
+                    && selected[dv as usize]
+                    && const_def_line[dv as usize] == i as u32
+                {
+                    drop_line = true;
+                }
+            }
+            if drop_line {
+                i += 1;
+                continue;
+            }
+
+            // Find up to 4 distinct selected constants used on this line.
+            let mut used_v = [0u32; 4];
+            let mut fresh_v = [0u32; 4];
+            let mut ucnt = 0usize;
+            let mut overflow_uses = false;
+            let mut k = 1usize;
+            while k < t.count {
+                let wd = &scratch_line[t.start[k] as usize..t.end[k] as usize];
+                if let Some(uv) = integer_register(wd)
+                    && (uv as usize) < max_v
+                    && selected[uv as usize]
+                {
+                    let mut seen = false;
+                    let mut ui = 0;
+                    while ui < ucnt {
+                        if used_v[ui] == uv {
+                            seen = true;
+                            break;
+                        }
+                        ui += 1;
+                    }
+                    if !seen {
+                        if ucnt >= 4 {
+                            overflow_uses = true;
+                            break;
+                        }
+                        used_v[ucnt] = uv;
+                        fresh_v[ucnt] = next_v;
+                        next_v += 1;
+                        ucnt += 1;
+                    }
+                }
+                k += 1;
+            }
+            if overflow_uses {
+                return Ok(None);
+            }
+
+            if ucnt == 0 {
+                if out_count >= MAX_OUT_LINES {
+                    return Ok(None);
+                }
+                recs[out_count] = orig_rec;
+                out_count += 1;
+                i += 1;
+                continue;
+            }
+
+            // Emit `(li/addi/lui %fresh ...)` right before this use line for each used constant.
+            let mut ui = 0usize;
+            while ui < ucnt {
+                let uv = used_v[ui];
+                let fv = fresh_v[ui];
+                let dl = const_def_line[uv as usize] as u64;
+                let mut drec = [0u8; 8];
+                self.lines.get(system, dl, &mut drec).map_err(w)?;
+                let dat = Field::get32(&drec, 0) as u64;
+                let dlen = (Field::get32(&drec, 4) & !(1 << 31)) as usize;
+                if dlen == 0 || dlen > LINE {
+                    return Ok(None);
+                }
+                let dgot = self.text.copy(system, dat, &mut def_buf[..dlen]).map_err(w)?;
+                let mut dt = Tokens {
+                    start: [0; TOKENS],
+                    end: [0; TOKENS],
+                    count: 0,
+                };
+                tokens(&def_buf[..dgot], &mut dt);
+                if dt.count < 2 {
+                    return Ok(None);
+                }
+                let s1 = dt.start[1] as usize;
+                let e1 = dt.end[1] as usize;
+                let mut fbuf = [0u8; 16];
+                let flen = format_slot(false, fv, &mut fbuf);
+                let new_len = s1 + flen + (dgot - e1);
+                if new_len > LINE || out_count >= MAX_OUT_LINES {
+                    return Ok(None);
+                }
+                rewrite_buf[..s1].copy_from_slice(&def_buf[..s1]);
+                rewrite_buf[s1..s1 + flen].copy_from_slice(&fbuf[..flen]);
+                rewrite_buf[s1 + flen..new_len].copy_from_slice(&def_buf[e1..dgot]);
+                let new_at = self.text.length();
+                self.text.add(system, &rewrite_buf[..new_len]).map_err(w)?;
+                let mut nrec = [0u8; 8];
+                Field::put32(&mut nrec, 0, new_at as u32);
+                Field::put32(&mut nrec, 4, new_len as u32);
+                recs[out_count] = nrec;
+                out_count += 1;
+                ui += 1;
+            }
+
+            // Rewrite this use line replacing each `used_v[ui]` with `fresh_v[ui]`.
+            let mut rl = 0usize;
+            let mut from = 0usize;
+            let mut k2 = 0usize;
+            while k2 < t.count {
+                let s = t.start[k2] as usize;
+                let e = t.end[k2] as usize;
+                if let Some(uv) = integer_register(&scratch_line[s..e]) {
+                    let mut rep: Option<u32> = None;
+                    let mut ui = 0;
+                    while ui < ucnt {
+                        if used_v[ui] == uv {
+                            rep = Some(fresh_v[ui]);
+                            break;
+                        }
+                        ui += 1;
+                    }
+                    if let Some(fv) = rep {
+                        let gap = s - from;
+                        let mut fbuf = [0u8; 16];
+                        let flen = format_slot(false, fv, &mut fbuf);
+                        if rl + gap + flen > LINE {
+                            return Ok(None);
+                        }
+                        rewrite_buf[rl..rl + gap].copy_from_slice(&scratch_line[from..s]);
+                        rl += gap;
+                        rewrite_buf[rl..rl + flen].copy_from_slice(&fbuf[..flen]);
+                        rl += flen;
+                        from = e;
+                    }
+                }
+                k2 += 1;
+            }
+            let tail = got - from;
+            if rl + tail > LINE || out_count >= MAX_OUT_LINES {
+                return Ok(None);
+            }
+            rewrite_buf[rl..rl + tail].copy_from_slice(&scratch_line[from..got]);
+            rl += tail;
+            let new_at = self.text.length();
+            self.text.add(system, &rewrite_buf[..rl]).map_err(w)?;
+            let mut nrec = [0u8; 8];
+            Field::put32(&mut nrec, 0, new_at as u32);
+            Field::put32(&mut nrec, 4, (rl as u32) | hi_flag);
+            recs[out_count] = nrec;
+            out_count += 1;
+            i += 1;
+        }
+
+        // Commit rewritten line table.
+        let growth = (out_count as u64).saturating_sub(count);
+        if growth > 0 {
+            let mut ri = 0usize;
+            while ri < 6 {
+                if init_caller_busy[ri] > 0 {
+                    init_caller_busy[ri] = init_caller_busy[ri].saturating_add(growth);
+                }
+                ri += 1;
+            }
+        }
+        self.lines.truncate(0);
+        let mut oi = 0usize;
+        while oi < out_count {
+            self.lines.add(system, &recs[oi]).map_err(w)?;
+            oi += 1;
+        }
+        let next_orig = if orig_max_int == u32::MAX {
+            u32::MAX
+        } else {
+            next_v.saturating_sub(1)
+        };
+        Ok(Some(next_orig))
+    }
+
     pub fn run(&mut self, system: &mut System, input: File, output: File) -> Result<(), Error> {
         self.gc_scan_file(system, input)?;
         let mut chunk = [0u8; 4096];
@@ -3293,7 +3771,7 @@ impl Allocate {
         output: File,
         allocate: bool,
     ) -> Result<(), Error> {
-        let (orig_max_int, orig_max_cap, init_caller_busy) = if allocate && self.registers > 0 {
+        let (orig_max_int, orig_max_cap, mut init_caller_busy) = if allocate && self.registers > 0 {
             if self.xlen == 4 && self.registers <= 2 {
                 self.fold_slot_addrs(system)?;
                 let (mi1, mc1, icb1) = self.promote_slots(system)?;
@@ -3323,9 +3801,15 @@ impl Allocate {
         } else {
             (u32::MAX, u32::MAX, [0u64; 6])
         };
-        let given = allocate
+        let mut given = allocate
             && self.registers > 0
             && self.analyse(system, orig_max_int, orig_max_cap, init_caller_busy)?;
+        if given
+            && let Some(new_max_int) =
+                self.rematerialise_constants(system, orig_max_int, &mut init_caller_busy)?
+        {
+            given = self.analyse(system, new_max_int, orig_max_cap, init_caller_busy)?;
+        }
         let count = self.lines.length();
         let mut t = Tokens {
             start: [0; TOKENS],
@@ -3604,6 +4088,24 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$'
 }
 
+fn is_int_literal(word: &[u8]) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let bytes = if word[0] == b'-' { &word[1..] } else { word };
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn is_reusable_use_op(head: &[u8]) -> bool {
     one_of(
         head,
@@ -3645,7 +4147,6 @@ fn is_root_function(name: &[u8], line: &[u8], keep_c_always_inline: bool) -> boo
     if has_bytes(line, b":entry true")
         || has_bytes(line, b":libcall")
         || has_bytes(line, b":export true")
-        || has_bytes(line, b":section ")
         || has_bytes(line, b":constructor")
         || has_bytes(line, b":destructor")
         || has_bytes(line, b":interrupt")

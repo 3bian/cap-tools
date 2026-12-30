@@ -664,7 +664,7 @@ impl Lower {
             }
         }
         if info.shape == Shape::Slice {
-            return self.slice_element(system, nodes, out, base, selector, report);
+            return self.slice_element(system, nodes, out, base, selector, addressed, report);
         }
         if info.shape != Shape::Array {
             self.unsupported(

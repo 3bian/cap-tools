@@ -71,15 +71,6 @@ impl Image {
             why: b"",
         }
     }
-
-    fn reset(&mut self, read_only: bool) {
-        self.bytes = [0; IMAGE];
-        self.read_only = read_only;
-        self.reloc_count = 0;
-        self.part_count = 0;
-        self.bad = NO_NODE;
-        self.why = b"";
-    }
 }
 
 impl Lower {
@@ -514,6 +505,240 @@ impl Lower {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_large_value(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        out: &mut Output,
+        report: &mut Report,
+        index: u32,
+        ty: Ty,
+        size: u64,
+    ) -> Result<bool, Error> {
+        if size == 0 {
+            return Ok(true);
+        }
+        if self.large_is_zero(system, nodes, index, ty)? {
+            self.emit_zero_bytes(system, out, size)?;
+            return Ok(true);
+        }
+        if size as usize <= IMAGE {
+            let mut image = Image::new();
+            image.read_only = self.read_only_part;
+            if !self.lay_out(system, nodes, &mut image, index, ty, 0)? {
+                let bad = if image.bad == NO_NODE {
+                    index
+                } else {
+                    image.bad
+                };
+                let why = image.why;
+                self.unsupported(system, nodes, report, bad, why)?;
+                return Ok(false);
+            }
+            self.emit_image_bytes(system, out, &image, size)?;
+            return Ok(true);
+        }
+        let v = nodes.get(system, index)?;
+        let info = self.info(system, ty)?;
+        if v.kind == Kind::List && v.first != NO_NODE {
+            let hnode = nodes.get(system, v.first)?;
+            let mut head = [0u8; NAME_BYTES];
+            let hl = text(system, nodes, &hnode, &mut head)?;
+            let h = &head[..hl];
+            if (h == b"the" || h == b"cast" || h == b"compound-lit") && v.children == 3 {
+                return self.emit_large_value(system, nodes, out, report, v.last, ty, size);
+            }
+            if h == b"make" && v.children == 2 {
+                self.emit_zero_bytes(system, out, size)?;
+                return Ok(true);
+            }
+            if h == b"make" && v.children > 2 && info.shape == Shape::Array {
+                let e = self.info(system, info.element)?;
+                if e.size == 0 {
+                    self.unsupported(
+                        system,
+                        nodes,
+                        report,
+                        index,
+                        b"a global's array element of zero size",
+                    )?;
+                    return Ok(false);
+                }
+                let ty_at = nodes.get(system, v.first)?.next;
+                let mut at = nodes.get(system, ty_at)?.next;
+                if at != NO_NODE {
+                    let first = nodes.get(system, at)?;
+                    if crate::shape::shape::is_vector(&first) && first.next == NO_NODE {
+                        at = first.first;
+                    }
+                }
+                let mut emitted = 0u64;
+                while at != NO_NODE && emitted < info.count {
+                    if !self.emit_large_value(
+                        system,
+                        nodes,
+                        out,
+                        report,
+                        at,
+                        info.element,
+                        e.size,
+                    )? {
+                        return Ok(false);
+                    }
+                    emitted += 1;
+                    at = nodes.get(system, at)?.next;
+                }
+                let data = emitted * e.size;
+                if data < size {
+                    self.emit_zero_bytes(system, out, size - data)?;
+                }
+                return Ok(true);
+            }
+            if h == b"repeat" && v.children == 3 && info.shape == Shape::Array {
+                let e = self.info(system, info.element)?;
+                if e.size == 0 {
+                    self.unsupported(
+                        system,
+                        nodes,
+                        report,
+                        index,
+                        b"a global's repeated element of zero size",
+                    )?;
+                    return Ok(false);
+                }
+                if e.size as usize <= IMAGE {
+                    let mut image = Image::new();
+                    image.read_only = self.read_only_part;
+                    if !self.lay_out(system, nodes, &mut image, v.last, info.element, 0)? {
+                        let bad = if image.bad == NO_NODE {
+                            index
+                        } else {
+                            image.bad
+                        };
+                        let why = image.why;
+                        self.unsupported(system, nodes, report, bad, why)?;
+                        return Ok(false);
+                    }
+                    let mut k = 0u64;
+                    while k < info.count {
+                        self.emit_image_bytes(system, out, &image, e.size)?;
+                        k += 1;
+                    }
+                } else {
+                    let mut k = 0u64;
+                    while k < info.count {
+                        if !self.emit_large_value(
+                            system,
+                            nodes,
+                            out,
+                            report,
+                            v.last,
+                            info.element,
+                            e.size,
+                        )? {
+                            return Ok(false);
+                        }
+                        k += 1;
+                    }
+                }
+                let data = info.count * e.size;
+                if data < size {
+                    self.emit_zero_bytes(system, out, size - data)?;
+                }
+                return Ok(true);
+            }
+            if h == b"make" && v.children > 2 && info.shape == Shape::Record {
+                let ty_at = nodes.get(system, v.first)?.next;
+                let at = nodes.get(system, ty_at)?.next;
+                if at == NO_NODE {
+                    self.emit_zero_bytes(system, out, size)?;
+                    return Ok(true);
+                }
+                let map = nodes.get(system, at)?;
+                if !crate::shape::shape::is_map(&map) {
+                    self.unsupported(
+                        system,
+                        nodes,
+                        report,
+                        at,
+                        b"a record's value is a map {:field value, ...}",
+                    )?;
+                    return Ok(false);
+                }
+                let mut cursor = 0u64;
+                let mut fi = 0u64;
+                while fi < info.fields as u64 {
+                    let f = self.check.types.field(system, info.first + fi)?;
+                    if f.bitfield {
+                        self.unsupported(
+                            system,
+                            nodes,
+                            report,
+                            index,
+                            b"a bit-field in a large global record",
+                        )?;
+                        return Ok(false);
+                    }
+                    let f_off = f.offset / 8;
+                    let f_info = self.info(system, f.ty)?;
+                    if f_off > cursor {
+                        self.emit_zero_bytes(system, out, f_off - cursor)?;
+                    }
+                    let mut found = NO_NODE;
+                    let mut k = map.first;
+                    while k != NO_NODE {
+                        let kn = nodes.get(system, k)?;
+                        if kn.next == NO_NODE {
+                            break;
+                        }
+                        let mut t = [0u8; NAME_BYTES];
+                        let tl = text(system, nodes, &kn, &mut t)?;
+                        let name = if tl > 0 && t[0] == b':' {
+                            &t[1..tl]
+                        } else {
+                            &t[..tl]
+                        };
+                        if f.name == self.check.types.find_word(system, name)? {
+                            found = kn.next;
+                            break;
+                        }
+                        k = nodes.get(system, kn.next)?.next;
+                    }
+                    if found != NO_NODE {
+                        if !self.emit_large_value(
+                            system,
+                            nodes,
+                            out,
+                            report,
+                            found,
+                            f.ty,
+                            f_info.size,
+                        )? {
+                            return Ok(false);
+                        }
+                    } else {
+                        self.emit_zero_bytes(system, out, f_info.size)?;
+                    }
+                    cursor = f_off + f_info.size;
+                    fi += 1;
+                }
+                if cursor < size {
+                    self.emit_zero_bytes(system, out, size - cursor)?;
+                }
+                return Ok(true);
+            }
+        }
+        self.unsupported(
+            system,
+            nodes,
+            report,
+            index,
+            b"a global's value larger than 8192 bytes other than (make T) or (repeat n E)",
+        )?;
+        Ok(false)
+    }
+
     fn emit_zero_bytes(
         &mut self,
         system: &mut System,
@@ -542,25 +767,34 @@ impl Lower {
         nodes: &mut Nodes,
         index: u32,
         depth: u32,
+        report: &mut Report,
     ) -> Result<(), Error> {
-        if self.const_expr_count == 0 || index == NO_NODE || depth >= 16 {
+        if index == NO_NODE || depth >= 16 {
             return Ok(());
         }
         let v = nodes.get(system, index)?;
         if v.kind == Kind::Symbol {
             let mut w = [0u8; NAME_BYTES];
             let wl = text(system, nodes, &v, &mut w)?;
-            if let Some(root) = self.find_const_expr(system, &w[..wl])?
+            if let Some(root) = self.find_const_expr(system, nodes, index, &w[..wl], report)?
                 && let Some(mut store) = self.inlines.take()
             {
                 let r = Lower::replace_node_from(system, &mut store, nodes, index, root);
                 self.inlines = Some(store);
                 r?;
-                return self.expand_const_aggregates(system, nodes, index, depth + 1);
+                return self.expand_const_aggregates(system, nodes, index, depth + 1, report);
             }
             return Ok(());
         }
         if v.kind != Kind::List || v.first == NO_NODE {
+            return Ok(());
+        }
+        if crate::shape::shape::is_vector(&v) {
+            let mut child = v.first;
+            while child != NO_NODE {
+                self.expand_const_aggregates(system, nodes, child, depth + 1, report)?;
+                child = nodes.get(system, child)?.next;
+            }
             return Ok(());
         }
         let head = nodes.get(system, v.first)?;
@@ -582,7 +816,10 @@ impl Lower {
                 } else {
                     None
                 };
-                if let (Some(root), Some(k)) = (self.find_const_expr(system, &w[..wl])?, k_opt)
+                if let (Some(root), Some(k)) = (
+                    self.find_const_expr(system, nodes, head.next, &w[..wl], report)?,
+                    k_opt,
+                )
                     && let Some(mut store) = self.inlines.take()
                 {
                     let elem = self.const_array_element(system, &mut store, root, k);
@@ -598,7 +835,8 @@ impl Lower {
                     };
                     self.inlines = Some(store);
                     if res? {
-                        return self.expand_const_aggregates(system, nodes, index, depth + 1);
+                        return self
+                            .expand_const_aggregates(system, nodes, index, depth + 1, report);
                     }
                 }
             }
@@ -615,7 +853,7 @@ impl Lower {
         }
         let mut child = head.next;
         while child != NO_NODE {
-            self.expand_const_aggregates(system, nodes, child, depth + 1)?;
+            self.expand_const_aggregates(system, nodes, child, depth + 1, report)?;
             child = nodes.get(system, child)?.next;
         }
         Ok(())
@@ -691,10 +929,14 @@ impl Lower {
         Ok(0)
     }
 
-    fn find_const_expr(&mut self, system: &mut System, name: &[u8]) -> Result<Option<u32>, Error> {
-        if self.const_expr_count == 0 {
-            return Ok(None);
-        }
+    fn find_const_expr(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        name: &[u8],
+        report: &mut Report,
+    ) -> Result<Option<u32>, Error> {
         let word = self.check.spell(system, name)?;
         let mut i = 0;
         while i < self.const_expr_count {
@@ -703,7 +945,7 @@ impl Lower {
             }
             i += 1;
         }
-        Ok(None)
+        self.load_const_expr(system, nodes, index, name, word, report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -959,110 +1201,111 @@ impl Lower {
         ty: Ty,
         size: u64,
     ) -> Result<(), Error> {
-        let v = nodes.get(system, init)?;
-        let info = self.info(system, ty)?;
-        let mut head = [0u8; NAME_BYTES];
-        let mut hl = 0;
-        if v.kind == Kind::List && v.first != NO_NODE {
-            let h = nodes.get(system, v.first)?;
-            hl = text(system, nodes, &h, &mut head)?;
-        }
-        let h = &head[..hl];
-        let mut image = Image::new();
-        if h == b"make" && v.children == 2 {
+        if self.large_is_zero(system, nodes, init, ty)? {
             self.emitter.atom(system, out, b"zero")?;
             return self.emitter.close(system, out);
         }
-        if h == b"make" && v.children > 2 && info.shape == Shape::Array {
-            let e = self.info(system, info.element)?;
-            if e.size as usize > IMAGE || e.size == 0 {
-                self.emitter.close(system, out)?;
-                return self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    init,
-                    b"a global's array element larger than 8192 bytes",
-                );
+        self.emitter.atom(system, out, b"bytes")?;
+        self.emitter.close(system, out)?;
+        let _ = self.emit_large_value(system, nodes, out, report, init, ty, size)?;
+        Ok(())
+    }
+
+    fn large_is_zero(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        ty: Ty,
+    ) -> Result<bool, Error> {
+        let v = nodes.get(system, index)?;
+        if v.kind == Kind::Integer || v.kind == Kind::Boolean || v.kind == Kind::Character {
+            return Ok(v.value == 0);
+        }
+        if v.kind == Kind::Symbol {
+            let mut w = [0u8; NAME_BYTES];
+            let wl = text(system, nodes, &v, &mut w)?;
+            let word = &w[..wl];
+            if word == b"nil" || word == b"unit" {
+                return Ok(true);
             }
-            self.emitter.atom(system, out, b"bytes")?;
-            self.emitter.close(system, out)?;
-            let ty_at = nodes.get(system, v.first)?.next;
-            let mut at = nodes.get(system, ty_at)?.next;
-            let mut emitted = 0u64;
-            while at != NO_NODE && emitted < info.count {
-                image.reset(self.read_only_part);
-                if !self.lay_out(system, nodes, &mut image, at, info.element, 0)? {
-                    let bad = if image.bad == NO_NODE { at } else { image.bad };
-                    let why = image.why;
-                    return self.unsupported(system, nodes, report, bad, why);
-                }
-                self.emit_image_bytes(system, out, &image, e.size)?;
-                emitted += 1;
-                at = nodes.get(system, at)?.next;
+            if let Some((_, x)) = self.named_constant(system, word)? {
+                return Ok(x == 0);
             }
-            let data = emitted * e.size;
-            if data < size {
-                self.emit_zero_bytes(system, out, size - data)?;
-            }
-            return Ok(());
+            return Ok(false);
+        }
+        if v.kind != Kind::List || v.first == NO_NODE {
+            return Ok(false);
+        }
+        let info = self.info(system, ty)?;
+        let hnode = nodes.get(system, v.first)?;
+        let mut head = [0u8; NAME_BYTES];
+        let hl = text(system, nodes, &hnode, &mut head)?;
+        let h = &head[..hl];
+        if (h == b"the" || h == b"cast" || h == b"compound-lit") && v.children == 3 {
+            return self.large_is_zero(system, nodes, v.last, ty);
+        }
+        if h == b"make" && v.children == 2 {
+            return Ok(true);
         }
         if h == b"repeat" && v.children == 3 && info.shape == Shape::Array {
-            let e = self.info(system, info.element)?;
-            if e.size as usize > IMAGE || e.size == 0 {
-                self.emitter.close(system, out)?;
-                return self.unsupported(
-                    system,
-                    nodes,
-                    report,
-                    init,
-                    b"a global's repeated element larger than 8192 bytes",
-                );
-            }
-            image.read_only = self.read_only_part;
-            if !self.lay_out(system, nodes, &mut image, v.last, info.element, 0)? {
-                self.emitter.close(system, out)?;
-                let at = if image.bad == NO_NODE {
-                    init
-                } else {
-                    image.bad
-                };
-                let why = image.why;
-                return self.unsupported(system, nodes, report, at, why);
-            }
-            let mut zero = image.reloc_count == 0;
-            let mut i = 0;
-            while zero && i < e.size as usize {
-                if image.bytes[i] != 0 {
-                    zero = false;
-                }
-                i += 1;
-            }
-            if zero {
-                self.emitter.atom(system, out, b"zero")?;
-                return self.emitter.close(system, out);
-            }
-            self.emitter.atom(system, out, b"bytes")?;
-            self.emitter.close(system, out)?;
-            let mut k = 0u64;
-            while k < info.count {
-                self.emit_image_bytes(system, out, &image, e.size)?;
-                k += 1;
-            }
-            let data = info.count * e.size;
-            if data < size {
-                self.emit_zero_bytes(system, out, size - data)?;
-            }
-            return Ok(());
+            return self.large_is_zero(system, nodes, v.last, info.element);
         }
-        self.emitter.close(system, out)?;
-        self.unsupported(
-            system,
-            nodes,
-            report,
-            init,
-            b"a global's value larger than 8192 bytes other than (make T) or (repeat n E)",
-        )
+        if h == b"make" && v.children > 2 && info.shape == Shape::Array {
+            let ty_at = nodes.get(system, v.first)?.next;
+            let mut at = nodes.get(system, ty_at)?.next;
+            if at != NO_NODE {
+                let first = nodes.get(system, at)?;
+                if crate::shape::shape::is_vector(&first) && first.next == NO_NODE {
+                    at = first.first;
+                }
+            }
+            while at != NO_NODE {
+                if !self.large_is_zero(system, nodes, at, info.element)? {
+                    return Ok(false);
+                }
+                at = nodes.get(system, at)?.next;
+            }
+            return Ok(true);
+        }
+        if h == b"make"
+            && v.children > 2
+            && (info.shape == Shape::Record || info.shape == Shape::Union)
+        {
+            let ty_at = nodes.get(system, v.first)?.next;
+            let at = nodes.get(system, ty_at)?.next;
+            if at == NO_NODE {
+                return Ok(true);
+            }
+            let map = nodes.get(system, at)?;
+            if !crate::shape::shape::is_map(&map) {
+                return Ok(false);
+            }
+            let mut k = map.first;
+            while k != NO_NODE {
+                let kn = nodes.get(system, k)?;
+                if kn.next == NO_NODE {
+                    break;
+                }
+                let mut t = [0u8; NAME_BYTES];
+                let tl = text(system, nodes, &kn, &mut t)?;
+                let name = if tl > 0 && t[0] == b':' {
+                    &t[1..tl]
+                } else {
+                    &t[..tl]
+                };
+                let field = match self.check.types.select(system, ty, name)? {
+                    Some((_, f)) => f,
+                    None => return Ok(false),
+                };
+                if !self.large_is_zero(system, nodes, kn.next, field.ty)? {
+                    return Ok(false);
+                }
+                k = nodes.get(system, kn.next)?.next;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn lay_out(
@@ -1093,6 +1336,13 @@ impl Lower {
                     put(image, offset, n, self.xlen);
                     return Ok(true);
                 }
+                if info.shape == Shape::Float
+                    && (info.size == 4 || info.size == 8 || info.size == 16)
+                {
+                    let bits = Lower::float_bits(v.value, v.negative, (info.size * 8) as u32) as i128;
+                    put(image, offset, bits, info.size);
+                    return Ok(true);
+                }
                 if !info.integral()
                     && info.shape != Shape::Bool
                     && info.shape != Shape::Char
@@ -1108,7 +1358,37 @@ impl Lower {
                 return Ok(true);
             }
             Kind::Decimal => {
-                return Ok(image.fail(index, b"a decimal in a global's record or array value"));
+                if info.shape != Shape::Float
+                    || (info.size != 4 && info.size != 8 && info.size != 16)
+                {
+                    return Ok(image.fail(
+                        index,
+                        b"a decimal in a global's value where its type is not f32, f64, or f128",
+                    ));
+                }
+                let mut t = [0u8; 1024];
+                let n = nodes.text(system, &v, &mut t)?;
+                let num = cap_common::lisp::atom::Atom::number_part(&t[..n]);
+                let parsed = if info.size == 16 {
+                    crate::emit::decimal::bits128(num)
+                } else {
+                    match crate::emit::decimal::bits(num, info.bits >= 64) {
+                        Ok(b) => Ok(b as u128),
+                        Err(e) => Err(e),
+                    }
+                };
+                match parsed {
+                    Ok(b) => {
+                        put(image, offset, b as i128, info.size);
+                        return Ok(true);
+                    }
+                    Err(_) => {
+                        return Ok(image.fail(
+                            index,
+                            b"a decimal literal that does not fit its float type",
+                        ));
+                    }
+                }
             }
             Kind::Text | Kind::Bytes => {
                 if info.shape != Shape::Array || info.element != U8 {
@@ -1332,6 +1612,9 @@ impl Lower {
         offset: u64,
     ) -> Result<bool, Error> {
         let v = nodes.get(system, index)?;
+        if v.children == 2 {
+            return Ok(true);
+        }
         let head = nodes.get(system, v.first)?;
         let ty_at = head.next;
         if ty_at == NO_NODE {
@@ -1762,6 +2045,165 @@ impl Lower {
         zero.synthetic = true;
         nodes.add(system, &zero)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_const_expr(
+        &mut self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+        name: &[u8],
+        word: u32,
+        report: &mut Report,
+    ) -> Result<Option<u32>, Error> {
+        if self.const_expr_count >= super::CONST_EXPRS {
+            return Ok(None);
+        }
+        let mut kind = match self.check.declarations.find(system, name) {
+            Ok(k) => k,
+            Err(e) => return Err(Error::Window(e)),
+        };
+        if kind.is_none() && name.contains(&b'.') {
+            let _ = self
+                .check
+                .find_member(system, nodes, index, name, true, report)?;
+            kind = match self.check.declarations.find(system, name) {
+                Ok(k) => k,
+                Err(e) => return Err(Error::Window(e)),
+            };
+        }
+        if kind != Some(crate::analyze::declarations::CONSTANT) {
+            return Ok(None);
+        }
+        let mut link = [0u8; NAME_BYTES];
+        let ll = match self.check.link_find(system, name, &mut link)? {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+        let mut sep = 0usize;
+        while sep + 1 < ll {
+            if link[sep] == b'_' && link[sep + 1] == b'_' {
+                break;
+            }
+            sep += 1;
+        }
+        if sep == 0 || sep + 2 >= ll {
+            return Ok(None);
+        }
+        let from = match self.check.scope_of(system, &link[..sep])? {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        let own = &link[sep + 2..ll];
+        let mut o = match self.check.enter(system, from, report)? {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+        let mut found_root: Option<u32> = None;
+        let mut result: Result<(), Error> = Ok(());
+        loop {
+            match o.filter.next(system) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+            let root = match o.filter.nodes.get(system, 0) {
+                Ok(r) => r,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if root.kind != Kind::List || root.first == NO_NODE {
+                continue;
+            }
+            let head = match o.filter.nodes.get(system, root.first) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let mut hb = [0u8; NAME_BYTES];
+            let hl = match text(system, &mut o.filter.nodes, &head, &mut hb) {
+                Ok(l) => l,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let is_const = &hb[..hl] == b"defconst"
+                || (&hb[..hl] == b"def"
+                    && match crate::shape::shape::is_const_def(system, &mut o.filter.nodes, 0) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    });
+            if !is_const {
+                continue;
+            }
+            let head = match o.filter.nodes.get(system, root.first) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if head.next == NO_NODE {
+                continue;
+            }
+            let nn = match o.filter.nodes.get(system, head.next) {
+                Ok(n) => n,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let mut nb = [0u8; NAME_BYTES];
+            let nl = match text(system, &mut o.filter.nodes, &nn, &mut nb) {
+                Ok(l) => l,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if &nb[..nl] != own || nn.next == NO_NODE {
+                continue;
+            }
+            let ty_n = match o.filter.nodes.get(system, nn.next) {
+                Ok(t) => t,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if ty_n.next == NO_NODE {
+                break;
+            }
+            let init = ty_n.next;
+            if let Some(mut store) = self.inlines.take() {
+                let copied = Lower::copy_tree(system, &mut o.filter.nodes, &mut store, init, NO_NODE);
+                self.inlines = Some(store);
+                match copied {
+                    Ok(r) => {
+                        self.const_exprs[self.const_expr_count] = (word, r);
+                        self.const_expr_count += 1;
+                        found_root = Some(r);
+                    }
+                    Err(e) => result = Err(e),
+                }
+            }
+            break;
+        }
+        self.check.leave(system, o, report);
+        result?;
+        Ok(found_root)
     }
 
     fn part_name(&self, index: u32, out: &mut [u8; NAME_BYTES]) -> (usize, Ty) {

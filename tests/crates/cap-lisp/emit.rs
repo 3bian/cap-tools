@@ -660,6 +660,24 @@ fn linkage_attributes_and_aliases_are_emitted() {
 }
 
 #[test]
+fn unreferenced_private_section_function_is_dead_stripped() {
+    let s = emitted(
+        &["rv64imac"],
+        "(ns m)\n\
+         (def ^{:extern true} missing_sym u32)\n\
+         (defn dead_init {:private true, :section \".init.text\"} [] u32 missing_sym)\n\
+         (defn used_init {:private true, :used true, :section \".init.text\"} [] u32 7)\n\
+         (defn pub_init {:section \".init.text\"} [] u32 9)\n\
+         (defn entry [] u32 1)\n",
+    );
+    assert!(!s.contains("(label dead_init)"), "{s}");
+    assert!(!s.contains("missing_sym"), "{s}");
+    assert!(s.contains("(label used_init)"), "{s}");
+    assert!(s.contains("(label pub_init)"), "{s}");
+    assert!(s.contains("(label entry)"), "{s}");
+}
+
+#[test]
 fn far_branches_jump_over_a_jal() {
     let mut body = String::new();
     let mut i = 0;
@@ -1296,4 +1314,31 @@ fn cheriot_private_helper_before_libcall_uses_libcall_import_for_udivdi3() {
         !h.iter().any(|l| l.contains("%call_plt __udivdi3")),
         "private helper in CHERIoT library must not emit direct %call_plt __udivdi3:\n{h:#?}"
     );
+}
+
+#[test]
+fn f128_large_exponent_literals_emit_in_code_and_globals() {
+    let source = "(ns m)\n\
+        (def g_big f128 1.0e+4900)\n\
+        (def g_small f128 1.0e-4900)\n\
+        (defn ret_big [] f128 (the f128 1.0e+4900))\n";
+    let out = emitted(&["rv64imafdcy_zicsr_zifencei"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    assert!(out.contains("(label g_big)"), "{out}");
+    assert!(out.contains("(label g_small)"), "{out}");
+    assert!(out.contains("(label ret_big)"), "{out}");
+}
+
+#[test]
+fn large_record_global_with_nested_const_emits_cleanly() {
+    let source = "(ns m)\n\
+        (record Inner [buf (array u8 24576), len u64])\n\
+        (record Outer [a Inner, b Inner, c Inner, tag u16])\n\
+        (def ^:const INNER_ZERO Inner (make Inner {:buf (make (array u8 24576)), :len 0}))\n\
+        (def ^:const OUTER_NONZERO Outer (make Outer {:a INNER_ZERO, :b INNER_ZERO, :c INNER_ZERO, :tag 65535}))\n\
+        (def ^:const OUTER_ZERO Outer (make Outer {:a INNER_ZERO, :b INNER_ZERO, :c INNER_ZERO, :tag 0}))\n";
+    let out = emitted(&["rv64imafdcy_zicsr_zifencei"], source);
+    assert!(!out.contains("not emitted"), "{out}");
+    assert!(out.contains("(label OUTER_NONZERO)"), "{out}");
+    assert!(out.contains("(label OUTER_ZERO)"), "{out}");
 }

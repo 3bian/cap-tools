@@ -66,6 +66,7 @@ pub struct Capabilities {
     count: usize,
     permissions: [[(Word, u64); PERMISSIONS]; 4],
     permission_counts: [usize; 4],
+    rodata_cap_relocs_forbidden: [bool; 4],
 }
 
 impl Capabilities {
@@ -183,6 +184,7 @@ impl Capabilities {
             count: 0,
             permissions: [[(Word::empty(), 0); PERMISSIONS]; 4],
             permission_counts: [0; 4],
+            rodata_cap_relocs_forbidden: [false; 4],
         };
         let mut reader = Builtin::open(system, directory, TABLE)?;
         let mut nodes = Nodes::new(system, directory, 2)?;
@@ -198,6 +200,10 @@ impl Capabilities {
         &self.operations[i]
     }
 
+    pub fn rodata_cap_relocs_forbidden(&self, realisation: Realisation) -> bool {
+        self.rodata_cap_relocs_forbidden[realisation.rules().index()]
+    }
+
     fn read(
         &mut self,
         system: &mut System,
@@ -211,6 +217,39 @@ impl Capabilities {
             let name = nodes.get(system, head.next)?;
             let n = word(system, nodes, &name)?;
             match h.get() {
+                b"policy" => {
+                    let r = match realisation_named(n.get()) {
+                        Some(r) => r.index(),
+                        None => return Err(Error::BadToken),
+                    };
+                    if name.next == NO_NODE {
+                        return Err(Error::BadToken);
+                    }
+                    let m = nodes.get(system, name.next)?;
+                    if !shape::is_map(&m) {
+                        return Err(Error::BadToken);
+                    }
+                    let mut map = m.first;
+                    while map != NO_NODE {
+                        let k = nodes.get(system, map)?;
+                        if k.next == NO_NODE {
+                            return Err(Error::BadToken);
+                        }
+                        let v = nodes.get(system, k.next)?;
+                        map = v.next;
+                        let kw = word(system, nodes, &k)?;
+                        let vw = word(system, nodes, &v)?;
+                        if kw.get() == b":rodata-cap-relocs" {
+                            match vw.get() {
+                                b":forbidden" => self.rodata_cap_relocs_forbidden[r] = true,
+                                b":loader" => self.rodata_cap_relocs_forbidden[r] = false,
+                                _ => return Err(Error::BadToken),
+                            }
+                        } else {
+                            return Err(Error::BadToken);
+                        }
+                    }
+                }
                 b"permissions" => {
                     let r = match realisation_named(n.get()) {
                         Some(r) => r.index(),
@@ -1412,6 +1451,16 @@ impl Lower {
                 Ok(Value::Unit)
             }
             _ => Ok(Value::Unit),
+        }
+    }
+
+    pub(crate) fn pointer_add(&self, p: u32) -> &'static [u8] {
+        if p < CAP_BASE {
+            b"add"
+        } else if self.check.realisation == Realisation::Rvy {
+            b"yadd"
+        } else {
+            b"cincaddr"
         }
     }
 

@@ -148,10 +148,22 @@ impl Emit {
                     return Ok(());
                 }
             };
-            bound_kind[count] = if letter == b'f' {
+            bound_kind[count] = if letter.is_ascii_digit() {
+                let tied = (letter - b'0') as usize;
+                bound_kind[tied]
+            } else if letter == b'f' {
                 2
             } else if letter == b'v' {
                 3
+            } else if letter == b'r' {
+                if constraint.contains(&b'C') {
+                    match v {
+                        Virtual::Capability(_) => 1,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
             } else {
                 match v {
                     Virtual::Capability(_) => 1,
@@ -407,7 +419,7 @@ impl Emit {
         let status = Register::FAR.name();
         let mut lr_aq: &[u8] = b"1";
         let mut lr_rl: &[u8] = b"1";
-        let mut sc_aq: &[u8] = if capability { b"1" } else { b"0" };
+        let mut sc_aq: &[u8] = if cheriot { b"1" } else { b"0" };
         let mut sc_rl: &[u8] = b"1";
         let ord_start = if masked { 6 } else { 5 };
         if line.children(0) > ord_start + 1 {
@@ -415,7 +427,7 @@ impl Emit {
             let rl = line.text(line.child(0, ord_start + 1));
             lr_aq = if aq == b"0" { b"0" } else { b"1" };
             lr_rl = if rl == b"0" { b"0" } else { b"1" };
-            sc_aq = if capability { lr_aq } else { b"0" };
+            sc_aq = if cheriot { lr_aq } else { b"0" };
             sc_rl = lr_rl;
         }
         self.label(system, out, top.get())?;
@@ -435,6 +447,9 @@ impl Emit {
             self.instruction(system, out, &[b"and", field, field, mask])?;
             self.instruction(system, out, &[b"xor", field, result, field])?;
             stored = field;
+        } else if capability && !cheriot {
+            self.instruction(system, out, &[b"yeq", status, result, regs[0].name()])?;
+            self.instruction(system, out, &[b"beq", status, b"zero", end.get()])?;
         } else {
             self.instruction(system, out, &[b"bne", result, regs[0].name(), end.get()])?;
         }

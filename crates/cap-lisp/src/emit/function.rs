@@ -144,45 +144,26 @@ impl Lower {
         let mut t = [0u8; 1024];
         let n = nodes.text(system, &node, &mut t)?;
         let num = cap_common::lisp::atom::Atom::number_part(&t[..n]);
-        match crate::emit::decimal::bits(num, info.bits >= 64) {
+        let parsed = if info.bits == 128 {
+            crate::emit::decimal::bits128(num)
+        } else {
+            match crate::emit::decimal::bits(num, info.bits >= 64) {
+                Ok(b) => Ok(b as u128),
+                Err(e) => Err(e),
+            }
+        };
+        match parsed {
             Ok(b) => {
                 if info.bits == 128 {
-                    let sign = (b >> 63) & 1;
-                    let exp64 = (b >> 52) & 0x7ff;
-                    let frac64 = b & 0x000f_ffff_ffff_ffff;
-                    let (hi, lo): (u64, u64) = if exp64 == 0 {
-                        if frac64 == 0 {
-                            (sign << 63, 0)
-                        } else {
-                            let mut f = frac64;
-                            let mut e: u64 = 16383 - 1022;
-                            while (f & (1u64 << 52)) == 0 {
-                                f <<= 1;
-                                e -= 1;
-                            }
-                            let f52 = f & 0x000f_ffff_ffff_ffff;
-                            ((sign << 63) | (e << 48) | (f52 >> 4), (f52 & 0xf) << 60)
-                        }
-                    } else if exp64 == 0x7ff {
-                        (
-                            (sign << 63) | (0x7fffu64 << 48) | (frac64 >> 4),
-                            (frac64 & 0xf) << 60,
-                        )
-                    } else {
-                        let exp128 = exp64 + (16383 - 1023);
-                        (
-                            (sign << 63) | (exp128 << 48) | (frac64 >> 4),
-                            (frac64 & 0xf) << 60,
-                        )
-                    };
-                    let bits128 = ((hi as u128) << 64) | (lo as u128);
-                    Ok(Some(bits128 as i128))
+                    Ok(Some(b as i128))
                 } else {
                     Ok(Some(self.fit(b as i128, &info)))
                 }
             }
             Err(crate::emit::decimal::Refusal::Overflow) => {
-                let message: &[u8] = if info.bits == 64 {
+                let message: &[u8] = if info.bits == 128 {
+                    b"this decimal does not fit f128"
+                } else if info.bits == 64 {
                     b"this decimal does not fit f64"
                 } else {
                     b"this decimal does not fit f32"

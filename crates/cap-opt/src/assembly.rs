@@ -4,6 +4,8 @@
 mod combine;
 mod density;
 mod peephole;
+mod schedule;
+mod tail_merge;
 mod tidy;
 
 use cap_common::lisp::error::Error;

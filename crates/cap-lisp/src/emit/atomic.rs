@@ -539,12 +539,16 @@ impl Lower {
         }
         if h == b"compare-and-set!" || h == b"compare-and-set-vals!" {
             let old = self.compare_and_set(system, out, &target, regs[0], regs[1], order)?;
-            let (o, e) = (
-                self.atom_word(system, out, old)?,
-                self.atom_word(system, out, regs[0])?,
-            );
-            let x = self.register_op(system, out, b"xor", o, e)?;
-            let r = self.immediate(system, out, b"sltiu", x, 1)?;
+            let r = if capability && self.check.realisation == Realisation::Rvy {
+                self.register_op(system, out, b"yeq", old, regs[0])?
+            } else {
+                let (o, e) = (
+                    self.atom_word(system, out, old)?,
+                    self.atom_word(system, out, regs[0])?,
+                );
+                let x = self.register_op(system, out, b"xor", o, e)?;
+                self.immediate(system, out, b"sltiu", x, 1)?
+            };
             if h == b"compare-and-set!" {
                 return Ok(Value::Reg(r));
             }
@@ -1018,6 +1022,10 @@ impl Lower {
                                     return Ok(Value::Unit);
                                 }
                             };
+                            let cap_place = self.class(system, p.ty)? == b"cap";
+                            if letter == b'r' && cap_place && c.contains(&b'C') {
+                                letter = b'C';
+                            }
                             let in_out = c.contains(&b'+');
                             registers[count] = if in_out {
                                 match self.load_place(system, out, p)? {

@@ -1822,12 +1822,100 @@ impl Check {
                 }
                 return Ok(t);
             }
+            b"try" => {
+                if head.next == NO_NODE {
+                    return Ok(UNKNOWN);
+                }
+                let body_ty = self.type_of(system, nodes, head.next, report)?;
+                let mut clause = nodes.get(system, head.next)?.next;
+                while clause != NO_NODE {
+                    let cn = nodes.get(system, clause)?;
+                    if cn.kind == Kind::List && cn.first != NO_NODE {
+                        let ch = nodes.get(system, cn.first)?;
+                        let mut ct = [0u8; NAME_BYTES];
+                        let cl = text(system, nodes, &ch, &mut ct)?;
+                        if &ct[..cl] == b"catch" {
+                            let spec = ch.next;
+                            if spec != NO_NODE {
+                                let sn = nodes.get(system, spec)?;
+                                let mark = self.typed.mark();
+                                let body_start = if crate::shape::shape::is_vector(&sn)
+                                    && sn.first != NO_NODE
+                                {
+                                    let ename = sn.first;
+                                    let etype = nodes.get(system, ename)?.next;
+                                    let ety = if etype != NO_NODE {
+                                        match self.types.parse(system, nodes, etype)? {
+                                            Parsed::Type(t) => t,
+                                            Parsed::Bad(_) => UNKNOWN,
+                                        }
+                                    } else {
+                                        UNKNOWN
+                                    };
+                                    let en = nodes.get(system, ename)?;
+                                    let mut eb = [0u8; NAME_BYTES];
+                                    let el = text(system, nodes, &en, &mut eb)?;
+                                    if el > 0 && &eb[..el] != b"_" {
+                                        self.typed.bind_def(&eb[..el], ety, 0);
+                                    }
+                                    sn.next
+                                } else {
+                                    spec
+                                };
+                                if body_start != NO_NODE {
+                                    let _ = self.type_from(system, nodes, body_start, report)?;
+                                }
+                                self.typed.leave(mark);
+                            }
+                        } else if &ct[..cl] == b"catch-all" || &ct[..cl] == b"finally" {
+                            if ch.next != NO_NODE {
+                                let _ = self.type_from(system, nodes, ch.next, report)?;
+                            }
+                        } else {
+                            let _ = self.type_of(system, nodes, clause, report)?;
+                        }
+                    } else {
+                        let _ = self.type_of(system, nodes, clause, report)?;
+                    }
+                    clause = cn.next;
+                }
+                return Ok(body_ty);
+            }
+            b"typeid" => {
+                if head.next != NO_NODE {
+                    let arg = nodes.get(system, head.next)?;
+                    let is_local_or_val = if arg.kind == Kind::Symbol {
+                        let mut ab = [0u8; NAME_BYTES];
+                        let al = text(system, nodes, &arg, &mut ab)?;
+                        self.typed.ty(&ab[..al]).is_some()
+                            || self.locals.ty(&ab[..al]).is_some()
+                            || self
+                                .declarations
+                                .value(system, &ab[..al])
+                                .map_err(Error::Window)?
+                                .is_some()
+                    } else {
+                        false
+                    };
+                    if !is_local_or_val
+                        && let Parsed::Type(_) = self.types.parse(system, nodes, head.next)?
+                    {
+                        return self.types.pointer_to(system, U8);
+                    }
+                    let t = self.type_from(system, nodes, head.next, report)?;
+                    if t != UNKNOWN && self.types.info(system, t)?.shape == Shape::Record {
+                        return self.types.pointer_to(system, U8);
+                    }
+                    return Ok(t);
+                }
+                return self.types.pointer_to(system, U8);
+            }
             b"pin-new" | b"pin-project" | b"placement-new" | b"const-eval" | b"let-pat"
             | b"let-static" | b"match" | b"if-let" | b"while-let" | b"for-iter"
-            | b"if-consteval" | b"try" | b"landing-pad" | b"catch-unwind" | b"coro-create"
+            | b"if-consteval" | b"landing-pad" | b"catch-unwind" | b"coro-create"
             | b"co-await" | b"co-yield" | b"coro-promise" | b"async-block" | b"await"
             | b"gen-block" | b"yield" | b"lambda" | b"trait-call" | b"vcall" | b"member-access"
-            | b"member-call" | b"typeid" | b"fn-ref" | b"atomic-rmw" | b"add.overflow"
+            | b"member-call" | b"fn-ref" | b"atomic-rmw" | b"add.overflow"
             | b"sub.overflow" | b"mul.overflow" | b"add.carry" | b"mul.wide" | b"neg.wrap"
             | b"neg.trap" | b"abs" | b"clz" | b"ctz" | b"popcnt" | b"bswap" | b"bitrev"
             | b"rotl" | b"rotr" | b"min" | b"max" | b"select" | b"complex-conj"
@@ -2811,6 +2899,16 @@ impl Check {
                             }
                             if let Some((ty, value)) = case {
                                 if value.is_none() {
+                                    if self.find_member(system, nodes, index, word, true, report)? {
+                                        return match self.declarations.value(system, word) {
+                                            Ok(Some(v)) if !v.function => {
+                                                self.fact_ref(system, &node, word, b"global", 0)?;
+                                                Ok(v.ty)
+                                            }
+                                            Ok(_) => Ok(UNKNOWN),
+                                            Err(e) => Err(Error::Window(e)),
+                                        };
+                                    }
                                     let mut dot = word.len();
                                     while word[dot - 1] != b'.' {
                                         dot -= 1;

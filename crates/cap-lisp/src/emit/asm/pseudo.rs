@@ -102,6 +102,33 @@ impl Emit {
         }
         Ok(())
     }
+
+    pub(crate) fn tail_call(
+        &mut self,
+        system: &mut System,
+        out: &mut Output,
+        symbol: &[u8],
+    ) -> Result<(), Error> {
+        self.sp_cache_clear();
+        if self.cheriot {
+            return self.instruction(system, out, &[b"cjal", b"zero", symbol]);
+        }
+        if symbol == &self.name[..self.name_length] {
+            let jal = self.flavoured(b"jal");
+            return self.instruction(system, out, &[jal, b"zero", symbol]);
+        }
+        let auipc = self.flavoured(b"auipc");
+        let jalr = self.flavoured(b"jalr");
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, auipc)?;
+        self.emitter.atom(system, out, b"t1")?;
+        self.emitter.open(system, out)?;
+        self.emitter.atom(system, out, b"%call_plt")?;
+        self.emitter.atom(system, out, symbol)?;
+        self.emitter.close(system, out)?;
+        self.emitter.close(system, out)?;
+        self.immediate(system, out, jalr, b"zero", b"t1", 0)
+    }
 }
 
 pub fn fits12(v: i128) -> bool {

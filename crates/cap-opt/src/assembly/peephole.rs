@@ -29,8 +29,9 @@ impl Assembly {
                     return Ok(false);
                 }
                 let target = self.last_operand_node(system, insn)?;
-                let Some(lbl) = self.local_label(system, insn, target)? else {
-                    return Ok(false);
+                let lbl = match self.local_label(system, insn, target)? {
+                    Some(lbl) => lbl,
+                    None => return Ok(false),
                 };
                 if !self.dead_local(system, lbl + 1, r, depth - 1)? {
                     return Ok(false);
@@ -91,8 +92,9 @@ impl Assembly {
                         return Ok(false);
                     }
                     let target = self.last_operand_node(system, k)?;
-                    let Some(lbl) = self.local_label(system, k, target)? else {
-                        return Ok(false);
+                    let lbl = match self.local_label(system, k, target)? {
+                        Some(lbl) => lbl,
+                        None => return Ok(false),
                     };
                     if !self.dead_local(system, lbl + 1, r, depth - 1)? {
                         return Ok(false);
@@ -103,8 +105,9 @@ impl Assembly {
                         if depth == 0 {
                             return Ok(false);
                         }
-                        let Some(lbl) = self.local_label(system, k, target)? else {
-                            return Ok(false);
+                        let lbl = match self.local_label(system, k, target)? {
+                            Some(lbl) => lbl,
+                            None => return Ok(false),
                         };
                         return self.dead_local(system, lbl + 1, r, depth - 1);
                     }
@@ -464,8 +467,9 @@ impl Assembly {
                     let mut cur = i;
                     let mut steps = 0u32;
                     while steps < 12 {
-                        let Some(nxt) = self.next_insn_in_block(system, cur)? else {
-                            break;
+                        let nxt = match self.next_insn_in_block(system, cur)? {
+                            Some(nxt) => nxt,
+                            None => break,
                         };
                         cur = nxt;
                         steps += 1;
@@ -528,9 +532,12 @@ impl Assembly {
                 }
             }
 
-            let Some(j) = self.next_insn_in_block(system, i)? else {
-                i += 1;
-                continue;
+            let j = match self.next_insn_in_block(system, i)? {
+                Some(j) => j,
+                None => {
+                    i += 1;
+                    continue;
+                }
             };
             let h2 = self.head(system, j)?;
             let op2 = h2.get();

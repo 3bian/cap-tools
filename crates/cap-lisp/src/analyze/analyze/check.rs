@@ -290,7 +290,20 @@ impl Check {
                 }
                 let t = nodes.get(system, name)?.next;
                 let expr = nodes.get(system, t)?.next;
-                if let Some(v) = self.amount(system, nodes, expr)?
+                let mut folded = self.amount(system, nodes, expr)?;
+                if folded.is_none() && expr != NO_NODE {
+                    let ev = nodes.get(system, expr)?;
+                    if ev.kind == Kind::Symbol {
+                        let mut ew = [0u8; NAME_BYTES];
+                        let ewl = text(system, nodes, &ev, &mut ew)?;
+                        if let Some((_, Some(v))) = self.types.enum_case(system, &ew[..ewl])?
+                            && v >= 0
+                        {
+                            folded = Some(v as u128);
+                        }
+                    }
+                }
+                if let Some(v) = folded
                     && v <= u64::MAX as u128
                 {
                     let n = nodes.get(system, name)?;
@@ -990,6 +1003,74 @@ impl Check {
                 let rest = nodes.get(system, head.next)?.next;
                 self.walk_from(system, nodes, rest, report)
             }
+            b"try" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let body = nodes.get(system, head.next)?;
+                self.walk(system, nodes, head.next, report)?;
+                let mut clause = body.next;
+                while clause != NO_NODE {
+                    let cn = nodes.get(system, clause)?;
+                    if cn.kind == Kind::List && cn.first != NO_NODE {
+                        let ch = nodes.get(system, cn.first)?;
+                        let mut ct = [0u8; NAME_BYTES];
+                        let cl = text(system, nodes, &ch, &mut ct)?;
+                        match &ct[..cl] {
+                            b"catch" => {
+                                if ch.next != NO_NODE {
+                                    let bnd = nodes.get(system, ch.next)?;
+                                    let mark = self.locals.mark();
+                                    if shape::is_vector(&bnd) && bnd.first != NO_NODE {
+                                        let vn = nodes.get(system, bnd.first)?;
+                                        let mut vt = [0u8; NAME_BYTES];
+                                        let vl = text(system, nodes, &vn, &mut vt)?;
+                                        self.bind_local(
+                                            system,
+                                            nodes,
+                                            report,
+                                            bnd.first,
+                                            &vt[..vl],
+                                        )?;
+                                        self.walk_from(system, nodes, bnd.next, report)?;
+                                    } else {
+                                        self.walk_from(system, nodes, ch.next, report)?;
+                                    }
+                                    self.locals.leave(mark);
+                                }
+                            }
+                            b"catch-all" | b"finally" => {
+                                self.walk_from(system, nodes, ch.next, report)?;
+                            }
+                            _ => self.walk(system, nodes, clause, report)?,
+                        }
+                    } else {
+                        self.walk(system, nodes, clause, report)?;
+                    }
+                    clause = cn.next;
+                }
+                Ok(())
+            }
+            b"typeid" => {
+                if head.next == NO_NODE {
+                    return Ok(());
+                }
+                let arg = nodes.get(system, head.next)?;
+                let is_local = if arg.kind == Kind::Symbol {
+                    let mut t = [0u8; NAME_BYTES];
+                    let l = text(system, nodes, &arg, &mut t)?;
+                    self.locals.has(&t[..l])
+                } else {
+                    false
+                };
+                if !is_local
+                    && let crate::types::types::Parsed::Type(_) =
+                        self.types.parse(system, nodes, head.next)?
+                {
+                    return Ok(());
+                }
+                self.walk_from(system, nodes, head.next, report)
+            }
             b"unsafe" => {
                 if head.next == NO_NODE {
                     return Ok(());
@@ -1105,7 +1186,6 @@ impl Check {
             || head == b"namespace-alias"
             || head == b"reexport"
             || head == b"concept"
-            || head == b"rtti-info"
         {
             self.edited = true;
             return Ok(());
@@ -1134,7 +1214,12 @@ impl Check {
             self.edited = true;
             return Ok(());
         }
-        if head == b"trait" || head == b"impl" || head == b"vtable" || head == b"asm-section" {
+        if head == b"trait"
+            || head == b"impl"
+            || head == b"vtable"
+            || head == b"rtti-info"
+            || head == b"asm-section"
+        {
             Check::keep(system, nodes, report, kept, index);
             return Ok(());
         }

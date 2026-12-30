@@ -290,8 +290,9 @@ fn identity(
     } else {
         None
     };
-    let Some(kept) = kept else {
-        return Ok(None);
+    let kept = match kept {
+        Some(k) => k,
+        None => return Ok(None),
     };
     let n = nodes.get(system, index)?;
     tree::replace(system, nodes, index, kept)?;
@@ -397,8 +398,9 @@ fn split(op: &[u8]) -> (&[u8], &[u8]) {
 }
 
 fn suffix(text: &[u8]) -> u8 {
-    let Some(s) = cap_common::lisp::atom::Atom::suffix(text) else {
-        return 0;
+    let s = match cap_common::lisp::atom::Atom::suffix(text) {
+        Some(s) => s,
+        None => return 0,
     };
     let mut i = 1;
     while i < TYPES.len() {

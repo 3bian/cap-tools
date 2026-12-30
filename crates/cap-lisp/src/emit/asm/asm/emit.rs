@@ -90,6 +90,7 @@ pub struct Emit {
     pub save_restore: bool,
     pub(super) module_seen: bool,
     pub(super) tail_call_next: bool,
+    pub(super) frame_addr_taken: bool,
     pub(super) sources: usize,
     pub(super) result_class: Class,
     pub(super) result_size: u64,
@@ -563,6 +564,15 @@ impl Emit {
     ) -> Result<(), Error> {
         let name = line.text(line.child(0, 1));
         let args = line.child(0, 2);
+        let call_adj = if self.layout.dynamic_sp && self.frame.outgoing > 0 {
+            (self.frame.outgoing + 15) & !15
+        } else {
+            0
+        };
+        if call_adj > 0 {
+            self.move_sp(system, out, -(call_adj as i128))?;
+            self.sp_cache_clear();
+        }
         let mut pass = 0;
         let mut stack = 0u64;
         while pass < 2 {
@@ -694,17 +704,18 @@ impl Emit {
             _ => {
                 if !self.compartment_call(system, out, report, name, stack)? {
                     if self.tail_call_next
-                        && self.cheriot
-                        && self.current_compartment().1 > 0
+                        && call_adj == 0
                         && self.layout.millicode_bytes == 0
                     {
                         self.epilogue_no_ret(system, out)?;
-                        self.sp_cache_clear();
-                        return self.instruction(system, out, &[b"cjal", b"zero", name]);
+                        return self.tail_call(system, out, name);
                     }
                     self.call(system, out, name)?;
                 }
             }
+        }
+        if call_adj > 0 {
+            self.move_sp(system, out, call_adj as i128)?;
         }
         self.sp_cache_clear();
         let result = line.child(0, 3);
@@ -881,11 +892,19 @@ impl Emit {
             return Err(Error::BadToken);
         }
         at = v.first;
+        let mut emitted = 0usize;
         self.emitter.open(system, out)?;
         self.emitter.atom(system, out, b".byte")?;
         while at != NO_NODE {
+            if emitted == 64 {
+                self.emitter.close(system, out)?;
+                self.emitter.open(system, out)?;
+                self.emitter.atom(system, out, b".byte")?;
+                emitted = 0;
+            }
             let b = nodes.get(system, at)?;
             self.emitter.number(system, out, (b.value & 0xff) as i128)?;
+            emitted += 1;
             at = b.next;
         }
         self.emitter.close(system, out)
@@ -1750,7 +1769,7 @@ impl Emit {
             cap_remat_state: [0; CAP_REMAT_MAX],
             cap_remat_slot: [u16::MAX; CAP_REMAT_MAX],
             cap_remat_off: [0; CAP_REMAT_MAX],
-            cap_remat_bounds: [-1; CAP_REMAT_MAX],
+            cap_remat_bounds: [-1i32; CAP_REMAT_MAX],
             cap_compact_map: [0; CAP_REMAT_MAX],
             cap_write_count: [0; CAP_REMAT_MAX],
             cap_alias_src: [0; CAP_REMAT_MAX],
@@ -1792,6 +1811,7 @@ impl Emit {
             compartments: super::super::compartment::Compartments::new(),
             entry_registers: 0,
             tail_call_next: false,
+            frame_addr_taken: false,
             sources: 0,
         }
     }

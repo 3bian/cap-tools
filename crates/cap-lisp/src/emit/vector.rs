@@ -451,10 +451,10 @@ impl Lower {
         let mut moving = [0u32; 3];
         let mut k = 0;
         while k < f.count {
-            moving[k] = self.emit_imm(system, out, b"addi", f.operands[k], 0)?;
+            moving[k] = self.pointer_copy(system, out, f.operands[k])?;
             k += 1;
         }
-        let d = self.emit_imm(system, out, b"addi", f.dest, 0)?;
+        let d = self.pointer_copy(system, out, f.dest)?;
         let left = self.emit_imm(system, out, b"addi", f.n, 0)?;
         let top = self.label();
         let end = self.label();
@@ -553,11 +553,12 @@ impl Lower {
         };
         let mut k = 0;
         while k < f.count {
+            let add_op = self.pointer_add(moving[k]);
             self.line(
                 system,
                 out,
                 &[
-                    b"add",
+                    add_op,
                     reg(moving[k]).get(),
                     reg(moving[k]).get(),
                     reg(bytes).get(),
@@ -565,10 +566,16 @@ impl Lower {
             )?;
             k += 1;
         }
+        let add_d = self.pointer_add(d);
         self.line(
             system,
             out,
-            &[b"add", reg(d).get(), reg(d).get(), reg(bytes).get()],
+            &[
+                add_d,
+                reg(d).get(),
+                reg(d).get(),
+                reg(bytes).get(),
+            ],
         )?;
         self.line(
             system,

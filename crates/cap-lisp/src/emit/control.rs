@@ -1816,7 +1816,7 @@ impl Lower {
     pub(super) fn valid_tag_escape(&mut self, si: u32) {
         let idx = (si >> 6) as usize;
         if idx < self.valid_tag_escaped.len() {
-            self.valid_tag_escaped[idx] |= 1u64 << (si & 63);
+            self.valid_tag_escaped[idx] |= 1u64.wrapping_shl(si & 63);
         }
         self.valid_tag_invalidate(si);
     }
@@ -1871,7 +1871,7 @@ impl Lower {
     pub(super) fn valid_tag_is_escaped(&self, si: u32) -> bool {
         let idx = (si >> 6) as usize;
         if idx < self.valid_tag_escaped.len() {
-            (self.valid_tag_escaped[idx] & (1u64 << (si & 63))) != 0
+            (self.valid_tag_escaped[idx] & 1u64.wrapping_shl(si & 63)) != 0
         } else {
             true
         }

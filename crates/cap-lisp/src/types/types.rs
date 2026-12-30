@@ -1321,7 +1321,11 @@ impl Types {
                 }
                 let e = self.info(system, element)?;
                 let atom = head_word == b"atom";
-                let capability = atom && e.caps && e.shape == Shape::Ptr;
+                let capability = e.caps
+                    && (e.integral()
+                        || e.shape == Shape::Ptr
+                        || e.shape == Shape::Cap
+                        || e.shape == Shape::Fn);
                 let fits = e.sized
                     && e.complete
                     && e.size >= 1

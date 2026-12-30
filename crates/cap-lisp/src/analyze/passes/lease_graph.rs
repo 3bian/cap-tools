@@ -561,28 +561,27 @@ impl Check {
                     }
                     if ret_read
                         && param_info.shape == Shape::Lease
-                        && param_info.mode == crate::types::info::WRITE
                         && self.types.holds_lease(system, param_info.element)?
                     {
                         let arg_node = args[i as usize];
                         let an = nodes.get(system, arg_node)?;
-                        if an.kind == Kind::Symbol {
-                            let inner = self.index_local(system, nodes, arg_node)?;
-                            if inner != NONE
-                                && self.leases.local_flags(system, inner)? & HOLDER != 0
-                            {
-                                source = inner;
-                            }
-                        } else if an.kind == Kind::List && an.first != NO_NODE {
+                        let target = if an.kind == Kind::List && an.first != NO_NODE {
                             let ah = nodes.get(system, an.first)?;
-                            if nodes.is(system, &ah, b"borrow-mut")? && ah.next != NO_NODE {
-                                let inner = self.index_local(system, nodes, ah.next)?;
-                                if inner != NONE
-                                    && self.leases.local_flags(system, inner)? & HOLDER != 0
-                                {
-                                    source = inner;
-                                }
+                            if (nodes.is(system, &ah, b"borrow")?
+                                || nodes.is(system, &ah, b"borrow-mut")?)
+                                && ah.next != NO_NODE
+                            {
+                                ah.next
+                            } else {
+                                arg_node
                             }
+                        } else {
+                            arg_node
+                        };
+                        let (place, _) = self.flow_place(system, nodes, target)?;
+                        let inner = place.root;
+                        if inner != NONE && self.leases.local_flags(system, inner)? & HOLDER != 0 {
+                            source = inner;
                         }
                     }
                     self.leases.emit(system, SUBSET, source, t, index)?;
@@ -1361,7 +1360,45 @@ impl Check {
                 }
                 Ok(NONE)
             }
-            b"try" | b"catch-unwind" | b"defer" | b"scope-exit" | b"lambda" | b"async-block"
+            b"try" => {
+                if head.next != NO_NODE {
+                    self.flow_node(system, nodes, head.next)?;
+                    let mut clause = nodes.get(system, head.next)?.next;
+                    while clause != NO_NODE {
+                        let cn = nodes.get(system, clause)?;
+                        if cn.kind == Kind::List && cn.first != NO_NODE {
+                            let ch = nodes.get(system, cn.first)?;
+                            let mut ct = [0u8; NAME_BYTES];
+                            let cl = text(system, nodes, &ch, &mut ct)?;
+                            if &ct[..cl] == b"catch" {
+                                let spec = ch.next;
+                                if spec != NO_NODE {
+                                    let sn = nodes.get(system, spec)?;
+                                    let body_start = if crate::shape::shape::is_vector(&sn) {
+                                        sn.next
+                                    } else {
+                                        spec
+                                    };
+                                    if body_start != NO_NODE {
+                                        self.flow_all(system, nodes, body_start)?;
+                                    }
+                                }
+                            } else if &ct[..cl] == b"catch-all" || &ct[..cl] == b"finally" {
+                                if ch.next != NO_NODE {
+                                    self.flow_all(system, nodes, ch.next)?;
+                                }
+                            } else {
+                                self.flow_node(system, nodes, clause)?;
+                            }
+                        } else {
+                            self.flow_node(system, nodes, clause)?;
+                        }
+                        clause = cn.next;
+                    }
+                }
+                Ok(NONE)
+            }
+            b"catch-unwind" | b"defer" | b"scope-exit" | b"lambda" | b"async-block"
             | b"gen-block" | b"await" | b"co-await" | b"co-yield" | b"yield" | b"pin-new"
             | b"pin-project" | b"placement-new" | b"vla-alloc" | b"vla-restore" | b"longjmp"
             | b"asm-block" => {

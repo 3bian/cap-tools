@@ -8,6 +8,7 @@ use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
 use cap_common::window::output::Output;
 
+use crate::emit::realisation::Realisation;
 use crate::emit::rules::{IMMEDIATE, INTEGER, LIST, SHIFT, SYMBOL, Tokens};
 use crate::emit::trap::Trap;
 use crate::report::Report;
@@ -29,6 +30,9 @@ impl Lower {
         base: u32,
         off: u64,
     ) -> Result<u32, Error> {
+        if base >= CAP_BASE {
+            return self.cap_offset(system, out, base, off as i128);
+        }
         if off == 0 {
             let d = self.vreg();
             self.copy_reg(system, out, d, base)?;
@@ -318,8 +322,9 @@ impl Lower {
                 if esize == 0 {
                     return Ok(());
                 }
-                let pa = self.raw_load(system, out, self.xlen, ba, oa)?;
-                let pb = self.raw_load(system, out, self.xlen, bb, ob)?;
+                let cap_ptr = self.check.realisation.hardware() && self.check.types.capabilities;
+                let pa = self.unit_load(system, out, cap_ptr, self.xlen, ba, oa)?;
+                let pb = self.unit_load(system, out, cap_ptr, self.xlen, bb, ob)?;
                 let cnt = self.vreg();
                 self.copy_reg(system, out, cnt, la)?;
                 let loop_l = self.label();
@@ -460,6 +465,14 @@ impl Lower {
         rd(dst, &mut dk);
         let mut sk = Key::new();
         rd(src, &mut sk);
+        if dst >= CAP_BASE && src >= CAP_BASE {
+            let op: &[u8] = if self.check.realisation == Realisation::Rvy {
+                b"ymv"
+            } else {
+                b"cmove"
+            };
+            return self.line(system, out, &[op, dk.get(), sk.get()]);
+        }
         self.line(system, out, &[b"addi", dk.get(), sk.get(), b"0"])
     }
 

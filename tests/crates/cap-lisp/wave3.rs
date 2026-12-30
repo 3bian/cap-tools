@@ -515,3 +515,90 @@ fn sem_015_fail_closed_extern_c_ffi_boundaries() {
     let r5 = check(quarantined_unsafe);
     assert_eq!(r5.status, 0, "{}", r5.stderr);
 }
+
+// ============================================================================
+// Task 5.1 & 5.2: Intra-compartment TCO and Constant Rematerialisation
+// ============================================================================
+
+#[test]
+fn tco_lowers_self_tail_recursion_and_blocks_escaping_stack_and_regions() {
+    // 1. Positive: same-compartment tail-recursive accumulator lowers to sibling jump `(jal zero countdown)`.
+    let tco_src = r#"
+(ns tco_demo {})
+(defn countdown [n i32, acc i32] i32
+  (if (eq n 0)
+    acc
+    (countdown (sub.wrap n 1) (add.wrap acc n))))
+"#;
+    let emitted = check_lower_emit("rv64imac", &[], tco_src);
+    assert!(
+        emitted.contains("(jal zero countdown)"),
+        "same-compartment tail recursion must lower to sibling jump:\n{emitted}"
+    );
+    assert!(
+        !emitted.contains("(%call_plt countdown)"),
+        "tail-recursive call should not emit a regular call:\n{emitted}"
+    );
+
+    // 2. Negative (`CAP-013`): escaping stack pointer (`addr-of`) MUST stay an ordinary call!
+    let escape_src = r#"
+(ns tco_escape {})
+(declare peek [p (ptr i32)] i32)
+(defn escape_self [n i32] i32
+  (let [^:mut local n]
+    (if (eq n 0)
+      (peek (addr-of local))
+      (escape_self (sub.wrap n 1)))))
+"#;
+    let esc_emitted = check_lower_emit("rv64imac", &[], escape_src);
+    assert!(
+        !esc_emitted.contains("(jal zero escape_self)"),
+        "function with escaping local stack slot must NOT tail-call:\n{esc_emitted}"
+    );
+
+    // 3. Negative (CHERIoT cross-compartment): `:compartment "other", :entry true` stays a switcher call!
+    let cross_src = r#"
+(ns tco_comp {:compartment "caller"})
+(declare ext_fn {:compartment "vault", :entry true} [x i32] unit)
+(defn call_cross [x i32] unit
+  (ext_fn x))
+"#;
+    let cross_emitted = check_lower_emit("rv32emc_xcheriot", &[], cross_src);
+    assert!(
+        cross_emitted.contains(".compartment_switcher"),
+        "cross-compartment call must go through switcher, not sibling tail jump:\n{cross_emitted}"
+    );
+    assert!(
+        !cross_emitted.contains("(cjal zero ext_fn)"),
+        "cross-compartment call MUST NOT lower to sibling cjal:\n{cross_emitted}"
+    );
+}
+
+#[test]
+fn rematerialisation_eliminates_spilled_constants_under_cheriot_register_pressure() {
+    // High register-pressure CHERIoT (`rv32emc_xcheriot`, only 2 callee-saved regs s0/s1)
+    // holding many live constants across a call so constants would otherwise spill to stack!
+    let src = r#"
+(ns remat_demo {})
+(declare touch [x i32] i32)
+(defn heavy_consts [a i32, b i32] i32
+  (let [k1 (the i32 101), k2 (the i32 202), k3 (the i32 303), k4 (the i32 404), k5 (the i32 505), k6 (the i32 606)]
+    (let [r1 (touch (add.wrap a k1)),
+          r2 (touch (add.wrap b k2)),
+          r3 (touch (add.wrap r1 k3)),
+          r4 (touch (add.wrap r2 k4))]
+      (add.wrap (add.wrap r3 k5) (add.wrap r4 k6)))))
+"#;
+    let checked = cap_lisp(&["check", "--target", "rv32emc_xcheriot"], src);
+    assert_eq!(checked.status, 0, "{}", checked.stderr);
+    let lowered = cap_lisp(&["lower", "--target", "rv32emc_xcheriot"], &checked.stdout);
+    assert_eq!(lowered.status, 0, "{}", lowered.stderr);
+    // Cheap constants k1..k6 must be rematerialised into short-lived regs, NOT spilled into `%N` slots!
+    assert!(
+        !lowered.stdout.contains("(li %"),
+        "cheap constants should rematerialise instead of spilling to stack slots:\n{}",
+        lowered.stdout
+    );
+    let emitted = cap_lisp(&["emit", "--target", "rv32emc_xcheriot"], &lowered.stdout);
+    assert_eq!(emitted.status, 0, "{}", emitted.stderr);
+}

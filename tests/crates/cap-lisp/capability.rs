@@ -725,3 +725,57 @@ fn emulated_capabilities_are_filtered_on_load_and_store() {
         );
     }
 }
+
+#[test]
+fn alloca_with_variadic_call_reserves_outgoing_stack_below_alloca() {
+    let source = "(ns m)\n\
+        (extern vfn {:abi :c, :variadic true} [fmt (ptr u8)] unit)\n\
+        (defn f [fmt (ptr u8), n usize] unit\n\
+          (let [buf (alloca u8 n)]\n\
+            (vfn fmt buf)))\n";
+    let lower = crate::lower::lower_with(&["rv64imacy"], source);
+    assert_eq!(lower.status, 0, "{}", lower.stderr);
+    let emitted = cap_lisp(&["emit", "--target", "rv64imacy"], &lower.stdout);
+    assert_eq!(emitted.status, 0, "{}", emitted.stderr);
+    let lines: Vec<&str> = emitted.stdout.lines().map(str::trim).collect();
+    let sub_pos = lines
+        .iter()
+        .position(|l| l.starts_with("(yaddi sp sp -16)"))
+        .expect(&emitted.stdout);
+    let store_pos = lines[sub_pos..]
+        .iter()
+        .position(|l| l.contains("(mem sp 0)"))
+        .expect(&emitted.stdout)
+        + sub_pos;
+    let restore_pos = lines[store_pos..]
+        .iter()
+        .position(|l| l.starts_with("(yaddi sp sp 16)"))
+        .expect(&emitted.stdout)
+        + store_pos;
+    assert!(sub_pos < store_pos && store_pos < restore_pos, "{}", emitted.stdout);
+}
+
+#[test]
+fn addr_of_slice_index_allows_one_past_end_while_deref_traps() {
+    let source = "(ns m)\n\
+        (defn end-ptr [s (slice u32), n usize] (ptr u32)\n\
+          (addr-of (index s n)))\n\
+        (defn elem-val [s (slice u32), n usize] u32\n\
+          (index s n))\n";
+    let lower = crate::lower::lower_with(&["rv64imacy"], source);
+    assert_eq!(lower.status, 0, "{}", lower.stderr);
+    let end_fn = body(&lower.stdout, "end-ptr");
+    assert!(
+        end_fn.iter().any(|l| l.starts_with("(bltu ")),
+        "expected bltu (idx <= len) for (addr-of (index s n)):\n{end_fn:#?}"
+    );
+    assert!(
+        !end_fn.iter().any(|l| l.starts_with("(bgeu ")),
+        "addr-of slice index must not trap at idx == len:\n{end_fn:#?}"
+    );
+    let elem_fn = body(&lower.stdout, "elem-val");
+    assert!(
+        elem_fn.iter().any(|l| l.starts_with("(bgeu ")),
+        "expected bgeu (idx < len) for slice element dereference:\n{elem_fn:#?}"
+    );
+}

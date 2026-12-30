@@ -10,6 +10,8 @@ pub mod add_rec;
 pub mod overflow_mode;
 pub mod scev_outcome;
 
+mod licm_lsr;
+
 use cap_common::facts::role::Role;
 use cap_common::lisp::error::Error;
 use cap_common::lisp::form_stream::FormStream;
@@ -380,14 +382,6 @@ pub fn optimize_node(
     if h.get() == b"let"
         && let Some((while_node, rec)) = analyse_counted_loop(system, nodes, node)?
     {
-        // Refuse unsound elimination/hoisting on wrapping (`.wrap`) or saturating inductions,
-        // negative starts, or non-strict `<=` bounds without proof.
-        if rec.overflow != OverflowMode::Trap {
-            return Ok(ScevOutcome::RefusedWrapping);
-        }
-        if rec.start < 0 || !rec.strict_lt {
-            return Ok(ScevOutcome::None);
-        }
         // Check for volatile/MMIO/DMA/region barriers across ALL statements in the loop body.
         let first_body = tree::child(system, nodes, while_node, 2)?;
         let mut chk_stmt = first_body;
@@ -396,6 +390,29 @@ pub fn optimize_node(
                 return Ok(ScevOutcome::RefusedBarrier);
             }
             chk_stmt = tree::next(system, nodes, chk_stmt)?;
+        }
+
+        // First try capability-aware Loop Strength Reduction (`rules::LSR_REDUCE`) on counted loops.
+        let _ = licm_lsr::try_lsr_counted_loop(
+            system,
+            nodes,
+            provenance,
+            node,
+            while_node,
+            &rec,
+            fired,
+            bisect_limit,
+        )?;
+        // Also try trap-safe LICM on the counted loop's `while`.
+        let _ = licm_lsr::try_licm_while(system, nodes, provenance, while_node, fired, bisect_limit)?;
+
+        // Refuse unsound bounds-check elimination/hoisting on wrapping (`.wrap`) or saturating
+        // inductions, negative starts, or non-strict `<=` bounds without proof.
+        if rec.overflow != OverflowMode::Trap {
+            return Ok(ScevOutcome::RefusedWrapping);
+        }
+        if rec.start < 0 || !rec.strict_lt {
+            return Ok(ScevOutcome::None);
         }
 
         // Scan statements inside the loop body for a per-iteration bounds guard on `rec.var`.
@@ -497,6 +514,12 @@ pub fn optimize_node(
                 }
             }
             stmt = next_stmt;
+        }
+    }
+
+    if h.get() == b"while" {
+        if licm_lsr::try_licm_while(system, nodes, provenance, node, fired, bisect_limit)? {
+            return Ok(ScevOutcome::Hoisted);
         }
     }
 

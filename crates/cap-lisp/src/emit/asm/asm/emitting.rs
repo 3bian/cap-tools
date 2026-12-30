@@ -96,6 +96,12 @@ impl Emitting {
                 if head.starts_with(b".cfi_") {
                     self.emit.has_cfi = true;
                 }
+                if head == b"addr" && self.line.children(0) >= 3 {
+                    let src = self.line.child(0, 2);
+                    if self.line.is_list(src) && self.line.text(self.line.child(src, 0)) == b"slot" {
+                        self.emit.frame_addr_taken = true;
+                    }
+                }
                 if self.line.children(0) >= 2
                     && self.line.text(self.line.child(0, 1)) == b"sp"
                     && (head == b"add"
@@ -172,11 +178,11 @@ impl Emitting {
             if self.line.load(system, &mut self.lines, &mut record)? {
                 let is_last = record >= total;
                 self.emit.tail_call_next = false;
+                let mut skip_after_tail = 0u64;
                 if self.line.head() == b"call"
-                    && self.emit.cheriot
-                    && self.emit.current_compartment().1 > 0
-                    && self.emit.frame.named_max() == 0
+                    && !self.emit.frame_addr_taken
                     && self.emit.frame.outgoing == 0
+                    && !self.emit.frame.dynamic_sp
                     && !self.emit.attrs.naked
                     && !self.emit.attrs.entry
                     && self.emit.attrs.interrupts == 0
@@ -185,22 +191,57 @@ impl Emitting {
                     let res = self.line.child(0, 3);
                     let void_res =
                         self.line.is_list(res) && self.line.is_end(self.line.child(res, 0));
+                    let single_scalar_res = self.line.is_list(res)
+                        && self.line.children(res) == 2
+                        && (self.line.text(self.line.child(res, 0)) == b"int"
+                            || self.line.text(self.line.child(res, 0)) == b"cap");
                     let cname = self.line.text(self.line.child(0, 1));
-                    if void_res
-                        && virtual_register(cname).is_none()
-                        && Emitting::followed_by_void_return(
-                            system,
-                            &mut self.lines,
-                            record,
-                            total,
-                            &mut peek,
-                        )?
-                    {
-                        self.emit.tail_call_next = true;
+                    let is_self_tail = cname == &self.emit.name[..self.emit.name_length];
+                    let is_cheriot_comp_void = self.emit.cheriot
+                        && self.emit.current_compartment().1 > 0
+                        && self.emit.frame.named_max() == 0
+                        && void_res;
+                    if virtual_register(cname).is_none() && (is_self_tail || is_cheriot_comp_void) {
+                        if void_res
+                            && Emitting::followed_by_tail_return(
+                                system,
+                                &mut self.lines,
+                                record,
+                                total,
+                                &mut peek,
+                                None,
+                                is_cheriot_comp_void,
+                                &mut skip_after_tail,
+                            )?
+                        {
+                            self.emit.tail_call_next = true;
+                        } else if is_self_tail && single_scalar_res {
+                            let mut rbuf = [0u8; NAME_BYTES];
+                            let rtok = self.line.text(self.line.child(res, 1));
+                            let rlen = rtok.len().min(NAME_BYTES);
+                            rbuf[..rlen].copy_from_slice(&rtok[..rlen]);
+                            if rlen > 0
+                                && Emitting::followed_by_tail_return(
+                                    system,
+                                    &mut self.lines,
+                                    record,
+                                    total,
+                                    &mut peek,
+                                    Some(&rbuf[..rlen]),
+                                    false,
+                                    &mut skip_after_tail,
+                                )?
+                            {
+                                self.emit.tail_call_next = true;
+                            }
+                        }
                     }
                 }
                 self.emit
                     .statement(system, out, report, &self.line, is_last)?;
+                if self.emit.tail_call_next && skip_after_tail > record {
+                    record = skip_after_tail;
+                }
                 self.emit.tail_call_next = false;
             } else {
                 report.bare(system, b"F004", b"not emitted: a malformed lowered line");
@@ -215,16 +256,28 @@ impl Emitting {
         self.lines.finish(system);
     }
 
-    pub(super) fn followed_by_void_return(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn followed_by_tail_return(
         system: &mut System,
         lines: &mut Store,
         start: u64,
         total: u64,
         peek: &mut Line,
+        expected_val: Option<&[u8]>,
+        allow_scope_pop: bool,
+        skip_to: &mut u64,
     ) -> Result<bool, Error> {
         let mut pos = start;
         let mut target_lbl = [0u8; NAME_BYTES];
         let mut target_len = 0usize;
+        let mut cur_buf = [0u8; NAME_BYTES];
+        let mut cur_len = 0usize;
+        if let Some(tok) = expected_val {
+            let take = tok.len().min(NAME_BYTES);
+            cur_buf[..take].copy_from_slice(&tok[..take]);
+            cur_len = take;
+        }
+        let mut saw_label_or_jump = false;
         let mut steps = 0usize;
         while pos < total && steps < 64 {
             steps += 1;
@@ -238,17 +291,52 @@ impl Emitting {
                 }
                 continue;
             }
-            if h == b"loc" || h == b"label" || h == b"scope-push" || h == b"scope-pop" {
+            if h == b"loc" || (allow_scope_pop && (h == b"scope-push" || h == b"scope-pop")) {
                 continue;
             }
+            if h == b"label" {
+                saw_label_or_jump = true;
+                continue;
+            }
+            // Follow pure register-to-register result copy `(addi dst cur 0)` / `(mv|ymv|cmove dst cur)`
+            // produced by `if` / `match` join blocks before `(return dst)`.
+            if cur_len > 0 {
+                let is_copy = (h == b"addi"
+                    && peek.children(0) == 4
+                    && peek.text(peek.child(0, 2)) == &cur_buf[..cur_len]
+                    && peek.text(peek.child(0, 3)) == b"0")
+                    || ((h == b"mv" || h == b"ymv" || h == b"cmove")
+                        && peek.children(0) == 3
+                        && peek.text(peek.child(0, 2)) == &cur_buf[..cur_len]);
+                if is_copy {
+                    let dst = peek.text(peek.child(0, 1));
+                    if !dst.is_empty() && dst.len() <= NAME_BYTES {
+                        cur_buf[..dst.len()].copy_from_slice(dst);
+                        cur_len = dst.len();
+                        continue;
+                    }
+                }
+            }
             if h == b"return" {
-                return Ok(peek.is_end(peek.child(0, 1)));
+                let ok = if expected_val.is_none() {
+                    peek.is_end(peek.child(0, 1))
+                } else {
+                    let a1 = peek.child(0, 1);
+                    !peek.is_end(a1)
+                        && peek.is_end(peek.child(0, 2))
+                        && peek.text(a1) == &cur_buf[..cur_len]
+                };
+                if ok && !saw_label_or_jump {
+                    *skip_to = pos;
+                }
+                return Ok(ok);
             }
             if (h == b"jal" || h == b"cjal") && peek.text(peek.child(0, 1)) == b"zero" {
                 let lbl = peek.text(peek.child(0, 2));
                 if !lbl.is_empty() && lbl.len() <= NAME_BYTES {
                     target_lbl[..lbl.len()].copy_from_slice(lbl);
                     target_len = lbl.len();
+                    saw_label_or_jump = true;
                     continue;
                 }
             }
@@ -359,11 +447,12 @@ impl Emitting {
                     e.attrs.weak = true;
                 }
                 e.note_function_compartment();
+                e.frame_addr_taken = false;
                 e.frame.clear();
                 e.cap_remat_state = [0; CAP_REMAT_MAX];
                 e.cap_remat_slot = [u16::MAX; CAP_REMAT_MAX];
                 e.cap_remat_off = [0; CAP_REMAT_MAX];
-                e.cap_remat_bounds = [-1; CAP_REMAT_MAX];
+                e.cap_remat_bounds = [-1i32; CAP_REMAT_MAX];
                 e.cap_compact_map = [0; CAP_REMAT_MAX];
                 e.cap_write_count = [0; CAP_REMAT_MAX];
                 e.cap_alias_src = [0; CAP_REMAT_MAX];

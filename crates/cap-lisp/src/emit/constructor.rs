@@ -525,7 +525,7 @@ impl Lower {
             )?;
             return Ok(Value::Unit);
         }
-        if info.count > 16 && e.size > 0 && (e.size <= 2047 || !self.check.realisation.hardware()) {
+        if info.count > 16 && e.size > 0 {
             let pointer = self.pointer_copy(system, out, dst)?;
             let mut pk = Key::new();
             rd(pointer, &mut pk);
@@ -543,7 +543,8 @@ impl Lower {
             if let Some(sr) = stride {
                 let mut sk = Key::new();
                 rd(sr, &mut sk);
-                self.line(system, out, &[b"add", pk.get(), pk.get(), sk.get()])?;
+                let step = self.pointer_add(pointer);
+                self.line(system, out, &[step, pk.get(), pk.get(), sk.get()])?;
             } else {
                 let step = self.pointer_step(pointer);
                 let mut ek = Key::new();
@@ -554,15 +555,6 @@ impl Lower {
             let mut tk = Key::new();
             self.label_text(top, &mut tk);
             self.line(system, out, &[b"bne", nk.get(), b"zero", tk.get()])?;
-        } else if info.count > 16 && e.size > 0 {
-            self.unsupported(
-                system,
-                nodes,
-                report,
-                index,
-                b"a repeat of elements this large",
-            )?;
-            return Ok(Value::Unit);
         } else if e.size > 0 {
             let mut i = 0;
             while i < info.count {

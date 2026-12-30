@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use cap_common::lisp::error::Error;
+use cap_common::lisp::kind::Kind;
 use cap_common::lisp::node::NO_NODE;
 use cap_common::lisp::nodes::Nodes;
 use cap_common::system::system::System;
@@ -147,6 +148,24 @@ impl Lower {
             ))),
             _ => Ok(None),
         }
+    }
+
+    fn is_mut_borrow(
+        &self,
+        system: &mut System,
+        nodes: &mut Nodes,
+        index: u32,
+    ) -> Result<bool, Error> {
+        let parent = nodes.get(system, index)?.parent;
+        if parent == NO_NODE {
+            return Ok(false);
+        }
+        let pn = nodes.get(system, parent)?;
+        if pn.kind == Kind::List && pn.first != NO_NODE {
+            let ph = nodes.get(system, pn.first)?;
+            return nodes.is(system, &ph, b"borrow-mut");
+        }
+        Ok(false)
     }
 
     pub(super) fn literal_globals(
@@ -326,6 +345,7 @@ impl Lower {
         out: &mut Output,
         p: Place,
         selector: u32,
+        addressed: bool,
         report: &mut Report,
     ) -> Result<Option<Place>, Error> {
         let (ptr, len) = self.slice_parts(system, out, p)?;
@@ -333,7 +353,11 @@ impl Lower {
             Some(r) => r,
             None => return Ok(None),
         };
-        self.trap_branch(system, out, b"bgeu", i, len, Trap::T01)?;
+        if addressed {
+            self.trap_branch(system, out, b"bltu", len, i, Trap::T01)?;
+        } else {
+            self.trap_branch(system, out, b"bgeu", i, len, Trap::T01)?;
+        }
         let element = self.info(system, p.ty)?.element;
         let esize = self.info(system, element)?.size;
         match self.element_at(system, out, ptr, i, esize)? {
@@ -414,8 +438,11 @@ impl Lower {
                     true,
                 )?;
                 let result = self.type_of(system, nodes, index, UNKNOWN, report)?;
-                if result != UNKNOWN && self.info(system, result)?.mode != crate::types::info::WRITE
-                {
+                let keep_write = self.is_mut_borrow(system, nodes, index)?
+                    || (et != UNKNOWN && self.info(system, et)?.mode == crate::types::info::WRITE)
+                    || (result != UNKNOWN
+                        && self.info(system, result)?.mode == crate::types::info::WRITE);
+                if !keep_write {
                     bounded = self.soft_read_only(system, out, bounded)?;
                 }
                 let cap = self.check.types.cap;
@@ -433,8 +460,11 @@ impl Lower {
                 };
                 let mut bounded = self.cap_bounds(system, out, s, bytes)?;
                 let result = self.type_of(system, nodes, index, UNKNOWN, report)?;
-                if result != UNKNOWN && self.info(system, result)?.mode != crate::types::info::WRITE
-                {
+                let keep_write = self.is_mut_borrow(system, nodes, index)?
+                    || (et != UNKNOWN && self.info(system, et)?.mode == crate::types::info::WRITE)
+                    || (result != UNKNOWN
+                        && self.info(system, result)?.mode == crate::types::info::WRITE);
+                if !keep_write {
                     bounded = self.read_only(system, out, bounded)?;
                 }
                 let cap = self.check.types.cap;

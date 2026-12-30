@@ -64,8 +64,9 @@ pub fn attr_compartment(
     nodes: &mut Nodes,
     map: u32,
 ) -> Result<Option<Short>, Error> {
-    let Some(mut stream) = FormStream::enter_map(system, nodes, map)? else {
-        return Ok(None);
+    let mut stream = match FormStream::enter_map(system, nodes, map)? {
+        Some(s) => s,
+        None => return Ok(None),
     };
     while let Some((k, v)) = stream.next_pair(system, nodes)? {
         let kt = tree::text(system, nodes, k)?;
@@ -116,14 +117,44 @@ pub fn is_capability_op(op: &[u8]) -> bool {
         || op == b"cjalr"
 }
 
+/// Returns true if an attribute map marks a constant-time function (`:constant-time true`, `OPT-009`).
+pub fn is_constant_time_attr(
+    system: &mut System,
+    nodes: &mut Nodes,
+    map: u32,
+) -> Result<bool, Error> {
+    let mut stream = match FormStream::enter_map(system, nodes, map)? {
+        Some(s) => s,
+        None => return Ok(false),
+    };
+    while let Some((k, v)) = stream.next_pair(system, nodes)? {
+        let kt = tree::text(system, nodes, k)?;
+        if kt.get() == b":constant-time" || kt.get() == b":secret" {
+            let vn = nodes.get(system, v)?;
+            if vn.kind == Kind::Boolean {
+                if vn.value != 0 {
+                    return Ok(true);
+                }
+            } else {
+                let vt = tree::text(system, nodes, v)?;
+                if vt.get() != b"false" {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn is_effect_barrier(head: &[u8]) -> bool {
     is_loop_barrier(head) || head == b"trap"
 }
 
 /// Returns true if an attribute map marks an exported entry point (`:export` / `:compartment-export`).
 pub fn is_export_attr(system: &mut System, nodes: &mut Nodes, map: u32) -> Result<bool, Error> {
-    let Some(mut stream) = FormStream::enter_map(system, nodes, map)? else {
-        return Ok(false);
+    let mut stream = match FormStream::enter_map(system, nodes, map)? {
+        Some(s) => s,
+        None => return Ok(false),
     };
     while let Some((k, v)) = stream.next_pair(system, nodes)? {
         let kt = tree::text(system, nodes, k)?;
@@ -150,8 +181,9 @@ pub fn is_loop_barrier(head: &[u8]) -> bool {
 /// (`:inline :never`, `:inline :always` which is lowered by `cap-lisp`, `:noinline`,
 /// `:no-inline`, `:section`, `:naked`, `:interrupt`, `:entry`, or sealed compartment).
 pub fn is_no_inline_attr(system: &mut System, nodes: &mut Nodes, map: u32) -> Result<bool, Error> {
-    let Some(mut stream) = FormStream::enter_map(system, nodes, map)? else {
-        return Ok(false);
+    let mut stream = match FormStream::enter_map(system, nodes, map)? {
+        Some(s) => s,
+        None => return Ok(false),
     };
     while let Some((k, v)) = stream.next_pair(system, nodes)? {
         let kt = tree::text(system, nodes, k)?;
@@ -187,8 +219,9 @@ pub fn is_region_barrier(head: &[u8]) -> bool {
 
 /// Returns true if an attribute map marks a sealed / cross-compartment boundary.
 pub fn is_sealed_attr(system: &mut System, nodes: &mut Nodes, map: u32) -> Result<bool, Error> {
-    let Some(mut stream) = FormStream::enter_map(system, nodes, map)? else {
-        return Ok(false);
+    let mut stream = match FormStream::enter_map(system, nodes, map)? {
+        Some(s) => s,
+        None => return Ok(false),
     };
     while let Some((k, v)) = stream.next_pair(system, nodes)? {
         let kt = tree::text(system, nodes, k)?;

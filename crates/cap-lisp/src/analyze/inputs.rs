@@ -340,7 +340,7 @@ impl Check {
         Ok(())
     }
 
-    fn enter(
+    pub(crate) fn enter(
         &mut self,
         system: &mut System,
         scope: u32,
@@ -954,7 +954,7 @@ impl Check {
         Ok(Some(it))
     }
 
-    fn leave(&mut self, system: &mut System, mut o: Opened, report: &mut Report) {
+    pub(crate) fn leave(&mut self, system: &mut System, mut o: Opened, report: &mut Report) {
         report.set_file(&o.saved[..o.saved_length]);
         if o.parked {
             self.facts = self.parked_facts.take();

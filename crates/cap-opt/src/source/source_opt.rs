@@ -1,8 +1,10 @@
 // Copyright 3bian Limited and Contributors.
 // SPDX-License-Identifier: MIT
 
+mod gvn_sccp;
 mod inline;
 mod rewrite;
+mod sroa_dse;
 
 use cap_common::lisp::error::Error;
 use cap_common::lisp::form_index::FormIndex;
@@ -219,6 +221,7 @@ impl SourceOpt {
         if let Some(fc) = barriers::attr_compartment(system, nodes, d.attributes)? {
             self.compartment = Some(fc);
         }
+        let constant_time = barriers::is_constant_time_attr(system, nodes, d.attributes)?;
         self.keep(system, nodes, &d, &name_text, self.compartment)?;
         let before = self.fired;
         let mut at = d.body;
@@ -228,8 +231,14 @@ impl SourceOpt {
             at = following;
         }
         self.body(system, nodes, provenance, 0, d.body)?;
-        // Run CAP LISP Scalar Evolution (SCEV) on counted non-wrapping loops (`OPTC-007`).
-        let mut at = d.body;
+        // Run capability-safe SROA/Mem2Reg and straight-line store-to-load forwarding / DSE.
+        let body_start = tree::next(system, nodes, d.result)?;
+        self.sroa_and_dse(system, nodes, provenance, 0, body_start, 0)?;
+        // Run lexical-dominance GVN/CSE, branch-condition SCCP, and CT-safe CFG simplifications.
+        let body_start = tree::next(system, nodes, d.result)?;
+        self.gvn_sccp_cfg(system, nodes, provenance, body_start, constant_time)?;
+        // Run CAP LISP Scalar Evolution (SCEV), trap-safe LICM, and capability-aware LSR (`OPTC-007`).
+        let mut at = tree::next(system, nodes, d.result)?;
         while at != NO_NODE {
             let following = tree::next(system, nodes, at)?;
             let _ = scev::optimize_node(
@@ -437,7 +446,7 @@ fn short_bit(s: &Short) -> u64 {
         h = h.wrapping_mul(16777619);
         i += 1;
     }
-    1u64 << (h & 63)
+    1u64.wrapping_shl(h & 63)
 }
 
 fn window(e: cap_common::window::error::Error) -> Error {

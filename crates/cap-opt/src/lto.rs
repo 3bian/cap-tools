@@ -13,6 +13,8 @@
 pub mod lto_settings;
 pub mod unit_path;
 
+mod ipa_cp;
+
 use cap_common::facts::role::Role;
 use cap_common::lisp::error::Error;
 use cap_common::lisp::kind::Kind;
@@ -441,6 +443,7 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
 
     let mut funcs = [FuncMeta::empty(); MAX_LTO_FUNCS];
     let mut func_count = 0usize;
+    let mut ipa = [ipa_cp::IpaFunc::empty(); MAX_LTO_FUNCS];
     let mut consts = [ConstDef::empty(); MAX_LTO_CONSTS];
     let mut const_count = 0usize;
 
@@ -561,6 +564,22 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
                         fm.has_compartment = true;
                     }
                     funcs[idx] = fm;
+                    let mut is_entry = false;
+                    let mut ei = 0;
+                    while ei < entry_count {
+                        if fname.get() == entries[ei].get() {
+                            is_entry = true;
+                        }
+                        ei += 1;
+                    }
+                    ipa_cp::analyze_defn_params(
+                        system,
+                        &mut nodes,
+                        &funcs[idx],
+                        is_entry,
+                        &mut ipa[idx],
+                    )
+                    .map_err(lisp)?;
                     func_count += 1;
                     let kh = hash_bytes(fname.get());
                     let _ = fn_index.insert(system, kh, idx as u64, idx as u64);
@@ -617,6 +636,7 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
                     NO_NODE
                 };
                 edges.caller_idx = cur_fn;
+                let caller_comp = funcs[cur_fn].comp();
                 while body != NO_NODE {
                     collect_calls(
                         system,
@@ -625,6 +645,18 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
                         &mut fn_index,
                         &funcs[..func_count],
                         &mut edges,
+                        0,
+                    )
+                    .map_err(lisp)?;
+                    ipa_cp::observe_calls(
+                        system,
+                        &mut nodes,
+                        body,
+                        caller_comp,
+                        &mut fn_index,
+                        &funcs[..func_count],
+                        &consts[..const_count],
+                        &mut ipa,
                         0,
                     )
                     .map_err(lisp)?;
@@ -806,9 +838,50 @@ pub fn run(system: &mut System, settings: &LtoSettings) -> Result<Summary, Failu
                     body = following;
                 }
                 source_opt.fired = pstate.fired;
+                if cur_fn < func_count {
+                    ipa_cp::specialize_defn(
+                        system,
+                        &mut nodes,
+                        &mut provenance,
+                        &ipa[cur_fn],
+                        &mut source_opt.fired,
+                        settings.bisect_limit,
+                    )
+                    .map_err(lisp)?;
+                }
                 let _ = source_opt
                     .form(system, &mut nodes, &mut provenance)
                     .map_err(lisp)?;
+                // Strip eliminated constant arguments from any surviving calls to specialized helpers.
+                let nnode2 = tree::child(system, &mut nodes, 0, 1).map_err(lisp)?;
+                let mut at2 = tree::next(system, &mut nodes, nnode2).map_err(lisp)?;
+                if at2 != NO_NODE && nodes.get(system, at2).map_err(lisp)?.bracket == Bracket::Curly
+                {
+                    at2 = tree::next(system, &mut nodes, at2).map_err(lisp)?;
+                }
+                let res2 = tree::next(system, &mut nodes, at2).map_err(lisp)?;
+                let mut body2 = if res2 != NO_NODE {
+                    tree::next(system, &mut nodes, res2).map_err(lisp)?
+                } else {
+                    NO_NODE
+                };
+                while body2 != NO_NODE {
+                    let next2 = tree::next(system, &mut nodes, body2).map_err(lisp)?;
+                    ipa_cp::strip_call_args(
+                        system,
+                        &mut nodes,
+                        &mut provenance,
+                        body2,
+                        &mut fn_index,
+                        &funcs[..func_count],
+                        &ipa,
+                        &mut source_opt.fired,
+                        settings.bisect_limit,
+                        0,
+                    )
+                    .map_err(lisp)?;
+                    body2 = next2;
+                }
                 printer.datum(system, &mut nodes, 0, &mut out).map_err(lisp)?;
                 out.write(system, b"\n").map_err(win_fail)?;
                 if let Some(t) = &mut trace {

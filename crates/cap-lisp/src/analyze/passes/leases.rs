@@ -54,7 +54,7 @@ const KINDS: [&[u8]; 15] = [
     b"subset", b"dead", b"return", b"param", b"through", b"out",
 ];
 
-const LBITS: usize = LOCALS / 8;
+const LBITS: usize = 512;
 
 const LITERAL: u32 = u32::MAX - 1;
 

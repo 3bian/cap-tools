@@ -1158,3 +1158,172 @@ fn private_variadic_function_is_never_inlined() {
         r.stdout
     );
 }
+
+#[test]
+fn rv64y_capability_asm_c_constraint_and_yeq_atomics() {
+    let asm_src = "(ns m {:language :c})\n\
+         (defn move_cap [p (ptr u8)] (ptr u8)\n\
+           (let [^:mut out (the (ptr u8) (uninit (ptr u8)))]\n\
+             (unsafe {:ignore [:spatial :temporal], :safety \"asm\"}\n\
+               (asm {:volatile true} [(out \"=C\" out), (in \"C\" p)] \"ymv %0, %1\"))\n\
+             (unsafe {:ignore [:spatial :temporal], :safety \"asm\"}\n\
+               (asm {:volatile true} [(out \"+C\" out)] \"yaddi %0, %0, 8\"))\n\
+             (return out)))\n";
+    let r = lowered(&["rv64imafdc_y"], asm_src);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    let e = emitted(&["rv64imafdc_y"], &r.stdout);
+    assert!(e.contains("(asm-text {} \"ymv ca0, ca1\")"), "{e}");
+    assert!(e.contains("(asm-text {} \"yaddi ca0, ca0, 8\")"), "{e}");
+
+    let bad_c = "(ns m {:language :c})\n\
+         (defn bad [x u64] unit\n\
+           (asm {:volatile true} [(in \"C\" x)] \"ymv ca0, %0\"))\n";
+    let lr = lowered(&["rv64imafdc_y"], bad_c);
+    assert_eq!(lr.status, 0, "{}", lr.stderr);
+    let er = cap_lisp(&["emit", "--target", "rv64imafdc_y"], &lr.stdout);
+    assert_eq!(er.codes(), ["F004"], "{}", er.stderr);
+
+    let cas_src = "(ns m)\n\
+         (defn cas [p (ptr (atom (ptr u8))), exp (ptr u8), des (ptr u8)] bool\n\
+           (compare-and-set! p exp des))\n";
+    let cl = lowered(&["rv64imafdc_y"], cas_src);
+    assert_eq!(cl.status, 0, "{}", cl.stderr);
+    assert!(cl.stdout.contains("(cmpxchg.y "), "{}", cl.stdout);
+    assert!(cl.stdout.contains("(yeq "), "{}", cl.stdout);
+    let ce = emitted(&["rv64imafdc_y"], &cl.stdout);
+    assert!(ce.contains("(lr.y "), "{ce}");
+    assert!(ce.contains("(yeq "), "{ce}");
+    assert!(ce.contains("(sc.y "), "{ce}");
+}
+
+#[test]
+fn hosted_cpp_exceptions_and_rtti_lower_to_itanium_abi() {
+    let source = r#"(ns m {:language :c++})
+(rtti-info cxx/_ZTI4Base {:type Base, :name "Base"})
+(rtti-info cxx/_ZTI7Derived {:type Derived, :name "Derived", :bases [Base]})
+(record Base {:repr :c} [x i32])
+(record Derived {:repr :c, :base Base} [__base Base])
+(defn risky [x i32] i32
+  (if (lt x (the i32 0)) (throw x))
+  (return x))
+(defn handler [b (ptr Base), x i32] i32
+  (let [ti (typeid Base)
+        d (cast.dynamic (ptr Derived) b)]
+    (try
+      (return (add.trap (risky x) (if (ne d nil) (the i32 1) (the i32 0))))
+      (catch [e i32]
+        (if (eq e (the i32 -1)) (rethrow))
+        (return e))
+      (catch-all
+        (return (if (ne ti nil) (the i32 -2) (the i32 -3)))))))
+"#;
+    let r = lowered(&["rv64imafdc_y"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    for sym in [
+        "__cxa_allocate_exception",
+        "__cxa_throw",
+        "__cxa_rethrow",
+        "__cxa_begin_catch",
+        "__cxa_end_catch",
+        "__gxx_personality_v0",
+        "__dynamic_cast",
+        "_ZTI4Base",
+        "_ZTS4Base",
+        "_ZTI7Derived",
+        "_ZTS7Derived",
+        ".gcc_except_table_entry",
+    ] {
+        assert!(r.stdout.contains(sym), "missing `{sym}` in:\n{}", r.stdout);
+    }
+    let e = emitted(&["rv64imafdc_y"], &r.stdout);
+    assert!(e.contains("(.section \".gcc_except_table\""), "{e}");
+    assert!(
+        e.contains("(.cfi_personality 27 __gxx_personality_v0)"),
+        "{e}"
+    );
+}
+
+#[test]
+fn rv64y_volatile_caps_large_repeat_const_reloc_and_global_decimal() {
+    let source = r#"(ns rv64y-phase2)
+(record Mtx {:repr :c} [lock (volatile uintcap), slot (volatile (ptr u8))])
+(record Big [buf (array u8 2100)])
+(record WithFloat {:repr :c} [x i32, d f64])
+(record Entry [p (ptr u8)])
+(def MSG u8 #u8 104)
+(def ^:const TABLE Entry (make Entry {:p (addr-of MSG)}))
+(def FLOAT_GLOBAL WithFloat (make WithFloat {:x 7, :d 2.5}))
+(defn touch_volatile [m (ptr Mtx), v (ptr u8)] uintcap
+  (unsafe {:safety "volatile capability test"}
+    (vreset! (field (deref m) slot) v)
+    (deref (field (deref m) lock))))
+(defn take_mut_slice [s (lease write (slice u8))] usize
+  (count (deref s)))
+(defn fill_mut_subslice [] usize
+  (let [^:mut buf (the (array u8 64) (repeat 64 #u8 0))]
+    (take_mut_slice (borrow-mut (subslice buf 0)))))
+(defn make_big_array [] u8
+  (let [a (repeat 20 (make Big {:buf (repeat 2100 #u8 0)}))]
+    (index (field (index a 0) buf) 0)))
+(defn eq_big_array [a (lease read (array u8 24)), b (lease read (array u8 24))] bool
+  (eq (deref a) (deref b)))
+(defn eq_byte_slices [a (slice u8), b (slice u8)] bool
+  (eq a b))
+"#;
+    let r = lowered(&["rv64imafdc_y"], source);
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(
+        !r.stdout.contains("(global TABLE {:read-only true}"),
+        "const table with capability relocs must NOT be placed in read-only .rodata:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("(yadd "),
+        "large array repeat (>2047 B element) on RV64Y must step pointer with yadd:\n{}",
+        r.stdout
+    );
+    let fill_start = r
+        .stdout
+        .find("(function fill_mut_subslice")
+        .or_else(|| r.stdout.find("fill_mut_subslice"))
+        .unwrap_or_else(|| panic!("missing fill_mut_subslice in:\n{}", r.stdout));
+    let fill_body = &r.stdout[fill_start
+        ..r.stdout[fill_start + 1..]
+            .find("\n(function ")
+            .map_or(r.stdout.len(), |i| fill_start + 1 + i)];
+    assert!(
+        !fill_body.contains("(ypermc "),
+        "borrow-mut of subslice must preserve hardware write permission (no ypermc):\n{fill_body}"
+    );
+    let eq_arr_start = r
+        .stdout
+        .find("(function eq_big_array")
+        .unwrap_or_else(|| panic!("missing eq_big_array in:\n{}", r.stdout));
+    let eq_arr_body = &r.stdout[eq_arr_start
+        ..r.stdout[eq_arr_start + 1..]
+            .find("\n(function ")
+            .map_or(r.stdout.len(), |i| eq_arr_start + 1 + i)];
+    assert!(
+        eq_arr_body.contains("(yaddi ") && eq_arr_body.contains("(ymv "),
+        "aggregate array equality on RV64Y must step capability pointers with yaddi/ymv:\n{eq_arr_body}"
+    );
+    assert!(
+        !eq_arr_body.contains("(addi c"),
+        "aggregate array equality on RV64Y must not emit scalar addi on capability registers:\n{eq_arr_body}"
+    );
+    let eq_sl_start = r
+        .stdout
+        .find("(function eq_byte_slices")
+        .unwrap_or_else(|| panic!("missing eq_byte_slices in:\n{}", r.stdout));
+    let eq_sl_body = &r.stdout[eq_sl_start
+        ..r.stdout[eq_sl_start + 1..]
+            .find("\n(function ")
+            .map_or(r.stdout.len(), |i| eq_sl_start + 1 + i)];
+    assert!(
+        eq_sl_body.contains("(ly ") && eq_sl_body.contains("(yaddi ") && eq_sl_body.contains("(ymv "),
+        "slice equality on RV64Y must load capability data pointers with ly and step with yaddi/ymv:\n{eq_sl_body}"
+    );
+    let e = emitted(&["rv64imafdc_y"], &r.stdout);
+    assert!(e.contains("(ly "), "{e}");
+    assert!(e.contains("(sy "), "{e}");
+}
